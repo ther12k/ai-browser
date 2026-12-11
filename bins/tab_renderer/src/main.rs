@@ -270,12 +270,32 @@ impl RendererState {
             }
         }
 
+        // TypeText with press_enter submits the enclosing form after
+        // typing (the Submit dispatch below); without it the action is
+        // just an Input event.
+        let press_enter = matches!(&action, AgentAction::TypeText { press_enter: true, .. });
+
         let synthetic = match action {
             AgentAction::Click { node_id, .. } => SyntheticEvent::Click { target: node_id },
-            AgentAction::TypeText { node_id, text, .. } => SyntheticEvent::Input {
-                target: node_id,
-                new_value: text,
-            },
+            AgentAction::TypeText {
+                node_id,
+                text,
+                clear_first,
+                ..
+            } => {
+                // clear_first replaces the field; otherwise append to
+                // the node's existing value (or "" when it has none).
+                let next_value = if clear_first {
+                    text
+                } else {
+                    let existing = self.doc.get(dom_id).value.clone().unwrap_or_default();
+                    format!("{existing}{text}")
+                };
+                SyntheticEvent::Input {
+                    target: node_id,
+                    new_value: next_value,
+                }
+            }
             AgentAction::SelectOption { node_id, option_value } => SyntheticEvent::Input {
                 target: node_id,
                 new_value: option_value,
@@ -286,10 +306,26 @@ impl RendererState {
             AgentAction::ScrollBy { .. } => unreachable!(),
         };
 
-        let report = self
+        let mut report = self
             .js
             .dispatch_synthetic_event(&mut self.doc, synthetic)
             .map_err(|_| ActionError::NodeNotFound(target_id))?;
+
+        // TypeText with press_enter: submit the enclosing form (if
+        // any) after typing. A submit that reports a navigation takes
+        // over `report.requested_navigation`, so the navigation block
+        // below runs it before returning.
+        if press_enter {
+            if let Ok(submit_report) = self.js.dispatch_synthetic_event(
+                &mut self.doc,
+                SyntheticEvent::Submit { target: target_id },
+            ) {
+                if submit_report.requested_navigation.is_some() {
+                    report.requested_navigation = submit_report.requested_navigation;
+                }
+                report.dom_mutated = report.dom_mutated || submit_report.dom_mutated;
+            }
+        }
 
         // Link click: the onclick dispatch reports the <a href> it hit.
         // Resolve it against the current document URL and navigate to
@@ -523,6 +559,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.scroll_offset.0 = (state.scroll_offset.0 + delta_x).max(0.0);
                 state.scroll_offset.1 = (state.scroll_offset.1 + delta_y).max(0.0);
                 let _ = state.relayout_and_commit();
+            }
+            ShellToRenderer::HumanKeyInput { key, modifiers: _ } => {
+                // Human Take Over typing: acts on the currently focused
+                // node, whatever it is. Unlike AI PerformAction, human
+                // typing is permitted on password fields during Take
+                // Over, so no role check is applied here.
+                if let Some((dom_id, target)) = state
+                    .doc
+                    .nodes
+                    .iter()
+                    .find(|n| n.focused && n.agent_id.is_some())
+                    .map(|n| (n.id, n.agent_id.expect("focused node has an agent id")))
+                {
+                    match key.as_str() {
+                        "Enter" => {
+                            // Submit the enclosing form (if any): a
+                            // resolvable http/https navigation runs via
+                            // the shared helper, otherwise relayout +
+                            // pushes like a plain key press.
+                            if let Ok(report) = state.js.dispatch_synthetic_event(
+                                &mut state.doc,
+                                SyntheticEvent::Submit { target },
+                            ) {
+                                let mut navigated = false;
+                                if let Some(href) = report.requested_navigation {
+                                    if let Some(url) = resolve_href(&state.doc.url, &href) {
+                                        navigated = state
+                                            .navigate_to(&mut stream, &url, None)
+                                            .await
+                                            .is_some();
+                                    }
+                                }
+                                if !navigated {
+                                    let (new_epoch, _) = state.relayout_and_commit();
+                                    state.push_epoch_advanced(&mut stream, new_epoch).await;
+                                    state.push_frame_presented(&mut stream, new_epoch).await;
+                                }
+                            }
+                        }
+                        "Backspace" => {
+                            let mut value =
+                                state.doc.get(dom_id).value.clone().unwrap_or_default();
+                            value.pop();
+                            if state
+                                .js
+                                .dispatch_synthetic_event(
+                                    &mut state.doc,
+                                    SyntheticEvent::Input {
+                                        target,
+                                        new_value: value,
+                                    },
+                                )
+                                .is_ok()
+                            {
+                                let (new_epoch, _) = state.relayout_and_commit();
+                                state.push_epoch_advanced(&mut stream, new_epoch).await;
+                                state.push_frame_presented(&mut stream, new_epoch).await;
+                            }
+                        }
+                        _ if key.chars().count() == 1 => {
+                            let mut value =
+                                state.doc.get(dom_id).value.clone().unwrap_or_default();
+                            value.push_str(&key);
+                            if state
+                                .js
+                                .dispatch_synthetic_event(
+                                    &mut state.doc,
+                                    SyntheticEvent::Input {
+                                        target,
+                                        new_value: value,
+                                    },
+                                )
+                                .is_ok()
+                            {
+                                let (new_epoch, _) = state.relayout_and_commit();
+                                state.push_epoch_advanced(&mut stream, new_epoch).await;
+                                state.push_frame_presented(&mut stream, new_epoch).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }

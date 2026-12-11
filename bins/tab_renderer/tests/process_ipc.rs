@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ai_bridge::dispatch::ModalPrompt;
-use ai_bridge::policy::{PolicyEngine, SessionPolicy};
+use ai_bridge::policy::{PolicyEngine, RiskReason, SessionPolicy};
 use ai_bridge::provider::{
     CompletionRequest, CompletionResponse, ContentPart, LlmProvider, ModelCapabilities,
     ModelTier, ProviderError,
@@ -31,7 +31,7 @@ use ai_bridge::subagent::{
 use ai_bridge::tab_client::GatedTabClient;
 use async_trait::async_trait;
 use ipc_proto::messages::{AgentAction, MouseButton, RendererToShell};
-use ipc_proto::types::TabId;
+use ipc_proto::types::{SemanticRole, TabId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -663,6 +663,37 @@ async fn shutdown_renderer(client: &GatedTabClient, child: &mut tokio::process::
     );
 }
 
+/// Local HTTP/1.1 server routing by path prefix: `GET /results...`
+/// serves `results`, any other path serves `search`. Loopback only,
+/// ephemeral port.
+async fn serve_search_results(listener: TcpListener, search: String, results: String) {
+    loop {
+        let (mut socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => break, // Listener closed.
+        };
+        let search = search.clone();
+        let results = results.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let html = if request.starts_with("GET /results") {
+                results
+            } else {
+                search
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+    }
+}
+
 /// Local HTTP/1.1 server routing by path: `GET /page2` serves `page2`,
 /// any other path serves `page1`. Loopback only, ephemeral port.
 async fn serve_routed_pages(listener: TcpListener, page1: String, page2: String) {
@@ -886,6 +917,252 @@ async fn click_on_link_navigates_to_second_page() {
     // 5. Clean child shutdown: renderer must exit with status 0.
     shutdown_renderer(&client, &mut child).await;
     drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3: human Take Over typing — click the search input to focus
+/// it, type "rust" one key at a time via `send_human_key`, press
+/// Enter, and the enclosing <form action="/results"> must GET-submit
+/// to /results?q=rust, proven by the NavigationCommitted push and the
+/// final snapshot.
+#[tokio::test]
+async fn human_key_input_types_into_focused_input_and_submits_form() {
+    // 1. Live local HTTP pages: /search holds the form, /results
+    // (matched by prefix) is the submission destination.
+    let search = "<!DOCTYPE html><html><head><title>Search</title></head><body>\
+        <form action=\"/results\"><input id=\"q\" name=\"q\" style=\"width:200px; height:36px\"></form>\
+        </body></html>"
+        .to_string();
+    let results = "<!DOCTYPE html><html><head><title>Results</title></head><body>\
+        <h1>Results</h1></body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let search_url = format!("http://127.0.0.1:{http_port}/search");
+    let http_server = tokio::spawn(serve_search_results(http_listener, search, results));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("human_keys").await;
+
+    // 3. Navigate to /search. The test origin is allow-listed so the
+    // first navigate from about:blank is AutoAllow.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &search_url)
+        .await
+        .expect("navigate to /search");
+
+    // 4. Find the search input's bounds center from the live snapshot.
+    let snap = client.snapshot(false).await.expect("snapshot /search");
+    assert!(
+        snap.url.ends_with("/search"),
+        "must start on /search, got {}",
+        snap.url
+    );
+    let input = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::TextInput { is_password: false })
+        .expect("search input must be in the snapshot");
+    let cx = input.bounds.x + input.bounds.width * 0.5;
+    let cy = input.bounds.y + input.bounds.height * 0.5;
+
+    // Drain stale pushes from the navigation so the await below only
+    // sees post-typing events.
+    while push_rx.try_recv().is_ok() {}
+
+    // 5. Focus the input with a human click, then type "rust" + Enter
+    // via fire-and-forget human keys (channel order preserved by the
+    // renderer's single-threaded IPC loop; no fixed sleeps).
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click to focus input");
+    for key in ["r", "u", "s", "t", "Enter"] {
+        client
+            .send_human_key(key, 0)
+            .await
+            .expect("send human key");
+    }
+
+    // 6. Await the NavigationCommitted push for the form submission —
+    // channel sync, no fixed sleeps; the 5s outer timeout is only a
+    // safety net.
+    let committed_url = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::NavigationCommitted { url, .. })
+                    if url.ends_with("/results?q=rust") =>
+                {
+                    break url;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before NavigationCommitted"),
+            }
+        }
+    })
+    .await
+    .expect("NavigationCommitted push timed out");
+    assert!(
+        committed_url.ends_with("/results?q=rust"),
+        "committed url must end in /results?q=rust, got {committed_url}"
+    );
+
+    // 7. The final snapshot must be on the results page.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after form submit");
+    assert!(
+        snap.url.ends_with("/results?q=rust"),
+        "final url must end in /results?q=rust, got {}",
+        snap.url
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Results")),
+        "destination page must contain 'Results', nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for human typing"
+    );
+
+    // 8. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+
+/// Tier 3: AI `TypeText` with `clear_first: false` appends to the
+/// existing value ("ai" + "browser" = "aibrowser"), and `press_enter:
+/// true` submits the enclosing form — but only after PolicyEngine
+/// fires a modal prompt carrying `RiskReason::FormSubmission` and the
+/// user approves it.
+#[tokio::test]
+async fn ai_type_text_append_and_press_enter_gates_form_submission() {
+    // 1. Live local HTTP pages: /search holds the prefilled form.
+    let search = "<!DOCTYPE html><html><head><title>Search</title></head><body>\
+        <form action=\"/results\"><input id=\"q\" name=\"q\" value=\"ai\" style=\"width:200px; height:36px\"></form>\
+        </body></html>"
+        .to_string();
+    let results = "<!DOCTYPE html><html><head><title>Results</title></head><body>\
+        <h1>Results</h1></body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let search_url = format!("http://127.0.0.1:{http_port}/search");
+    let http_server = tokio::spawn(serve_search_results(http_listener, search, results));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("ai_typetext").await;
+
+    // 3. Navigate to /search. The test origin is allow-listed so the
+    // first navigate from about:blank is AutoAllow.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &search_url)
+        .await
+        .expect("navigate to /search");
+
+    // 4. Find the search input's AgentNodeId from the live snapshot.
+    let snap = client.snapshot(false).await.expect("snapshot /search");
+    assert!(
+        snap.url.ends_with("/search"),
+        "must start on /search, got {}",
+        snap.url
+    );
+    let input = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::TextInput { is_password: false })
+        .expect("search input must be in the snapshot");
+
+    // 5. Modal approver: the TypeText+press_enter must fire exactly
+    // one modal prompt carrying RiskReason::FormSubmission; approve it
+    // so the gated action proceeds.
+    let approver = tokio::spawn(async move {
+        let mut approved = 0;
+        while let Some(prompt) = modal_rx.recv().await {
+            assert!(
+                prompt
+                    .request
+                    .reasons
+                    .contains(&RiskReason::FormSubmission),
+                "form-submission modal must carry RiskReason::FormSubmission, got {:?}",
+                prompt.request.reasons
+            );
+            assert!(
+                prompt.responder.send(true).is_ok(),
+                "modal responder closed"
+            );
+            approved += 1;
+        }
+        approved
+    });
+
+    // 6. Type "browser" appended to "ai" with press_enter: true.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::TypeText {
+                node_id: input.id,
+                text: "browser".into(),
+                clear_first: false,
+                press_enter: true,
+            },
+        )
+        .await
+        .expect("type text with press enter");
+    assert!(
+        snap.url.ends_with("/results?q=aibrowser"),
+        "snapshot url must end in /results?q=aibrowser after the gated form submit, got {}",
+        snap.url
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Results")),
+        "destination page must contain 'Results', nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // 7. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    let approved_modals = tokio::time::timeout(Duration::from_secs(5), approver)
+        .await
+        .expect("approver timed out")
+        .expect("approver panicked");
+    assert_eq!(
+        approved_modals, 1,
+        "exactly one FormSubmission modal expected"
+    );
+
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }

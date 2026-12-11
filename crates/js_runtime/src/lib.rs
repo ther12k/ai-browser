@@ -248,6 +248,46 @@ impl JsRuntime {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
+                // Walk up the ancestors of the target to find the
+                // enclosing <form> element, if any.
+                let mut form_id = None;
+                let mut cursor = doc.get(dom_id).parent;
+                while let Some(id) = cursor {
+                    if matches!(&doc.get(id).kind, dom_css::NodeKind::Element { tag, .. } if tag == "form")
+                    {
+                        form_id = Some(id);
+                        break;
+                    }
+                    cursor = doc.get(id).parent;
+                }
+                if let Some(form_id) = form_id {
+                    // Inline onsubmit handler: run it in the sandboxed
+                    // engine and fold its mutation result into the
+                    // report. A broken or hostile handler must never
+                    // fail the submit dispatch, so its error is
+                    // swallowed here, just like onclick.
+                    if let Some(onsubmit) = doc.get_attribute(form_id, "onsubmit") {
+                        if let Ok(mutated) = self.eval_script(doc, &onsubmit) {
+                            report.dom_mutated = report.dom_mutated || mutated;
+                        }
+                    }
+                }
+                if let Some(form_id) = form_id {
+                    // GET submission (the form's method defaults to
+                    // GET): collect the form's named fields and append
+                    // them as a query string to the action URL.
+                    if let Some(action) = doc.get_attribute(form_id, "action") {
+                        let query = self.form_query_string(doc, form_id);
+                        let url_with_query = if query.is_empty() {
+                            action.clone()
+                        } else if action.contains('?') {
+                            format!("{action}&{query}")
+                        } else {
+                            format!("{action}?{query}")
+                        };
+                        report.requested_navigation = Some(url_with_query);
+                    }
+                }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
             }
@@ -268,6 +308,60 @@ impl JsRuntime {
         for n in &mut doc.nodes {
             n.focused = n.id == target;
         }
+    }
+
+    /// Builds the `name=value&...` query string for a `<form>` GET
+    /// submission: every descendant `<input>` / `<textarea>` with a
+    /// non-empty `name`, in document order, URL-form-encoded.
+    ///
+    /// Password fields are NEVER included: `PolicyEngine` hard-denies
+    /// AI `TypeText` on password inputs (`PasswordFieldForbidden`) and
+    /// `tab_renderer` returns `SensitiveFieldBlocked` for them, so
+    /// submitting a password value in a GET query string — where it
+    /// would land in the URL, history, and server logs — would
+    /// contradict the same invariant. (This is the explicit resolution
+    /// of the ambiguous password parenthetical in the Task 13 brief:
+    /// exclude `type="password"` inputs unconditionally, include every
+    /// other named input.)
+    fn form_query_string(&self, doc: &Document, form_id: DomNodeId) -> String {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        // Breadth-first walk keeps document order for siblings.
+        let mut queue: VecDeque<DomNodeId> = doc.get(form_id).children.iter().copied().collect();
+        while let Some(id) = queue.pop_front() {
+            let children = doc.get(id).children.clone();
+            if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
+                if tag == "input" || tag == "textarea" {
+                    let is_password = attrs
+                        .get("type")
+                        .map(|t| t.as_str() == "password")
+                        .unwrap_or(false);
+                    if !is_password {
+                        if let Some(name) = attrs.get("name") {
+                            if !name.is_empty() {
+                                // <input> values come from the `value`
+                                // attribute; a <textarea>'s value is its
+                                // text content (the parser stores no
+                                // `value` attribute for it).
+                                let value = doc.get(id).value.clone().unwrap_or_else(|| {
+                                    if tag == "textarea" {
+                                        doc.inner_text(id)
+                                    } else {
+                                        String::new()
+                                    }
+                                });
+                                pairs.push((name.clone(), value));
+                            }
+                        }
+                    }
+                }
+            }
+            queue.extend(children);
+        }
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &pairs {
+            serializer.append_pair(name, value);
+        }
+        serializer.finish()
     }
 }
 
@@ -571,5 +665,61 @@ mod tests {
         assert!(mutated, "setText must report dom_mutated");
         let status = doc.get_element_by_id("status").expect("status node exists");
         assert_eq!(doc.inner_text(status), "Recovered");
+    }
+
+    #[test]
+    fn submit_collects_named_inputs_into_get_query() {
+        let mut doc = doc_with(
+            "<html><body>\
+             <form id=\"f\" action=\"/results\" onsubmit=\"document.getElementById('flag').setText('submitted')\">\
+             <input id=\"q\" name=\"q\" value=\"rust\">\
+             <textarea name=\"note\">hi</textarea>\
+             </form><p id=\"flag\">no</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/results?q=rust&note=hi"),
+            "GET submission must append named fields in document order"
+        );
+        let flag = doc.get_element_by_id("flag").expect("flag node exists");
+        assert_eq!(
+            doc.inner_text(flag),
+            "submitted",
+            "onsubmit handler must run and mutate the DOM"
+        );
+    }
+
+
+    #[test]
+    fn submit_excludes_password_inputs_from_query() {
+        let mut doc = doc_with(
+            "<html><body>\
+             <form action=\"/results\">\
+             <input id=\"q\" name=\"q\" value=\"rust\">\
+             <input name=\"pw\" type=\"password\" value=\"hunter2\">\
+             <input value=\"novalue\">\
+             </form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/results?q=rust"),
+            "password values must never land in the GET query string, and unnamed inputs are skipped"
+        );
     }
 }

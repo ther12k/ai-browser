@@ -210,6 +210,37 @@ impl GatedTabClient {
             })
     }
 
+    /// Send an unsolicited human key press to the renderer
+    /// (fire-and-forget): the renderer sends no RPC reply to
+    /// `HumanKeyInput`, so no waiter is registered — the resulting
+    /// `DomEpochAdvanced` / `FramePresented` / `NavigationCommitted`
+    /// pushes arrive via the push channel instead. Honors
+    /// `is_disconnected()` exactly like `send_human_click`.
+    pub async fn send_human_key(
+        &self,
+        key: impl Into<String>,
+        modifiers: u8,
+    ) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::HumanKeyInput {
+                key: key.into(),
+                modifiers,
+            },
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope)
+            .await
+            .map_err(|err| {
+                self.disconnected.store(true, Ordering::Release);
+                format!("ipc human key write failed: {err}")
+            })
+    }
+
     /// Send one RPC and await the response paired by `RequestId`.
     ///
     /// Fail-fast: if the reader has already reported the renderer gone,
