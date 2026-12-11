@@ -37,6 +37,10 @@ pub struct Document {
     /// Inline `<script>` bodies collected during parsing, in document order.
     /// Script text is never added as visible DOM text nodes.
     pub scripts: Vec<String>,
+    /// `<style>` bodies collected during parsing, in document order.
+    /// Style text is never added as visible DOM text nodes; the layout
+    /// cascade (`layout::style_parser::Stylesheet`) parses them instead.
+    pub stylesheets: Vec<String>,
     next_agent_id: u32,
     agent_index: HashMap<AgentNodeId, DomNodeId>,
 }
@@ -60,6 +64,7 @@ impl Document {
             root: DomNodeId(0),
             nodes: vec![root_node],
             scripts: Vec::new(),
+            stylesheets: Vec::new(),
             next_agent_id: 1,
             agent_index: HashMap::new(),
         }
@@ -254,24 +259,33 @@ impl Document {
                     // matching case-insensitive closing tag instead of
                     // stopping at the first '<'. The body is never added
                     // as a visible DOM text node; <script> bodies are
-                    // collected in `doc.scripts`, <style> bodies ignored.
-                    // The element is not pushed on the stack: its raw
-                    // body is consumed here and the closing tag with it.
+                    // collected in `doc.scripts`, <style> bodies in
+                    // `doc.stylesheets`. The element is not pushed on the
+                    // stack: its raw body is consumed here and the
+                    // closing tag with it.
                     if !self_closing && matches!(tag.as_str(), "script" | "style") {
                         let closing = format!("</{tag}>");
                         let rest_lower = html[i..].to_ascii_lowercase();
                         match rest_lower.find(&closing) {
                             Some(rel) => {
                                 let body = &html[i..i + rel];
-                                if tag == "script" && !body.trim().is_empty() {
-                                    doc.scripts.push(body.trim().to_string());
+                                if !body.trim().is_empty() {
+                                    if tag == "script" {
+                                        doc.scripts.push(body.trim().to_string());
+                                    } else {
+                                        doc.stylesheets.push(body.trim().to_string());
+                                    }
                                 }
                                 i += rel + closing.len();
                             }
                             None => {
                                 let body = &html[i..];
-                                if tag == "script" && !body.trim().is_empty() {
-                                    doc.scripts.push(body.trim().to_string());
+                                if !body.trim().is_empty() {
+                                    if tag == "script" {
+                                        doc.scripts.push(body.trim().to_string());
+                                    } else {
+                                        doc.stylesheets.push(body.trim().to_string());
+                                    }
                                 }
                                 i = html.len();
                             }
@@ -461,5 +475,31 @@ mod tests {
         );
         assert!(doc.scripts.is_empty(), "style must not be collected as a script");
         assert_eq!(doc.inner_text(doc.root), "Hi");
+    }
+
+    #[test]
+    fn style_blocks_collected_in_stylesheets_not_dom_text() {
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><head><style>.a { color: red; }</style></head>\
+             <body><p>Hi</p></body></html>",
+        );
+        assert_eq!(
+            doc.stylesheets,
+            vec![".a { color: red; }".to_string()],
+            "the <style> body must be collected in doc.stylesheets, got {:?}",
+            doc.stylesheets
+        );
+        assert!(
+            !doc.inner_text(doc.root).contains(".a"),
+            "style text must never appear as visible DOM text, got {:?}",
+            doc.inner_text(doc.root)
+        );
+        assert!(
+            !doc.inner_text(doc.root).contains("color: red"),
+            "style declarations must never appear as visible DOM text, got {:?}",
+            doc.inner_text(doc.root)
+        );
+        assert!(doc.scripts.is_empty(), "style must not be collected as a script");
     }
 }

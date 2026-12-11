@@ -110,6 +110,76 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_cascade_specificity_and_inline_override() {
+        // #id (100) beats .class (10) beats tag (1); inline style="..."
+        // beats every stylesheet rule.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>button { width: 80px; height: 30px; } \
+             .primary { width: 120px; } #cta { width: 160px; }</style></head>\
+             <body><button id=\"cta\" class=\"primary\" style=\"height: 50px\">Go</button></body></html>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let button = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .expect("button box");
+        assert_eq!(
+            button.border_box.width, 160.0,
+            "#id width must beat .class and tag widths, got {:?}",
+            button.border_box
+        );
+        assert_eq!(
+            button.border_box.height, 50.0,
+            "inline height must beat the tag-rule height, got {:?}",
+            button.border_box
+        );
+    }
+
+    #[test]
+    fn stylesheet_hidden_class_blocks_prompt_injection() {
+        // Stylesheet-driven hiding / camouflage must reach the taint
+        // filter exactly like the same inline styles do.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>.sr-hide { display: none; } \
+             .camo { color: #ffffff; background-color: #ffffff; }</style></head>\
+             <body><p class=\"sr-hide\">Hidden injection text</p>\
+             <p class=\"camo\">Camouflaged injection text</p>\
+             <button>Pay Now</button></body></html>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let button_id = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .and_then(|b| b.agent_id)
+            .expect("visible button box");
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap = extractor.extract(
+            &tree,
+            DomEpoch(1),
+            "https://example.test".into(),
+            "Test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions { viewport_only: true, max_nodes: 256 },
+        );
+        assert_eq!(
+            snap.nodes.len(),
+            1,
+            "only the visible button should survive, got {:?}",
+            snap.nodes
+                .iter()
+                .map(|n| (n.id, n.role, n.name.as_untrusted_str().to_string()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(snap.nodes[0].id, button_id);
+        assert_eq!(snap.nodes[0].visibility, VisibilityState::Visible);
+    }
+
+    #[test]
     fn relayout_after_set_text_content_survives_orphaned_text_node() {
         // Regression: `set_text_content` detaches the old text node, which
         // stays orphaned in the arena. Re-laying out the document after

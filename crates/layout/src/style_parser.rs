@@ -116,6 +116,96 @@ pub const DEFAULT_TEXT_COLOR: Rgba = Rgba { r: 20, g: 20, b: 20, a: 1.0 };
 pub const DEFAULT_BG_COLOR: Rgba = Rgba { r: 255, g: 255, b: 255, a: 1.0 };
 pub const DEFAULT_FONT_SIZE_PX: f32 = 16.0;
 
+/// Apply one `property: value` CSS declaration to a `ParsedStyle`.
+/// Shared by inline `style="..."` parsing and the stylesheet cascade, so
+/// both paths interpret every property identically. Unknown properties
+/// are ignored (defaults apply) rather than failing the whole document.
+fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
+    let prop = prop.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    match prop.as_str() {
+        "display" => {
+            style.display = match value.as_str() {
+                "none" => DisplayValue::None,
+                "flex" => DisplayValue::Flex,
+                "inline-block" => DisplayValue::InlineBlock,
+                _ => DisplayValue::Block,
+            };
+        }
+        "flex-direction" => {
+            style.flex_direction = match value.as_str() {
+                "column" => FlexDirectionValue::Column,
+                "row-reverse" => FlexDirectionValue::RowReverse,
+                "column-reverse" => FlexDirectionValue::ColumnReverse,
+                _ => FlexDirectionValue::Row,
+            };
+        }
+        "width" => style.width = parse_dimension(&value),
+        "height" => style.height = parse_dimension(&value),
+        "padding" => {
+            if let Some(sp) = parse_spacing(&value) {
+                style.padding = sp;
+            }
+        }
+        "margin" => {
+            if let Some(sp) = parse_spacing(&value) {
+                style.margin = sp;
+            }
+        }
+        "gap" => style.gap = parse_length(&value),
+        "position" => {
+            style.position = match value.as_str() {
+                "relative" => PositionValue::Relative,
+                "absolute" => PositionValue::Absolute,
+                "fixed" => PositionValue::Fixed,
+                "sticky" => PositionValue::Sticky,
+                _ => PositionValue::Static,
+            };
+        }
+        "z-index" => {
+            if let Ok(z) = value.parse::<i32>() {
+                style.z_index = Some(z);
+            }
+        }
+        "opacity" => {
+            if let Ok(o) = value.parse::<f32>() {
+                style.opacity = Some(o.clamp(0.0, 1.0));
+            }
+        }
+        "visibility" => {
+            style.visibility_hidden = value == "hidden";
+        }
+        "font-size" => {
+            if let Some(px) = parse_px(&value) {
+                style.font_size_px = Some(px);
+            }
+        }
+        "color" => style.color = parse_color(&value),
+        "background-color" => style.background_color = parse_color(&value),
+        "background" => style.background_color = parse_color(&value),
+        "overflow" => {
+            style.overflow_hidden =
+                value == "hidden" || value == "clip" || value == "scroll";
+        }
+        "overflow-x" | "overflow-y" => {
+            if value == "hidden" || value == "clip" || value == "scroll" {
+                style.overflow_hidden = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply a `prop: value; ...` declaration block to a `ParsedStyle`.
+fn apply_declarations(style: &mut ParsedStyle, raw: &str) {
+    for decl in raw.split(';') {
+        let Some((prop, value)) = decl.split_once(':') else {
+            continue;
+        };
+        apply_declaration(style, prop, value);
+    }
+}
+
 /// Parse the `style` attribute (plus `aria-hidden` / `hidden`-related attrs)
 /// of one element into a `ParsedStyle`.
 pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
@@ -125,86 +215,235 @@ pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let Some(raw) = attrs.get("style") else {
-        return style;
-    };
-    for decl in raw.split(';') {
-        let Some((prop, value)) = decl.split_once(':') else {
-            continue;
-        };
-        let prop = prop.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
-        match prop.as_str() {
-            "display" => {
-                style.display = match value.as_str() {
-                    "none" => DisplayValue::None,
-                    "flex" => DisplayValue::Flex,
-                    "inline-block" => DisplayValue::InlineBlock,
-                    _ => DisplayValue::Block,
-                };
-            }
-            "flex-direction" => {
-                style.flex_direction = match value.as_str() {
-                    "column" => FlexDirectionValue::Column,
-                    "row-reverse" => FlexDirectionValue::RowReverse,
-                    "column-reverse" => FlexDirectionValue::ColumnReverse,
-                    _ => FlexDirectionValue::Row,
-                };
-            }
-            "width" => style.width = parse_dimension(&value),
-            "height" => style.height = parse_dimension(&value),
-            "padding" => {
-                if let Some(sp) = parse_spacing(&value) {
-                    style.padding = sp;
-                }
-            }
-            "margin" => {
-                if let Some(sp) = parse_spacing(&value) {
-                    style.margin = sp;
-                }
-            }
-            "gap" => style.gap = parse_length(&value),
-            "position" => {
-                style.position = match value.as_str() {
-                    "relative" => PositionValue::Relative,
-                    "absolute" => PositionValue::Absolute,
-                    "fixed" => PositionValue::Fixed,
-                    "sticky" => PositionValue::Sticky,
-                    _ => PositionValue::Static,
-                };
-            }
-            "z-index" => {
-                if let Ok(z) = value.parse::<i32>() {
-                    style.z_index = Some(z);
-                }
-            }
-            "opacity" => {
-                if let Ok(o) = value.parse::<f32>() {
-                    style.opacity = Some(o.clamp(0.0, 1.0));
-                }
-            }
-            "visibility" => {
-                style.visibility_hidden = value == "hidden";
-            }
-            "font-size" => {
-                if let Some(px) = parse_px(&value) {
-                    style.font_size_px = Some(px);
-                }
-            }
-            "color" => style.color = parse_color(&value),
-            "background-color" => style.background_color = parse_color(&value),
-            "background" => style.background_color = parse_color(&value),
-            "overflow" => {
-                style.overflow_hidden =
-                    value == "hidden" || value == "clip" || value == "scroll";
-            }
-            "overflow-x" | "overflow-y" => {
-                if value == "hidden" || value == "clip" || value == "scroll" {
-                    style.overflow_hidden = true;
-                }
-            }
-            _ => {}
+    if let Some(raw) = attrs.get("style") {
+        apply_declarations(&mut style, raw);
+    }
+    style
+}
+
+/// One simple CSS selector: a tag name, a `.class`, or an `#id`.
+/// Specificity follows the usual weights: tag 1, `.class` 10, `#id` 100.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CssSelector {
+    Tag(String),
+    Class(String),
+    Id(String),
+}
+
+impl CssSelector {
+    pub fn specificity(&self) -> u32 {
+        match self {
+            CssSelector::Tag(_) => 1,
+            CssSelector::Class(_) => 10,
+            CssSelector::Id(_) => 100,
         }
+    }
+
+    /// Does this selector match an element with the given tag (lowercase),
+    /// whitespace-separated class tokens, and `id` attribute?
+    pub fn matches(&self, tag: &str, classes: &[&str], id: Option<&str>) -> bool {
+        match self {
+            CssSelector::Tag(t) => t == tag,
+            CssSelector::Class(c) => classes.iter().any(|cls| cls == c),
+            CssSelector::Id(i) => id == Some(i.as_str()),
+        }
+    }
+}
+
+/// One parsed `selector { declarations }` rule. `order` is the rule's
+/// position in document order across all stylesheets, so ties in
+/// specificity resolve to the later rule, as in a real cascade.
+#[derive(Debug, Clone)]
+pub struct CssRule {
+    pub selector: CssSelector,
+    pub specificity: u32,
+    pub order: usize,
+    pub declarations: Vec<(String, String)>,
+}
+
+/// A parsed `<style>` stylesheet (or several, concatenated in document
+/// order). Only simple selectors are recognised; complex selectors
+/// (descendant / child / sibling combinators, pseudo-classes, attribute
+/// selectors, compound selectors) and `@`-rules are ignored gracefully
+/// instead of panicking or failing the whole document.
+#[derive(Debug, Clone, Default)]
+pub struct Stylesheet {
+    pub rules: Vec<CssRule>,
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            // Unterminated comment: drop everything that follows.
+            match css[i + 2..].find("*/") {
+                Some(rel) => i += 2 + rel + 2,
+                None => break,
+            }
+        } else {
+            // Copy one UTF-8 char at a time so multi-byte text survives.
+            let ch_len = css[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&css[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+fn is_simple_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Parse one simple selector, or `None` for anything unsupported
+/// (complex selectors, `@`-rules, empty selectors).
+fn parse_simple_selector(raw: &str) -> Option<CssSelector> {
+    let sel = raw.trim();
+    if let Some(name) = sel.strip_prefix('.') {
+        if is_simple_name(name) {
+            return Some(CssSelector::Class(name.to_string()));
+        }
+        return None;
+    }
+    if let Some(name) = sel.strip_prefix('#') {
+        if is_simple_name(name) {
+            return Some(CssSelector::Id(name.to_string()));
+        }
+        return None;
+    }
+    if !sel.is_empty()
+        && sel.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && is_simple_name(sel)
+    {
+        return Some(CssSelector::Tag(sel.to_ascii_lowercase()));
+    }
+    None
+}
+
+fn parse_declarations(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|decl| {
+            let (prop, value) = decl.split_once(':')?;
+            let prop = prop.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if prop.is_empty() || value.is_empty() {
+                None
+            } else {
+                Some((prop, value))
+            }
+        })
+        .collect()
+}
+
+impl Stylesheet {
+    /// Parse one `<style>` body into rules.
+    pub fn parse(css: &str) -> Self {
+        Self::parse_all(std::slice::from_ref(&css.to_string()))
+    }
+
+    /// Parse several `<style>` bodies in document order; later sheets
+    /// get later `order` values, so their rules win specificity ties.
+    pub fn parse_all(sheets: &[String]) -> Self {
+        let mut rules = Vec::new();
+        let mut order = 0usize;
+        for sheet in sheets {
+            let cleaned = strip_css_comments(sheet);
+            let mut rest = cleaned.as_str();
+            while let Some(open) = rest.find('{') {
+                let selector_text = &rest[..open];
+                // Find the matching close brace, counting nested braces
+                // so an `@`-rule block (e.g. `@media { ... }`) is
+                // skipped whole instead of leaking its inner rules.
+                let mut depth = 0usize;
+                let mut close = None;
+                for (idx, ch) in rest[open..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(open + idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(close) = close else {
+                    // Unterminated block: nothing more can be parsed.
+                    break;
+                };
+                let declarations_text = &rest[open + 1..close];
+                rest = &rest[close + 1..];
+                if selector_text.trim().starts_with('@') {
+                    continue;
+                }
+                let declarations = parse_declarations(declarations_text);
+                if declarations.is_empty() {
+                    continue;
+                }
+                for raw_sel in selector_text.split(',') {
+                    if let Some(selector) = parse_simple_selector(raw_sel) {
+                        let specificity = selector.specificity();
+                        rules.push(CssRule {
+                            selector,
+                            specificity,
+                            order,
+                            declarations: declarations.clone(),
+                        });
+                        order += 1;
+                    }
+                }
+            }
+        }
+        Self { rules }
+    }
+}
+
+/// Parse a document's collected `<style>` bodies into one stylesheet.
+pub fn parse_stylesheets(sheets: &[String]) -> Stylesheet {
+    Stylesheet::parse_all(sheets)
+}
+
+/// Merge stylesheet rules with an element's inline `style="..."` into one
+/// `ParsedStyle`: matched rules apply in ascending `(specificity,
+/// source_order)` order, then inline declarations apply last (highest
+/// precedence). `tag` is the element's lowercase tag name.
+pub fn cascaded_style(
+    tag: &str,
+    attrs: &HashMap<String, String>,
+    stylesheet: &Stylesheet,
+) -> ParsedStyle {
+    let mut style = ParsedStyle::default();
+    style.aria_hidden = attrs
+        .get("aria-hidden")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let classes: Vec<&str> = attrs
+        .get("class")
+        .map(|c| c.split_whitespace().collect())
+        .unwrap_or_default();
+    let id = attrs.get("id").map(|s| s.as_str());
+
+    let mut matched: Vec<(u32, usize, &(String, String))> = Vec::new();
+    for rule in &stylesheet.rules {
+        if rule.selector.matches(tag, &classes, id) {
+            for decl in &rule.declarations {
+                matched.push((rule.specificity, rule.order, decl));
+            }
+        }
+    }
+    matched.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, (prop, value)) in matched {
+        apply_declaration(&mut style, prop, value);
+    }
+
+    if let Some(raw) = attrs.get("style") {
+        apply_declarations(&mut style, raw);
     }
     style
 }

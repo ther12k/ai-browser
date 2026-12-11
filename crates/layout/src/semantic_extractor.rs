@@ -8,8 +8,8 @@ use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PositionKind,
 };
 use crate::style_parser::{
-    parse_style, resolve_style, text_size_estimate, to_taffy_style, DisplayValue, PositionValue,
-    ResolvedStyle,
+    cascaded_style, parse_stylesheets, resolve_style, text_size_estimate, to_taffy_style,
+    DisplayValue, PositionValue, ResolvedStyle,
 };
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
@@ -38,6 +38,11 @@ impl SemanticExtractor {
     pub fn layout_document(doc: &Document, viewport: Rect) -> LayoutTree {
         // 1. Resolve styles in arena order (parents are always appended
         // before their children, so a parent's resolved style is ready).
+        // Stylesheet rules are parsed once per document; each element's
+        // merged style comes from the specificity cascade (tag < .class
+        // < #id < inline style="..."), then the existing resolve_style /
+        // to_taffy_style pipeline runs unchanged on the merged style.
+        let stylesheet = parse_stylesheets(&doc.stylesheets);
         let mut resolved: Vec<ResolvedStyle> = Vec::with_capacity(doc.nodes.len());
         let mut display_none: Vec<bool> = Vec::with_capacity(doc.nodes.len());
         for node in &doc.nodes {
@@ -48,7 +53,7 @@ impl SemanticExtractor {
             let parsed = match &node.kind {
                 NodeKind::Document => crate::style_parser::ParsedStyle::default(),
                 NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
-                NodeKind::Element { attrs, .. } => parse_style(attrs),
+                NodeKind::Element { tag, attrs } => cascaded_style(tag, attrs, &stylesheet),
             };
             let hidden_attr = match &node.kind {
                 NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
