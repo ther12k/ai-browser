@@ -8,6 +8,21 @@ pub struct NonceFramer {
 }
 
 impl NonceFramer {
+    /// Marker appended when an observation is cut short by the
+    /// `max_total_bytes` budget. The subagent loop treats a previous
+    /// observation carrying this marker as an incomplete base and
+    /// re-sends a full snapshot instead of a diff (Review 1/3 on
+    /// PR #4); the marker text itself is the contract between the
+    /// framer and that decision, so it lives here, not as a string
+    /// literal in two places.
+    pub const TRUNCATED_MARKER: &str = "[truncated_for_token_budget]";
+
+    /// True when a framed observation was cut short by the token
+    /// budget — i.e. the model did not receive the whole observation.
+    pub fn was_truncated(&self, framed: &str) -> bool {
+        framed.contains(Self::TRUNCATED_MARKER)
+    }
+
     pub fn new_for_turn(max_total_bytes: usize) -> Self {
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
@@ -66,7 +81,8 @@ impl NonceFramer {
             let line = format!("{}\n", self.node_line(node));
 
             if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
-                out.push_str("[truncated_for_token_budget]\n");
+                out.push_str(Self::TRUNCATED_MARKER);
+                out.push('\n');
                 break;
             }
             out.push_str(&line);
@@ -105,7 +121,8 @@ impl NonceFramer {
         {
             let line = format!("{} {}\n", prefix, self.node_line(node));
             if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
-                out.push_str("[truncated_for_token_budget]\n");
+                out.push_str(Self::TRUNCATED_MARKER);
+                out.push('\n');
                 truncated = true;
                 break;
             }
@@ -116,7 +133,8 @@ impl NonceFramer {
             for id in &diff.removed {
                 let line = format!("- [#{}]\n", id.0);
                 if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
-                    out.push_str("[truncated_for_token_budget]\n");
+                    out.push_str(Self::TRUNCATED_MARKER);
+                    out.push('\n');
                     break;
                 }
                 out.push_str(&line);

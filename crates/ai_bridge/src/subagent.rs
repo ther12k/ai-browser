@@ -143,6 +143,15 @@ impl BrowserSubagent {
         // later step on the same URL can observe a compact SemanticDiff
         // instead of a full snapshot.
         let mut last_observed: Option<(DomEpoch, String)> = None;
+        // Index in `history` of the latest full-snapshot observation,
+        // or None when no snapshot is in the (trimmed) history. A diff
+        // is only sent while this is Some: the snapshot is the oldest
+        // observation in the chain, so while it survives, every later
+        // diff survives too. `prev_observation_truncated` records
+        // whether the last framed observation was cut short by the
+        // token budget — a truncated base must be re-sent whole.
+        let mut snapshot_index: Option<usize> = None;
+        let mut prev_observation_truncated = false;
 
         let _ = self
             .progress_tx
@@ -237,23 +246,34 @@ impl BrowserSubagent {
 
             // Delta observation: on the same URL with a changed epoch
             // (and no vision escalation), ask the renderer for the
-            // compact diff since the last observed epoch. Any failure —
-            // expired ring epoch, transport error, a new URL, or vision
-            // — falls back cleanly to a full snapshot.
-            let observation = match &last_observed {
+            // compact diff since the last observed epoch — but only
+            // while the model still holds the observation chain that
+            // makes the diff interpretable: the last full snapshot
+            // must still be in the (trimmed) history, and the previous
+            // observation must not have been cut short by the token
+            // budget. Any failure — expired ring epoch, transport
+            // error, a new URL, vision, a trimmed reference snapshot,
+            // or a truncated previous observation — falls back cleanly
+            // to a full snapshot. (Review 1/3 on PR #4: a diff chain
+            // whose base snapshot was trimmed is meaningless to the
+            // model.)
+            let (observation, is_snapshot) = match &last_observed {
                 Some((prev_epoch, prev_url))
                     if *prev_url == current_snap.url
                         && *prev_epoch != current_snap.epoch
-                        && !needs_vision =>
+                        && !needs_vision
+                        && snapshot_index.is_some()
+                        && !prev_observation_truncated =>
                 {
                     match tab.diff_since(*prev_epoch).await {
-                        Ok(Ok(diff)) => self.framer.frame_diff(&diff),
-                        _ => self.framer.frame_snapshot(&current_snap),
+                        Ok(Ok(diff)) => (self.framer.frame_diff(&diff), false),
+                        _ => (self.framer.frame_snapshot(&current_snap), true),
                     }
                 }
-                _ => self.framer.frame_snapshot(&current_snap),
+                _ => (self.framer.frame_snapshot(&current_snap), true),
             };
             last_observed = Some((current_snap.epoch, current_snap.url.clone()));
+            prev_observation_truncated = self.framer.was_truncated(&observation);
 
             let mut obs_parts = vec![ContentPart::Text(observation)];
             if needs_vision {
@@ -267,8 +287,15 @@ impl BrowserSubagent {
                 parts: obs_parts,
                 cache_breakpoint: false,
             });
+            if is_snapshot {
+                // Record where the reference snapshot lives so the
+                // next step can tell whether the trim below (or a
+                // later one) removed it.
+                snapshot_index = Some(history.len() - 1);
+            }
 
-            trim_subagent_history(&mut history, 12);
+            let drained = trim_subagent_history(&mut history, 12);
+            snapshot_index = adjust_snapshot_index(snapshot_index, drained);
 
             let resp = match router
                 .complete_for_tier(
@@ -509,9 +536,173 @@ fn first_tool_call(parts: &[ContentPart]) -> Option<(String, String, Value)> {
     })
 }
 
-fn trim_subagent_history(history: &mut Vec<ChatMessage>, max_recent: usize) {
+/// Keeps the system prompt plus the `max_recent` most recent messages.
+/// Returns how many messages were drained, so callers tracking an
+/// index into the history (e.g. the latest full snapshot) can adjust
+/// it — or notice the tracked message is gone.
+fn trim_subagent_history(history: &mut Vec<ChatMessage>, max_recent: usize) -> usize {
     if history.len() > max_recent + 1 {
         let drain_end = history.len() - max_recent;
         history.drain(1..drain_end);
+        drain_end - 1
+    } else {
+        0
+    }
+}
+
+/// Adjusts the recorded index of the latest full-snapshot observation
+/// after a trim drained `drained` messages (indices 1..=`drained`).
+/// Returns None when the snapshot itself was drained — or when the
+/// index was never a snapshot (index 0 is the system prompt) — so the
+/// next observation falls back to a full snapshot; otherwise shifts
+/// the index down by the drained count.
+fn adjust_snapshot_index(snapshot_index: Option<usize>, drained: usize) -> Option<usize> {
+    snapshot_index.and_then(|i| {
+        if i == 0 || i <= drained {
+            None
+        } else {
+            Some(i - drained)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipc_proto::types::{
+        AgentNodeId, Rect, SemanticNode, SemanticRole, TaintedText, VisibilityState,
+    };
+
+    fn text_message(role: MessageRole, text: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            parts: vec![ContentPart::Text(text.to_string())],
+            cache_breakpoint: false,
+        }
+    }
+
+    fn test_node(id: u32, name: &str) -> SemanticNode {
+        SemanticNode {
+            id: AgentNodeId(id),
+            parent: None,
+            role: SemanticRole::Button,
+            name: TaintedText::from_untrusted(name.to_string()),
+            value: None,
+            href: None,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 30.0,
+            },
+            visibility: VisibilityState::Visible,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            checked: None,
+        }
+    }
+
+    #[test]
+    fn trim_keeps_system_prompt_and_last_twelve() {
+        // System prompt plus 8 (observation, response) pairs = 17.
+        let mut history = vec![text_message(MessageRole::System, "system")];
+        for i in 0..8 {
+            history.push(text_message(MessageRole::User, &format!("obs {i}")));
+            history.push(text_message(MessageRole::Assistant, &format!("resp {i}")));
+        }
+        let drained = trim_subagent_history(&mut history, 12);
+        assert_eq!(drained, 4, "17 - 13 kept must drain 4");
+        assert_eq!(history.len(), 13, "system prompt + last 12");
+        assert_eq!(history[0].role, MessageRole::System);
+        // The oldest kept observation is obs 2: obs 0/1 and their
+        // responses were drained.
+        assert!(
+            matches!(&history[1].parts[0], ContentPart::Text(t) if t == "obs 2"),
+            "oldest kept message must be obs 2, got: {:?}", history[1]
+        );
+    }
+
+    #[test]
+    fn trim_returns_zero_when_already_short() {
+        let mut history = vec![text_message(MessageRole::System, "system")];
+        for i in 0..5 {
+            history.push(text_message(MessageRole::User, &format!("obs {i}")));
+        }
+        let drained = trim_subagent_history(&mut history, 12);
+        assert_eq!(drained, 0);
+        assert_eq!(history.len(), 6, "short history must be untouched");
+    }
+
+    #[test]
+    fn adjust_snapshot_index_tracks_trim() {
+        // Untouched when nothing drained.
+        assert_eq!(adjust_snapshot_index(Some(7), 0), Some(7));
+        // Shifted down by the drained count.
+        assert_eq!(adjust_snapshot_index(Some(5), 3), Some(2));
+        // Drained when the snapshot sat inside the drained range
+        // (indices 1..=drained).
+        assert_eq!(adjust_snapshot_index(Some(3), 3), None);
+        assert_eq!(adjust_snapshot_index(Some(1), 3), None);
+        // Index 0 is the system prompt, never a snapshot.
+        assert_eq!(adjust_snapshot_index(Some(0), 0), None);
+        // No snapshot tracked stays untracked.
+        assert_eq!(adjust_snapshot_index(None, 3), None);
+    }
+
+    #[test]
+    fn snapshot_reference_falls_back_after_trim_in_replayed_loop() {
+        // Replays the run loop's push/trim bookkeeping (3 messages per
+        // step: observation + assistant call + tool result) and proves
+        // the diff decision flips to a full snapshot exactly when the
+        // reference snapshot leaves the 12-message window.
+        let mut history = vec![text_message(MessageRole::System, "system")];
+        let mut snapshot_index: Option<usize> = None;
+        let mut decisions = Vec::new();
+        for step in 1..=6 {
+            // Decision first, on the trimmed history from last step.
+            let send_diff = snapshot_index.is_some();
+            decisions.push(send_diff);
+            let is_snapshot = !send_diff;
+            history.push(text_message(MessageRole::User, &format!("obs {step}")));
+            if is_snapshot {
+                snapshot_index = Some(history.len() - 1);
+            }
+            let drained = trim_subagent_history(&mut history, 12);
+            snapshot_index = adjust_snapshot_index(snapshot_index, drained);
+            history.push(text_message(MessageRole::Assistant, "call"));
+            history.push(text_message(MessageRole::Tool, "result"));
+        }
+        assert_eq!(
+            decisions,
+            [false, true, true, true, true, false],
+            "diff only while the reference snapshot is still in history; \
+             step 6 must fall back to a full snapshot after the step-5 trim removed it"
+        );
+    }
+
+    #[test]
+    fn framer_marks_truncated_observations() {
+        let tiny = NonceFramer::new_for_turn(64);
+        let diff = SemanticDiff {
+            base_epoch: DomEpoch(2),
+            new_epoch: DomEpoch(3),
+            added: vec![test_node(1, "Continue"), test_node(2, "Checkout")],
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+        let framed = tiny.frame_diff(&diff);
+        assert!(
+            framed.contains(NonceFramer::TRUNCATED_MARKER),
+            "a diff over the 64-byte budget must carry the marker, got: {framed}"
+        );
+        assert!(tiny.was_truncated(&framed));
+        let roomy = NonceFramer::new_for_turn(16_384);
+        let framed = roomy.frame_diff(&diff);
+        assert!(
+            !framed.contains(NonceFramer::TRUNCATED_MARKER),
+            "a diff inside the budget must not carry the marker"
+        );
+        assert!(!roomy.was_truncated(&framed));
     }
 }
