@@ -72,10 +72,15 @@ struct HostBridge {
     doc: Cell<*mut Document>,
     mutated: Cell<bool>,
     /// Registered `addEventListener` callbacks, keyed by
-    /// (`DomNodeId`, event type) in registration order. Lives on the
-    /// bridge (not inside the Boa `Context`) so the `addEventListener`
-    /// host closure — which captures only the bridge pointer — can
-    /// register callbacks, and so `JsRuntime` can clear it in
+    /// (`DomNodeId`, event type) in registration order. Each entry
+    /// carries its registration ID (see `next_listener_id`): the ID
+    /// distinguishes one registration from another of the SAME
+    /// callback, so `invoke_listeners` can tell a re-registered
+    /// copy apart from the registration it snapshotted (Review 2/3
+    /// P2, PR #6). Lives on the bridge (not inside the Boa
+    /// `Context`) so the `addEventListener` host closure — which
+    /// captures only the bridge pointer — can register callbacks,
+    /// and so `JsRuntime` can clear it in
     /// `reset_for_navigation`. `RefCell` is enough: the runtime is
     /// single-threaded (`Rc` bridge, `Cell` slots already), and the
     /// `JsObject` handles keep callbacks rooted in Rust memory so
@@ -84,7 +89,15 @@ struct HostBridge {
     /// removes entries by JS object identity; otherwise listeners
     /// accumulate for the current document until
     /// `reset_for_navigation` clears them.
-    listeners: RefCell<HashMap<(DomNodeId, String), Vec<JsObject>>>,
+    listeners: RefCell<HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>>,
+    /// Monotonically increasing ID handed out to each
+    /// `addEventListener` registration (Review 2/3 P2, PR #6).
+    /// Never reset: IDs stay unique for the bridge's lifetime, so
+    /// a callback removed and re-registered during a dispatch (a
+    /// new ID) is never mistaken for the registration that
+    /// dispatch snapshotted. `u64` overflow is not a practical
+    /// concern.
+    next_listener_id: Cell<u64>,
     /// Set when any `addEventListener` callback in the current
     /// dispatch calls `event.preventDefault()`. Reset to `false` at
     /// the start of each `dispatch_synthetic_event` call; read by
@@ -141,6 +154,7 @@ impl JsRuntime {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
+            next_listener_id: Cell::new(0),
             default_prevented: Cell::new(false),
             propagation_stopped: Cell::new(false),
             immediate_propagation_stopped: Cell::new(false),
@@ -591,7 +605,12 @@ impl JsRuntime {
     /// renderer. The listener list is cloned out of the registry
     /// before invoking, so a callback that registers another listener
     /// (re-entrant `addEventListener`) cannot panic on the registry's
-    /// `RefCell` borrow.
+    /// `RefCell` borrow; each snapshotted entry carries its
+    /// registration ID, and the live registry is checked by ID
+    /// before the call, so a callback removed (and possibly
+    /// re-registered) during the dispatch is skipped in this
+    /// dispatch but runs on later ones (Review 1/3 P2 and Review
+    /// 2/3 P2, PR #6).
     fn invoke_listeners(
         &mut self,
         doc: &mut Document,
@@ -608,26 +627,29 @@ impl JsRuntime {
             .cloned()
             .unwrap_or_default();
         let mut mutated_any = false;
-        for callback in &listeners {
+        for (registration_id, callback) in &listeners {
             // A callback removed by an earlier listener in this
             // same dispatch must not run: the snapshot above was
             // taken before dispatch, so check the live registry
-            // still holds this callback (by JS object identity,
-            // as `removeEventListener` does) before invoking it
-            // (Review 1/3 P2, PR #6). The borrow is dropped before
-            // the call, so a callback that registers or removes
-            // listeners cannot panic on the registry's `RefCell`
-            // borrow. A callback added during dispatch is not in
-            // the snapshot, so it still cannot run in this
-            // dispatch.
+            // still holds THIS registration before invoking it
+            // (Review 1/3 P2, PR #6). The check is by
+            // registration ID, not callback identity: a callback
+            // removed and then re-registered during this dispatch
+            // is a NEW registration (new ID) and must not run in
+            // this dispatch — it runs on later dispatches, when a
+            // fresh snapshot includes its new ID (Review 2/3 P2,
+            // PR #6). The borrow is dropped before the call, so
+            // a callback that registers or removes listeners
+            // cannot panic on the registry's `RefCell` borrow. A
+            // callback added during dispatch is not in the
+            // snapshot, so it still cannot run in this dispatch.
             let still_registered = self
                 .bridge
                 .listeners
                 .borrow()
                 .get(&registry_key)
                 .is_some_and(|live| {
-                    live.iter()
-                        .any(|registered| JsObject::equals(registered, callback))
+                    live.iter().any(|(id, _)| id == registration_id)
                 });
             if !still_registered {
                 continue;
@@ -1182,12 +1204,20 @@ fn build_element_object(
             else {
                 return Ok(JsValue::undefined());
             };
+            // Each registration gets a fresh, monotonically
+            // increasing ID (Review 2/3 P2, PR #6): the ID — not
+            // the callback — is what `invoke_listeners` checks
+            // for liveness, so a callback removed and then
+            // re-registered during a dispatch is a NEW
+            // registration and is skipped in that dispatch.
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
             bridge
                 .listeners
                 .borrow_mut()
                 .entry((id, event_type))
                 .or_default()
-                .push(callback);
+                .push((registration_id, callback));
             Ok(JsValue::undefined())
         }),
         js_string!("addEventListener"),
@@ -1213,10 +1243,14 @@ fn build_element_object(
             // `object/jsobject.rs`), so the same function object
             // registered earlier is found, while a fresh
             // `function(){}` — a different object — is not. An
-            // unregistered callback simply removes nothing.
+            // unregistered callback simply removes nothing. The
+            // removal is by callback identity (all copies), not by
+            // registration ID: `invoke_listeners` distinguishes
+            // registrations by ID at dispatch time, but removal
+            // itself still means "this callback is gone".
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
-                list.retain(|registered| !JsObject::equals(registered, &callback));
+                list.retain(|(_, registered)| !JsObject::equals(registered, &callback));
             }
             Ok(JsValue::undefined())
         }),
@@ -2550,6 +2584,55 @@ mod tests {
             doc.inner_text(log),
             "First+Third",
             "the removed second listener and the listener added mid-dispatch must not run, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn removed_then_reregistered_callback_skips_current_dispatch_but_runs_later() {
+        // Review 2/3 P2 (PR #6): removing and then re-registering
+        // the same callback during dispatch must not run it in THAT
+        // dispatch — the re-registered copy is a new registration —
+        // but it must run on a later dispatch. The `readded` guard
+        // is a top-level `let`, which persists in the shared global
+        // lexical environment, so the first listener re-registers
+        // only on the first dispatch.
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "let readded = false; \
+             function second() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Second'); } \
+             document.getElementById('btn').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+First'); \
+             if (!readded) { readded = true; \
+             document.getElementById('btn').removeEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', second); } }); \
+             document.getElementById('btn').addEventListener('click', second);",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("first click dispatch must succeed");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "Idle+First",
+            "the re-registered callback must not run in the dispatch that re-registered it, got {:?}",
+            doc.inner_text(log)
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            doc.inner_text(log),
+            "Idle+First+First+Second",
+            "the re-registered callback must run on a later dispatch, got {:?}",
             doc.inner_text(log)
         );
     }
