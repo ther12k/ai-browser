@@ -351,22 +351,24 @@ impl JsRuntime {
                     chain.push(id);
                     cursor = doc.get(id).parent;
                 }
-                // Resolve the default navigation from the bubble
-                // path (Task 24): the nearest <a> with an href,
-                // starting at the clicked node — so a click on a
-                // descendant inside a link (e.g. a <span> inside
+                // Find the activation target from the bubble path
+                // (Task 24): the nearest <a> with an href, starting
+                // at the clicked node — so a click on a descendant
+                // inside a link (e.g. a <span> inside
                 // <a href="/next">) navigates to the link's href.
                 // Previously only the directly clicked node's
                 // href was used, so a click on the span
-                // navigated nowhere.
+                // navigated nowhere. Only the TARGET is fixed here;
+                // its href is resolved after dispatch below, so a
+                // listener that updates the href during dispatch is
+                // honoured (Review 1/3 P2, PR #6).
+                let mut activation_anchor: Option<DomNodeId> = None;
                 for node in &chain {
                     if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind
                     {
-                        if tag == "a" {
-                            if let Some(href) = attrs.get("href") {
-                                report.requested_navigation = Some(href.clone());
-                                break;
-                            }
+                        if tag == "a" && attrs.contains_key("href") {
+                            activation_anchor = Some(*node);
+                            break;
                         }
                     }
                 }
@@ -399,12 +401,27 @@ impl JsRuntime {
                         break;
                     }
                 }
-                // A listener that called `event.preventDefault()` —
-                // on the target or any ancestor — cancels the
-                // default <a href> navigation: the href was recorded
-                // above, so clear it here.
-                if self.bridge.default_prevented.get() {
-                    report.requested_navigation = None;
+                // Apply the default <a href> navigation, unless a
+                // listener called `event.preventDefault()` on the
+                // target or any ancestor. The href is read from the
+                // activation target NOW, not from the pre-dispatch
+                // scan: a listener may have updated it during
+                // dispatch, and the uncanceled default action must
+                // use the current value (Review 1/3 P2, PR #6). If
+                // the href is gone by now, there is no navigation.
+                // The anchor node stays readable in the arena even
+                // if a listener detached it, so the target stays
+                // fixed as resolved above.
+                if !self.bridge.default_prevented.get() {
+                    if let Some(anchor) = activation_anchor {
+                        if let dom_css::NodeKind::Element { attrs, .. } =
+                            &doc.get(anchor).kind
+                        {
+                            if let Some(href) = attrs.get("href") {
+                                report.requested_navigation = Some(href.clone());
+                            }
+                        }
+                    }
                 }
                 // The checked flip is the click's default action
                 // too: a listener that called `preventDefault()`
@@ -2534,6 +2551,58 @@ mod tests {
             "First+Third",
             "the removed second listener and the listener added mid-dispatch must not run, got {:?}",
             doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_listener_updating_href_navigates_to_new_href() {
+        // Review 1/3 P2 (PR #6): the default action must resolve
+        // the anchor's CURRENT href at apply time, not the href
+        // captured before dispatch.
+        let mut doc = doc_with("<html><body><a id=\"lnk\" href=\"/old\">Go</a></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             this.setAttribute('href', '/new'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/new"),
+            "the default action must use the href as updated by the listener, got {:?}",
+            report.requested_navigation
+        );
+    }
+
+    #[test]
+    fn click_inside_link_without_href_requests_no_navigation() {
+        // Review 1/3 P2 (PR #6): the late href resolution must
+        // yield no navigation when the activation anchor has no
+        // href. (An <a> without href has no agent id, so the click
+        // targets the button nested inside it, as in Task 24.)
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\"><button id=\"btn\">Go</button></a></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "an anchor without href must not request navigation, got {:?}",
+            report.requested_navigation
         );
     }
 }
