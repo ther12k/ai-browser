@@ -19,10 +19,13 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 
 | 0007 | Dynamic DOM (createElement/appendChild/remove) + SemanticDiff added/removed | Accepted 2026-12-11 (Task 17) |
 | 0008 | Connected-tree getElementById + querySelector + class toggling | Accepted 2026-12-11 (Task 18, Gemini approved 09:15 WIB) |
+| 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 
 ADRs 0009–0011 follow in later PRs: 0009 addEventListener (Task 19),
 0010 getInnerText / this-binding (Task 20), 0011 preventDefault /
-removeEventListener (Task 21).
+removeEventListener (Task 21). ADRs 0009–0037 are reserved for Tasks 19–47
+(PRs 3–9); 0038 is the next free number after that range and was taken by
+this review fix, so future task ADRs continue from 0039.
 
 ## How it works going forward
 

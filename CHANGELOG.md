@@ -26,6 +26,16 @@ move to a release section when merged via PR.
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
 ### Fixed
+- PR #5 review 1/3 (78/100, merge held): styles are now resolved in
+  connected-tree parent-first order, so a node reparented under a
+  later-allocated parent inherits from its new parent instead of falling
+  back to defaults; regression test covers reparenting under a
+  later-created parent.
+- PR #5 review 1/3: unsupported statement-form CSS at-rules (`@charset`,
+  `@import`) are consumed separately, so a valid rule following one is no
+  longer discarded with it; a quoted `;` inside an at-rule prelude is
+  honoured, and block-form at-rules (`@media { ... }`) are still skipped
+  whole.
 - PR #4 review 1/3 (78/100, merge held): POST forms no longer submit as
   GET — a form asking for POST does not submit at all (POST unsupported),
   so field values cannot leak into the URL or history; `method` is read
