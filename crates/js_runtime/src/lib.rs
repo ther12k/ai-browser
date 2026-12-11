@@ -1,8 +1,8 @@
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
     js_string, Context, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -71,6 +71,55 @@ pub struct JsRuntime {
 struct HostBridge {
     doc: Cell<*mut Document>,
     mutated: Cell<bool>,
+    /// Registered `addEventListener` callbacks, keyed by
+    /// (`DomNodeId`, event type) in registration order. Each entry
+    /// carries its registration ID (see `next_listener_id`): the ID
+    /// distinguishes one registration from another of the SAME
+    /// callback, so `invoke_listeners` can tell a re-registered
+    /// copy apart from the registration it snapshotted (Review 2/3
+    /// P2, PR #6). Lives on the bridge (not inside the Boa
+    /// `Context`) so the `addEventListener` host closure — which
+    /// captures only the bridge pointer — can register callbacks,
+    /// and so `JsRuntime` can clear it in
+    /// `reset_for_navigation`. `RefCell` is enough: the runtime is
+    /// single-threaded (`Rc` bridge, `Cell` slots already), and the
+    /// `JsObject` handles keep callbacks rooted in Rust memory so
+    /// Boa's GC cannot collect them between `eval_script` and a later
+    /// `dispatch_synthetic_event`. `removeEventListener` (Task 21)
+    /// removes entries by JS object identity; otherwise listeners
+    /// accumulate for the current document until
+    /// `reset_for_navigation` clears them.
+    listeners: RefCell<HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>>,
+    /// Monotonically increasing ID handed out to each
+    /// `addEventListener` registration (Review 2/3 P2, PR #6).
+    /// Never reset: IDs stay unique for the bridge's lifetime, so
+    /// a callback removed and re-registered during a dispatch (a
+    /// new ID) is never mistaken for the registration that
+    /// dispatch snapshotted. `u64` overflow is not a practical
+    /// concern.
+    next_listener_id: Cell<u64>,
+    /// Set when any `addEventListener` callback in the current
+    /// dispatch calls `event.preventDefault()`. Reset to `false` at
+    /// the start of each `dispatch_synthetic_event` call; read by
+    /// the Click/Submit arms to suppress the default navigation or
+    /// GET submission. Task 21.
+    default_prevented: Cell<bool>,
+    /// Set when any `addEventListener` callback in the current
+    /// dispatch calls `event.stopPropagation()`. Reset to `false`
+    /// at the start of each `dispatch_synthetic_event` call. The
+    /// remaining listeners on the same target still run; only
+    /// subsequent targets are skipped — in the current
+    /// single-target dispatch model that is the enclosing
+    /// `<form>`'s "submit" listeners, which the Submit arm skips
+    /// when this flag is set. Task 22.
+    propagation_stopped: Cell<bool>,
+    /// Set when any callback calls
+    /// `event.stopImmediatePropagation()`; also sets
+    /// `propagation_stopped`. Reset to `false` at the start of
+    /// each `dispatch_synthetic_event` call; read by
+    /// `invoke_listeners` to skip the remaining listeners on the
+    /// same target immediately. Task 22.
+    immediate_propagation_stopped: Cell<bool>,
 }
 
 impl HostBridge {
@@ -104,6 +153,11 @@ impl JsRuntime {
         let bridge = Rc::new(HostBridge {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
+            listeners: RefCell::new(HashMap::new()),
+            next_listener_id: Cell::new(0),
+            default_prevented: Cell::new(false),
+            propagation_stopped: Cell::new(false),
+            immediate_propagation_stopped: Cell::new(false),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -141,6 +195,10 @@ impl JsRuntime {
         self.microtasks.clear();
         self.bridge.doc.set(std::ptr::null_mut());
         self.bridge.mutated.set(false);
+        // Drop every registered listener with the old context: the
+        // `JsObject` handles belong to the replaced `Context`, and no
+        // callback may leak across navigations or origins.
+        self.bridge.listeners.borrow_mut().clear();
         self.context = Self::build_context(self.fuel_limit, &self.bridge);
     }
 
@@ -186,19 +244,88 @@ impl JsRuntime {
 
         match self.context.eval(Source::from_bytes(source)) {
             Ok(_) => Ok(self.bridge.mutated.get()),
+            Err(err) => Err(Self::map_eval_error(
+                &mut self.context,
+                self.fuel_limit,
+                err,
+            )),
+        }
+    }
+
+    /// Classifies a Boa eval/call error exactly as `eval_script` does:
+    /// runtime-limit errors (loop/recursion fuel) become
+    /// [`JsError::FuelExhausted`]; anything else becomes
+    /// [`JsError::ScriptError`]. Shared by `eval_script` and
+    /// `eval_inline_handler` so the two paths can never drift apart.
+    fn map_eval_error(
+        context: &mut Context,
+        fuel_limit: u64,
+        err: boa_engine::JsError,
+    ) -> JsError {
+        let is_runtime_limit = err
+            .try_native(context)
+            .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
+            .unwrap_or(false)
+            || format!("{err}").contains("Maximum loop iteration limit")
+            || format!("{err}").contains("Maximum recursion limit");
+        if is_runtime_limit {
+            JsError::FuelExhausted(fuel_limit)
+        } else {
+            JsError::ScriptError(format!("{err}"))
+        }
+    }
+
+    /// Evaluates an inline `onclick` / `onsubmit` attribute string with
+    /// `this` bound to the element handle for `target` — the browser
+    /// semantics `this.getAttribute(...)` / `this.setAttribute(...)`
+    /// rely on. The snippet is wrapped as `(function() { <code> })`
+    /// and invoked via `.call(&target_handle, &[], ...)`, with the
+    /// bridge's document pointer bound by `DocBindingGuard` (as in
+    /// `eval_script`) so DOM mutations inside the handler set
+    /// `report.dom_mutated`. Errors are classified exactly like
+    /// `eval_script` errors; callers swallow them so a broken inline
+    /// handler never fails the dispatch or crashes the renderer.
+    ///
+    /// Wrapping also makes `var` declarations in the handler
+    /// function-scoped (as in a real handler function) and makes a
+    /// top-level `return` in the snippet legal, where a bare
+    /// `eval_script` would reject it as a syntax error.
+    fn eval_inline_handler(
+        &mut self,
+        doc: &mut Document,
+        target: DomNodeId,
+        code: &str,
+    ) -> Result<bool, JsError> {
+        self.bridge.doc.set(doc as *mut Document);
+        self.bridge.mutated.set(false);
+        let _guard = DocBindingGuard {
+            bridge: &self.bridge,
+        };
+        let target_handle =
+            build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
+        let wrapped = format!("(function() {{ {code} }})");
+        let func_value = match self.context.eval(Source::from_bytes(wrapped.as_bytes())) {
+            Ok(value) => value,
             Err(err) => {
-                let is_runtime_limit = err
-                    .try_native(&mut self.context)
-                    .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
-                    .unwrap_or(false)
-                    || format!("{err}").contains("Maximum loop iteration limit")
-                    || format!("{err}").contains("Maximum recursion limit");
-                if is_runtime_limit {
-                    Err(JsError::FuelExhausted(self.fuel_limit))
-                } else {
-                    Err(JsError::ScriptError(format!("{err}")))
-                }
+                return Err(Self::map_eval_error(
+                    &mut self.context,
+                    self.fuel_limit,
+                    err,
+                ));
             }
+        };
+        let Some(func) = func_value.as_object() else {
+            return Err(JsError::ScriptError(
+                "inline handler did not evaluate to a function".to_string(),
+            ));
+        };
+        match func.call(&JsValue::from(target_handle), &[], &mut self.context) {
+            Ok(_) => Ok(self.bridge.mutated.get()),
+            Err(err) => Err(Self::map_eval_error(
+                &mut self.context,
+                self.fuel_limit,
+                err,
+            )),
         }
     }
 
@@ -209,29 +336,116 @@ impl JsRuntime {
         event: SyntheticEvent,
     ) -> Result<EventDispatchReport, JsError> {
         let mut report = EventDispatchReport::default();
+        // A fresh dispatch starts with no flags set: a
+        // `preventDefault()` / `stopPropagation()` /
+        // `stopImmediatePropagation()` from an earlier dispatch must
+        // never leak into this one.
+        self.bridge.default_prevented.set(false);
+        self.bridge.propagation_stopped.set(false);
+        self.bridge.immediate_propagation_stopped.set(false);
 
         match event {
             SyntheticEvent::Click { target } => {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
-                if let dom_css::NodeKind::Element { attrs, .. } = &doc.get(dom_id).kind {
-                    if let Some(href) = attrs.get("href") {
-                        report.requested_navigation = Some(href.clone());
+                // The bubble path (target → parent → … → root) is
+                // computed before any handler runs: a listener that
+                // detaches a node must not change the path
+                // mid-dispatch (browsers snapshot the event path
+                // at dispatch time too). The walk is capped at the
+                // node count so a corrupted parent cycle can never
+                // loop forever. (Task 23.)
+                let mut chain = vec![dom_id];
+                let mut cursor = doc.get(dom_id).parent;
+                while let Some(id) = cursor {
+                    if chain.len() > doc.nodes.len() {
+                        break;
+                    }
+                    chain.push(id);
+                    cursor = doc.get(id).parent;
+                }
+                // Find the activation target from the bubble path
+                // (Task 24): the nearest <a> with an href, starting
+                // at the clicked node — so a click on a descendant
+                // inside a link (e.g. a <span> inside
+                // <a href="/next">) navigates to the link's href.
+                // Previously only the directly clicked node's
+                // href was used, so a click on the span
+                // navigated nowhere. Only the TARGET is fixed here;
+                // its href is resolved after dispatch below, so a
+                // listener that updates the href during dispatch is
+                // honoured (Review 1/3 P2, PR #6).
+                let mut activation_anchor: Option<DomNodeId> = None;
+                for node in &chain {
+                    if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind
+                    {
+                        if tag == "a" && attrs.contains_key("href") {
+                            activation_anchor = Some(*node);
+                            break;
+                        }
                     }
                 }
-                // Inline onclick handler: run it in the sandboxed engine and
+                // Inline onclick handler: run it in the sandboxed engine
+                // with `this` bound to the clicked element's handle, and
                 // fold its mutation result into the report. A broken or
                 // hostile handler must never fail the click dispatch or crash
                 // the renderer, so its error is swallowed here.
                 if let Some(onclick) = doc.get_attribute(dom_id, "onclick") {
-                    if let Ok(mutated) = self.eval_script(doc, &onclick) {
+                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &onclick) {
                         report.dom_mutated = report.dom_mutated || mutated;
                     }
                 }
-                if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
-                    *checked = !*checked;
-                    report.dom_mutated = true;
+                // Registered "click" listeners, target first and
+                // then each ancestor up to the root (bubbling, Task
+                // 23), in registration order per node. A listener
+                // that calls `stopPropagation()` lets the remaining
+                // listeners on the current node finish, then stops
+                // the walk; `stopImmediatePropagation()` also ends
+                // the current node's remaining listeners (handled
+                // inside `invoke_listeners`). `event.target` stays
+                // the original node throughout; `event.currentTarget`
+                // is the node whose listeners are running now.
+                // The inline onclick above stays target-only.
+                for node in chain {
+                    if self.invoke_listeners(doc, node, "click", dom_id) {
+                        report.dom_mutated = true;
+                    }
+                    if self.bridge.propagation_stopped.get() {
+                        break;
+                    }
+                }
+                // Apply the default <a href> navigation, unless a
+                // listener called `event.preventDefault()` on the
+                // target or any ancestor. The href is read from the
+                // activation target NOW, not from the pre-dispatch
+                // scan: a listener may have updated it during
+                // dispatch, and the uncanceled default action must
+                // use the current value (Review 1/3 P2, PR #6). If
+                // the href is gone by now, there is no navigation.
+                // The anchor node stays readable in the arena even
+                // if a listener detached it, so the target stays
+                // fixed as resolved above.
+                if !self.bridge.default_prevented.get() {
+                    if let Some(anchor) = activation_anchor {
+                        if let dom_css::NodeKind::Element { attrs, .. } =
+                            &doc.get(anchor).kind
+                        {
+                            if let Some(href) = attrs.get("href") {
+                                report.requested_navigation = Some(href.clone());
+                            }
+                        }
+                    }
+                }
+                // The checked flip is the click's default action
+                // too: a listener that called `preventDefault()`
+                // cancels it, so a canceled checkbox click leaves
+                // `checked` unchanged (Review 1/3 P1, PR #6).
+                if !self.bridge.default_prevented.get() {
+                    if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
+                        *checked = !*checked;
+                        report.dom_mutated = true;
+                    }
                 }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
@@ -240,7 +454,22 @@ impl JsRuntime {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
-                doc.get_mut(dom_id).value = Some(new_value);
+                doc.get_mut(dom_id).value = Some(new_value.clone());
+                // Keep the JS-visible `value` attribute in sync with
+                // the dispatched value: the parser seeds the `value`
+                // field from the `value` attribute, and an "input"
+                // listener can only observe the updated value through
+                // the DOM (e.g. `getAttribute('value')`), so the
+                // attribute must track the field.
+                doc.set_attribute(dom_id, "value".to_string(), new_value);
+                // Registered "input" listeners, in registration order.
+                // They run after the value is updated, so a listener
+                // reading the field from the DOM observes the new value.
+                // No bubbling for input events (Task 23 scope):
+                // target and currentTarget are both the input.
+                if self.invoke_listeners(doc, dom_id, "input", dom_id) {
+                    report.dom_mutated = true;
+                }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
             }
@@ -262,40 +491,76 @@ impl JsRuntime {
                 }
                 if let Some(form_id) = form_id {
                     // Inline onsubmit handler: run it in the sandboxed
-                    // engine and fold its mutation result into the
+                    // engine with `this` bound to the <form> element's
+                    // handle (the element owning the handler, as in a
+                    // browser) and fold its mutation result into the
                     // report. A broken or hostile handler must never
                     // fail the submit dispatch, so its error is
                     // swallowed here, just like onclick.
                     if let Some(onsubmit) = doc.get_attribute(form_id, "onsubmit") {
-                        if let Ok(mutated) = self.eval_script(doc, &onsubmit) {
+                        if let Ok(mutated) = self.eval_inline_handler(doc, form_id, &onsubmit)
+                        {
                             report.dom_mutated = report.dom_mutated || mutated;
                         }
                     }
                 }
+                // Registered "submit" listeners: target first (in
+                // registration order), then the enclosing <form> (if
+                // any and distinct from the target — deduplicated when
+                // the target IS the form, so its listeners fire once).
+                // They run before the GET submission below, so a
+                // listener that mutates a field is reflected in the
+                // query string, like a real submit handler.
+                // `event.target` is the submit target throughout;
+                // `event.currentTarget` is the target, then the
+                // form (Task 23).
+                if self.invoke_listeners(doc, dom_id, "submit", dom_id) {
+                    report.dom_mutated = true;
+                }
+                // A target listener that called
+                // `event.stopPropagation()` (or
+                // `stopImmediatePropagation()`, which sets the same
+                // flag) skips the enclosing form's listeners: the
+                // form is the only subsequent target in the current
+                // single-target dispatch model. Same-target listeners
+                // already ran above. Task 22.
                 if let Some(form_id) = form_id {
-                    // The form's `method` defaults to GET per HTML
-                    // (absent or invalid values submit as GET); only
-                    // GET is submitted here. A POST form must never be
-                    // sent as a GET: its field values would leak into
-                    // the URL and history. POST submission is not
-                    // supported in this codebase, so a POST form does
-                    // not submit at all — fail safe, no navigation and
-                    // no query string. (Review 1/3 on PR #4.)
-                    let is_post = doc
-                        .get_attribute(form_id, "method")
-                        .map(|m| m.trim().eq_ignore_ascii_case("post"))
-                        .unwrap_or(false);
-                    if !is_post {
-                        if let Some(action) = doc.get_attribute(form_id, "action") {
-                            let query = self.form_query_string(doc, form_id);
-                            let url_with_query = if query.is_empty() {
-                                action.clone()
-                            } else if action.contains('?') {
-                                format!("{action}&{query}")
-                            } else {
-                                format!("{action}?{query}")
-                            };
-                            report.requested_navigation = Some(url_with_query);
+                    if form_id != dom_id
+                        && !self.bridge.propagation_stopped.get()
+                        && self.invoke_listeners(doc, form_id, "submit", dom_id)
+                    {
+                        report.dom_mutated = true;
+                    }
+                }
+                // A listener that called `event.preventDefault()`
+                // cancels the default GET submission: no query is
+                // built and `requested_navigation` stays `None`.
+                // The form's `method` defaults to GET per HTML
+                // (absent or invalid values submit as GET); only
+                // GET is submitted here. A POST form must never be
+                // sent as a GET: its field values would leak into
+                // the URL and history. POST submission is not
+                // supported in this codebase, so a POST form does
+                // not submit at all — fail safe, no navigation and
+                // no query string. (Review 1/3 on PR #4.)
+                if !self.bridge.default_prevented.get() {
+                    if let Some(form_id) = form_id {
+                        let is_post = doc
+                            .get_attribute(form_id, "method")
+                            .map(|m| m.trim().eq_ignore_ascii_case("post"))
+                            .unwrap_or(false);
+                        if !is_post {
+                            if let Some(action) = doc.get_attribute(form_id, "action") {
+                                let query = self.form_query_string(doc, form_id);
+                                let url_with_query = if query.is_empty() {
+                                    action.clone()
+                                } else if action.contains('?') {
+                                    format!("{action}&{query}")
+                                } else {
+                                    format!("{action}?{query}")
+                                };
+                                report.requested_navigation = Some(url_with_query);
+                            }
                         }
                     }
                 }
@@ -313,6 +578,133 @@ impl JsRuntime {
 
         let _ = self.drain_microtasks()?;
         Ok(report)
+    }
+
+    /// Invokes the `addEventListener` callbacks registered for
+    /// (`target`, `event_type`) in registration order, with the
+    /// bridge's document pointer bound so host calls inside a
+    /// callback (`setText`, `addClass`, ...) mutate `doc` and set
+    /// `report.dom_mutated`. Each callback receives a lightweight
+    /// event object as argument 0 (`type` + `target` +
+    /// `currentTarget` + `preventDefault()` + `defaultPrevented`
+    /// getter + `stopPropagation()` +
+    /// `stopImmediatePropagation()`; Tasks 21–23) — existing
+    /// zero-argument callbacks stay compatible because JS ignores
+    /// extra arguments. `target` is the node whose listeners are
+    /// running (`currentTarget`); `event_target` is the originally
+    /// dispatched node (`target`) — the two differ once a click
+    /// bubbles to an ancestor. A callback that calls
+    /// `stopImmediatePropagation()` ends the loop immediately, so
+    /// the remaining listeners on the same target never run;
+    /// `stopPropagation()` does not stop them. `this` inside a
+    /// callback is the `currentTarget` element handle (Task 24).
+    ///
+    /// Returns whether any callback mutated the DOM. Errors from a
+    /// broken listener — including fuel exhaustion — are swallowed: a
+    /// broken listener must never fail the dispatch or crash the
+    /// renderer. The listener list is cloned out of the registry
+    /// before invoking, so a callback that registers another listener
+    /// (re-entrant `addEventListener`) cannot panic on the registry's
+    /// `RefCell` borrow; each snapshotted entry carries its
+    /// registration ID, and the live registry is checked by ID
+    /// before the call, so a callback removed (and possibly
+    /// re-registered) during the dispatch is skipped in this
+    /// dispatch but runs on later ones (Review 1/3 P2 and Review
+    /// 2/3 P2, PR #6).
+    fn invoke_listeners(
+        &mut self,
+        doc: &mut Document,
+        target: DomNodeId,
+        event_type: &str,
+        event_target: DomNodeId,
+    ) -> bool {
+        let registry_key = (target, event_type.to_string());
+        let listeners = self
+            .bridge
+            .listeners
+            .borrow()
+            .get(&registry_key)
+            .cloned()
+            .unwrap_or_default();
+        let mut mutated_any = false;
+        for (registration_id, callback) in &listeners {
+            // A callback removed by an earlier listener in this
+            // same dispatch must not run: the snapshot above was
+            // taken before dispatch, so check the live registry
+            // still holds THIS registration before invoking it
+            // (Review 1/3 P2, PR #6). The check is by
+            // registration ID, not callback identity: a callback
+            // removed and then re-registered during this dispatch
+            // is a NEW registration (new ID) and must not run in
+            // this dispatch — it runs on later dispatches, when a
+            // fresh snapshot includes its new ID (Review 2/3 P2,
+            // PR #6). The borrow is dropped before the call, so
+            // a callback that registers or removes listeners
+            // cannot panic on the registry's `RefCell` borrow. A
+            // callback added during dispatch is not in the
+            // snapshot, so it still cannot run in this dispatch.
+            let still_registered = self
+                .bridge
+                .listeners
+                .borrow()
+                .get(&registry_key)
+                .is_some_and(|live| {
+                    live.iter().any(|(id, _)| id == registration_id)
+                });
+            if !still_registered {
+                continue;
+            }
+            // Bind the active document for the duration of this
+            // synchronous call; the guard clears the pointer when it
+            // drops, even if the callback errors or panics.
+            self.bridge.doc.set(doc as *mut Document);
+            self.bridge.mutated.set(false);
+            let _guard = DocBindingGuard {
+                bridge: &self.bridge,
+            };
+            // A fresh event object per callback: `preventDefault()`
+            // on any of them sets the shared bridge flag read by
+            // the dispatch arms. `target` is the originally
+            // dispatched node; `currentTarget` is the node whose
+            // listeners are running now (Task 23). The
+            // `target` / `currentTarget` element handles are
+            // built before the `ObjectInitializer` borrows
+            // `context` mutably (same borrow order as the Task
+            // 22 `defaultPrevented` getter), and the SAME
+            // currentTarget handle is passed as the `this`
+            // receiver for the callback below, so a regular
+            // `function(e)` listener observes `this ===
+            // e.currentTarget`; arrow functions lexically
+            // ignore `this`, standard JS behavior. Task 24.
+            let target_handle =
+                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), event_target);
+            let current_target_handle =
+                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
+            let event = build_event_object(
+                &mut self.context,
+                Rc::as_ptr(&self.bridge),
+                event_type,
+                target_handle,
+                current_target_handle.clone(),
+            );
+            if callback
+                .call(
+                    &JsValue::from(current_target_handle),
+                    &[JsValue::from(event)],
+                    &mut self.context,
+                )
+                .is_ok()
+            {
+                mutated_any |= self.bridge.mutated.get();
+            }
+            // `stopImmediatePropagation()` in any callback skips the
+            // remaining listeners on this same target (Task 22);
+            // `stopPropagation()` does not — they still run.
+            if self.bridge.immediate_propagation_stopped.get() {
+                break;
+            }
+        }
+        mutated_any
     }
 
     fn focus_node(&self, doc: &mut Document, target: DomNodeId) {
@@ -490,6 +882,117 @@ fn child_node_id(value: &JsValue, context: &mut Context) -> Option<DomNodeId> {
     Some(DomNodeId(n as usize))
 }
 
+/// Lightweight synthetic event object passed as argument 0 to
+/// `addEventListener` callbacks (Task 21, extended in Tasks 22–23):
+/// a `type` string ("click", "input", or "submit"), a `preventDefault()`
+/// host function that sets the bridge's `default_prevented` flag
+/// (which the dispatch arms read to suppress the default navigation
+/// or GET submission), a live `defaultPrevented` getter, and
+/// `stopPropagation()` / `stopImmediatePropagation()` host
+/// functions that set the bridge's propagation flags. `target` is
+/// the originally dispatched node and `currentTarget` is the node
+/// whose listeners are currently executing — identical while the
+/// dispatch is still on the target, different once a click bubbles
+/// to an ancestor (Task 23). Both are full element handles, so a
+/// listener can call `e.target.getAttribute('id')`. A fresh object
+/// is built per callback invocation; inline onclick/onsubmit handlers
+/// do not receive one (they keep the Task 20 `this`-binding and no
+/// event argument).
+fn build_event_object(
+    context: &mut Context,
+    bridge: *const HostBridge,
+    event_type: &str,
+    target_handle: JsObject,
+    current_target_handle: JsObject,
+) -> JsObject {
+    // The `defaultPrevented` getter is built before the
+    // `ObjectInitializer` borrows `context` mutably: it needs
+    // `context.realm()` to build a `JsFunction` from the native
+    // closure. It reads the bridge flag at access time, so a
+    // listener that calls `e.preventDefault()` and then reads
+    // `e.defaultPrevented` observes `true` in the same callback;
+    // a snapshot boolean captured at build time would stay
+    // `false` forever. The accessor has no setter, so the
+    // property is read-only. Task 22.
+    let get_default_prevented = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            Ok(JsValue::from(bridge.default_prevented.get()))
+        }),
+    )
+    .name(js_string!("get defaultPrevented"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `target` / `currentTarget` element handles arrive
+    // pre-built from the caller (before the
+    // `ObjectInitializer` borrows `context` mutably, as
+    // above); the caller reuses the SAME currentTarget handle
+    // as the callback's `this` receiver, so `this ===
+    // e.currentTarget` inside a listener. Task 24.
+    let mut init = ObjectInitializer::new(context);
+    init.property(
+        js_string!("type"),
+        JsValue::from(JsString::from(event_type)),
+        Attribute::all(),
+    );
+    init.property(
+        js_string!("target"),
+        JsValue::from(target_handle),
+        Attribute::all(),
+    );
+    init.property(
+        js_string!("currentTarget"),
+        JsValue::from(current_target_handle),
+        Attribute::all(),
+    );
+    init.accessor(
+        js_string!("defaultPrevented"),
+        Some(get_default_prevented),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.default_prevented.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("preventDefault"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.propagation_stopped.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("stopPropagation"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.immediate_propagation_stopped.set(true);
+            bridge.propagation_stopped.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("stopImmediatePropagation"),
+        0,
+    );
+    init.build()
+}
+
+
 /// Element handle returned by `document.getElementById`,
 /// `document.querySelector`, and `document.createElement`: `setText`,
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
@@ -536,6 +1039,25 @@ fn build_element_object(
             Ok(JsValue::from(JsString::from(text)))
         }),
         js_string!("getText"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Direct alias of `getText()`: returns the exact same value
+            // via `doc.inner_text(id)`. Deliberately NOT coupled to
+            // layout CSS visibility (display: none) — `js_runtime`
+            // depends only on `dom_css` and `boa_engine`, never on
+            // `layout` — so a hidden node's text reads identically here;
+            // visibility-aware innerText is a follow-up task.
+            let text = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).inner_text(id) },
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(text)))
+        }),
+        js_string!("getInnerText"),
         0,
     );
     init.function(
@@ -660,6 +1182,80 @@ fn build_element_object(
         }),
         js_string!("toggleClass"),
         1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let event_type = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Validate first: an empty event type or a non-callable
+            // second argument is a safe no-op — never a panic, and
+            // nothing is registered. `JsValue::as_callable` is the
+            // verified Boa 0.20 API (the Canvas sketch's
+            // `arg.as_object().and_then(|o| o.as_callable()...)` does
+            // not exist on `JsObject`).
+            if event_type.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            let Some(callback) = args
+                .get(1)
+                .and_then(|value| value.as_callable())
+                .map(|object| object.clone())
+            else {
+                return Ok(JsValue::undefined());
+            };
+            // Each registration gets a fresh, monotonically
+            // increasing ID (Review 2/3 P2, PR #6): the ID — not
+            // the callback — is what `invoke_listeners` checks
+            // for liveness, so a callback removed and then
+            // re-registered during a dispatch is a NEW
+            // registration and is skipped in that dispatch.
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            bridge
+                .listeners
+                .borrow_mut()
+                .entry((id, event_type))
+                .or_default()
+                .push((registration_id, callback));
+            Ok(JsValue::undefined())
+        }),
+        js_string!("addEventListener"),
+        2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let event_type = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Validate first, mirroring `addEventListener`: an empty
+            // event type or a non-callable second argument is a safe
+            // no-op — never a panic, and nothing is removed.
+            if event_type.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            let Some(callback) = args.get(1).and_then(|value| value.as_callable()) else {
+                return Ok(JsValue::undefined());
+            };
+            // Remove every matching listener for (node, event type)
+            // by JS object identity: `JsObject::equals` is GC-pointer
+            // identity (verified against the Boa 0.20 source,
+            // `object/jsobject.rs`), so the same function object
+            // registered earlier is found, while a fresh
+            // `function(){}` — a different object — is not. An
+            // unregistered callback simply removes nothing. The
+            // removal is by callback identity (all copies), not by
+            // registration ID: `invoke_listeners` distinguishes
+            // registrations by ID at dispatch time, but removal
+            // itself still means "this callback is gone".
+            let mut listeners = bridge.listeners.borrow_mut();
+            if let Some(list) = listeners.get_mut(&(id, event_type)) {
+                list.retain(|(_, registered)| !JsObject::equals(registered, &callback));
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("removeEventListener"),
+        2,
     );
     init.build()
 }
@@ -1104,6 +1700,992 @@ mod tests {
             doc.get_element_by_id("target"),
             None,
             "removed #target must be invisible to the Rust-side lookup too"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_click_and_input_fire_multiple_callbacks() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button>\
+             <input id=\"field\" value=\"\">\
+             <p id=\"log\"></p><p id=\"seen\"></p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Two click listeners on #btn must run in registration order
+        // (each appends its marker to #log), and one input listener on
+        // #field must observe the updated value.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '1'); }); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '2'); }); \
+             document.getElementById('field').addEventListener('input', function() { \
+             document.getElementById('seen').setText(document.getElementById('field').getAttribute('value')); });",
+        )
+        .expect("addEventListener registration script must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert!(report.dom_mutated, "click listeners must set report.dom_mutated");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "12",
+            "both click listeners must run in registration order, got {:?}",
+            doc.inner_text(log)
+        );
+        // Input: dispatch with a new value; the listener must observe
+        // the updated input value and DOM state via getAttribute('value').
+        let field = doc
+            .get_element_by_id("field")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("field input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(
+                &mut doc,
+                SyntheticEvent::Input {
+                    target: field,
+                    new_value: "hello".to_string(),
+                },
+            )
+            .expect("input dispatch must succeed");
+        assert!(report.dom_mutated, "input listener must set report.dom_mutated");
+        let seen = doc.get_element_by_id("seen").expect("seen node exists");
+        assert_eq!(
+            doc.inner_text(seen),
+            "hello",
+            "input listener must observe the updated input value, got {:?}",
+            doc.inner_text(seen)
+        );
+        // The Rust-side view agrees: the `value` field and the
+        // `value` attribute stay in sync after an Input dispatch.
+        let field_id = doc.get_element_by_id("field").expect("field node exists");
+        assert_eq!(doc.get(field_id).value.as_deref(), Some("hello"));
+        assert_eq!(
+            doc.get_attribute(field_id, "value").as_deref(),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn add_event_listener_ignores_non_callable_and_resets_on_navigation() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Non-callable callbacks and an empty event type are safe
+        // no-ops: they must not error, panic, or register anything.
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             btn.addEventListener('click', null); \
+             btn.addEventListener('click', 123); \
+             btn.addEventListener('click', 'not a function'); \
+             btn.addEventListener('', function() {}); \
+             btn.addEventListener('click', function() { document.getElementById('out').setText('Fired'); });",
+        );
+        assert!(
+            result.is_ok(),
+            "non-callable addEventListener calls must complete without error, got {result:?}"
+        );
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Fired",
+            "the valid listener must still fire after the no-op registrations"
+        );
+        // reset_for_navigation clears all registered listeners: the
+        // old listener must no longer fire on the next document.
+        js.reset_for_navigation();
+        let mut doc2 = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let btn2 = doc2
+            .get_element_by_id("btn")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: btn2 })
+            .expect("click dispatch on the new document must succeed");
+        let out2 = doc2.get_element_by_id("out").expect("doc2 out node exists");
+        assert_eq!(
+            doc2.inner_text(out2),
+            "Idle",
+            "registered listener must not survive reset_for_navigation"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_submit_fires_on_target_then_form() {
+        // Extra test beyond the brief's three (same Task 13 precedent:
+        // the standing test standard requires every new dispatch path
+        // to be covered, and the brief's three tests never exercise
+        // "submit" listeners). Covers Gemini's clarification 2:
+        // target first, then the enclosing <form>.
+        //
+        // The clarification's dedupe case (target IS the form) is not
+        // exercised here: `infer_semantic_role` assigns no role to
+        // <form>, so a form has no `AgentNodeId` and can never be a
+        // `SyntheticEvent::Submit` target through the dispatch path
+        // (targets resolve via `lookup_agent_node`). The
+        // `form_id != dom_id` guard in dispatch stays as cheap
+        // defense-in-depth for a future form role.
+        let mut doc = doc_with(
+            "<html><body><form id=\"f\" action=\"/go\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form><p id=\"log\"></p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('q').addEventListener('submit', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + 'T'); }); \
+             document.getElementById('f').addEventListener('submit', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + 'F'); });",
+        )
+        .expect("submit listener registration must run");
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert!(report.dom_mutated, "submit listeners must set report.dom_mutated");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/go?q=x"),
+            "GET submission must still work after listener dispatch"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "TF",
+            "submit listeners must fire target first, then the enclosing form, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn get_attribute_returns_value_or_null_and_tracks_set_attribute() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\" data-state=\"closed\">Box</div>\
+             <button id=\"btn\" onclick=\"this.setAttribute('data-state', 'open')\">Go</button>\
+             <form id=\"f\" action=\"/go\" onsubmit=\"this.setAttribute('data-submitted', 'yes')\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form>\
+             </body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Direct setAttribute/getAttribute round-trip, and a missing
+        // attribute must read back as null (not undefined).
+        js.eval_script(
+            &mut doc,
+            "let boxEl = document.getElementById('box'); \
+             if (boxEl.getAttribute('data-state') !== 'closed') { throw new Error('initial data-state must be closed'); } \
+             boxEl.setAttribute('data-state', 'open'); \
+             if (boxEl.getAttribute('data-state') !== 'open') { throw new Error('setAttribute must be visible via getAttribute'); } \
+             if (boxEl.getAttribute('data-missing') !== null) { throw new Error('missing attribute must be null, not undefined'); }",
+        )
+        .expect("attribute round-trip script must run");
+        // `this` in an inline onclick binds to the clicked element:
+        // the handler's setAttribute must land on #btn itself.
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert!(report.dom_mutated, "onclick must set report.dom_mutated");
+        js.eval_script(
+            &mut doc,
+            "if (document.getElementById('btn').getAttribute('data-state') !== 'open') { throw new Error('onclick this.setAttribute must land on the clicked element'); }",
+        )
+        .expect("onclick this-binding check must run");
+        // `this` in an inline onsubmit binds to the <form> element
+        // owning the handler (not the submit target inside it).
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/go?q=x"),
+            "GET submission must still work after the onsubmit handler runs"
+        );
+        js.eval_script(
+            &mut doc,
+            "if (document.getElementById('f').getAttribute('data-submitted') !== 'yes') { throw new Error('onsubmit this.setAttribute must land on the form'); }",
+        )
+        .expect("onsubmit this-binding check must run");
+        // A detached element keeps its own attributes (browser
+        // behavior: removal detaches the node, it does not wipe it),
+        // and they must not leak onto the parent it left.
+        js.eval_script(
+            &mut doc,
+            "let el = document.createElement('span'); \
+             el.setAttribute('data-x', 'detached'); \
+             document.getElementById('box').appendChild(el); \
+             el.remove(); \
+             if (el.getAttribute('data-x') !== 'detached') { throw new Error('detached element must keep its own attributes'); } \
+             if (document.getElementById('box').getAttribute('data-x') !== null) { throw new Error('detached attribute must not leak onto the parent'); }",
+        )
+        .expect("detached-attribute script must run");
+    }
+
+    #[test]
+    fn inner_text_and_get_text_reflect_updated_text_content() {
+        let mut doc = doc_with("<html><body><p id=\"msg\">Before</p></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // setText updates the text; both readers must reflect it, and
+        // getInnerText() must be a direct alias of getText() — the same
+        // value from doc.inner_text, with no layout-visibility coupling.
+        js.eval_script(
+            &mut doc,
+            "let msg = document.getElementById('msg'); \
+             msg.setText('Updated'); \
+             if (msg.getText() !== 'Updated') { throw new Error('getText must reflect setText'); } \
+             if (msg.getInnerText() !== 'Updated') { throw new Error('getInnerText must reflect setText'); } \
+             if (msg.getInnerText() !== msg.getText()) { throw new Error('getInnerText must be a direct alias of getText'); }",
+        )
+        .expect("innerText script must run");
+        let msg = doc.get_element_by_id("msg").expect("msg node exists");
+        assert_eq!(doc.inner_text(msg), "Updated");
+    }
+
+    #[test]
+    fn prevent_default_cancels_link_navigation_and_form_submit() {
+        // Per Gemini's clarification answer (2026-12-11 09:45 WIB):
+        // the click listener BOTH calls `e.preventDefault()` AND
+        // mutates the DOM, so this test asserts
+        // `requested_navigation == None` AND `dom_mutated == true`
+        // in the same dispatch — NOT `dom_mutated == false`.
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"msg\">Initial</p>\
+             <form id=\"f\" action=\"/go\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             if (e.type !== 'click') { throw new Error('event type must be click'); } \
+             e.preventDefault(); \
+             document.getElementById('msg').setText('Prevented'); }); \
+             document.getElementById('q').addEventListener('submit', function(e) { \
+             if (e.type !== 'submit') { throw new Error('event type must be submit'); } \
+             e.preventDefault(); });",
+        )
+        .expect("preventDefault listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault on a link click must suppress the /next navigation"
+        );
+        assert!(
+            report.dom_mutated,
+            "the click listener's DOM update must still set report.dom_mutated"
+        );
+        let msg = doc.get_element_by_id("msg").expect("msg node exists");
+        assert_eq!(
+            doc.inner_text(msg),
+            "Prevented",
+            "the click listener must have run (and observed e.type == 'click'), got {:?}",
+            doc.inner_text(msg)
+        );
+        // Submit: the listener prevents the default GET submission,
+        // so no navigation is requested even though the form has an
+        // action and a named input.
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault on submit must suppress the /go GET submission"
+        );
+        // A fresh dispatch starts with default_prevented reset: a
+        // second click with no preventing listener must navigate.
+        // (The listener is still registered, so re-register the page
+        // without it instead — see the reset check below via a new
+        // runtime on a plain link.)
+        let mut doc2 = doc_with("<html><body><a id=\"lnk\" href=\"/next\">Go</a></body></html>");
+        let mut js2 = JsRuntime::new(100_000);
+        let lnk2 = doc2
+            .get_element_by_id("lnk")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 lnk link has an agent id");
+        let report2 = js2
+            .dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: lnk2 })
+            .expect("doc2 click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation.as_deref(),
+            Some("/next"),
+            "without a preventing listener, a link click must still navigate"
+        );
+    }
+
+    #[test]
+    fn remove_event_listener_stops_callback_and_ignores_unknown() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // A named function, registered once: each click appends one
+        // '!' so repeated firings are observable (a plain setText
+        // would be idempotent and hide a second firing).
+        js.eval_script(
+            &mut doc,
+            "function fn() { \
+             document.getElementById('out').setText(document.getElementById('out').getText() + '!'); } \
+             document.getElementById('btn').addEventListener('click', fn);",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("first click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "the listener must fire on the first click, got {:?}",
+            doc.inner_text(out)
+        );
+        // Remove by the same function object: the second click must
+        // not fire it again.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('btn').removeEventListener('click', fn);",
+        )
+        .expect("removeEventListener must run");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("second click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "the removed listener must not fire on the second click, got {:?}",
+            doc.inner_text(out)
+        );
+        // Non-callable, unregistered, and already-removed callbacks
+        // are safe no-ops without panicking; a click afterwards must
+        // still dispatch cleanly.
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             btn.removeEventListener('click', null); \
+             btn.removeEventListener('click', function() {}); \
+             btn.removeEventListener('click', fn); \
+             btn.removeEventListener('', fn);",
+        );
+        assert!(
+            result.is_ok(),
+            "removeEventListener no-op calls must complete without error, got {result:?}"
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("third click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "no listener must fire after removal, got {:?}",
+            doc.inner_text(out)
+        );
+    }
+
+    #[test]
+    fn stop_immediate_propagation_halts_remaining_listeners_same_target() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"first\">Idle</p>\
+             <p id=\"second\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Listener 1 mutates the DOM, calls `e.preventDefault()`,
+        // checks the live `e.defaultPrevented` getter, then halts
+        // the dispatch. Listener 2 would set #second to "Second"
+        // if it ever ran. A snapshot `defaultPrevented` would fail
+        // the `!== true` check and throw before
+        // `stopImmediatePropagation()` is reached, so listener 2
+        // would run and the test would catch it.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('first').setText('First'); \
+             e.preventDefault(); \
+             if (e.defaultPrevented !== true) { throw new Error('defaultPrevented must be true after preventDefault'); } \
+             e.stopImmediatePropagation(); }); \
+             document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('second').setText('Second'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault in listener 1 must suppress the /next navigation"
+        );
+        assert!(
+            report.dom_mutated,
+            "listener 1's DOM update must set report.dom_mutated"
+        );
+        let first = doc.get_element_by_id("first").expect("first node exists");
+        assert_eq!(
+            doc.inner_text(first),
+            "First",
+            "listener 1 must have run, got {:?}",
+            doc.inner_text(first)
+        );
+        let second = doc.get_element_by_id("second").expect("second node exists");
+        assert_eq!(
+            doc.inner_text(second),
+            "Idle",
+            "listener 2 must NOT have run after stopImmediatePropagation, got {:?}",
+            doc.inner_text(second)
+        );
+    }
+
+    #[test]
+    fn stop_propagation_and_default_prevented_flag_reset_between_dispatches() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Listener 1: `defaultPrevented` starts false, becomes
+        // true after `preventDefault()`, then `stopPropagation()`
+        // — which must still let listener 2 on the same target
+        // run. Listener 2 appends a marker, proving it ran.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             if (e.defaultPrevented !== false) { throw new Error('defaultPrevented must start false'); } \
+             e.preventDefault(); \
+             if (e.defaultPrevented !== true) { throw new Error('defaultPrevented must be true after preventDefault'); } \
+             e.stopPropagation(); \
+             document.getElementById('log').setText('One'); }); \
+             document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Two'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault must suppress the /next navigation"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "One+Two",
+            "stopPropagation must let the second listener on the same target run, got {:?}",
+            doc.inner_text(log)
+        );
+        // The propagation flag itself was set by listener 1. It is
+        // not JS-visible, so it is checked Rust-side here (in-crate
+        // test); `stopPropagation()` must not set the immediate
+        // flag, which would have halted listener 2.
+        assert!(
+            js.bridge.propagation_stopped.get(),
+            "stopPropagation must set the propagation flag"
+        );
+        assert!(
+            js.bridge.default_prevented.get(),
+            "preventDefault must set the default-prevented flag"
+        );
+        assert!(
+            !js.bridge.immediate_propagation_stopped.get(),
+            "stopPropagation must not set the immediate flag"
+        );
+        // A subsequent dispatch on a fresh runtime/doc without
+        // listeners restores normal behavior: the link navigates
+        // and no flag leaks across dispatches.
+        let mut doc2 = doc_with("<html><body><a id=\"lnk\" href=\"/next\">Go</a></body></html>");
+        let mut js2 = JsRuntime::new(100_000);
+        let lnk2 = doc2
+            .get_element_by_id("lnk")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 lnk link has an agent id");
+        let report2 = js2
+            .dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: lnk2 })
+            .expect("doc2 click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation.as_deref(),
+            Some("/next"),
+            "without a preventing listener, a link click must still navigate"
+        );
+        assert!(
+            !js2.bridge.default_prevented.get(),
+            "default_prevented must not leak into a fresh dispatch"
+        );
+        assert!(
+            !js2.bridge.propagation_stopped.get(),
+            "propagation_stopped must not leak into a fresh dispatch"
+        );
+        assert!(
+            !js2.bridge.immediate_propagation_stopped.get(),
+            "immediate_propagation_stopped must not leak into a fresh dispatch"
+        );
+    }
+
+    #[test]
+    fn click_bubbles_from_child_to_parent_with_target_and_current_target() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">Tap</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // The #child listener runs first and must see
+        // target == currentTarget == #child; the #parent listener
+        // runs second (bubbling) and must see target == #child
+        // but currentTarget == #parent. A dispatch that never
+        // bubbled would leave #log at "child"; a dispatch that
+        // passed the wrong nodes would throw inside a listener
+        // and the DOM update after the throw would never land.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('child listener: event.target must be #child'); } \
+             if (e.currentTarget.getAttribute('id') !== 'child') { throw new Error('child listener: event.currentTarget must be #child'); } \
+             document.getElementById('log').setText('child'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('parent listener: event.target must be #child'); } \
+             if (e.currentTarget.getAttribute('id') !== 'parent') { throw new Error('parent listener: event.currentTarget must be #parent'); } \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "bubbling listeners must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child+parent",
+            "click must run #child first then bubble to #parent, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_stop_propagation_halts_ancestor_bubbling_and_resets_on_next_dispatch() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">A</button><button id=\"sibling\">B</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // #child stops propagation (parent must not run); #sibling
+        // does not, so its click must bubble to #parent. Both
+        // dispatches run on this SAME JsRuntime instance: the
+        // second dispatch proves the propagation flag was reset
+        // at dispatch entry (Gemini's non-blocking note on Task
+        // 22 — the reset check there ran on a fresh runtime).
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             e.stopPropagation(); document.getElementById('log').setText('child'); }); \
+             document.getElementById('sibling').addEventListener('click', function(e) { \
+             document.getElementById('log').setText('sibling'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("first click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "first click must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child",
+            "stopPropagation on #child must halt ancestor bubbling, got {:?}",
+            doc.inner_text(log)
+        );
+        assert!(
+            js.bridge.propagation_stopped.get(),
+            "stopPropagation must have set the propagation flag"
+        );
+        // Second dispatch on the SAME runtime: click #sibling,
+        // whose listener does not stop propagation — the click
+        // must bubble to #parent cleanly.
+        let sibling = doc
+            .get_element_by_id("sibling")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("sibling button has an agent id");
+        let report2 = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: sibling })
+            .expect("second click dispatch must succeed");
+        assert!(
+            report2.dom_mutated,
+            "second click must set report.dom_mutated"
+        );
+        assert_eq!(
+            doc.inner_text(log),
+            "sibling+parent",
+            "second dispatch on the same runtime must bubble to #parent after the flag reset, got {:?}",
+            doc.inner_text(log)
+        );
+        assert!(
+            !js.bridge.propagation_stopped.get(),
+            "propagation_stopped must be false after the second dispatch"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_binds_this_to_current_target_during_bubbling() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">Tap</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `this` inside a regular function(e) listener must be
+        // the currentTarget element handle: #child on the target
+        // node, #parent once the click bubbles — and it must be
+        // the SAME object as e.currentTarget, not a second
+        // handle for the same node. A listener that saw `this`
+        // as undefined/global would throw on `this.getAttribute`
+        // and the DOM update after the throw would never land.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             if (this.getAttribute('id') !== 'child') { throw new Error('child listener: this must be #child'); } \
+             if (this !== e.currentTarget) { throw new Error('child listener: this must be e.currentTarget'); } \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('child listener: event.target must be #child'); } \
+             document.getElementById('log').setText('child'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             if (this.getAttribute('id') !== 'parent') { throw new Error('parent listener: this must be #parent'); } \
+             if (this !== e.currentTarget) { throw new Error('parent listener: this must be e.currentTarget'); } \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('parent listener: event.target must be #child'); } \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "bubbling listeners must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child+parent",
+            "click must run #child first then bubble to #parent, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_on_child_inside_anchor_navigates_unless_prevented() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\"><span id=\"lbl\">Go</span></a></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let lbl = doc
+            .get_element_by_id("lbl")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("span has an agent id");
+        // No listeners: clicking the span inside the link must
+        // resolve the navigation from the nearest ancestor <a>
+        // with an href (Task 24) — previously only the directly
+        // clicked node's href was used, so this click navigated
+        // nowhere.
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lbl })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/next"),
+            "click on a child inside <a href> must navigate to the link, got {:?}",
+            report.requested_navigation
+        );
+        // With a preventDefault listener on the span itself, the
+        // same click on the SAME runtime/doc must navigate nowhere.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lbl').addEventListener('click', function(e) { e.preventDefault(); });",
+        )
+        .expect("listener registration must run");
+        let report2 = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lbl })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation, None,
+            "preventDefault on the child listener must cancel the ancestor link navigation, got {:?}",
+            report2.requested_navigation
+        );
+    }
+
+    #[test]
+    fn canceled_checkbox_click_keeps_checked_state() {
+        // Review 1/3 P1 (PR #6): the checked flip is the click's
+        // default action, so a listener that calls
+        // `preventDefault()` must cancel it. `checked` is not
+        // JS-visible, so it is asserted Rust-side here.
+        let mut doc = doc_with(
+            "<html><body><input type=\"checkbox\" id=\"box\"><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('box').addEventListener('click', function(e) { \
+             e.preventDefault(); \
+             document.getElementById('log').setText('Prevented'); });",
+        )
+        .expect("listener registration must run");
+        let box_id = doc.get_element_by_id("box").expect("box node exists");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "the checkbox starts unchecked"
+        );
+        let target = doc
+            .get(box_id)
+            .agent_id
+            .expect("box checkbox has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "a canceled checkbox click must leave checked unchanged, got {:?}",
+            doc.get(box_id).checked
+        );
+        // The preventing listener itself still ran.
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "Prevented",
+            "the listener must have run, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn uncanceled_checkbox_click_toggles_checked_state() {
+        // Review 1/3 P1 (PR #6): without `preventDefault()`, a
+        // click flips `checked` — unchecked -> checked, and a
+        // second click flips it back.
+        let mut doc = doc_with(
+            "<html><body><input type=\"checkbox\" id=\"box\"></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let box_id = doc.get_element_by_id("box").expect("box node exists");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "the checkbox starts unchecked"
+        );
+        let target = doc
+            .get(box_id)
+            .agent_id
+            .expect("box checkbox has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("first click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(true),
+            "an uncanceled click must check the checkbox, got {:?}",
+            doc.get(box_id).checked
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "a second uncanceled click must uncheck the checkbox, got {:?}",
+            doc.get(box_id).checked
+        );
+    }
+
+    #[test]
+    fn removed_later_listener_does_not_run_during_dispatch() {
+        // Review 1/3 P2 (PR #6): the listener list is snapshotted
+        // before dispatch, so a callback removed by an earlier
+        // listener in the same dispatch must not run. A callback
+        // added during dispatch must not run in that dispatch
+        // either (snapshot semantics are kept).
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "function second() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Second'); } \
+             document.getElementById('btn').addEventListener('click', function(e) { \
+             document.getElementById('log').setText('First'); \
+             document.getElementById('btn').removeEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Late'); }); }); \
+             document.getElementById('btn').addEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Third'); });",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "First+Third",
+            "the removed second listener and the listener added mid-dispatch must not run, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn removed_then_reregistered_callback_skips_current_dispatch_but_runs_later() {
+        // Review 2/3 P2 (PR #6): removing and then re-registering
+        // the same callback during dispatch must not run it in THAT
+        // dispatch — the re-registered copy is a new registration —
+        // but it must run on a later dispatch. The `readded` guard
+        // is a top-level `let`, which persists in the shared global
+        // lexical environment, so the first listener re-registers
+        // only on the first dispatch.
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "let readded = false; \
+             function second() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Second'); } \
+             document.getElementById('btn').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+First'); \
+             if (!readded) { readded = true; \
+             document.getElementById('btn').removeEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', second); } }); \
+             document.getElementById('btn').addEventListener('click', second);",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("first click dispatch must succeed");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "Idle+First",
+            "the re-registered callback must not run in the dispatch that re-registered it, got {:?}",
+            doc.inner_text(log)
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            doc.inner_text(log),
+            "Idle+First+First+Second",
+            "the re-registered callback must run on a later dispatch, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_listener_updating_href_navigates_to_new_href() {
+        // Review 1/3 P2 (PR #6): the default action must resolve
+        // the anchor's CURRENT href at apply time, not the href
+        // captured before dispatch.
+        let mut doc = doc_with("<html><body><a id=\"lnk\" href=\"/old\">Go</a></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             this.setAttribute('href', '/new'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/new"),
+            "the default action must use the href as updated by the listener, got {:?}",
+            report.requested_navigation
+        );
+    }
+
+    #[test]
+    fn click_inside_link_without_href_requests_no_navigation() {
+        // Review 1/3 P2 (PR #6): the late href resolution must
+        // yield no navigation when the activation anchor has no
+        // href. (An <a> without href has no agent id, so the click
+        // targets the button nested inside it, as in Task 24.)
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\"><button id=\"btn\">Go</button></a></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "an anchor without href must not request navigation, got {:?}",
+            report.requested_navigation
         );
     }
 }
