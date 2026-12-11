@@ -37,6 +37,10 @@ pub struct Document {
     /// Inline `<script>` bodies collected during parsing, in document order.
     /// Script text is never added as visible DOM text nodes.
     pub scripts: Vec<String>,
+    /// `<style>` bodies collected during parsing, in document order.
+    /// Style text is never added as visible DOM text nodes; the layout
+    /// cascade (`layout::style_parser::Stylesheet`) parses them instead.
+    pub stylesheets: Vec<String>,
     next_agent_id: u32,
     agent_index: HashMap<AgentNodeId, DomNodeId>,
 }
@@ -60,6 +64,7 @@ impl Document {
             root: DomNodeId(0),
             nodes: vec![root_node],
             scripts: Vec::new(),
+            stylesheets: Vec::new(),
             next_agent_id: 1,
             agent_index: HashMap::new(),
         }
@@ -77,14 +82,160 @@ impl Document {
         self.agent_index.get(&id).copied()
     }
 
-    /// Finds the first element whose `id` attribute equals `id`.
+    /// Finds the first element whose `id` attribute equals `id`,
+    /// traversing depth-first from `self.root` only. Detached or
+    /// removed nodes live on in the arena but are unreachable from
+    /// the root, so they are never returned (the Task 17 quirk where
+    /// the old arena scan still found removed nodes).
     pub fn get_element_by_id(&self, id: &str) -> Option<DomNodeId> {
-        self.nodes.iter().find_map(|n| match &n.kind {
-            NodeKind::Element { attrs, .. } if attrs.get("id").map(|v| v.as_str()) == Some(id) => {
-                Some(n.id)
+        self.find_connected(|n| match &n.kind {
+            NodeKind::Element { attrs, .. } => {
+                attrs.get("id").map(|v| v.as_str()) == Some(id)
             }
-            _ => None,
+            _ => false,
         })
+    }
+
+    /// Depth-first pre-order traversal from `self.root` (document
+    /// order), returning the first node matching `pred`. Only nodes
+    /// connected to the tree are visited.
+    fn find_connected<F: Fn(&DomNode) -> bool>(&self, pred: F) -> Option<DomNodeId> {
+        let mut stack = vec![self.root];
+        while let Some(cur) = stack.pop() {
+            if pred(&self.nodes[cur.0]) {
+                return Some(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Simple `querySelector`: `#id`, `.class`, or a tag name
+    /// (case-insensitive), matched in document order from the root.
+    /// Returns `None` cleanly for empty selectors and for unsupported
+    /// complex selectors (descendant/combinator/attribute/pseudo).
+    pub fn query_selector(&self, selector: &str) -> Option<DomNodeId> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        // Reject anything with selector syntax beyond a single simple
+        // token: whitespace, combinators, attribute brackets, commas,
+        // pseudo-classes, or a second simple selector glued on.
+        if selector
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
+        {
+            return None;
+        }
+        if let Some(id) = selector.strip_prefix('#') {
+            if id.is_empty() || id.contains(['.', '#']) {
+                return None;
+            }
+            return self.get_element_by_id(id);
+        }
+        if let Some(class) = selector.strip_prefix('.') {
+            if class.is_empty() || class.contains(['.', '#']) {
+                return None;
+            }
+            return self.find_connected(|n| match &n.kind {
+                NodeKind::Element { attrs, .. } => attrs
+                    .get("class")
+                    .map(|v| v.split_whitespace().any(|t| t == class))
+                    .unwrap_or(false),
+                _ => false,
+            });
+        }
+        // Plain tag name: letters, digits, hyphens only.
+        if !selector
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let tag = selector.to_ascii_lowercase();
+        self.find_connected(|n| {
+            matches!(&n.kind, NodeKind::Element { tag: t, .. } if *t == tag)
+        })
+    }
+
+    /// Adds `class_name` to the element's whitespace-separated `class`
+    /// attribute (no-op on non-elements, out-of-range ids, or empty /
+    /// whitespace-containing names; never duplicates a token).
+    pub fn add_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            if !tokens.iter().any(|t| t == class_name) {
+                tokens.push(class_name.to_string());
+                attrs.insert("class".to_string(), tokens.join(" "));
+            }
+        }
+    }
+
+    /// Removes `class_name` from the element's `class` attribute
+    /// (no-op when absent; drops the attribute entirely when no
+    /// tokens remain).
+    pub fn remove_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(class) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = class
+                    .split_whitespace()
+                    .filter(|t| *t != class_name)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
+    }
+
+    /// Toggles `class_name` on the element: returns `true` if the
+    /// class is now present, `false` if it was removed. Invalid
+    /// names are a no-op returning `false`.
+    pub fn toggle_class(&mut self, id: DomNodeId, class_name: &str) -> bool {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return false;
+        }
+        let present = match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_whitespace().any(|t| t == class_name))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if present {
+            self.remove_class(id, class_name);
+            false
+        } else {
+            self.add_class(id, class_name);
+            true
+        }
     }
 
     /// Returns the value of attribute `name` on element `id`, if present.
@@ -100,6 +251,80 @@ impl Document {
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
             attrs.insert(name, value);
         }
+    }
+
+    /// Allocates a new element that is not attached to any parent: it
+    /// lives only in the arena until `append_child` attaches it. The
+    /// tag's semantic role is inferred as in `append_element`, and a
+    /// fresh monotonic `AgentNodeId` is allocated (if the role is
+    /// `Some`); detached nodes never reuse an id.
+    pub fn create_detached_element(&mut self, tag: &str) -> DomNodeId {
+        let tag_lower = tag.to_ascii_lowercase();
+        let role = infer_semantic_role(&tag_lower, &HashMap::new());
+        let agent_id = role.map(|_| {
+            let aid = AgentNodeId(self.next_agent_id);
+            self.next_agent_id += 1;
+            aid
+        });
+        let checked = if matches!(role, Some(SemanticRole::Checkbox | SemanticRole::Radio)) {
+            Some(false)
+        } else {
+            None
+        };
+
+        let id = DomNodeId(self.nodes.len());
+        if let Some(aid) = agent_id {
+            self.agent_index.insert(aid, id);
+        }
+
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Element {
+                tag: tag_lower,
+                attrs: HashMap::new(),
+            },
+            agent_id,
+            role,
+            value: None,
+            checked,
+            focused: false,
+        });
+        id
+    }
+
+    /// Attaches `child` under `parent`, detaching it from any previous
+    /// parent first (a move, not a copy). Attaching the root, or a node
+    /// to itself, is a safe no-op, as are out-of-range ids.
+    pub fn append_child(&mut self, parent: DomNodeId, child: DomNodeId) {
+        if child == self.root || child == parent {
+            return;
+        }
+        if parent.0 >= self.nodes.len() || child.0 >= self.nodes.len() {
+            return;
+        }
+        if let Some(old_parent) = self.nodes[child.0].parent {
+            self.nodes[old_parent.0]
+                .children
+                .retain(|c| *c != child);
+        }
+        self.nodes[child.0].parent = Some(parent);
+        self.nodes[parent.0].children.push(child);
+    }
+
+    /// Detaches `id` from its parent (if any) and leaves it parentless
+    /// in the arena. Removing the root is a safe no-op. The node's
+    /// `AgentNodeId` is never reused: `agent_index` keeps pointing at
+    /// the detached node, so a later allocation is strictly greater.
+    pub fn remove_node(&mut self, id: DomNodeId) {
+        if id == self.root || id.0 >= self.nodes.len() {
+            return;
+        }
+        if let Some(parent) = self.nodes[id.0].parent {
+            self.nodes[parent.0].children.retain(|c| *c != id);
+        }
+        self.nodes[id.0].parent = None;
     }
 
     /// Replaces the element's text content: detaches existing child text
@@ -254,24 +479,33 @@ impl Document {
                     // matching case-insensitive closing tag instead of
                     // stopping at the first '<'. The body is never added
                     // as a visible DOM text node; <script> bodies are
-                    // collected in `doc.scripts`, <style> bodies ignored.
-                    // The element is not pushed on the stack: its raw
-                    // body is consumed here and the closing tag with it.
+                    // collected in `doc.scripts`, <style> bodies in
+                    // `doc.stylesheets`. The element is not pushed on the
+                    // stack: its raw body is consumed here and the
+                    // closing tag with it.
                     if !self_closing && matches!(tag.as_str(), "script" | "style") {
                         let closing = format!("</{tag}>");
                         let rest_lower = html[i..].to_ascii_lowercase();
                         match rest_lower.find(&closing) {
                             Some(rel) => {
                                 let body = &html[i..i + rel];
-                                if tag == "script" && !body.trim().is_empty() {
-                                    doc.scripts.push(body.trim().to_string());
+                                if !body.trim().is_empty() {
+                                    if tag == "script" {
+                                        doc.scripts.push(body.trim().to_string());
+                                    } else {
+                                        doc.stylesheets.push(body.trim().to_string());
+                                    }
                                 }
                                 i += rel + closing.len();
                             }
                             None => {
                                 let body = &html[i..];
-                                if tag == "script" && !body.trim().is_empty() {
-                                    doc.scripts.push(body.trim().to_string());
+                                if !body.trim().is_empty() {
+                                    if tag == "script" {
+                                        doc.scripts.push(body.trim().to_string());
+                                    } else {
+                                        doc.stylesheets.push(body.trim().to_string());
+                                    }
                                 }
                                 i = html.len();
                             }
@@ -461,5 +695,206 @@ mod tests {
         );
         assert!(doc.scripts.is_empty(), "style must not be collected as a script");
         assert_eq!(doc.inner_text(doc.root), "Hi");
+    }
+
+    #[test]
+    fn style_blocks_collected_in_stylesheets_not_dom_text() {
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><head><style>.a { color: red; }</style></head>\
+             <body><p>Hi</p></body></html>",
+        );
+        assert_eq!(
+            doc.stylesheets,
+            vec![".a { color: red; }".to_string()],
+            "the <style> body must be collected in doc.stylesheets, got {:?}",
+            doc.stylesheets
+        );
+        assert!(
+            !doc.inner_text(doc.root).contains(".a"),
+            "style text must never appear as visible DOM text, got {:?}",
+            doc.inner_text(doc.root)
+        );
+        assert!(
+            !doc.inner_text(doc.root).contains("color: red"),
+            "style declarations must never appear as visible DOM text, got {:?}",
+            doc.inner_text(doc.root)
+        );
+        assert!(doc.scripts.is_empty(), "style must not be collected as a script");
+    }
+
+    #[test]
+    fn create_append_and_remove_node_updates_tree_without_reusing_agent_ids() {
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p>Hi</p></body></html>",
+        );
+        // Detached creation: parentless, but already has an agent id.
+        let btn = doc.create_detached_element("button");
+        assert_eq!(
+            doc.get(btn).parent,
+            None,
+            "a freshly created element must start detached"
+        );
+        let first_agent = doc
+            .get(btn)
+            .agent_id
+            .expect("a <button> must get an AgentNodeId on creation");
+
+        // Append: visible under the root.
+        doc.append_child(doc.root, btn);
+        assert_eq!(doc.get(btn).parent, Some(doc.root));
+        assert!(
+            doc.get(doc.root).children.contains(&btn),
+            "appended button must be in the root's children"
+        );
+
+        // Remove: detached again, agent id kept (never reused).
+        doc.remove_node(btn);
+        assert_eq!(doc.get(btn).parent, None, "removed node must be detached");
+        assert!(
+            !doc.get(doc.root).children.contains(&btn),
+            "removed button must leave the root's children"
+        );
+
+        // A second creation allocates a strictly greater agent id.
+        let btn2 = doc.create_detached_element("button");
+        let second_agent = doc
+            .get(btn2)
+            .agent_id
+            .expect("a second <button> must get an AgentNodeId");
+        assert!(
+            second_agent.0 > first_agent.0,
+            "AgentNodeIds must be monotonic and never reused: first {first_agent:?}, second {second_agent:?}"
+        );
+
+        // Root removal and self-append are safe no-ops.
+        let root_children_before = doc.get(doc.root).children.clone();
+        doc.remove_node(doc.root);
+        assert_eq!(doc.get(doc.root).parent, None, "root stays parentless");
+        assert_eq!(
+            doc.get(doc.root).children, root_children_before,
+            "remove_node(root) must not touch the root's children"
+        );
+        doc.append_child(doc.root, doc.root);
+        assert_eq!(
+            doc.get(doc.root).children, root_children_before,
+            "append_child(root, root) must be a safe no-op"
+        );
+        doc.append_child(btn2, btn2);
+        assert_eq!(
+            doc.get(btn2).parent, None,
+            "append_child(node, node) must be a safe no-op"
+        );
+    }
+
+    #[test]
+    fn get_element_by_id_ignores_detached_nodes_and_query_selector_finds_connected() {
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"card\" class=\"card\">Box</div>\
+             <p id=\"target\" class=\"note\">First</p>\
+             <span class=\"note\">Second</span></body></html>",
+        );
+        let target = doc
+            .get_element_by_id("target")
+            .expect("connected #target must be found");
+        assert_eq!(
+            doc.query_selector("#target"),
+            Some(target),
+            "querySelector('#target') must find the connected node"
+        );
+        assert_eq!(
+            doc.query_selector(".note"),
+            Some(target),
+            "querySelector('.note') must find the first .note in document order"
+        );
+        let card = doc.get_element_by_id("card").expect("connected #card");
+        assert_eq!(
+            doc.query_selector(".card"),
+            Some(card),
+            "querySelector('.card') must find #card"
+        );
+        assert_eq!(
+            doc.query_selector("p"),
+            Some(target),
+            "querySelector('p') must find the <p>"
+        );
+        assert_eq!(
+            doc.query_selector("P"),
+            Some(target),
+            "tag matching must be case-insensitive"
+        );
+
+        // Detached nodes are invisible to both queries: remove #target.
+        doc.remove_node(target);
+        assert_eq!(
+            doc.get_element_by_id("target"),
+            None,
+            "get_element_by_id must not return a removed node (Task 17 quirk)"
+        );
+        assert_eq!(
+            doc.query_selector("#target"),
+            None,
+            "querySelector('#target') must not return a removed node"
+        );
+        assert_eq!(
+            doc.query_selector("p"),
+            None,
+            "querySelector('p') must not return a removed <p>"
+        );
+        let span = doc
+            .query_selector(".note")
+            .expect("the still-connected <span class=\"note\"> must be found");
+        assert_ne!(span, target, "the remaining .note must be the <span>, not #target");
+
+        // A freshly created detached element is invisible until appended.
+        let dyn_btn = doc.create_detached_element("button");
+        doc.set_attribute(dyn_btn, "id".to_string(), "dyn".to_string());
+        assert_eq!(
+            doc.get_element_by_id("dyn"),
+            None,
+            "a detached element must not be found by id"
+        );
+        assert_eq!(
+            doc.query_selector("#dyn"),
+            None,
+            "a detached element must not be found by querySelector"
+        );
+        doc.append_child(doc.root, dyn_btn);
+        assert_eq!(
+            doc.get_element_by_id("dyn"),
+            Some(dyn_btn),
+            "an appended element must become findable"
+        );
+        assert_eq!(
+            doc.query_selector("#dyn"),
+            Some(dyn_btn),
+            "an appended element must become findable by querySelector"
+        );
+
+        // Empty and unsupported complex selectors return None cleanly.
+        for bad in ["", "#", ".", "div.card", "div p", "div > p", "p.note", "[id=card]", "p:first-child", "*"] {
+            assert_eq!(
+                doc.query_selector(bad),
+                None,
+                "unsupported selector {bad:?} must return None"
+            );
+        }
+        assert_eq!(
+            doc.query_selector("#missing"),
+            None,
+            "a missing id must return None"
+        );
+        assert_eq!(
+            doc.query_selector(".missing"),
+            None,
+            "a missing class must return None"
+        );
+        assert_eq!(
+            doc.query_selector("table"),
+            None,
+            "a missing tag must return None"
+        );
     }
 }

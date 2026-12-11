@@ -415,6 +415,38 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let tag = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let node_id = unsafe { (*doc).create_detached_element(&tag) };
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, node_id).into())
+        }),
+        js_string!("createElement"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let selector = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let node = unsafe { (*doc).query_selector(&selector) };
+            match node {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("querySelector"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
             let title = arg_string(args, 0, ctx)?;
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
@@ -445,14 +477,38 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
     init.build()
 }
 
-/// Element handle returned by `document.getElementById`: `setText`,
-/// `getText`, `setAttribute`, `getAttribute`.
+/// Reads a child element handle's stored `DomNodeId`, or `None` when
+/// the value is not a valid element handle object (null, a plain
+/// object, a primitive, or a stale/out-of-range id).
+fn child_node_id(value: &JsValue, context: &mut Context) -> Option<DomNodeId> {
+    let obj = value.as_object()?;
+    let raw = obj.get(js_string!("__dom_node_id"), context).ok()?;
+    let n = raw.as_number()?;
+    if n < 0.0 || n.fract() != 0.0 {
+        return None;
+    }
+    Some(DomNodeId(n as usize))
+}
+
+/// Element handle returned by `document.getElementById`,
+/// `document.querySelector`, and `document.createElement`: `setText`,
+/// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
+/// `addClass`, `removeClass`, `toggleClass`.
+///
+/// The handle stores its node's `DomNodeId` as the internal numeric
+/// property `__dom_node_id`, so host methods can identify child
+/// handles passed back from JS.
 fn build_element_object(
     context: &mut Context,
     bridge: *const HostBridge,
     id: DomNodeId,
 ) -> JsObject {
     let mut init = ObjectInitializer::new(context);
+    init.property(
+        js_string!("__dom_node_id"),
+        JsValue::from(id.0 as f64),
+        Attribute::all(),
+    );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
             let text = arg_string(args, 0, ctx)?;
@@ -514,6 +570,95 @@ fn build_element_object(
             }
         }),
         js_string!("getAttribute"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                // Not a valid element handle: safely return undefined
+                // without panicking or touching the DOM.
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            if child_id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::undefined());
+            }
+            unsafe {
+                (*doc).append_child(id, child_id);
+            }
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, child_id).into())
+        }),
+        js_string!("appendChild"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).remove_node(id);
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("remove"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let class = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).add_class(id, &class);
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("addClass"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let class = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).remove_class(id, &class);
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("removeClass"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let class = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let now_present = match bridge.active_doc() {
+                Some(doc) => {
+                    let present = unsafe { (*doc).toggle_class(id, &class) };
+                    bridge.mutated.set(true);
+                    present
+                }
+                None => false,
+            };
+            Ok(JsValue::from(now_present))
+        }),
+        js_string!("toggleClass"),
         1,
     );
     init.build()
@@ -815,6 +960,150 @@ mod tests {
             report.requested_navigation.as_deref(),
             Some("/results?q=rust"),
             "an invalid method value must fall back to GET submission"
+        );
+    }
+
+    #[test]
+    fn js_create_element_append_child_and_remove_mutates_dom() {
+        let mut doc = doc_with("<html><body><div id=\"container\"></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let p = document.createElement('p'); \
+                 p.setAttribute('id', 'dyn'); p.setText('Hello'); \
+                 document.getElementById('container').appendChild(p);",
+            )
+            .expect("createElement/appendChild script must run");
+        assert!(mutated, "createElement/appendChild must report dom_mutated");
+        let dyn_id = doc.get_element_by_id("dyn").expect("dyn node exists");
+        let container = doc
+            .get_element_by_id("container")
+            .expect("container node exists");
+        assert!(
+            doc.get(container).children.contains(&dyn_id),
+            "appended <p> must be a child of #container"
+        );
+        assert_eq!(doc.inner_text(dyn_id), "Hello");
+        // Verify through the JS-side getter, not just the Rust view.
+        js.eval_script(
+            &mut doc,
+            "if (document.getElementById('dyn').getText() !== 'Hello') \
+             { throw new Error('dyn text mismatch'); }",
+        )
+        .expect("getElementById('dyn').getText() must be 'Hello'");
+
+        js.eval_script(&mut doc, "document.getElementById('dyn').remove();")
+            .expect("remove() script must run");
+        assert!(
+            !doc.get(container).children.contains(&dyn_id),
+            "removed <p> must leave #container's children"
+        );
+        assert_eq!(
+            doc.get(dyn_id).parent,
+            None,
+            "removed <p> must be detached"
+        );
+    }
+
+
+    #[test]
+    fn js_append_child_ignores_invalid_argument_without_panicking() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"container\"><p id=\"kid\">Kid</p></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let result = js.eval_script(
+            &mut doc,
+            "let c = document.getElementById('container'); \
+             c.appendChild(null); c.appendChild({}); c.appendChild(42); c.appendChild('x');",
+        );
+        assert!(
+            result.is_ok(),
+            "appendChild with invalid arguments must complete without error, got {result:?}"
+        );
+        let container = doc
+            .get_element_by_id("container")
+            .expect("container node exists");
+        let kid = doc.get_element_by_id("kid").expect("kid node exists");
+        assert_eq!(
+            doc.get(container).children,
+            vec![kid],
+            "invalid appendChild calls must not corrupt #container's children"
+        );
+    }
+
+    #[test]
+    fn js_query_selector_and_class_toggling_update_dom() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\" class=\"card\">Hi</div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // querySelector by class, id, and tag must all resolve the same
+        // element; class helpers must update the class attribute.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let el = document.querySelector('.card'); \
+                 if (el === null) { throw new Error('.card must resolve'); } \
+                 if (document.querySelector('#box') === null) { throw new Error('#box must resolve'); } \
+                 if (document.querySelector('div') === null) { throw new Error('div must resolve'); } \
+                 if (document.querySelector('DIV') === null) { throw new Error('DIV must resolve case-insensitively'); } \
+                 el.addClass('active'); \
+                 el.toggleClass('hidden'); \
+                 el.removeClass('active');",
+            )
+            .expect("querySelector/class script must run");
+        assert!(mutated, "class toggling must report dom_mutated");
+        let box_id = doc.get_element_by_id("box").expect("box node exists");
+        assert_eq!(
+            doc.get_attribute(box_id, "class").as_deref(),
+            Some("card hidden"),
+            "class attribute must be 'card hidden' after add/toggle/remove, got {:?}",
+            doc.get_attribute(box_id, "class")
+        );
+        // toggleClass returns a boolean: removing 'hidden' returns
+        // false, adding it back returns true.
+        js.eval_script(
+            &mut doc,
+            // NOTE: `el` is still bound from the previous eval in this
+            // persistent context — redeclaring `let el` here would be a
+            // SyntaxError (lexical redeclaration), so reuse it.
+            "if (el.toggleClass('hidden') !== false) { throw new Error('toggling off must return false'); } \
+             if (el.toggleClass('hidden') !== true) { throw new Error('toggling on must return true'); }",
+        )
+        .expect("toggleClass return values must be booleans");
+        assert_eq!(
+            doc.get_attribute(box_id, "class").as_deref(),
+            Some("card hidden"),
+            "class attribute must be back to 'card hidden' after two toggles"
+        );
+    }
+
+
+    #[test]
+    fn js_query_selector_returns_null_for_missing_or_detached() {
+        let mut doc = doc_with(
+            "<html><body><p id=\"target\">T</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let result = js.eval_script(
+            &mut doc,
+            "document.getElementById('target').remove(); \
+             if (document.getElementById('target') !== null) { throw new Error('getElementById must be null after remove'); } \
+             if (document.querySelector('#target') !== null) { throw new Error('querySelector must be null after remove'); } \
+             if (document.querySelector('.missing') !== null) { throw new Error('missing class must be null'); } \
+             if (document.querySelector('#nope') !== null) { throw new Error('missing id must be null'); } \
+             if (document.querySelector('') !== null) { throw new Error('empty selector must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "null checks must complete without error, got {result:?}"
+        );
+        assert_eq!(
+            doc.get_element_by_id("target"),
+            None,
+            "removed #target must be invisible to the Rust-side lookup too"
         );
     }
 }

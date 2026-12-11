@@ -110,6 +110,158 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_cascade_specificity_and_inline_override() {
+        // #id (100) beats .class (10) beats tag (1); inline style="..."
+        // beats every stylesheet rule.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>button { width: 80px; height: 30px; } \
+             .primary { width: 120px; } #cta { width: 160px; }</style></head>\
+             <body><button id=\"cta\" class=\"primary\" style=\"height: 50px\">Go</button></body></html>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let button = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .expect("button box");
+        assert_eq!(
+            button.border_box.width, 160.0,
+            "#id width must beat .class and tag widths, got {:?}",
+            button.border_box
+        );
+        assert_eq!(
+            button.border_box.height, 50.0,
+            "inline height must beat the tag-rule height, got {:?}",
+            button.border_box
+        );
+    }
+
+    #[test]
+    fn reparented_child_under_later_created_parent_inherits_styles() {
+        // Regression (Dot Review 1/3 on PR #5, P1): `append_child` can move
+        // an older node under a later-allocated parent. Style resolution
+        // used to run in arena order, so the child was resolved before its
+        // new parent and got defaults instead of inheriting from it.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<p id=\"kid\">Kid</p><div id=\"late\" style=\"font-size: 30px; color: #ff0000\"></div>",
+        );
+        let kid = doc.get_element_by_id("kid").expect("kid node");
+        let late = doc.get_element_by_id("late").expect("late node");
+        assert!(kid.0 < late.0, "test setup: kid must predate late in the arena");
+        let kid_agent = doc.get(kid).agent_id.expect("kid agent id");
+        doc.append_child(late, kid);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let kid_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(kid_agent))
+            .expect("kid box");
+        assert_eq!(
+            kid_box.style.font_size_px, 30.0,
+            "kid must inherit its new parent's font-size"
+        );
+        assert_eq!(kid_box.style.text_color.r, 255, "kid must inherit red text color");
+        assert_eq!(kid_box.style.text_color.g, 0, "kid must inherit red text color");
+        assert_eq!(kid_box.style.text_color.b, 0, "kid must inherit red text color");
+    }
+
+    #[test]
+    fn stylesheet_statement_form_at_rule_does_not_discard_next_rule() {
+        // Regression (Dot Review 1/3 on PR #5, P2): an unsupported
+        // semicolon-terminated at-rule before a normal selector used to
+        // glue onto that selector, and the whole combined block was then
+        // skipped, discarding a valid rule.
+        use super::style_parser::{CssSelector, Stylesheet};
+
+        let sheet = Stylesheet::parse("@charset \"utf-8\"; div { color: #ff0000; }");
+        assert_eq!(sheet.rules.len(), 1, "the div rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("div".to_string()));
+
+        let sheet = Stylesheet::parse("@import \"reset.css\"; p { color: #00ff00; }");
+        assert_eq!(sheet.rules.len(), 1, "the p rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
+
+        // A quoted `;` inside the at-rule must not end it early.
+        let sheet = Stylesheet::parse("@charset \"a;b\"; span { color: #0000ff; }");
+        assert_eq!(sheet.rules.len(), 1, "the span rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("span".to_string()));
+
+        // A block-form at-rule is still skipped whole, and the rule after
+        // it is still parsed.
+        let sheet = Stylesheet::parse(
+            "@media screen { div { color: #0000ff; } } p { color: #00ff00; }",
+        );
+        assert_eq!(sheet.rules.len(), 1, "only the p rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
+    }
+
+    #[test]
+    fn stylesheet_after_charset_at_rule_applies_to_elements() {
+        // End-to-end half of the P2 regression: the rule after a
+        // statement-form at-rule must reach the cascade. (Look the box up
+        // by agent id: ancestor boxes share the same `raw_name` text.)
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>@charset \"utf-8\"; p { color: #ff0000; }</style></head><body><p id=\"para\">Hi</p></body></html>",
+        );
+        let para = doc.get_element_by_id("para").expect("para node");
+        let para_agent = doc.get(para).agent_id.expect("para agent id");
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let p_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(para_agent))
+            .expect("p box");
+        assert_eq!(p_box.style.text_color.r, 255, "p must be red after @charset");
+        assert_eq!(p_box.style.text_color.g, 0, "p must be red after @charset");
+        assert_eq!(p_box.style.text_color.b, 0, "p must be red after @charset");
+    }
+
+    #[test]
+    fn stylesheet_hidden_class_blocks_prompt_injection() {
+        // Stylesheet-driven hiding / camouflage must reach the taint
+        // filter exactly like the same inline styles do.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>.sr-hide { display: none; } \
+             .camo { color: #ffffff; background-color: #ffffff; }</style></head>\
+             <body><p class=\"sr-hide\">Hidden injection text</p>\
+             <p class=\"camo\">Camouflaged injection text</p>\
+             <button>Pay Now</button></body></html>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let button_id = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .and_then(|b| b.agent_id)
+            .expect("visible button box");
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap = extractor.extract(
+            &tree,
+            DomEpoch(1),
+            "https://example.test".into(),
+            "Test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions { viewport_only: true, max_nodes: 256 },
+        );
+        assert_eq!(
+            snap.nodes.len(),
+            1,
+            "only the visible button should survive, got {:?}",
+            snap.nodes
+                .iter()
+                .map(|n| (n.id, n.role, n.name.as_untrusted_str().to_string()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(snap.nodes[0].id, button_id);
+        assert_eq!(snap.nodes[0].visibility, VisibilityState::Visible);
+    }
+
+    #[test]
     fn relayout_after_set_text_content_survives_orphaned_text_node() {
         // Regression: `set_text_content` detaches the old text node, which
         // stays orphaned in the arena. Re-laying out the document after

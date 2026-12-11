@@ -8,8 +8,8 @@ use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PositionKind,
 };
 use crate::style_parser::{
-    parse_style, resolve_style, text_size_estimate, to_taffy_style, DisplayValue, PositionValue,
-    ResolvedStyle,
+    cascaded_style, parse_stylesheets, resolve_style, text_size_estimate, to_taffy_style,
+    DisplayValue, PositionValue, ResolvedStyle,
 };
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
@@ -25,6 +25,32 @@ pub struct SemanticExtractor {
     taint_cfg: TaintFilterConfig,
 }
 
+/// Resolve one node's style against its parent's already-resolved style
+/// (`resolved` is indexed by `DomNodeId`; unvisited parents read as
+/// `None`, i.e. defaults). Returns the resolved style and whether the
+/// node is `display: none` (or carries a `hidden` attribute).
+fn resolve_node_style(
+    doc: &Document,
+    stylesheet: &crate::style_parser::Stylesheet,
+    resolved: &[Option<ResolvedStyle>],
+    id: DomNodeId,
+) -> (ResolvedStyle, bool) {
+    let node = doc.get(id);
+    let parent_resolved =
+        node.parent.and_then(|p| resolved.get(p.0)).and_then(|r| r.as_ref());
+    let parsed = match &node.kind {
+        NodeKind::Document => crate::style_parser::ParsedStyle::default(),
+        NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
+        NodeKind::Element { tag, attrs } => cascaded_style(tag, attrs, stylesheet),
+    };
+    let hidden_attr = match &node.kind {
+        NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
+        _ => false,
+    };
+    let display_none = parsed.display == DisplayValue::None || hidden_attr;
+    (resolve_style(parsed, parent_resolved), display_none)
+}
+
 impl SemanticExtractor {
     pub fn new(taint_cfg: TaintFilterConfig) -> Self {
         Self { taint_cfg }
@@ -36,28 +62,50 @@ impl SemanticExtractor {
     /// `LayoutBox` whose `ComputedVisualStyle` is resolved from real inline
     /// styles with inherited properties propagated down the tree.
     pub fn layout_document(doc: &Document, viewport: Rect) -> LayoutTree {
-        // 1. Resolve styles in arena order (parents are always appended
-        // before their children, so a parent's resolved style is ready).
-        let mut resolved: Vec<ResolvedStyle> = Vec::with_capacity(doc.nodes.len());
-        let mut display_none: Vec<bool> = Vec::with_capacity(doc.nodes.len());
-        for node in &doc.nodes {
-            let parent_resolved = node
-                .parent
-                .and_then(|p| resolved.get(p.0))
-                .map(|r| r.clone());
-            let parsed = match &node.kind {
-                NodeKind::Document => crate::style_parser::ParsedStyle::default(),
-                NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
-                NodeKind::Element { attrs, .. } => parse_style(attrs),
-            };
-            let hidden_attr = match &node.kind {
-                NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
-                _ => false,
-            };
-            display_none.push(parsed.display == DisplayValue::None || hidden_attr);
-            let parent_ref = parent_resolved.as_ref();
-            resolved.push(resolve_style(parsed, parent_ref));
+        // 1. Resolve styles in connected-tree parent-first order.
+        // Stylesheet rules are parsed once per document; each element's
+        // merged style comes from the specificity cascade (tag < .class
+        // < #id < inline style="..."), then the existing resolve_style /
+        // to_taffy_style pipeline runs unchanged on the merged style.
+        //
+        // Arena order is NOT parent-first: `append_child` can move an
+        // older node under a later-allocated parent, and resolving the
+        // child before its new parent would give it defaults instead of
+        // its inherited style. So walk the connected tree from the root
+        // (a parent is always resolved before its children), then resolve
+        // any node unreachable from the root (detached/orphaned) in arena
+        // order, reusing whatever parent resolution is available.
+        let stylesheet = parse_stylesheets(&doc.stylesheets);
+        let mut resolved: Vec<Option<ResolvedStyle>> = vec![None; doc.nodes.len()];
+        let mut display_none: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut stack = vec![doc.root];
+        while let Some(id) = stack.pop() {
+            if resolved[id.0].is_some() {
+                continue;
+            }
+            let (res, hidden) = resolve_node_style(doc, &stylesheet, &resolved, id);
+            display_none[id.0] = hidden;
+            resolved[id.0] = Some(res);
+            for &child in doc.get(id).children.iter().rev() {
+                stack.push(child);
+            }
         }
+        for node in &doc.nodes {
+            if resolved[node.id.0].is_none() {
+                let (res, hidden) =
+                    resolve_node_style(doc, &stylesheet, &resolved, node.id);
+                display_none[node.id.0] = hidden;
+                resolved[node.id.0] = Some(res);
+            }
+        }
+        // Every node is resolved by one of the two passes above; the
+        // fallback is unreachable but keeps this panic-free.
+        let resolved: Vec<ResolvedStyle> = resolved
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| {
+                resolve_style(crate::style_parser::ParsedStyle::default(), None)
+            }))
+            .collect();
 
         // 2. Build the taffy tree mirroring the DOM (post-order via recursion).
         let mut taffy = taffy::TaffyTree::new();
