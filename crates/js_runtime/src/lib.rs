@@ -582,15 +582,39 @@ impl JsRuntime {
         event_type: &str,
         event_target: DomNodeId,
     ) -> bool {
+        let registry_key = (target, event_type.to_string());
         let listeners = self
             .bridge
             .listeners
             .borrow()
-            .get(&(target, event_type.to_string()))
+            .get(&registry_key)
             .cloned()
             .unwrap_or_default();
         let mut mutated_any = false;
         for callback in &listeners {
+            // A callback removed by an earlier listener in this
+            // same dispatch must not run: the snapshot above was
+            // taken before dispatch, so check the live registry
+            // still holds this callback (by JS object identity,
+            // as `removeEventListener` does) before invoking it
+            // (Review 1/3 P2, PR #6). The borrow is dropped before
+            // the call, so a callback that registers or removes
+            // listeners cannot panic on the registry's `RefCell`
+            // borrow. A callback added during dispatch is not in
+            // the snapshot, so it still cannot run in this
+            // dispatch.
+            let still_registered = self
+                .bridge
+                .listeners
+                .borrow()
+                .get(&registry_key)
+                .is_some_and(|live| {
+                    live.iter()
+                        .any(|registered| JsObject::equals(registered, callback))
+                });
+            if !still_registered {
+                continue;
+            }
             // Bind the active document for the duration of this
             // synchronous call; the guard clears the pointer when it
             // drops, even if the callback errors or panics.
@@ -2470,6 +2494,46 @@ mod tests {
             Some(false),
             "a second uncanceled click must uncheck the checkbox, got {:?}",
             doc.get(box_id).checked
+        );
+    }
+
+    #[test]
+    fn removed_later_listener_does_not_run_during_dispatch() {
+        // Review 1/3 P2 (PR #6): the listener list is snapshotted
+        // before dispatch, so a callback removed by an earlier
+        // listener in the same dispatch must not run. A callback
+        // added during dispatch must not run in that dispatch
+        // either (snapshot semantics are kept).
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "function second() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Second'); } \
+             document.getElementById('btn').addEventListener('click', function(e) { \
+             document.getElementById('log').setText('First'); \
+             document.getElementById('btn').removeEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Late'); }); }); \
+             document.getElementById('btn').addEventListener('click', second); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Third'); });",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "First+Third",
+            "the removed second listener and the listener added mid-dispatch must not run, got {:?}",
+            doc.inner_text(log)
         );
     }
 }
