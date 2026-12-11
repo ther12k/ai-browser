@@ -23,8 +23,10 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
-use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer};
-use ipc_proto::types::{DomEpoch, RequestId, SemanticSnapshot, TabId, TaintedText};
+use ipc_proto::messages::{
+    AgentAction, DiffError, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer,
+};
+use ipc_proto::types::{DomEpoch, RequestId, SemanticDiff, SemanticSnapshot, TabId, TaintedText};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -389,6 +391,25 @@ async fn reader_loop(
 impl SubagentTabHandle for GatedTabClient {
     fn tab_id(&self) -> TabId {
         self.tab_id
+    }
+
+    /// Ask the renderer for the `SemanticDiff` since `since_epoch`.
+    /// The outer `Err` is a transport/RPC failure; the inner `Err`
+    /// (`DiffError::EpochExpired`) means the ring evicted that epoch
+    /// and the caller must fall back to a full snapshot.
+    async fn diff_since(
+        &self,
+        since_epoch: DomEpoch,
+    ) -> Result<Result<SemanticDiff, DiffError>, String> {
+        match self
+            .send_request(ShellToRenderer::DiffSemanticTree { since_epoch })
+            .await?
+        {
+            RendererToShell::SemanticDiff(res) => Ok(res),
+            other => Err(format!(
+                "unexpected IPC response to DiffSemanticTree: {other:?}"
+            )),
+        }
     }
 
     async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String> {

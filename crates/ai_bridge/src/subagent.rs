@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use ipc_proto::messages::AgentAction;
-use ipc_proto::types::{DomEpoch, SemanticSnapshot, TabId};
+use ipc_proto::messages::{AgentAction, DiffError};
+use ipc_proto::types::{DomEpoch, SemanticDiff, SemanticSnapshot, TabId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -87,6 +87,7 @@ pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
     async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
+    async fn diff_since(&self, since_epoch: DomEpoch) -> Result<Result<SemanticDiff, DiffError>, String>;
     async fn navigate(&self, policy: &mut PolicyEngine, url: &str) -> Result<SemanticSnapshot, String>;
     async fn execute_gated_action(
         &self,
@@ -138,6 +139,10 @@ impl BrowserSubagent {
         let mut trace = Vec::new();
         let mut unchanged_epoch_streak: u8 = 0;
         let mut force_vision_next_step = false;
+        // Epoch + URL of the last observation framed for the LLM, so a
+        // later step on the same URL can observe a compact SemanticDiff
+        // instead of a full snapshot.
+        let mut last_observed: Option<(DomEpoch, String)> = None;
 
         let _ = self
             .progress_tx
@@ -230,7 +235,27 @@ impl BrowserSubagent {
                 })
                 .await;
 
-            let mut obs_parts = vec![ContentPart::Text(self.framer.frame_snapshot(&current_snap))];
+            // Delta observation: on the same URL with a changed epoch
+            // (and no vision escalation), ask the renderer for the
+            // compact diff since the last observed epoch. Any failure —
+            // expired ring epoch, transport error, a new URL, or vision
+            // — falls back cleanly to a full snapshot.
+            let observation = match &last_observed {
+                Some((prev_epoch, prev_url))
+                    if *prev_url == current_snap.url
+                        && *prev_epoch != current_snap.epoch
+                        && !needs_vision =>
+                {
+                    match tab.diff_since(*prev_epoch).await {
+                        Ok(Ok(diff)) => self.framer.frame_diff(&diff),
+                        _ => self.framer.frame_snapshot(&current_snap),
+                    }
+                }
+                _ => self.framer.frame_snapshot(&current_snap),
+            };
+            last_observed = Some((current_snap.epoch, current_snap.url.clone()));
+
+            let mut obs_parts = vec![ContentPart::Text(observation)];
             if needs_vision {
                 if let Ok(png_b64) = tab.capture_som_png_base64().await {
                     obs_parts.push(ContentPart::ImagePng { base64: png_b64 });

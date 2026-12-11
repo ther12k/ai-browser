@@ -1369,3 +1369,130 @@ async fn session_history_back_forward_and_reload_work_across_pages() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: the real tab_renderer's `DiffSemanticTree` RPC must return a
+/// compact diff containing only the node the click mutated. The button's
+/// onclick changes #status from "Before" to "After"; the static heading
+/// must not be re-sent, and nothing is removed.
+#[tokio::test]
+async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
+    // 1. Live local HTTP page: the button's onclick mutates #status.
+    let page_html = "<!DOCTYPE html><html><head><title>Diff Page</title></head><body>\
+        <h1>StaticTitle</h1>\
+        <p id=\"status\">Before</p>\
+        <button id=\"btn\" style=\"width:120px; height:40px\" onclick=\"document.getElementById('status').setText('After')\">MutateBtn</button>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("diff_since").await;
+
+    // 3. Navigate. The test origin is allow-listed so the first
+    // navigate from about:blank (opaque origin) is AutoAllow and no
+    // modal prompt is needed.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to test page");
+
+    // 4. Find the button's bounds center from the live snapshot.
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("MutateBtn"))
+        .expect("MutateBtn button must be in the snapshot");
+    let cx = button.bounds.x + button.bounds.width * 0.5;
+    let cy = button.bounds.y + button.bounds.height * 0.5;
+    let epoch_before = snap.epoch;
+
+    // Drain stale pushes from the navigation so the await below only
+    // sees post-click events.
+    while push_rx.try_recv().is_ok() {}
+
+    // 5. Click the button via the human passthrough, then await the
+    // DomEpochAdvanced push — channel sync, no fixed sleeps.
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "human click must advance DomEpoch by exactly one"
+    );
+
+    // 6. The diff since the pre-click epoch must carry the mutation
+    // and only the mutation: "After" in updated/added, the untouched
+    // static heading absent, nothing removed.
+    let diff = client
+        .diff_since(epoch_before)
+        .await
+        .expect("diff_since RPC must answer")
+        .expect("diff_since must return Ok(diff)");
+    assert_eq!(diff.base_epoch, epoch_before);
+    assert_eq!(diff.new_epoch, new_epoch);
+    assert!(
+        diff.updated
+            .iter()
+            .chain(diff.added.iter())
+            .any(|n| n.name.as_untrusted_str().contains("After")),
+        "diff must contain the mutated 'After' node in updated/added, got: {diff:?}"
+    );
+    assert!(
+        !diff
+            .updated
+            .iter()
+            .chain(diff.added.iter())
+            .any(|n| n.name.as_untrusted_str().contains("StaticTitle")),
+        "diff must not re-send the untouched static heading, got: {diff:?}"
+    );
+    assert!(
+        !diff
+            .updated
+            .iter()
+            .chain(diff.added.iter())
+            .any(|n| n.name.as_untrusted_str().contains("Before")),
+        "diff must not carry the stale 'Before' text, got: {diff:?}"
+    );
+    assert!(
+        diff.removed.is_empty(),
+        "clicking must remove no nodes, got: {diff:?}"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the diff click"
+    );
+
+    // 7. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
