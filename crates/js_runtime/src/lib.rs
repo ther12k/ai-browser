@@ -334,6 +334,22 @@ impl JsRuntime {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
+                // The bubble path (target → parent → … → root) is
+                // computed before any handler runs: a listener that
+                // detaches a node must not change the path
+                // mid-dispatch (browsers snapshot the event path
+                // at dispatch time too). The walk is capped at the
+                // node count so a corrupted parent cycle can never
+                // loop forever. (Task 23.)
+                let mut chain = vec![dom_id];
+                let mut cursor = doc.get(dom_id).parent;
+                while let Some(id) = cursor {
+                    if chain.len() > doc.nodes.len() {
+                        break;
+                    }
+                    chain.push(id);
+                    cursor = doc.get(id).parent;
+                }
                 if let dom_css::NodeKind::Element { attrs, .. } = &doc.get(dom_id).kind {
                     if let Some(href) = attrs.get("href") {
                         report.requested_navigation = Some(href.clone());
@@ -349,14 +365,29 @@ impl JsRuntime {
                         report.dom_mutated = report.dom_mutated || mutated;
                     }
                 }
-                // Registered "click" listeners, after any inline
-                // onclick, in registration order.
-                if self.invoke_listeners(doc, dom_id, "click") {
-                    report.dom_mutated = true;
+                // Registered "click" listeners, target first and
+                // then each ancestor up to the root (bubbling, Task
+                // 23), in registration order per node. A listener
+                // that calls `stopPropagation()` lets the remaining
+                // listeners on the current node finish, then stops
+                // the walk; `stopImmediatePropagation()` also ends
+                // the current node's remaining listeners (handled
+                // inside `invoke_listeners`). `event.target` stays
+                // the original node throughout; `event.currentTarget`
+                // is the node whose listeners are running now.
+                // The inline onclick above stays target-only.
+                for node in chain {
+                    if self.invoke_listeners(doc, node, "click", dom_id) {
+                        report.dom_mutated = true;
+                    }
+                    if self.bridge.propagation_stopped.get() {
+                        break;
+                    }
                 }
-                // A listener that called `event.preventDefault()`
-                // cancels the default <a href> navigation: the href
-                // was recorded above, so clear it here.
+                // A listener that called `event.preventDefault()` —
+                // on the target or any ancestor — cancels the
+                // default <a href> navigation: the href was recorded
+                // above, so clear it here.
                 if self.bridge.default_prevented.get() {
                     report.requested_navigation = None;
                 }
@@ -382,7 +413,9 @@ impl JsRuntime {
                 // Registered "input" listeners, in registration order.
                 // They run after the value is updated, so a listener
                 // reading the field from the DOM observes the new value.
-                if self.invoke_listeners(doc, dom_id, "input") {
+                // No bubbling for input events (Task 23 scope):
+                // target and currentTarget are both the input.
+                if self.invoke_listeners(doc, dom_id, "input", dom_id) {
                     report.dom_mutated = true;
                 }
                 self.focus_node(doc, dom_id);
@@ -426,7 +459,7 @@ impl JsRuntime {
                 // They run before the GET submission below, so a
                 // listener that mutates a field is reflected in the
                 // query string, like a real submit handler.
-                if self.invoke_listeners(doc, dom_id, "submit") {
+                if self.invoke_listeners(doc, dom_id, "submit", dom_id) {
                     report.dom_mutated = true;
                 }
                 // A target listener that called
@@ -439,7 +472,7 @@ impl JsRuntime {
                 if let Some(form_id) = form_id {
                     if form_id != dom_id
                         && !self.bridge.propagation_stopped.get()
-                        && self.invoke_listeners(doc, form_id, "submit")
+                        && self.invoke_listeners(doc, form_id, "submit", dom_id)
                     {
                         report.dom_mutated = true;
                     }
@@ -497,9 +530,18 @@ impl JsRuntime {
     /// bridge's document pointer bound so host calls inside a
     /// callback (`setText`, `addClass`, ...) mutate `doc` and set
     /// `report.dom_mutated`. Each callback receives a lightweight
-    /// event object as argument 0 (`type` + `preventDefault()`;
-    /// Task 21) — existing zero-argument callbacks stay compatible
-    /// because JS ignores extra arguments.
+    /// event object as argument 0 (`type` + `target` +
+    /// `currentTarget` + `preventDefault()` + `defaultPrevented`
+    /// getter + `stopPropagation()` +
+    /// `stopImmediatePropagation()`; Tasks 21–23) — existing
+    /// zero-argument callbacks stay compatible because JS ignores
+    /// extra arguments. `target` is the node whose listeners are
+    /// running (`currentTarget`); `event_target` is the originally
+    /// dispatched node (`target`) — the two differ once a click
+    /// bubbles to an ancestor. A callback that calls
+    /// `stopImmediatePropagation()` ends the loop immediately, so
+    /// the remaining listeners on the same target never run;
+    /// `stopPropagation()` does not stop them.
     ///
     /// Returns whether any callback mutated the DOM. Errors from a
     /// broken listener — including fuel exhaustion — are swallowed: a
@@ -513,6 +555,7 @@ impl JsRuntime {
         doc: &mut Document,
         target: DomNodeId,
         event_type: &str,
+        event_target: DomNodeId,
     ) -> bool {
         let listeners = self
             .bridge
@@ -533,11 +576,23 @@ impl JsRuntime {
             };
             // A fresh event object per callback: `preventDefault()`
             // on any of them sets the shared bridge flag read by
-            // the dispatch arms.
+            // the dispatch arms. `target` is the originally
+            // dispatched node; `currentTarget` is the node whose
+            // listeners are running now (Task 23). The
+            // `target` / `currentTarget` element handles are
+            // built before the `ObjectInitializer` borrows
+            // `context` mutably (same borrow order as the Task
+            // 22 `defaultPrevented` getter).
+            let target_handle =
+                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), event_target);
+            let current_target_handle =
+                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
             let event = build_event_object(
                 &mut self.context,
                 Rc::as_ptr(&self.bridge),
                 event_type,
+                target_handle,
+                current_target_handle.clone(),
             );
             if callback
                 .call(&JsValue::undefined(), &[JsValue::from(event)], &mut self.context)
@@ -742,6 +797,8 @@ fn build_event_object(
     context: &mut Context,
     bridge: *const HostBridge,
     event_type: &str,
+    target_handle: JsObject,
+    current_target_handle: JsObject,
 ) -> JsObject {
     // The `defaultPrevented` getter is built before the
     // `ObjectInitializer` borrows `context` mutably: it needs
@@ -769,6 +826,16 @@ fn build_event_object(
     init.property(
         js_string!("type"),
         JsValue::from(JsString::from(event_type)),
+        Attribute::all(),
+    );
+    init.property(
+        js_string!("target"),
+        JsValue::from(target_handle),
+        Attribute::all(),
+    );
+    init.property(
+        js_string!("currentTarget"),
+        JsValue::from(current_target_handle),
         Attribute::all(),
     );
     init.accessor(
@@ -2067,6 +2134,123 @@ mod tests {
         assert!(
             !js2.bridge.immediate_propagation_stopped.get(),
             "immediate_propagation_stopped must not leak into a fresh dispatch"
+        );
+    }
+
+    #[test]
+    fn click_bubbles_from_child_to_parent_with_target_and_current_target() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">Tap</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // The #child listener runs first and must see
+        // target == currentTarget == #child; the #parent listener
+        // runs second (bubbling) and must see target == #child
+        // but currentTarget == #parent. A dispatch that never
+        // bubbled would leave #log at "child"; a dispatch that
+        // passed the wrong nodes would throw inside a listener
+        // and the DOM update after the throw would never land.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('child listener: event.target must be #child'); } \
+             if (e.currentTarget.getAttribute('id') !== 'child') { throw new Error('child listener: event.currentTarget must be #child'); } \
+             document.getElementById('log').setText('child'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('parent listener: event.target must be #child'); } \
+             if (e.currentTarget.getAttribute('id') !== 'parent') { throw new Error('parent listener: event.currentTarget must be #parent'); } \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "bubbling listeners must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child+parent",
+            "click must run #child first then bubble to #parent, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_stop_propagation_halts_ancestor_bubbling_and_resets_on_next_dispatch() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">A</button><button id=\"sibling\">B</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // #child stops propagation (parent must not run); #sibling
+        // does not, so its click must bubble to #parent. Both
+        // dispatches run on this SAME JsRuntime instance: the
+        // second dispatch proves the propagation flag was reset
+        // at dispatch entry (Gemini's non-blocking note on Task
+        // 22 — the reset check there ran on a fresh runtime).
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             e.stopPropagation(); document.getElementById('log').setText('child'); }); \
+             document.getElementById('sibling').addEventListener('click', function(e) { \
+             document.getElementById('log').setText('sibling'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("first click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "first click must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child",
+            "stopPropagation on #child must halt ancestor bubbling, got {:?}",
+            doc.inner_text(log)
+        );
+        assert!(
+            js.bridge.propagation_stopped.get(),
+            "stopPropagation must have set the propagation flag"
+        );
+        // Second dispatch on the SAME runtime: click #sibling,
+        // whose listener does not stop propagation — the click
+        // must bubble to #parent cleanly.
+        let sibling = doc
+            .get_element_by_id("sibling")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("sibling button has an agent id");
+        let report2 = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: sibling })
+            .expect("second click dispatch must succeed");
+        assert!(
+            report2.dom_mutated,
+            "second click must set report.dom_mutated"
+        );
+        assert_eq!(
+            doc.inner_text(log),
+            "sibling+parent",
+            "second dispatch on the same runtime must bubble to #parent after the flag reset, got {:?}",
+            doc.inner_text(log)
+        );
+        assert!(
+            !js.bridge.propagation_stopped.get(),
+            "propagation_stopped must be false after the second dispatch"
         );
     }
 }

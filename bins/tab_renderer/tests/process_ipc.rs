@@ -2583,3 +2583,131 @@ async fn stop_immediate_propagation_prevents_second_listener_and_nav_in_real_ren
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: a "click" listener on the enclosing #wrap (not on #lnk
+/// itself) must still run when #lnk is clicked — the click bubbles
+/// from #lnk up to #wrap — with `event.target` id 'lnk' and
+/// `event.currentTarget` id 'wrap'; its `preventDefault()` (called
+/// from the ancestor) must suppress the /page2 navigation, and #msg
+/// must read "Bubbled". Without Task 23 bubbling, the #wrap listener
+/// would never run, #msg would stay "Init", and the click would
+/// navigate to /page2.
+#[tokio::test]
+async fn click_bubbling_reaches_parent_listener_and_can_prevent_default_in_real_renderer() {
+    // 1. Live local HTTP pages: /page1 is the link page, /page2 counts
+    // loads (proving whether the click navigated). Loopback only.
+    let page1 = "<!DOCTYPE html><html><head><title>Bubble Page</title></head><body>\
+        <div id=\"wrap\"><a id=\"lnk\" href=\"/page2\" style=\"width:120px; height:40px\">Go</a></div>\
+        <p id=\"msg\">Init</p>\
+        <script>document.getElementById('wrap').addEventListener('click', function(e) { if (e.target.getAttribute('id') !== 'lnk') { throw new Error('event.target must be #lnk'); } if (e.currentTarget.getAttribute('id') !== 'wrap') { throw new Error('event.currentTarget must be #wrap'); } e.preventDefault(); document.getElementById('msg').setText('Bubbled'); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("click_bubbling_parent").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "Go" and "Init".
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let link = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Go"))
+        .expect("Go link must be in the snapshot");
+    let cx = link.bounds.x + link.bounds.width * 0.5;
+    let cy = link.bounds.y + link.bounds.height * 0.5;
+    let epoch_before = snap.epoch;
+
+    // 4. Click the link: await the epoch advance (channel sync, no
+    // fixed sleeps; 5s outer timeout is only a safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "bubbled click must advance DomEpoch by exactly one"
+    );
+
+    // 5. The URL must still be /page1 (the ancestor listener's
+    // preventDefault suppressed the navigation), #msg must read
+    // "Bubbled" (the #wrap listener ran via bubbling), and /page2
+    // must never have been fetched. No modal must have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after bubbled click");
+    assert_eq!(snap.epoch, new_epoch);
+    assert!(
+        snap.url.ends_with("/page1"),
+        "ancestor preventDefault must keep the URL on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Bubbled")),
+        "snapshot must contain Bubbled after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the bubbled click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
