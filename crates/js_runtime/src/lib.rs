@@ -406,9 +406,15 @@ impl JsRuntime {
                 if self.bridge.default_prevented.get() {
                     report.requested_navigation = None;
                 }
-                if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
-                    *checked = !*checked;
-                    report.dom_mutated = true;
+                // The checked flip is the click's default action
+                // too: a listener that called `preventDefault()`
+                // cancels it, so a canceled checkbox click leaves
+                // `checked` unchanged (Review 1/3 P1, PR #6).
+                if !self.bridge.default_prevented.get() {
+                    if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
+                        *checked = !*checked;
+                        report.dom_mutated = true;
+                    }
                 }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
@@ -2382,6 +2388,88 @@ mod tests {
             report2.requested_navigation, None,
             "preventDefault on the child listener must cancel the ancestor link navigation, got {:?}",
             report2.requested_navigation
+        );
+    }
+
+    #[test]
+    fn canceled_checkbox_click_keeps_checked_state() {
+        // Review 1/3 P1 (PR #6): the checked flip is the click's
+        // default action, so a listener that calls
+        // `preventDefault()` must cancel it. `checked` is not
+        // JS-visible, so it is asserted Rust-side here.
+        let mut doc = doc_with(
+            "<html><body><input type=\"checkbox\" id=\"box\"><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('box').addEventListener('click', function(e) { \
+             e.preventDefault(); \
+             document.getElementById('log').setText('Prevented'); });",
+        )
+        .expect("listener registration must run");
+        let box_id = doc.get_element_by_id("box").expect("box node exists");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "the checkbox starts unchecked"
+        );
+        let target = doc
+            .get(box_id)
+            .agent_id
+            .expect("box checkbox has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "a canceled checkbox click must leave checked unchanged, got {:?}",
+            doc.get(box_id).checked
+        );
+        // The preventing listener itself still ran.
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "Prevented",
+            "the listener must have run, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn uncanceled_checkbox_click_toggles_checked_state() {
+        // Review 1/3 P1 (PR #6): without `preventDefault()`, a
+        // click flips `checked` — unchecked -> checked, and a
+        // second click flips it back.
+        let mut doc = doc_with(
+            "<html><body><input type=\"checkbox\" id=\"box\"></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let box_id = doc.get_element_by_id("box").expect("box node exists");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "the checkbox starts unchecked"
+        );
+        let target = doc
+            .get(box_id)
+            .agent_id
+            .expect("box checkbox has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("first click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(true),
+            "an uncanceled click must check the checkbox, got {:?}",
+            doc.get(box_id).checked
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            doc.get(box_id).checked,
+            Some(false),
+            "a second uncanceled click must uncheck the checkbox, got {:?}",
+            doc.get(box_id).checked
         );
     }
 }
