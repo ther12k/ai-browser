@@ -2327,3 +2327,127 @@ async fn script_updates_aria_or_data_attr_and_text_visible_in_snapshot() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: a "click" listener calling `e.preventDefault()` on a link
+/// must block the default navigation in the real two-process renderer
+/// — the URL stays on /page1, the listener's DOM update ("Stayed")
+/// still lands, and /page2 is never fetched (its load counter stays
+/// 0). Without the Task 21 fix the click would navigate to /page2.
+#[tokio::test]
+async fn prevent_default_blocks_link_navigation_in_real_renderer() {
+    // 1. Live local HTTP pages: /page1 is the link page, /page2 counts
+    // loads (proving whether the click navigated). Loopback only.
+    let page1 = "<!DOCTYPE html><html><head><title>Stay Page</title></head><body>\
+        <a id=\"lnk\" href=\"/page2\" style=\"width:120px; height:40px\">Stay</a>\
+        <p id=\"msg\">Initial</p>\
+        <script>document.getElementById('lnk').addEventListener('click', function(e) { e.preventDefault(); document.getElementById('msg').setText('Stayed'); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("prevent_default_link").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "Stay" and "Initial".
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let link = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Stay"))
+        .expect("Stay link must be in the snapshot");
+    let cx = link.bounds.x + link.bounds.width * 0.5;
+    let cy = link.bounds.y + link.bounds.height * 0.5;
+    let epoch_before = snap.epoch;
+
+    // 4. Click the link: await the epoch advance (channel sync, no
+    // fixed sleeps; 5s outer timeout is only a safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "prevented click must advance DomEpoch by exactly one"
+    );
+
+    // 5. The URL must still be /page1 (navigation prevented), the
+    // listener's DOM update must be visible ("Stayed"), and /page2
+    // must never have been fetched. No modal must have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after prevented click");
+    assert_eq!(snap.epoch, new_epoch);
+    assert!(
+        snap.url.ends_with("/page1"),
+        "preventDefault must keep the URL on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Stayed")),
+        "snapshot must contain Stayed after the prevented click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the prevented click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

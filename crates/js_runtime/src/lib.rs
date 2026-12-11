@@ -84,6 +84,12 @@ struct HostBridge {
     /// for the current document until `reset_for_navigation` clears
     /// them.
     listeners: RefCell<HashMap<(DomNodeId, String), Vec<JsObject>>>,
+    /// Set when any `addEventListener` callback in the current
+    /// dispatch calls `event.preventDefault()`. Reset to `false` at
+    /// the start of each `dispatch_synthetic_event` call; read by
+    /// the Click/Submit arms to suppress the default navigation or
+    /// GET submission. Task 21.
+    default_prevented: Cell<bool>,
 }
 
 impl HostBridge {
@@ -118,6 +124,7 @@ impl JsRuntime {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
+            default_prevented: Cell::new(false),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -296,6 +303,10 @@ impl JsRuntime {
         event: SyntheticEvent,
     ) -> Result<EventDispatchReport, JsError> {
         let mut report = EventDispatchReport::default();
+        // A fresh dispatch starts with no default prevented: a
+        // `preventDefault()` from an earlier dispatch must never leak
+        // into this one.
+        self.bridge.default_prevented.set(false);
 
         match event {
             SyntheticEvent::Click { target } => {
@@ -321,6 +332,12 @@ impl JsRuntime {
                 // onclick, in registration order.
                 if self.invoke_listeners(doc, dom_id, "click") {
                     report.dom_mutated = true;
+                }
+                // A listener that called `event.preventDefault()`
+                // cancels the default <a href> navigation: the href
+                // was recorded above, so clear it here.
+                if self.bridge.default_prevented.get() {
+                    report.requested_navigation = None;
                 }
                 if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
                     *checked = !*checked;
@@ -396,6 +413,10 @@ impl JsRuntime {
                         report.dom_mutated = true;
                     }
                 }
+                // A listener that called `event.preventDefault()`
+                // cancels the default GET submission: no query is
+                // built and `requested_navigation` stays `None`.
+                if !self.bridge.default_prevented.get() {
                 if let Some(form_id) = form_id {
                     // The form's `method` defaults to GET per HTML
                     // (absent or invalid values submit as GET); only
@@ -423,6 +444,7 @@ impl JsRuntime {
                         }
                     }
                 }
+                }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
             }
@@ -443,7 +465,10 @@ impl JsRuntime {
     /// (`target`, `event_type`) in registration order, with the
     /// bridge's document pointer bound so host calls inside a
     /// callback (`setText`, `addClass`, ...) mutate `doc` and set
-    /// `report.dom_mutated`. Callbacks are invoked with no arguments.
+    /// `report.dom_mutated`. Each callback receives a lightweight
+    /// event object as argument 0 (`type` + `preventDefault()`;
+    /// Task 21) — existing zero-argument callbacks stay compatible
+    /// because JS ignores extra arguments.
     ///
     /// Returns whether any callback mutated the DOM. Errors from a
     /// broken listener — including fuel exhaustion — are swallowed: a
@@ -475,7 +500,18 @@ impl JsRuntime {
             let _guard = DocBindingGuard {
                 bridge: &self.bridge,
             };
-            if callback.call(&JsValue::undefined(), &[], &mut self.context).is_ok() {
+            // A fresh event object per callback: `preventDefault()`
+            // on any of them sets the shared bridge flag read by
+            // the dispatch arms.
+            let event = build_event_object(
+                &mut self.context,
+                Rc::as_ptr(&self.bridge),
+                event_type,
+            );
+            if callback
+                .call(&JsValue::undefined(), &[JsValue::from(event)], &mut self.context)
+                .is_ok()
+            {
                 mutated_any |= self.bridge.mutated.get();
             }
         }
@@ -656,6 +692,40 @@ fn child_node_id(value: &JsValue, context: &mut Context) -> Option<DomNodeId> {
     }
     Some(DomNodeId(n as usize))
 }
+
+/// Lightweight synthetic event object passed as argument 0 to
+/// `addEventListener` callbacks (Task 21): a `type` string
+/// ("click", "input", or "submit") and a `preventDefault()` host
+/// function that sets the bridge's `default_prevented` flag, which
+/// the dispatch arms read to suppress the default navigation or GET
+/// submission. A fresh object is built per callback invocation;
+/// inline onclick/onsubmit handlers do not receive one (they keep
+/// the Task 20 `this`-binding and no event argument).
+fn build_event_object(
+    context: &mut Context,
+    bridge: *const HostBridge,
+    event_type: &str,
+) -> JsObject {
+    let mut init = ObjectInitializer::new(context);
+    init.property(
+        js_string!("type"),
+        JsValue::from(JsString::from(event_type)),
+        Attribute::all(),
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.default_prevented.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("preventDefault"),
+        0,
+    );
+    init.build()
+}
+
 
 /// Element handle returned by `document.getElementById`,
 /// `document.querySelector`, and `document.createElement`: `setText`,
@@ -877,6 +947,36 @@ fn build_element_object(
             Ok(JsValue::undefined())
         }),
         js_string!("addEventListener"),
+        2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let event_type = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Validate first, mirroring `addEventListener`: an empty
+            // event type or a non-callable second argument is a safe
+            // no-op — never a panic, and nothing is removed.
+            if event_type.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            let Some(callback) = args.get(1).and_then(|value| value.as_callable()) else {
+                return Ok(JsValue::undefined());
+            };
+            // Remove every matching listener for (node, event type)
+            // by JS object identity: `JsObject::equals` is GC-pointer
+            // identity (verified against the Boa 0.20 source,
+            // `object/jsobject.rs`), so the same function object
+            // registered earlier is found, while a fresh
+            // `function(){}` — a different object — is not. An
+            // unregistered callback simply removes nothing.
+            let mut listeners = bridge.listeners.borrow_mut();
+            if let Some(list) = listeners.get_mut(&(id, event_type)) {
+                list.retain(|registered| !JsObject::equals(registered, &callback));
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("removeEventListener"),
         2,
     );
     init.build()
@@ -1585,5 +1685,157 @@ mod tests {
         .expect("innerText script must run");
         let msg = doc.get_element_by_id("msg").expect("msg node exists");
         assert_eq!(doc.inner_text(msg), "Updated");
+    }
+
+    #[test]
+    fn prevent_default_cancels_link_navigation_and_form_submit() {
+        // Per Gemini's clarification answer (2026-12-11 09:45 WIB):
+        // the click listener BOTH calls `e.preventDefault()` AND
+        // mutates the DOM, so this test asserts
+        // `requested_navigation == None` AND `dom_mutated == true`
+        // in the same dispatch — NOT `dom_mutated == false`.
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"msg\">Initial</p>\
+             <form id=\"f\" action=\"/go\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             if (e.type !== 'click') { throw new Error('event type must be click'); } \
+             e.preventDefault(); \
+             document.getElementById('msg').setText('Prevented'); }); \
+             document.getElementById('q').addEventListener('submit', function(e) { \
+             if (e.type !== 'submit') { throw new Error('event type must be submit'); } \
+             e.preventDefault(); });",
+        )
+        .expect("preventDefault listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault on a link click must suppress the /next navigation"
+        );
+        assert!(
+            report.dom_mutated,
+            "the click listener's DOM update must still set report.dom_mutated"
+        );
+        let msg = doc.get_element_by_id("msg").expect("msg node exists");
+        assert_eq!(
+            doc.inner_text(msg),
+            "Prevented",
+            "the click listener must have run (and observed e.type == 'click'), got {:?}",
+            doc.inner_text(msg)
+        );
+        // Submit: the listener prevents the default GET submission,
+        // so no navigation is requested even though the form has an
+        // action and a named input.
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault on submit must suppress the /go GET submission"
+        );
+        // A fresh dispatch starts with default_prevented reset: a
+        // second click with no preventing listener must navigate.
+        // (The listener is still registered, so re-register the page
+        // without it instead — see the reset check below via a new
+        // runtime on a plain link.)
+        let mut doc2 = doc_with("<html><body><a id=\"lnk\" href=\"/next\">Go</a></body></html>");
+        let mut js2 = JsRuntime::new(100_000);
+        let lnk2 = doc2
+            .get_element_by_id("lnk")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 lnk link has an agent id");
+        let report2 = js2
+            .dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: lnk2 })
+            .expect("doc2 click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation.as_deref(),
+            Some("/next"),
+            "without a preventing listener, a link click must still navigate"
+        );
+    }
+
+    #[test]
+    fn remove_event_listener_stops_callback_and_ignores_unknown() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // A named function, registered once: each click appends one
+        // '!' so repeated firings are observable (a plain setText
+        // would be idempotent and hide a second firing).
+        js.eval_script(
+            &mut doc,
+            "function fn() { \
+             document.getElementById('out').setText(document.getElementById('out').getText() + '!'); } \
+             document.getElementById('btn').addEventListener('click', fn);",
+        )
+        .expect("listener registration must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("first click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "the listener must fire on the first click, got {:?}",
+            doc.inner_text(out)
+        );
+        // Remove by the same function object: the second click must
+        // not fire it again.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('btn').removeEventListener('click', fn);",
+        )
+        .expect("removeEventListener must run");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("second click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "the removed listener must not fire on the second click, got {:?}",
+            doc.inner_text(out)
+        );
+        // Non-callable, unregistered, and already-removed callbacks
+        // are safe no-ops without panicking; a click afterwards must
+        // still dispatch cleanly.
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             btn.removeEventListener('click', null); \
+             btn.removeEventListener('click', function() {}); \
+             btn.removeEventListener('click', fn); \
+             btn.removeEventListener('', fn);",
+        );
+        assert!(
+            result.is_ok(),
+            "removeEventListener no-op calls must complete without error, got {result:?}"
+        );
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("third click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Idle!",
+            "no listener must fire after removal, got {:?}",
+            doc.inner_text(out)
+        );
     }
 }
