@@ -204,19 +204,88 @@ impl JsRuntime {
 
         match self.context.eval(Source::from_bytes(source)) {
             Ok(_) => Ok(self.bridge.mutated.get()),
+            Err(err) => Err(Self::map_eval_error(
+                &mut self.context,
+                self.fuel_limit,
+                err,
+            )),
+        }
+    }
+
+    /// Classifies a Boa eval/call error exactly as `eval_script` does:
+    /// runtime-limit errors (loop/recursion fuel) become
+    /// [`JsError::FuelExhausted`]; anything else becomes
+    /// [`JsError::ScriptError`]. Shared by `eval_script` and
+    /// `eval_inline_handler` so the two paths can never drift apart.
+    fn map_eval_error(
+        context: &mut Context,
+        fuel_limit: u64,
+        err: boa_engine::JsError,
+    ) -> JsError {
+        let is_runtime_limit = err
+            .try_native(context)
+            .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
+            .unwrap_or(false)
+            || format!("{err}").contains("Maximum loop iteration limit")
+            || format!("{err}").contains("Maximum recursion limit");
+        if is_runtime_limit {
+            JsError::FuelExhausted(fuel_limit)
+        } else {
+            JsError::ScriptError(format!("{err}"))
+        }
+    }
+
+    /// Evaluates an inline `onclick` / `onsubmit` attribute string with
+    /// `this` bound to the element handle for `target` — the browser
+    /// semantics `this.getAttribute(...)` / `this.setAttribute(...)`
+    /// rely on. The snippet is wrapped as `(function() { <code> })`
+    /// and invoked via `.call(&target_handle, &[], ...)`, with the
+    /// bridge's document pointer bound by `DocBindingGuard` (as in
+    /// `eval_script`) so DOM mutations inside the handler set
+    /// `report.dom_mutated`. Errors are classified exactly like
+    /// `eval_script` errors; callers swallow them so a broken inline
+    /// handler never fails the dispatch or crashes the renderer.
+    ///
+    /// Wrapping also makes `var` declarations in the handler
+    /// function-scoped (as in a real handler function) and makes a
+    /// top-level `return` in the snippet legal, where a bare
+    /// `eval_script` would reject it as a syntax error.
+    fn eval_inline_handler(
+        &mut self,
+        doc: &mut Document,
+        target: DomNodeId,
+        code: &str,
+    ) -> Result<bool, JsError> {
+        self.bridge.doc.set(doc as *mut Document);
+        self.bridge.mutated.set(false);
+        let _guard = DocBindingGuard {
+            bridge: &self.bridge,
+        };
+        let target_handle =
+            build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
+        let wrapped = format!("(function() {{ {code} }})");
+        let func_value = match self.context.eval(Source::from_bytes(wrapped.as_bytes())) {
+            Ok(value) => value,
             Err(err) => {
-                let is_runtime_limit = err
-                    .try_native(&mut self.context)
-                    .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
-                    .unwrap_or(false)
-                    || format!("{err}").contains("Maximum loop iteration limit")
-                    || format!("{err}").contains("Maximum recursion limit");
-                if is_runtime_limit {
-                    Err(JsError::FuelExhausted(self.fuel_limit))
-                } else {
-                    Err(JsError::ScriptError(format!("{err}")))
-                }
+                return Err(Self::map_eval_error(
+                    &mut self.context,
+                    self.fuel_limit,
+                    err,
+                ));
             }
+        };
+        let Some(func) = func_value.as_object() else {
+            return Err(JsError::ScriptError(
+                "inline handler did not evaluate to a function".to_string(),
+            ));
+        };
+        match func.call(&JsValue::from(target_handle), &[], &mut self.context) {
+            Ok(_) => Ok(self.bridge.mutated.get()),
+            Err(err) => Err(Self::map_eval_error(
+                &mut self.context,
+                self.fuel_limit,
+                err,
+            )),
         }
     }
 
@@ -238,12 +307,13 @@ impl JsRuntime {
                         report.requested_navigation = Some(href.clone());
                     }
                 }
-                // Inline onclick handler: run it in the sandboxed engine and
+                // Inline onclick handler: run it in the sandboxed engine
+                // with `this` bound to the clicked element's handle, and
                 // fold its mutation result into the report. A broken or
                 // hostile handler must never fail the click dispatch or crash
                 // the renderer, so its error is swallowed here.
                 if let Some(onclick) = doc.get_attribute(dom_id, "onclick") {
-                    if let Ok(mutated) = self.eval_script(doc, &onclick) {
+                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &onclick) {
                         report.dom_mutated = report.dom_mutated || mutated;
                     }
                 }
@@ -298,12 +368,15 @@ impl JsRuntime {
                 }
                 if let Some(form_id) = form_id {
                     // Inline onsubmit handler: run it in the sandboxed
-                    // engine and fold its mutation result into the
+                    // engine with `this` bound to the <form> element's
+                    // handle (the element owning the handler, as in a
+                    // browser) and fold its mutation result into the
                     // report. A broken or hostile handler must never
                     // fail the submit dispatch, so its error is
                     // swallowed here, just like onclick.
                     if let Some(onsubmit) = doc.get_attribute(form_id, "onsubmit") {
-                        if let Ok(mutated) = self.eval_script(doc, &onsubmit) {
+                        if let Ok(mutated) = self.eval_inline_handler(doc, form_id, &onsubmit)
+                        {
                             report.dom_mutated = report.dom_mutated || mutated;
                         }
                     }
@@ -630,6 +703,25 @@ fn build_element_object(
             Ok(JsValue::from(JsString::from(text)))
         }),
         js_string!("getText"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Direct alias of `getText()`: returns the exact same value
+            // via `doc.inner_text(id)`. Deliberately NOT coupled to
+            // layout CSS visibility (display: none) — `js_runtime`
+            // depends only on `dom_css` and `boa_engine`, never on
+            // `layout` — so a hidden node's text reads identically here;
+            // visibility-aware innerText is a follow-up task.
+            let text = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).inner_text(id) },
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(text)))
+        }),
+        js_string!("getInnerText"),
         0,
     );
     init.function(
@@ -1403,5 +1495,95 @@ mod tests {
             "submit listeners must fire target first, then the enclosing form, got {:?}",
             doc.inner_text(log)
         );
+    }
+
+    #[test]
+    fn get_attribute_returns_value_or_null_and_tracks_set_attribute() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\" data-state=\"closed\">Box</div>\
+             <button id=\"btn\" onclick=\"this.setAttribute('data-state', 'open')\">Go</button>\
+             <form id=\"f\" action=\"/go\" onsubmit=\"this.setAttribute('data-submitted', 'yes')\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form>\
+             </body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Direct setAttribute/getAttribute round-trip, and a missing
+        // attribute must read back as null (not undefined).
+        js.eval_script(
+            &mut doc,
+            "let boxEl = document.getElementById('box'); \
+             if (boxEl.getAttribute('data-state') !== 'closed') { throw new Error('initial data-state must be closed'); } \
+             boxEl.setAttribute('data-state', 'open'); \
+             if (boxEl.getAttribute('data-state') !== 'open') { throw new Error('setAttribute must be visible via getAttribute'); } \
+             if (boxEl.getAttribute('data-missing') !== null) { throw new Error('missing attribute must be null, not undefined'); }",
+        )
+        .expect("attribute round-trip script must run");
+        // `this` in an inline onclick binds to the clicked element:
+        // the handler's setAttribute must land on #btn itself.
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert!(report.dom_mutated, "onclick must set report.dom_mutated");
+        js.eval_script(
+            &mut doc,
+            "if (document.getElementById('btn').getAttribute('data-state') !== 'open') { throw new Error('onclick this.setAttribute must land on the clicked element'); }",
+        )
+        .expect("onclick this-binding check must run");
+        // `this` in an inline onsubmit binds to the <form> element
+        // owning the handler (not the submit target inside it).
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/go?q=x"),
+            "GET submission must still work after the onsubmit handler runs"
+        );
+        js.eval_script(
+            &mut doc,
+            "if (document.getElementById('f').getAttribute('data-submitted') !== 'yes') { throw new Error('onsubmit this.setAttribute must land on the form'); }",
+        )
+        .expect("onsubmit this-binding check must run");
+        // A detached element keeps its own attributes (browser
+        // behavior: removal detaches the node, it does not wipe it),
+        // and they must not leak onto the parent it left.
+        js.eval_script(
+            &mut doc,
+            "let el = document.createElement('span'); \
+             el.setAttribute('data-x', 'detached'); \
+             document.getElementById('box').appendChild(el); \
+             el.remove(); \
+             if (el.getAttribute('data-x') !== 'detached') { throw new Error('detached element must keep its own attributes'); } \
+             if (document.getElementById('box').getAttribute('data-x') !== null) { throw new Error('detached attribute must not leak onto the parent'); }",
+        )
+        .expect("detached-attribute script must run");
+    }
+
+    #[test]
+    fn inner_text_and_get_text_reflect_updated_text_content() {
+        let mut doc = doc_with("<html><body><p id=\"msg\">Before</p></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // setText updates the text; both readers must reflect it, and
+        // getInnerText() must be a direct alias of getText() — the same
+        // value from doc.inner_text, with no layout-visibility coupling.
+        js.eval_script(
+            &mut doc,
+            "let msg = document.getElementById('msg'); \
+             msg.setText('Updated'); \
+             if (msg.getText() !== 'Updated') { throw new Error('getText must reflect setText'); } \
+             if (msg.getInnerText() !== 'Updated') { throw new Error('getInnerText must reflect setText'); } \
+             if (msg.getInnerText() !== msg.getText()) { throw new Error('getInnerText must be a direct alias of getText'); }",
+        )
+        .expect("innerText script must run");
+        let msg = doc.get_element_by_id("msg").expect("msg node exists");
+        assert_eq!(doc.inner_text(msg), "Updated");
     }
 }

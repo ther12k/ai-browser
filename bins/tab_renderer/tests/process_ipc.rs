@@ -2206,3 +2206,124 @@ async fn add_event_listener_click_mutates_dom_in_real_renderer() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: the Task 20 inline onclick (using `this`) must run on real
+/// human clicks in the two-process renderer.
+///
+/// Option (a) fix (Task 21, Gemini's decision on the Task 20 mismatch
+/// flag, 2026-12-11 09:43 WIB): the recovered onclick only incremented
+/// `data-count` and never wrote text, so the brief's "Clicks: 2"
+/// assertion was unachievable as written. The onclick now also calls
+/// `this.setText('Clicks: ' + c)`, so after two clicks the snapshot
+/// reflects "Clicks: 2" — proving `this.getAttribute` /
+/// `this.setAttribute` end-to-end in the real renderer. The temporary
+/// negative assertion from Task 20 is replaced by the positive one.
+#[tokio::test]
+async fn script_updates_aria_or_data_attr_and_text_visible_in_snapshot() {
+    // 1. Live local HTTP page: Task 20 onclick with the Task 21
+    // option (a) fix — increments data-count via
+    // this.getAttribute/this.setAttribute AND updates the label text.
+    let page_html = "<!DOCTYPE html><html><head><title>Counter Page</title></head><body>\
+        <button id=\"act\" style=\"width:120px; height:40px\" data-count=\"0\" onclick=\"var c = parseInt(this.getAttribute('data-count'), 10) + 1; this.setAttribute('data-count', '' + c); this.setText('Clicks: ' + c);\">Clicks: 0</button>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("attr_text_counter").await;
+
+    // 3. Navigate. The test origin is allow-listed so the first
+    // navigate from about:blank is AutoAllow and no modal prompt is
+    // needed.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to test page");
+
+    // 4. Initial snapshot must contain the button labelled "Clicks: 0";
+    // record its center and the epoch.
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Clicks: 0"))
+        .expect("Act button labelled Clicks: 0 must be in the snapshot");
+    let cx = button.bounds.x + button.bounds.width * 0.5;
+    let cy = button.bounds.y + button.bounds.height * 0.5;
+    let mut epoch_before = snap.epoch;
+
+    // 5. Click #act twice, awaiting the epoch advance after each click
+    // (channel sync, no fixed sleeps; 5s outer timeout is only a
+    // safety net). The epoch advances exactly +1 per click.
+    for click_no in 1..=2 {
+        while push_rx.try_recv().is_ok() {}
+        client
+            .send_human_click(cx, cy, MouseButton::Left)
+            .await
+            .expect("send human click");
+        let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match push_rx.recv().await {
+                    Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                        if new_epoch.0 > epoch_before.0 =>
+                    {
+                        break new_epoch;
+                    }
+                    Some(_) => continue,
+                    None => panic!("push channel closed before DomEpochAdvanced"),
+                }
+            }
+        })
+        .await
+        .expect("DomEpochAdvanced push timed out");
+        assert_eq!(
+            new_epoch.0,
+            epoch_before.0 + 1,
+            "click {click_no} must advance DomEpoch by exactly one"
+        );
+        epoch_before = new_epoch;
+    }
+
+    // 6. After two clicks the snapshot must reflect "Clicks: 2":
+    // the option (a) onclick updates the label text on each click
+    // (and the old "Clicks: 0" label must be gone). No modal must
+    // have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after two clicks");
+    assert_eq!(snap.epoch, epoch_before);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Clicks: 2")),
+        "button label must read Clicks: 2 after two clicks, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("Clicks: 0")),
+        "the old Clicks: 0 label must be gone after two clicks, got {names:?}"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the counter clicks"
+    );
+
+    // 7. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
