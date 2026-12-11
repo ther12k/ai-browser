@@ -257,12 +257,26 @@ impl BrowserSubagent {
             // to a full snapshot. (Review 1/3 on PR #4: a diff chain
             // whose base snapshot was trimmed is meaningless to the
             // model.)
+            //
+            // The snapshot check is a PREDICTION, not a look at the
+            // current index: the observation is pushed and the history
+            // trimmed below, in this same step, before the model call
+            // — so a snapshot that survives until now can still be
+            // drained by this step's own trim. Checking only
+            // `snapshot_index.is_some()` sent a diff on exactly that
+            // turn, leaving the model a diff whose base snapshot was
+            // no longer in the history it was given; the fallback to
+            // a full snapshot only arrived one turn late. (Review 2/3
+            // on PR #4, 87/100.) `snapshot_survives_this_step`
+            // predicts the post-push, post-trim state and falls back
+            // to a full snapshot in the same turn the reference
+            // would be trimmed.
             let (observation, is_snapshot) = match &last_observed {
                 Some((prev_epoch, prev_url))
                     if *prev_url == current_snap.url
                         && *prev_epoch != current_snap.epoch
                         && !needs_vision
-                        && snapshot_index.is_some()
+                        && snapshot_survives_this_step(snapshot_index, history.len(), 12)
                         && !prev_observation_truncated =>
                 {
                     match tab.diff_since(*prev_epoch).await {
@@ -566,6 +580,29 @@ fn adjust_snapshot_index(snapshot_index: Option<usize>, drained: usize) -> Optio
     })
 }
 
+/// Predicts whether the latest full-snapshot observation will still
+/// be in the history after THIS step's observation is pushed and the
+/// history is trimmed to `max_recent` messages — i.e. whether a diff
+/// sent this turn would still have its reference snapshot when the
+/// model reads it. `history_len` is the length before the push.
+/// After the push the length is `history_len + 1`, and the trim
+/// drains `history_len.saturating_sub(max_recent)` messages from the
+/// front (indices 1..=drained), so the snapshot at index `i`
+/// survives iff `i > drained`. (Review 2/3 on PR #4: deciding from
+/// the pre-push index alone sent a diff on the very turn this step's
+/// own trim removed its base snapshot, and the full-snapshot
+/// fallback only arrived one turn late.)
+fn snapshot_survives_this_step(
+    snapshot_index: Option<usize>,
+    history_len: usize,
+    max_recent: usize,
+) -> bool {
+    match snapshot_index {
+        None => false,
+        Some(i) => i > history_len.saturating_sub(max_recent),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,17 +688,41 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_survives_this_step_predicts_trim() {
+        // No snapshot tracked: never a diff, whatever the length.
+        assert!(!snapshot_survives_this_step(None, 4, 12));
+        assert!(!snapshot_survives_this_step(None, 20, 12));
+        // Short history: the push stays inside the window, so no
+        // drain and any snapshot survives.
+        assert!(snapshot_survives_this_step(Some(1), 4, 12));
+        assert!(snapshot_survives_this_step(Some(1), 12, 12));
+        // Boundary: len 13, the push makes 14, the trim drains 1
+        // (index 1) — a snapshot sitting at index 1 is gone.
+        assert!(!snapshot_survives_this_step(Some(1), 13, 12));
+        // Len 14, the push makes 15, the trim drains 2 — a snapshot
+        // at index 2 is drained, one at index 3 survives.
+        assert!(!snapshot_survives_this_step(Some(2), 14, 12));
+        assert!(snapshot_survives_this_step(Some(3), 14, 12));
+        // A deeper snapshot survives a bigger drain.
+        assert!(snapshot_survives_this_step(Some(12), 15, 12));
+    }
+
+    #[test]
     fn snapshot_reference_falls_back_after_trim_in_replayed_loop() {
         // Replays the run loop's push/trim bookkeeping (3 messages per
         // step: observation + assistant call + tool result) and proves
-        // the diff decision flips to a full snapshot exactly when the
-        // reference snapshot leaves the 12-message window.
+        // the diff decision flips to a full snapshot in the SAME turn
+        // the reference snapshot would be trimmed — not one turn
+        // late. (Review 2/3 on PR #4: the pre-push check sent a
+        // diff on step 5 whose base snapshot the step-5 trim then
+        // removed, and the fallback only arrived on step 6.)
         let mut history = vec![text_message(MessageRole::System, "system")];
         let mut snapshot_index: Option<usize> = None;
         let mut decisions = Vec::new();
         for step in 1..=6 {
-            // Decision first, on the trimmed history from last step.
-            let send_diff = snapshot_index.is_some();
+            // Decision first, predicting whether this step's own
+            // push+trim would remove the reference snapshot.
+            let send_diff = snapshot_survives_this_step(snapshot_index, history.len(), 12);
             decisions.push(send_diff);
             let is_snapshot = !send_diff;
             history.push(text_message(MessageRole::User, &format!("obs {step}")));
@@ -675,9 +736,10 @@ mod tests {
         }
         assert_eq!(
             decisions,
-            [false, true, true, true, true, false],
-            "diff only while the reference snapshot is still in history; \
-             step 6 must fall back to a full snapshot after the step-5 trim removed it"
+            [false, true, true, true, false, true],
+            "step 5 must send a full snapshot in the same turn its old \
+             reference would be trimmed, and step 6 must diff again off \
+             the fresh step-5 snapshot"
         );
     }
 

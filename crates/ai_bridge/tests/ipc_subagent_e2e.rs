@@ -1448,14 +1448,16 @@ impl LlmProvider for TrimRecordingProvider {
     }
 }
 
-/// Tier 2 (Review 1/3 on PR #4): a diff chain whose reference
-/// snapshot was trimmed out of the 12-message history window must
-/// fall back to a full snapshot instead of sending a dangling diff.
-/// The ring never evicts anything here (diff_floor stays 0), so the
-/// trim is the only possible fallback trigger. History grows by three
-/// messages per step (observation + assistant call + tool result), so
-/// the step-1 snapshot is trimmed at step 5 and step 6 must observe
-/// a full snapshot again.
+/// Tier 2 (Review 1/3 on PR #4, corrected in Review 2/3): a diff
+/// chain whose reference snapshot would be trimmed out of the
+/// 12-message history window must fall back to a full snapshot IN
+/// THE SAME TURN — not one turn late. The ring never evicts anything
+/// here (diff_floor stays 0), so the trim is the only possible
+/// fallback trigger. History grows by three messages per step
+/// (observation + assistant call + tool result), so the step-1
+/// snapshot would be trimmed by step 5's own push+trim: step 5 must
+/// observe a full snapshot (epoch 6) in that same turn, and step 6
+/// diffs again off the fresh step-5 snapshot (base_epoch=6).
 #[tokio::test]
 async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed() {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -1559,8 +1561,8 @@ async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed()
         "step 1 must not carry a diff, saw: {}",
         latest(0)
     );
-    // Steps 2–5: framed diffs, one epoch behind each time.
-    for call in 1..=4 {
+    // Steps 2–4: framed diffs, one epoch behind each time.
+    for call in 1..=3 {
         assert!(
             latest(call).contains(&format!("diff base_epoch={}", call + 1)),
             "step {} must observe a framed diff with base_epoch={}, saw: {}",
@@ -1569,25 +1571,33 @@ async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed()
             latest(call)
         );
     }
-    // Step 6: the step-1 snapshot was trimmed out of the 12-message
-    // window at step 5, so the subagent must fall back to a full
-    // snapshot (epoch 7) instead of sending another dangling diff.
+    // Step 5: the step-1 snapshot would be trimmed out of the
+    // 12-message window by this step's own push+trim, so the
+    // subagent must fall back to a full snapshot (epoch 6) in the
+    // same turn instead of sending a diff whose base is about to
+    // disappear.
     assert!(
-        latest(5).contains("epoch=7"),
-        "step 6 must fall back to a full snapshot with epoch=7, saw: {}",
-        latest(5)
+        latest(4).contains("epoch=6"),
+        "step 5 must fall back to a full snapshot with epoch=6, saw: {}",
+        latest(4)
     );
     assert!(
-        !latest(5).contains("diff base_epoch="),
-        "step 6 must not carry a diff after its reference snapshot was trimmed, saw: {}",
+        !latest(4).contains("diff base_epoch="),
+        "step 5 must not carry a diff when its reference snapshot is trimmed this turn, saw: {}",
+        latest(4)
+    );
+    // Step 6: diffs again, now off the fresh step-5 snapshot.
+    assert!(
+        latest(5).contains("diff base_epoch=6"),
+        "step 6 must observe a framed diff with base_epoch=6 off the step-5 snapshot, saw: {}",
         latest(5)
     );
     // And the reference snapshot itself must actually be gone from
-    // the history the model sees on step 6 — not merely unused.
+    // the history the model sees on step 5 — not merely unused.
     assert!(
-        !observed[5]
+        !observed[4]
             .iter()
             .any(|text| text.contains("epoch=2 url=")),
-        "the step-1 snapshot (epoch=2) must have been trimmed from the history by step 6"
+        "the step-1 snapshot (epoch=2) must have been trimmed from the history by step 5"
     );
 }
