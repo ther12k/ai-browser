@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use boa_engine::object::ObjectInitializer;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
     js_string, Context, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue, NativeFunction,
@@ -90,6 +90,22 @@ struct HostBridge {
     /// the Click/Submit arms to suppress the default navigation or
     /// GET submission. Task 21.
     default_prevented: Cell<bool>,
+    /// Set when any `addEventListener` callback in the current
+    /// dispatch calls `event.stopPropagation()`. Reset to `false`
+    /// at the start of each `dispatch_synthetic_event` call. The
+    /// remaining listeners on the same target still run; only
+    /// subsequent targets are skipped — in the current
+    /// single-target dispatch model that is the enclosing
+    /// `<form>`'s "submit" listeners, which the Submit arm skips
+    /// when this flag is set. Task 22.
+    propagation_stopped: Cell<bool>,
+    /// Set when any callback calls
+    /// `event.stopImmediatePropagation()`; also sets
+    /// `propagation_stopped`. Reset to `false` at the start of
+    /// each `dispatch_synthetic_event` call; read by
+    /// `invoke_listeners` to skip the remaining listeners on the
+    /// same target immediately. Task 22.
+    immediate_propagation_stopped: Cell<bool>,
 }
 
 impl HostBridge {
@@ -125,6 +141,8 @@ impl JsRuntime {
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
             default_prevented: Cell::new(false),
+            propagation_stopped: Cell::new(false),
+            immediate_propagation_stopped: Cell::new(false),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -303,10 +321,13 @@ impl JsRuntime {
         event: SyntheticEvent,
     ) -> Result<EventDispatchReport, JsError> {
         let mut report = EventDispatchReport::default();
-        // A fresh dispatch starts with no default prevented: a
-        // `preventDefault()` from an earlier dispatch must never leak
-        // into this one.
+        // A fresh dispatch starts with no flags set: a
+        // `preventDefault()` / `stopPropagation()` /
+        // `stopImmediatePropagation()` from an earlier dispatch must
+        // never leak into this one.
         self.bridge.default_prevented.set(false);
+        self.bridge.propagation_stopped.set(false);
+        self.bridge.immediate_propagation_stopped.set(false);
 
         match event {
             SyntheticEvent::Click { target } => {
@@ -408,8 +429,18 @@ impl JsRuntime {
                 if self.invoke_listeners(doc, dom_id, "submit") {
                     report.dom_mutated = true;
                 }
+                // A target listener that called
+                // `event.stopPropagation()` (or
+                // `stopImmediatePropagation()`, which sets the same
+                // flag) skips the enclosing form's listeners: the
+                // form is the only subsequent target in the current
+                // single-target dispatch model. Same-target listeners
+                // already ran above. Task 22.
                 if let Some(form_id) = form_id {
-                    if form_id != dom_id && self.invoke_listeners(doc, form_id, "submit") {
+                    if form_id != dom_id
+                        && !self.bridge.propagation_stopped.get()
+                        && self.invoke_listeners(doc, form_id, "submit")
+                    {
                         report.dom_mutated = true;
                     }
                 }
@@ -513,6 +544,12 @@ impl JsRuntime {
                 .is_ok()
             {
                 mutated_any |= self.bridge.mutated.get();
+            }
+            // `stopImmediatePropagation()` in any callback skips the
+            // remaining listeners on this same target (Task 22);
+            // `stopPropagation()` does not — they still run.
+            if self.bridge.immediate_propagation_stopped.get() {
+                break;
             }
         }
         mutated_any
@@ -706,11 +743,39 @@ fn build_event_object(
     bridge: *const HostBridge,
     event_type: &str,
 ) -> JsObject {
+    // The `defaultPrevented` getter is built before the
+    // `ObjectInitializer` borrows `context` mutably: it needs
+    // `context.realm()` to build a `JsFunction` from the native
+    // closure. It reads the bridge flag at access time, so a
+    // listener that calls `e.preventDefault()` and then reads
+    // `e.defaultPrevented` observes `true` in the same callback;
+    // a snapshot boolean captured at build time would stay
+    // `false` forever. The accessor has no setter, so the
+    // property is read-only. Task 22.
+    let get_default_prevented = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            Ok(JsValue::from(bridge.default_prevented.get()))
+        }),
+    )
+    .name(js_string!("get defaultPrevented"))
+    .length(0)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("type"),
         JsValue::from(JsString::from(event_type)),
         Attribute::all(),
+    );
+    init.accessor(
+        js_string!("defaultPrevented"),
+        Some(get_default_prevented),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, _, _| {
@@ -721,6 +786,29 @@ fn build_event_object(
             Ok(JsValue::undefined())
         }),
         js_string!("preventDefault"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.propagation_stopped.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("stopPropagation"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see
+            // `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            bridge.immediate_propagation_stopped.set(true);
+            bridge.propagation_stopped.set(true);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("stopImmediatePropagation"),
         0,
     );
     init.build()
@@ -1836,6 +1924,149 @@ mod tests {
             "Idle!",
             "no listener must fire after removal, got {:?}",
             doc.inner_text(out)
+        );
+    }
+
+    #[test]
+    fn stop_immediate_propagation_halts_remaining_listeners_same_target() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"first\">Idle</p>\
+             <p id=\"second\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Listener 1 mutates the DOM, calls `e.preventDefault()`,
+        // checks the live `e.defaultPrevented` getter, then halts
+        // the dispatch. Listener 2 would set #second to "Second"
+        // if it ever ran. A snapshot `defaultPrevented` would fail
+        // the `!== true` check and throw before
+        // `stopImmediatePropagation()` is reached, so listener 2
+        // would run and the test would catch it.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('first').setText('First'); \
+             e.preventDefault(); \
+             if (e.defaultPrevented !== true) { throw new Error('defaultPrevented must be true after preventDefault'); } \
+             e.stopImmediatePropagation(); }); \
+             document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('second').setText('Second'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault in listener 1 must suppress the /next navigation"
+        );
+        assert!(
+            report.dom_mutated,
+            "listener 1's DOM update must set report.dom_mutated"
+        );
+        let first = doc.get_element_by_id("first").expect("first node exists");
+        assert_eq!(
+            doc.inner_text(first),
+            "First",
+            "listener 1 must have run, got {:?}",
+            doc.inner_text(first)
+        );
+        let second = doc.get_element_by_id("second").expect("second node exists");
+        assert_eq!(
+            doc.inner_text(second),
+            "Idle",
+            "listener 2 must NOT have run after stopImmediatePropagation, got {:?}",
+            doc.inner_text(second)
+        );
+    }
+
+    #[test]
+    fn stop_propagation_and_default_prevented_flag_reset_between_dispatches() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\">Go</a><p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Listener 1: `defaultPrevented` starts false, becomes
+        // true after `preventDefault()`, then `stopPropagation()`
+        // — which must still let listener 2 on the same target
+        // run. Listener 2 appends a marker, proving it ran.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lnk').addEventListener('click', function(e) { \
+             if (e.defaultPrevented !== false) { throw new Error('defaultPrevented must start false'); } \
+             e.preventDefault(); \
+             if (e.defaultPrevented !== true) { throw new Error('defaultPrevented must be true after preventDefault'); } \
+             e.stopPropagation(); \
+             document.getElementById('log').setText('One'); }); \
+             document.getElementById('lnk').addEventListener('click', function(e) { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+Two'); });",
+        )
+        .expect("listener registration must run");
+        let lnk = doc
+            .get_element_by_id("lnk")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("lnk link has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lnk })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "preventDefault must suppress the /next navigation"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "One+Two",
+            "stopPropagation must let the second listener on the same target run, got {:?}",
+            doc.inner_text(log)
+        );
+        // The propagation flag itself was set by listener 1. It is
+        // not JS-visible, so it is checked Rust-side here (in-crate
+        // test); `stopPropagation()` must not set the immediate
+        // flag, which would have halted listener 2.
+        assert!(
+            js.bridge.propagation_stopped.get(),
+            "stopPropagation must set the propagation flag"
+        );
+        assert!(
+            js.bridge.default_prevented.get(),
+            "preventDefault must set the default-prevented flag"
+        );
+        assert!(
+            !js.bridge.immediate_propagation_stopped.get(),
+            "stopPropagation must not set the immediate flag"
+        );
+        // A subsequent dispatch on a fresh runtime/doc without
+        // listeners restores normal behavior: the link navigates
+        // and no flag leaks across dispatches.
+        let mut doc2 = doc_with("<html><body><a id=\"lnk\" href=\"/next\">Go</a></body></html>");
+        let mut js2 = JsRuntime::new(100_000);
+        let lnk2 = doc2
+            .get_element_by_id("lnk")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 lnk link has an agent id");
+        let report2 = js2
+            .dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: lnk2 })
+            .expect("doc2 click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation.as_deref(),
+            Some("/next"),
+            "without a preventing listener, a link click must still navigate"
+        );
+        assert!(
+            !js2.bridge.default_prevented.get(),
+            "default_prevented must not leak into a fresh dispatch"
+        );
+        assert!(
+            !js2.bridge.propagation_stopped.get(),
+            "propagation_stopped must not leak into a fresh dispatch"
+        );
+        assert!(
+            !js2.bridge.immediate_propagation_stopped.get(),
+            "immediate_propagation_stopped must not leak into a fresh dispatch"
         );
     }
 }
