@@ -2711,3 +2711,141 @@ async fn click_bubbling_reaches_parent_listener_and_can_prevent_default_in_real_
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: clicking the nested <button id="btn"> inside
+/// <a id="lnk" href="/page2"> must navigate to /page2 — the
+/// click target is the button, not the anchor, so the navigation
+/// must resolve from the nearest ancestor <a> with an href
+/// (Task 24, Gemini option (a): the span's Text role is
+/// HardDenied by PolicyEngine, so the Tier 3 click uses the
+/// interactive button instead; the span case is proven at
+/// Tier 1). The click is dispatched by element id through
+/// the gated action path (the same path the subagent uses),
+/// not by raw coordinates.
+#[tokio::test]
+async fn click_on_nested_button_inside_anchor_navigates_in_real_renderer() {
+    // 1. Live local HTTP pages: /page1 is the link page, /page2 counts
+    // loads (proving whether the click navigated). Loopback only.
+    let page1 = "<!DOCTYPE html><html><head><title>Anchor Page</title></head><body>\
+        <a id=\"lnk\" href=\"/page2\" style=\"display:block; width:120px; height:40px\"><button id=\"btn\" style=\"display:block; width:120px; height:40px\">Go</button></a>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client.
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("click_nested_button_anchor").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show /page1.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    // Find the anchor (href /page2) and then the button: the child
+    // node whose parent is the anchor and whose name is "Go". The
+    // anchor's own name is "Go" too, so the parent link is what
+    // disambiguates them.
+    let anchor = snap
+        .nodes
+        .iter()
+        .find(|n| n.href.as_ref().map(|h| h.as_untrusted_str()) == Some("/page2"))
+        .unwrap_or_else(|| {
+            panic!(
+                "anchor with href /page2 must be in the snapshot, nodes: {:?}",
+                snap.nodes
+                    .iter()
+                    .map(|n| n.name.as_untrusted_str().to_string())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| {
+            n.parent == Some(anchor.id)
+                && n.name.as_untrusted_str().contains("Go")
+                && n.href.is_none()
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "button child of the anchor must be in the snapshot, nodes: {:?}",
+                snap.nodes
+                    .iter()
+                    .map(|n| (
+                        n.name.as_untrusted_str().to_string(),
+                        n.parent,
+                        n.href
+                            .as_ref()
+                            .map(|h| h.as_untrusted_str().to_string())
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+
+    // 4. Click the button by element id through the gated action path
+    // (the same path the subagent uses): the dispatch target is
+    // #btn, so the navigation must resolve from the ancestor <a>.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click button inside anchor");
+    assert!(
+        snap.url.ends_with("/page2"),
+        "click on the nested button must navigate to /page2, got {}",
+        snap.url
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Page Two")),
+        "destination page must contain 'Page Two', nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        1,
+        "/page2 must have been fetched exactly once, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the same-origin link click"
+    );
+
+    // 5. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

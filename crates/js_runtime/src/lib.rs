@@ -80,9 +80,10 @@ struct HostBridge {
     /// single-threaded (`Rc` bridge, `Cell` slots already), and the
     /// `JsObject` handles keep callbacks rooted in Rust memory so
     /// Boa's GC cannot collect them between `eval_script` and a later
-    /// `dispatch_synthetic_event`; otherwise listeners accumulate
-    /// for the current document until `reset_for_navigation` clears
-    /// them.
+    /// `dispatch_synthetic_event`. `removeEventListener` (Task 21)
+    /// removes entries by JS object identity; otherwise listeners
+    /// accumulate for the current document until
+    /// `reset_for_navigation` clears them.
     listeners: RefCell<HashMap<(DomNodeId, String), Vec<JsObject>>>,
     /// Set when any `addEventListener` callback in the current
     /// dispatch calls `event.preventDefault()`. Reset to `false` at
@@ -350,9 +351,23 @@ impl JsRuntime {
                     chain.push(id);
                     cursor = doc.get(id).parent;
                 }
-                if let dom_css::NodeKind::Element { attrs, .. } = &doc.get(dom_id).kind {
-                    if let Some(href) = attrs.get("href") {
-                        report.requested_navigation = Some(href.clone());
+                // Resolve the default navigation from the bubble
+                // path (Task 24): the nearest <a> with an href,
+                // starting at the clicked node — so a click on a
+                // descendant inside a link (e.g. a <span> inside
+                // <a href="/next">) navigates to the link's href.
+                // Previously only the directly clicked node's
+                // href was used, so a click on the span
+                // navigated nowhere.
+                for node in &chain {
+                    if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind
+                    {
+                        if tag == "a" {
+                            if let Some(href) = attrs.get("href") {
+                                report.requested_navigation = Some(href.clone());
+                                break;
+                            }
+                        }
                     }
                 }
                 // Inline onclick handler: run it in the sandboxed engine
@@ -459,6 +474,9 @@ impl JsRuntime {
                 // They run before the GET submission below, so a
                 // listener that mutates a field is reflected in the
                 // query string, like a real submit handler.
+                // `event.target` is the submit target throughout;
+                // `event.currentTarget` is the target, then the
+                // form (Task 23).
                 if self.invoke_listeners(doc, dom_id, "submit", dom_id) {
                     report.dom_mutated = true;
                 }
@@ -480,34 +498,34 @@ impl JsRuntime {
                 // A listener that called `event.preventDefault()`
                 // cancels the default GET submission: no query is
                 // built and `requested_navigation` stays `None`.
+                // The form's `method` defaults to GET per HTML
+                // (absent or invalid values submit as GET); only
+                // GET is submitted here. A POST form must never be
+                // sent as a GET: its field values would leak into
+                // the URL and history. POST submission is not
+                // supported in this codebase, so a POST form does
+                // not submit at all — fail safe, no navigation and
+                // no query string. (Review 1/3 on PR #4.)
                 if !self.bridge.default_prevented.get() {
-                if let Some(form_id) = form_id {
-                    // The form's `method` defaults to GET per HTML
-                    // (absent or invalid values submit as GET); only
-                    // GET is submitted here. A POST form must never be
-                    // sent as a GET: its field values would leak into
-                    // the URL and history. POST submission is not
-                    // supported in this codebase, so a POST form does
-                    // not submit at all — fail safe, no navigation and
-                    // no query string. (Review 1/3 on PR #4.)
-                    let is_post = doc
-                        .get_attribute(form_id, "method")
-                        .map(|m| m.trim().eq_ignore_ascii_case("post"))
-                        .unwrap_or(false);
-                    if !is_post {
-                        if let Some(action) = doc.get_attribute(form_id, "action") {
-                            let query = self.form_query_string(doc, form_id);
-                            let url_with_query = if query.is_empty() {
-                                action.clone()
-                            } else if action.contains('?') {
-                                format!("{action}&{query}")
-                            } else {
-                                format!("{action}?{query}")
-                            };
-                            report.requested_navigation = Some(url_with_query);
+                    if let Some(form_id) = form_id {
+                        let is_post = doc
+                            .get_attribute(form_id, "method")
+                            .map(|m| m.trim().eq_ignore_ascii_case("post"))
+                            .unwrap_or(false);
+                        if !is_post {
+                            if let Some(action) = doc.get_attribute(form_id, "action") {
+                                let query = self.form_query_string(doc, form_id);
+                                let url_with_query = if query.is_empty() {
+                                    action.clone()
+                                } else if action.contains('?') {
+                                    format!("{action}&{query}")
+                                } else {
+                                    format!("{action}?{query}")
+                                };
+                                report.requested_navigation = Some(url_with_query);
+                            }
                         }
                     }
-                }
                 }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
@@ -541,7 +559,8 @@ impl JsRuntime {
     /// bubbles to an ancestor. A callback that calls
     /// `stopImmediatePropagation()` ends the loop immediately, so
     /// the remaining listeners on the same target never run;
-    /// `stopPropagation()` does not stop them.
+    /// `stopPropagation()` does not stop them. `this` inside a
+    /// callback is the `currentTarget` element handle (Task 24).
     ///
     /// Returns whether any callback mutated the DOM. Errors from a
     /// broken listener — including fuel exhaustion — are swallowed: a
@@ -582,7 +601,12 @@ impl JsRuntime {
             // `target` / `currentTarget` element handles are
             // built before the `ObjectInitializer` borrows
             // `context` mutably (same borrow order as the Task
-            // 22 `defaultPrevented` getter).
+            // 22 `defaultPrevented` getter), and the SAME
+            // currentTarget handle is passed as the `this`
+            // receiver for the callback below, so a regular
+            // `function(e)` listener observes `this ===
+            // e.currentTarget`; arrow functions lexically
+            // ignore `this`, standard JS behavior. Task 24.
             let target_handle =
                 build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), event_target);
             let current_target_handle =
@@ -595,7 +619,11 @@ impl JsRuntime {
                 current_target_handle.clone(),
             );
             if callback
-                .call(&JsValue::undefined(), &[JsValue::from(event)], &mut self.context)
+                .call(
+                    &JsValue::from(current_target_handle),
+                    &[JsValue::from(event)],
+                    &mut self.context,
+                )
                 .is_ok()
             {
                 mutated_any |= self.bridge.mutated.get();
@@ -786,13 +814,21 @@ fn child_node_id(value: &JsValue, context: &mut Context) -> Option<DomNodeId> {
 }
 
 /// Lightweight synthetic event object passed as argument 0 to
-/// `addEventListener` callbacks (Task 21): a `type` string
-/// ("click", "input", or "submit") and a `preventDefault()` host
-/// function that sets the bridge's `default_prevented` flag, which
-/// the dispatch arms read to suppress the default navigation or GET
-/// submission. A fresh object is built per callback invocation;
-/// inline onclick/onsubmit handlers do not receive one (they keep
-/// the Task 20 `this`-binding and no event argument).
+/// `addEventListener` callbacks (Task 21, extended in Tasks 22–23):
+/// a `type` string ("click", "input", or "submit"), a `preventDefault()`
+/// host function that sets the bridge's `default_prevented` flag
+/// (which the dispatch arms read to suppress the default navigation
+/// or GET submission), a live `defaultPrevented` getter, and
+/// `stopPropagation()` / `stopImmediatePropagation()` host
+/// functions that set the bridge's propagation flags. `target` is
+/// the originally dispatched node and `currentTarget` is the node
+/// whose listeners are currently executing — identical while the
+/// dispatch is still on the target, different once a click bubbles
+/// to an ancestor (Task 23). Both are full element handles, so a
+/// listener can call `e.target.getAttribute('id')`. A fresh object
+/// is built per callback invocation; inline onclick/onsubmit handlers
+/// do not receive one (they keep the Task 20 `this`-binding and no
+/// event argument).
 fn build_event_object(
     context: &mut Context,
     bridge: *const HostBridge,
@@ -822,6 +858,12 @@ fn build_event_object(
     .length(0)
     .constructor(false)
     .build();
+    // The `target` / `currentTarget` element handles arrive
+    // pre-built from the caller (before the
+    // `ObjectInitializer` borrows `context` mutably, as
+    // above); the caller reuses the SAME currentTarget handle
+    // as the callback's `this` receiver, so `this ===
+    // e.currentTarget` inside a listener. Task 24.
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("type"),
@@ -2251,6 +2293,95 @@ mod tests {
         assert!(
             !js.bridge.propagation_stopped.get(),
             "propagation_stopped must be false after the second dispatch"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_binds_this_to_current_target_during_bubbling() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"parent\"><button id=\"child\">Tap</button></div>\
+             <p id=\"log\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `this` inside a regular function(e) listener must be
+        // the currentTarget element handle: #child on the target
+        // node, #parent once the click bubbles — and it must be
+        // the SAME object as e.currentTarget, not a second
+        // handle for the same node. A listener that saw `this`
+        // as undefined/global would throw on `this.getAttribute`
+        // and the DOM update after the throw would never land.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('child').addEventListener('click', function(e) { \
+             if (this.getAttribute('id') !== 'child') { throw new Error('child listener: this must be #child'); } \
+             if (this !== e.currentTarget) { throw new Error('child listener: this must be e.currentTarget'); } \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('child listener: event.target must be #child'); } \
+             document.getElementById('log').setText('child'); }); \
+             document.getElementById('parent').addEventListener('click', function(e) { \
+             if (this.getAttribute('id') !== 'parent') { throw new Error('parent listener: this must be #parent'); } \
+             if (this !== e.currentTarget) { throw new Error('parent listener: this must be e.currentTarget'); } \
+             if (e.target.getAttribute('id') !== 'child') { throw new Error('parent listener: event.target must be #child'); } \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '+parent'); });",
+        )
+        .expect("listener registration must run");
+        let child = doc
+            .get_element_by_id("child")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("child button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: child })
+            .expect("click dispatch must succeed");
+        assert!(
+            report.dom_mutated,
+            "bubbling listeners must set report.dom_mutated"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "child+parent",
+            "click must run #child first then bubble to #parent, got {:?}",
+            doc.inner_text(log)
+        );
+    }
+
+    #[test]
+    fn click_on_child_inside_anchor_navigates_unless_prevented() {
+        let mut doc = doc_with(
+            "<html><body><a id=\"lnk\" href=\"/next\"><span id=\"lbl\">Go</span></a></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let lbl = doc
+            .get_element_by_id("lbl")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("span has an agent id");
+        // No listeners: clicking the span inside the link must
+        // resolve the navigation from the nearest ancestor <a>
+        // with an href (Task 24) — previously only the directly
+        // clicked node's href was used, so this click navigated
+        // nowhere.
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lbl })
+            .expect("click dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/next"),
+            "click on a child inside <a href> must navigate to the link, got {:?}",
+            report.requested_navigation
+        );
+        // With a preventDefault listener on the span itself, the
+        // same click on the SAME runtime/doc must navigate nowhere.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('lbl').addEventListener('click', function(e) { e.preventDefault(); });",
+        )
+        .expect("listener registration must run");
+        let report2 = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: lbl })
+            .expect("second click dispatch must succeed");
+        assert_eq!(
+            report2.requested_navigation, None,
+            "preventDefault on the child listener must cancel the ancestor link navigation, got {:?}",
+            report2.requested_navigation
         );
     }
 }
