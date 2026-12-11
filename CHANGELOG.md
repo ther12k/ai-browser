@@ -13,6 +13,21 @@ move to a release section when merged via PR.
 - Task 13: interactive form typing and `<form>` submission; password
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
+### Fixed
+- PR #4 review 1/3 (78/100, merge held): POST forms no longer submit as
+  GET — a form asking for POST does not submit at all (POST unsupported),
+  so field values cannot leak into the URL or history; `method` is read
+  case-insensitively, absent/invalid values still default to GET.
+- PR #4 review 1/3: GoBack/GoForward move the history cursor only after
+  the re-fetch succeeds, so a failed traversal can no longer leave
+  Reload targeting a URL the displayed page never reached; GoBack onto
+  the seeded about:blank now restores the blank page (closes the Task 14
+  deferred edge).
+- PR #4 review 1/3: the subagent sends a full snapshot when its
+  reference snapshot was trimmed from the 12-message history window or
+  the previous observation was truncated by the token budget, instead of
+  sending a dangling diff.
+
 ### Security
 - Redteam security suite green throughout Tasks 13–15; PolicyEngine,
   NonceFramer, TaintFilterConfig, DomEpoch never weakened; js_runtime only
