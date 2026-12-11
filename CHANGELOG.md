@@ -6,6 +6,18 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Task 18: connected-tree `getElementById` (depth-first from root only) +
+  `querySelector` (#id, .class, tag) + dynamic class helpers `addClass` /
+  `removeClass` / `toggleClass` in dom_css + js_runtime; class toggling
+  hides/shows elements through the `<style>` cascade and taint filter in a
+  real two-process test. Workspace 56 tests, 0 warnings.
+- Task 17: dynamic DOM — `document.createElement`, `appendChild`,
+  `remove()` in dom_css + js_runtime, monotonic AgentNodeId, SemanticDiff
+  added/removed verified in a real two-process test. Workspace 52 tests,
+  0 warnings.
+- Task 16: `<style>` stylesheet collection + CSS specificity cascade
+  (tag < .class < #id < inline) driving taffy layout and taint_filter.
+  Workspace 48 tests, 0 warnings.
 - Task 15: token-efficient `DiffSemanticTree` / `frame_diff` with fallback
   to full snapshot. Workspace 44 tests, 0 warnings.
 - Task 14: session navigation history (GoBack, GoForward, Reload).
@@ -32,9 +44,11 @@ move to a release section when merged via PR.
   snapshot and sends a full snapshot in the same turn instead of a
   diff whose base is about to disappear — the fallback no longer
   arrives one turn late.
+- Task 17: documented that `getElementById` still scans the full arena
+  after `remove()`; fixed by Task 18 (connected-tree lookup).
 
 ### Security
-- Redteam security suite green throughout Tasks 13–15; PolicyEngine,
+- Redteam security suite green throughout Tasks 13–18; PolicyEngine,
   NonceFramer, TaintFilterConfig, DomEpoch never weakened; js_runtime only
   in tab_renderer, ai_bridge dev-only in tab_renderer.
 
