@@ -59,6 +59,30 @@ impl NavHistory {
         }
     }
 
+    /// The entry `go_back` would move to, without moving the cursor.
+    /// Traversal must only move the cursor after the navigation it
+    /// targets has succeeded (Review 1/3 on PR #4); peeking lets the
+    /// caller fetch first and commit the move afterwards, so a failed
+    /// re-fetch can never leave Reload targeting a URL the displayed
+    /// page never reached.
+    fn peek_back(&self) -> Option<&str> {
+        if self.cursor == 0 {
+            None
+        } else {
+            Some(&self.entries[self.cursor - 1])
+        }
+    }
+
+    /// The entry `go_forward` would move to, without moving the
+    /// cursor. Same fetch-first-commit-later contract as `peek_back`.
+    fn peek_forward(&self) -> Option<&str> {
+        if self.cursor + 1 >= self.entries.len() {
+            None
+        } else {
+            Some(&self.entries[self.cursor + 1])
+        }
+    }
+
     fn current(&self) -> &str {
         &self.entries[self.cursor]
     }
@@ -227,6 +251,44 @@ impl RendererState {
         .await;
         self.push_frame_presented(stream, new_epoch).await;
         Some(new_epoch)
+    }
+
+    /// Restores the seeded `about:blank` document locally: it cannot
+    /// be fetched, so a Back/Forward onto it is a local navigation,
+    /// not an HTTP one. Rebuilds the exact seeded blank document,
+    /// resets the JS context, and commits a new epoch — the post-fetch
+    /// half of `navigate_to`, shared so the blank page a Back lands on
+    /// is identical to the tab's initial page. Returns the new epoch.
+    /// (Review 1/3 on PR #4: about:blank handled explicitly — the
+    /// old code moved the history cursor while the previous page
+    /// stayed displayed, the Task 14 deferred edge.)
+    async fn restore_about_blank(
+        &mut self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) -> DomEpoch {
+        self.doc = Document::parse_simple_html(
+            "about:blank",
+            "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
+        );
+        // Fresh document, fresh JS state, same as navigate_to.
+        self.js.reset_for_navigation();
+        let (new_epoch, _) = self.relayout_and_commit();
+        let _ = write_frame(
+            stream,
+            &IpcEnvelope {
+                tab_id: self.tab_id,
+                request_id: response_id,
+                payload: RendererToShell::NavigationCommitted {
+                    url: "about:blank".to_string(),
+                    title: TaintedText::from_untrusted(self.doc.title.clone()),
+                    epoch: new_epoch,
+                },
+            },
+        )
+        .await;
+        self.push_frame_presented(stream, new_epoch).await;
+        new_epoch
     }
 
     /// Best-effort FramePresented push for the current layout epoch.
@@ -749,23 +811,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ShellToRenderer::GoBack => {
                 // Replay the previous history entry without pushing a
-                // new one (Traverse). At index 0 there is nowhere to
-                // go, and a non-HTTP target (the seeded about:blank)
-                // cannot be fetched — both answer immediately with the
-                // current document so the RPC caller never hangs. If
-                // the re-fetch fails, answer with the current document
-                // too instead of leaving the RPC unanswered.
-                match state.nav_history.go_back().map(|url| url.to_string()) {
-                    Some(target) if is_http_url(&target) => {
+                // new one (Traverse). Peek first, fetch second, move
+                // the cursor only after the navigation succeeds
+                // (Review 1/3 on PR #4): moving it before the fetch
+                // left Reload targeting a URL the displayed page never
+                // reached whenever the re-fetch failed. The seeded
+                // about:blank cannot be fetched at all, so it is
+                // restored locally instead. At index 0 there is
+                // nowhere to go — either way the RPC caller is
+                // answered with the current document so it never hangs.
+                match state.nav_history.peek_back() {
+                    Some(target) if is_http_url(target) => {
+                        let target = target.to_string();
                         if state
                             .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
                             .await
-                            .is_none()
+                            .is_some()
                         {
+                            // Navigation succeeded: only now move the
+                            // cursor onto the document actually shown.
+                            // Nothing else can have moved it in between
+                            // (single-threaded handler), so this must
+                            // land on the same target.
+                            let moved = state.nav_history.go_back();
+                            debug_assert_eq!(moved, Some(target.as_str()));
+                        } else {
                             state
                                 .send_navigation_committed_reply(&mut stream, req_id)
                                 .await;
                         }
+                    }
+                    Some(target) if target == "about:blank" => {
+                        state.restore_about_blank(&mut stream, req_id).await;
+                        let moved = state.nav_history.go_back();
+                        debug_assert_eq!(moved, Some("about:blank"));
                     }
                     _ => {
                         state
@@ -775,24 +854,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             ShellToRenderer::GoForward => {
-                // Mirror of GoBack: replay the next entry, or answer
-                // immediately at the end of history / on a non-HTTP
-                // target so the RPC caller never hangs.
-                match state
-                    .nav_history
-                    .go_forward()
-                    .map(|url| url.to_string())
-                {
-                    Some(target) if is_http_url(&target) => {
+                // Mirror of GoBack: peek, fetch, move the cursor only
+                // on success; restore about:blank locally (it can
+                // only be a forward target if the stack was built
+                // around it, but the arm is explicit either way).
+                // Answer immediately at the end of history so the RPC
+                // caller never hangs.
+                match state.nav_history.peek_forward() {
+                    Some(target) if is_http_url(target) => {
+                        let target = target.to_string();
                         if state
                             .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
                             .await
-                            .is_none()
+                            .is_some()
                         {
+                            let moved = state.nav_history.go_forward();
+                            debug_assert_eq!(moved, Some(target.as_str()));
+                        } else {
                             state
                                 .send_navigation_committed_reply(&mut stream, req_id)
                                 .await;
                         }
+                    }
+                    Some(target) if target == "about:blank" => {
+                        state.restore_about_blank(&mut stream, req_id).await;
+                        let moved = state.nav_history.go_forward();
+                        debug_assert_eq!(moved, Some("about:blank"));
                     }
                     _ => {
                         state
@@ -886,5 +973,36 @@ mod tests {
             None,
             "go_back at index 0 after returning must return None again"
         );
+    }
+
+    #[test]
+    fn nav_history_peek_does_not_move_cursor() {
+        // Review 1/3 on PR #4: traversal peeks the target, fetches,
+        // and only then moves the cursor — so peeking must be a pure
+        // read, and the cursor must still be where the last committed
+        // move (or push) left it.
+        let mut history = NavHistory::new();
+        assert_eq!(history.peek_back(), None, "no entry before the seed");
+        assert_eq!(history.peek_forward(), None, "no entry after the seed");
+        history.push("/a".to_string());
+        history.push("/b".to_string());
+        assert_eq!(history.peek_back(), Some("/a"));
+        assert_eq!(
+            history.current(),
+            "/b",
+            "peeking back must not move the cursor"
+        );
+        assert_eq!(history.peek_forward(), None, "at the end of history");
+        assert_eq!(history.go_back(), Some("/a"));
+        assert_eq!(history.peek_back(), Some("about:blank"));
+        assert_eq!(history.peek_forward(), Some("/b"));
+        assert_eq!(
+            history.current(),
+            "/a",
+            "peeking after a move must not move again"
+        );
+        assert_eq!(history.go_back(), Some("about:blank"));
+        assert_eq!(history.peek_back(), None, "back at the seed");
+        assert_eq!(history.current(), "about:blank");
     }
 }

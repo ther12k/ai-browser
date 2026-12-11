@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1491,6 +1491,246 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     );
 
     // 7. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Serves /page1 (droppable: when `fail_page1` is set the connection
+/// is closed without a response, so the fetch errors) and /page2
+/// (counts loads). Lets a test make a GoBack target fail while the
+/// displayed page stays fetchable.
+async fn serve_failing_back_pages(
+    listener: TcpListener,
+    page1: String,
+    page2_loads: Arc<AtomicUsize>,
+    fail_page1: Arc<AtomicBool>,
+) {
+    loop {
+        let (mut socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => break, // Listener closed.
+        };
+        let page1 = page1.clone();
+        let page2_loads = Arc::clone(&page2_loads);
+        let fail_page1 = Arc::clone(&fail_page1);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            if request.starts_with("GET /page1") && fail_page1.load(Ordering::SeqCst) {
+                // Drop the connection without responding: the fetch
+                // errors, exactly like a dead Back target.
+                return;
+            }
+            let html = if request.starts_with("GET /page2") {
+                let load = page2_loads.fetch_add(1, Ordering::SeqCst) + 1;
+                format!(
+                    "<!DOCTYPE html><html><head><title>Page Two</title></head><body>\
+                    <h1>Page Two (load {load})</h1></body></html>"
+                )
+            } else {
+                page1
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+    }
+}
+
+/// Tier 3 (Review 1/3 on PR #4): a GoBack whose re-fetch fails must
+/// leave the history cursor — and therefore Reload's target — on the
+/// displayed page. Before the fix the cursor moved before the fetch,
+/// so Reload after a failed Back re-fetched the page the user never
+/// reached instead of the page on screen.
+#[tokio::test]
+async fn session_history_failed_go_back_keeps_cursor_on_displayed_page() {
+    // 1. Live local HTTP pages: /page1 is static (droppable),
+    // /page2 counts loads.
+    let page1 = "<!DOCTYPE html><html><head><title>Page One</title></head><body>\
+        <h1>Page One</h1></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let fail_page1 = Arc::new(AtomicBool::new(false));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let page2_url = format!("http://127.0.0.1:{http_port}/page2");
+    let http_server = tokio::spawn(serve_failing_back_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+        Arc::clone(&fail_page1),
+    ));
+
+    // 2. Real tab_renderer child + client.
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("session_history_failed_back").await;
+
+    // 3. Navigate /page1, then /page2 (load 1).
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client
+        .navigate(&mut policy, &page2_url)
+        .await
+        .expect("navigate to page2");
+    assert!(
+        snap.url.ends_with("/page2"),
+        "must be on /page2, got {}",
+        snap.url
+    );
+
+    // 4. Break /page1, then GoBack: the re-fetch fails, so the
+    // displayed page must stay /page2 (load 1) and the call must
+    // still return promptly.
+    fail_page1.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_back())
+        .await
+        .expect("go_back with a failing target must return, not time out")
+        .expect("go_back with a failing target must return Ok");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "failed go_back must return promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        snap.url.ends_with("/page2"),
+        "failed go_back must keep the displayed page, got {}",
+        snap.url
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("load 1")),
+        "failed go_back must not re-fetch anything, nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // 5. Reload must re-fetch the DISPLAYED page (/page2, load 2) —
+    // not the failed Back target. Before the fix the cursor had
+    // already moved to /page1, so Reload re-fetched /page1, failed,
+    // and /page2 stayed at load 1.
+    let snap = client.reload(false).await.expect("reload page2");
+    assert!(
+        snap.url.ends_with("/page2"),
+        "reload after a failed go_back must stay on /page2, got {}",
+        snap.url
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("load 2")),
+        "reload must re-fetch the displayed /page2 ('load 2'), nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for history navigation"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (Review 1/3 on PR #4): GoBack onto the seeded about:blank
+/// must restore the blank page itself — not just move the cursor
+/// while the previous page stays displayed (the Task 14 deferred
+/// edge). GoForward afterwards must return to /page1, proving the
+/// cursor really sits on the blank entry.
+#[tokio::test]
+async fn session_history_go_back_to_about_blank_restores_blank_page() {
+    // 1. Live local HTTP page.
+    let page1 = "<!DOCTYPE html><html><head><title>Page One</title></head><body>\
+        <h1>Page One</h1></body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page1));
+
+    // 2. Real tab_renderer child + client.
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("session_history_blank_back").await;
+
+    // 3. Navigate /page1.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    let snap = client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must be on /page1, got {}",
+        snap.url
+    );
+
+    // 4. GoBack to the seeded blank entry: the document itself must
+    // become about:blank (title "New Tab", the seeded heading).
+    let snap = client.go_back().await.expect("go back to about:blank");
+    assert_eq!(
+        snap.url, "about:blank",
+        "go_back to the seed must restore the blank page, got {}",
+        snap.url
+    );
+    assert_eq!(
+        snap.title.as_untrusted_str(),
+        "New Tab",
+        "restored blank page must carry the seeded title"
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("AI-Native Browser")),
+        "blank page must show its seeded heading, nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // 5. GoForward returns to /page1 — the cursor really moved onto
+    // the blank entry instead of staying put.
+    let snap = client.go_forward().await.expect("go forward to page1");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "go_forward from blank must return to /page1, got {}",
+        snap.url
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for history navigation"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
     shutdown_renderer(&client, &mut child).await;
     drop(client);
     http_server.abort();
