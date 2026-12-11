@@ -83,10 +83,16 @@ fn snapshot(epoch: DomEpoch, url: &str) -> SemanticSnapshot {
 /// never mutates, so the epoch stays put and no `DomEpochAdvanced` push
 /// is emitted — the exact stuck-loop input the Vision Escalation circuit
 /// breaker must detect.
+/// `diff_floor` models the renderer's diff-ring eviction: epochs older
+/// than the floor are no longer available, so `DiffSemanticTree` for
+/// them answers `DiffError::EpochExpired`. Tests start it at
+/// `DomEpoch(0)` (nothing evicted) and may advance it to force the
+/// subagent's fallback to a full snapshot.
 async fn mock_renderer(
     listener: TcpListener,
     shared_epoch: Arc<Mutex<DomEpoch>>,
     advance_on_action: bool,
+    diff_floor: Arc<Mutex<DomEpoch>>,
 ) {
     let (mut stream, _) = listener.accept().await.expect("accept mock renderer");
     let tab_id = TabId(1);
@@ -197,6 +203,36 @@ async fn mock_renderer(
                     if write_frame(&mut stream, &push).await.is_err() {
                         break;
                     }
+                }
+            }
+            ShellToRenderer::DiffSemanticTree { since_epoch } => {
+                let epoch = *shared_epoch.lock().expect("mock epoch lock");
+                let floor = *diff_floor.lock().expect("mock diff floor lock");
+                // Expired when the requested epoch was evicted from the
+                // ring (older than the floor) or is more than one epoch
+                // behind the current one; otherwise return a compact
+                // diff carrying the current first node as "updated".
+                let result = if since_epoch < floor || epoch.0.saturating_sub(since_epoch.0) > 1
+                {
+                    Err(ipc_proto::messages::DiffError::EpochExpired {
+                        oldest_available: floor,
+                    })
+                } else {
+                    Ok(ipc_proto::types::SemanticDiff {
+                        base_epoch: since_epoch,
+                        new_epoch: epoch,
+                        added: Vec::new(),
+                        updated: snapshot(epoch, &url).nodes.into_iter().take(1).collect(),
+                        removed: Vec::new(),
+                    })
+                };
+                let reply = IpcEnvelope {
+                    tab_id,
+                    request_id: req_id,
+                    payload: RendererToShell::SemanticDiff(result),
+                };
+                if write_frame(&mut stream, &reply).await.is_err() {
+                    break;
                 }
             }
             ShellToRenderer::CaptureViewport { .. } => {
@@ -469,6 +505,7 @@ async fn ipc_subagent_e2e() {
         listener,
         Arc::new(Mutex::new(DomEpoch(1))),
         true,
+        Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
     let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
@@ -625,6 +662,7 @@ async fn subagent_pauses_on_user_takeover_and_resumes_at_fresh_epoch() {
         listener,
         Arc::clone(&shared_epoch),
         true,
+        Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
     let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
@@ -924,6 +962,7 @@ async fn subagent_escalates_to_vision_on_stuck_epoch_and_aborts_if_still_stuck()
         listener,
         Arc::new(Mutex::new(DomEpoch(1))),
         false,
+        Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
     let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
@@ -1056,5 +1095,509 @@ async fn subagent_escalates_to_vision_on_stuck_epoch_and_aborts_if_still_stuck()
     assert!(
         saw_image[0],
         "Vision call on step 3 must carry a ContentPart::ImagePng"
+    );
+}
+
+/// Recording provider for the diff test: records, per LLM call, every
+/// framed observation text the subagent shows the model, so the test
+/// can prove step 1 carries a full snapshot, step 2 carries a framed
+/// diff, and step 3 — after the ring evicts the last-observed epoch —
+/// falls back to a full snapshot again.
+///
+/// Script: call 0 clicks Continue (node 1); call 1 advances the mock
+/// ring's eviction floor past epoch 3 (modelling ring eviction) and
+/// clicks Checkout (node 2); call 2+ finishes the task.
+struct DiffRecordingProvider {
+    calls: Mutex<usize>,
+    observed: Arc<Mutex<Vec<Vec<String>>>>,
+    diff_floor: Arc<Mutex<DomEpoch>>,
+}
+
+impl DiffRecordingProvider {
+    fn new(
+        observed: Arc<Mutex<Vec<Vec<String>>>>,
+        diff_floor: Arc<Mutex<DomEpoch>>,
+    ) -> Self {
+        Self {
+            calls: Mutex::new(0),
+            observed,
+            diff_floor,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for DiffRecordingProvider {
+    fn id(&self) -> &str {
+        "mock-diff"
+    }
+
+    fn capabilities(&self, _model_id: &str) -> ModelCapabilities {
+        ModelCapabilities {
+            max_context_tokens: 4096,
+            supports_tools: true,
+            supports_vision: false,
+            supports_prompt_cache: false,
+            supports_reasoning_effort: false,
+            is_local: true,
+        }
+    }
+
+    async fn complete(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let mut calls = self.calls.lock().expect("mock calls lock");
+        let idx = *calls;
+        *calls += 1;
+        {
+            let mut seen = self.observed.lock().expect("observed lock");
+            let mut texts = Vec::new();
+            for message in &req.messages {
+                for part in &message.parts {
+                    if let ContentPart::Text(text) = part {
+                        texts.push(text.clone());
+                    }
+                }
+            }
+            seen.push(texts);
+        }
+        let part = match idx {
+            0 => ContentPart::ToolCall {
+                id: "diff-call-1".to_string(),
+                name: "click".to_string(),
+                arguments: json!({"node_id": 1}),
+            },
+            1 => {
+                // Evict epoch 3 from the mock ring before the next step,
+                // so step 3's diff_since(3) expires and must fall back.
+                *self
+                    .diff_floor
+                    .lock()
+                    .expect("diff floor lock") = DomEpoch(4);
+                ContentPart::ToolCall {
+                    id: "diff-call-2".to_string(),
+                    name: "click".to_string(),
+                    arguments: json!({"node_id": 2}),
+                }
+            }
+            _ => ContentPart::ToolCall {
+                id: "diff-call-3".to_string(),
+                name: "finish_task".to_string(),
+                arguments: json!({
+                    "summary": "clicked Continue then Checkout with diff observations",
+                    "result": {"done": true},
+                }),
+            },
+        };
+        Ok(CompletionResponse {
+            parts: vec![part],
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+        })
+    }
+}
+
+/// Tier 2: delta observations end-to-end. The client answers
+/// `diff_since` with a compact diff for a recent epoch and
+/// `DiffError::EpochExpired` for an evicted one, and the subagent
+/// frames a full snapshot on step 1, a framed diff on step 2 (same
+/// URL, changed epoch), and a full snapshot again on step 3 once the
+/// ring has evicted the last-observed epoch.
+#[tokio::test]
+async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_epoch() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let diff_floor = Arc::new(Mutex::new(DomEpoch(0)));
+    let server = tokio::spawn(mock_renderer(
+        listener,
+        Arc::new(Mutex::new(DomEpoch(1))),
+        true,
+        Arc::clone(&diff_floor),
+    ));
+
+    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+
+    // Modal approver: auto-approve the Checkout confirmation.
+    let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
+    let approver = tokio::spawn(async move {
+        let mut approved = 0;
+        while let Some(prompt) = modal_rx.recv().await {
+            assert!(
+                prompt.request.summary.contains("Checkout"),
+                "expected Checkout modal, got: {}",
+                prompt.request.summary
+            );
+            assert!(
+                prompt.responder.send(true).is_ok(),
+                "modal responder closed"
+            );
+            approved += 1;
+        }
+        approved
+    });
+
+    let (progress_tx, _progress_rx) = mpsc::channel::<SubagentProgressEvent>(64);
+    let client = GatedTabClient::new(stream, TabId(1), modal_tx, None);
+
+    let task = BrowserSubagentTask {
+        task_id: "e2e-diff".to_string(),
+        goal: "Click Continue then Checkout".to_string(),
+        start_url: Some("https://example.com/".to_string()),
+        done_condition: "Checkout clicked".to_string(),
+        allowed_domains: ["https://example.com".to_string()]
+            .into_iter()
+            .collect::<HashSet<String>>(),
+        denied_domains: HashSet::new(),
+        profile_isolation: ProfileIsolation::IsolatedEphemeral,
+        max_steps: 10,
+        timeout_secs: 30,
+        record_keyframes: false,
+    };
+    let (_handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
+    let mut subagent = BrowserSubagent::spawn_new(
+        task,
+        ai_bridge::policy::SessionPolicy::default(),
+        handoff_rx,
+        progress_tx,
+    );
+
+    let observed = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let mut router = ModelRouter::new();
+    router.register(
+        ModelTier::Fast,
+        ModelEndpoint {
+            provider: Arc::new(DiffRecordingProvider::new(
+                Arc::clone(&observed),
+                Arc::clone(&diff_floor),
+            )),
+            model_id: "mock-fast".to_string(),
+            max_output_tokens: 1024,
+        },
+    );
+
+    let artifact = tokio::time::timeout(Duration::from_secs(20), subagent.run(&client, &router))
+        .await
+        .expect("subagent run timed out");
+
+    // --- Direct diff_since checks on the same client (post-run epoch 4) ---
+    let expired = client
+        .diff_since(DomEpoch(0))
+        .await
+        .expect("diff_since RPC must answer");
+    assert!(
+        matches!(
+            expired,
+            Err(ipc_proto::messages::DiffError::EpochExpired { .. })
+        ),
+        "diff_since(DomEpoch(0)) must return EpochExpired, got: {expired:?}"
+    );
+    let fresh = client
+        .diff_since(DomEpoch(4))
+        .await
+        .expect("diff_since RPC must answer");
+    let diff = fresh.expect("recent epoch must return Ok(diff)");
+    assert_eq!(diff.base_epoch, DomEpoch(4));
+    assert_eq!(diff.new_epoch, DomEpoch(4));
+    assert!(
+        !diff.updated.is_empty(),
+        "recent diff must carry the updated node, got: {diff:?}"
+    );
+
+    drop(client);
+    drop(subagent);
+    let approved_modals = tokio::time::timeout(Duration::from_secs(5), approver)
+        .await
+        .expect("approver timed out")
+        .expect("approver panicked");
+    server.abort();
+
+    // --- Assertions ---
+    assert_eq!(
+        artifact.status,
+        SubagentStatus::Succeeded,
+        "artifact: {artifact:?}"
+    );
+    assert_eq!(artifact.total_steps, 2, "trace: {:?}", artifact.trace);
+    assert_eq!(approved_modals, 1, "exactly one Checkout modal approval expected");
+
+    let observed = observed.lock().expect("observed lock");
+    assert_eq!(
+        observed.len(),
+        3,
+        "expected 3 LLM calls (2 clicks + finish), got {}",
+        observed.len()
+    );
+    // Each call's request carries the full history, so the newest
+    // observation is the last Text part of that call.
+    let latest = |call: usize| -> &str {
+        observed[call]
+            .last()
+            .expect("each call must carry at least one Text part")
+    };
+    // Step 1: full snapshot of the post-navigation epoch 2.
+    assert!(
+        latest(0).contains("epoch=2"),
+        "step 1 must observe a full snapshot with epoch=2, saw: {}",
+        latest(0)
+    );
+    assert!(
+        !latest(0).contains("diff base_epoch="),
+        "step 1 must not carry a diff, saw: {}",
+        latest(0)
+    );
+    // Step 2: framed diff since epoch 2, same URL.
+    assert!(
+        latest(1).contains("diff base_epoch=2"),
+        "step 2 must observe a framed diff with base_epoch=2, saw: {}",
+        latest(1)
+    );
+    // Step 3: the ring evicted epoch 3, so the subagent falls back to a
+    // full snapshot of epoch 4.
+    assert!(
+        latest(2).contains("epoch=4"),
+        "step 3 must fall back to a full snapshot with epoch=4, saw: {}",
+        latest(2)
+    );
+    assert!(
+        !latest(2).contains("diff base_epoch="),
+        "step 3 must not carry a diff after expiry, saw: {}",
+        latest(2)
+    );
+}
+
+/// Scripted provider for the trimmed-snapshot test: clicks Continue
+/// (node 1) on calls 0..=4 so the epoch advances by exactly one per
+/// step and every `diff_since` succeeds, then finishes on call 5.
+/// Records every framed observation text the LLM is shown.
+struct TrimRecordingProvider {
+    calls: Mutex<usize>,
+    observed: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl TrimRecordingProvider {
+    fn new(observed: Arc<Mutex<Vec<Vec<String>>>>) -> Self {
+        Self {
+            calls: Mutex::new(0),
+            observed,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for TrimRecordingProvider {
+    fn id(&self) -> &str {
+        "mock-trim"
+    }
+
+    fn capabilities(&self, _model_id: &str) -> ModelCapabilities {
+        ModelCapabilities {
+            max_context_tokens: 4096,
+            supports_tools: true,
+            supports_vision: false,
+            supports_prompt_cache: false,
+            supports_reasoning_effort: false,
+            is_local: true,
+        }
+    }
+
+    async fn complete(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let mut calls = self.calls.lock().expect("mock calls lock");
+        let idx = *calls;
+        *calls += 1;
+        {
+            let mut seen = self.observed.lock().expect("observed lock");
+            let mut texts = Vec::new();
+            for message in &req.messages {
+                for part in &message.parts {
+                    if let ContentPart::Text(text) = part {
+                        texts.push(text.clone());
+                    }
+                }
+            }
+            seen.push(texts);
+        }
+        let part = if idx < 5 {
+            ContentPart::ToolCall {
+                id: format!("trim-call-{}", idx + 1),
+                name: "click".to_string(),
+                arguments: json!({"node_id": 1}),
+            }
+        } else {
+            ContentPart::ToolCall {
+                id: "trim-call-finish".to_string(),
+                name: "finish_task".to_string(),
+                arguments: json!({
+                    "summary": "clicked Continue five times; snapshot fallback observed",
+                    "result": {"done": true},
+                }),
+            }
+        };
+        Ok(CompletionResponse {
+            parts: vec![part],
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+        })
+    }
+}
+
+/// Tier 2 (Review 1/3 on PR #4, corrected in Review 2/3): a diff
+/// chain whose reference snapshot would be trimmed out of the
+/// 12-message history window must fall back to a full snapshot IN
+/// THE SAME TURN — not one turn late. The ring never evicts anything
+/// here (diff_floor stays 0), so the trim is the only possible
+/// fallback trigger. History grows by three messages per step
+/// (observation + assistant call + tool result), so the step-1
+/// snapshot would be trimmed by step 5's own push+trim: step 5 must
+/// observe a full snapshot (epoch 6) in that same turn, and step 6
+/// diffs again off the fresh step-5 snapshot (base_epoch=6).
+#[tokio::test]
+async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let diff_floor = Arc::new(Mutex::new(DomEpoch(0)));
+    let server = tokio::spawn(mock_renderer(
+        listener,
+        Arc::new(Mutex::new(DomEpoch(1))),
+        true,
+        Arc::clone(&diff_floor),
+    ));
+
+    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+
+    // No modal is expected: only Continue (node 1) is ever clicked.
+    let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
+
+    let (progress_tx, _progress_rx) = mpsc::channel::<SubagentProgressEvent>(64);
+    let client = GatedTabClient::new(stream, TabId(1), modal_tx, None);
+
+    let task = BrowserSubagentTask {
+        task_id: "e2e-trim".to_string(),
+        goal: "Click Continue five times".to_string(),
+        start_url: Some("https://example.com/".to_string()),
+        done_condition: "Continue clicked five times".to_string(),
+        allowed_domains: ["https://example.com".to_string()]
+            .into_iter()
+            .collect::<HashSet<String>>(),
+        denied_domains: HashSet::new(),
+        profile_isolation: ProfileIsolation::IsolatedEphemeral,
+        max_steps: 10,
+        timeout_secs: 30,
+        record_keyframes: false,
+    };
+    let (_handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
+    let mut subagent = BrowserSubagent::spawn_new(
+        task,
+        ai_bridge::policy::SessionPolicy::default(),
+        handoff_rx,
+        progress_tx,
+    );
+
+    let observed = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let mut router = ModelRouter::new();
+    router.register(
+        ModelTier::Fast,
+        ModelEndpoint {
+            provider: Arc::new(TrimRecordingProvider::new(Arc::clone(&observed))),
+            model_id: "mock-fast".to_string(),
+            max_output_tokens: 1024,
+        },
+    );
+
+    let artifact = tokio::time::timeout(Duration::from_secs(20), subagent.run(&client, &router))
+        .await
+        .expect("subagent run timed out");
+
+    drop(client);
+    drop(subagent);
+    server.abort();
+
+    // --- Assertions ---
+    assert_eq!(
+        artifact.status,
+        SubagentStatus::Succeeded,
+        "artifact: {artifact:?}"
+    );
+    assert_eq!(artifact.total_steps, 5, "trace: {:?}", artifact.trace);
+    // (5 browser actions; the 6th step's finish_task adds no trace
+    // entry, same as the existing diff test's total_steps of 2 for
+    // 2 clicks + finish.)
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for Continue clicks"
+    );
+
+    let observed = observed.lock().expect("observed lock");
+    assert_eq!(
+        observed.len(),
+        6,
+        "expected 6 LLM calls (5 clicks + finish), got {}",
+        observed.len()
+    );
+    // Each call's request carries the full history, so the newest
+    // observation is the last Text part of that call.
+    let latest = |call: usize| -> &str {
+        observed[call]
+            .last()
+            .expect("each call must carry at least one Text part")
+    };
+    // Step 1: full snapshot of the post-navigation epoch 2.
+    assert!(
+        latest(0).contains("epoch=2"),
+        "step 1 must observe a full snapshot with epoch=2, saw: {}",
+        latest(0)
+    );
+    assert!(
+        !latest(0).contains("diff base_epoch="),
+        "step 1 must not carry a diff, saw: {}",
+        latest(0)
+    );
+    // Steps 2–4: framed diffs, one epoch behind each time.
+    for call in 1..=3 {
+        assert!(
+            latest(call).contains(&format!("diff base_epoch={}", call + 1)),
+            "step {} must observe a framed diff with base_epoch={}, saw: {}",
+            call + 1,
+            call + 1,
+            latest(call)
+        );
+    }
+    // Step 5: the step-1 snapshot would be trimmed out of the
+    // 12-message window by this step's own push+trim, so the
+    // subagent must fall back to a full snapshot (epoch 6) in the
+    // same turn instead of sending a diff whose base is about to
+    // disappear.
+    assert!(
+        latest(4).contains("epoch=6"),
+        "step 5 must fall back to a full snapshot with epoch=6, saw: {}",
+        latest(4)
+    );
+    assert!(
+        !latest(4).contains("diff base_epoch="),
+        "step 5 must not carry a diff when its reference snapshot is trimmed this turn, saw: {}",
+        latest(4)
+    );
+    // Step 6: diffs again, now off the fresh step-5 snapshot.
+    assert!(
+        latest(5).contains("diff base_epoch=6"),
+        "step 6 must observe a framed diff with base_epoch=6 off the step-5 snapshot, saw: {}",
+        latest(5)
+    );
+    // And the reference snapshot itself must actually be gone from
+    // the history the model sees on step 5 — not merely unused.
+    assert!(
+        !observed[4]
+            .iter()
+            .any(|text| text.contains("epoch=2 url=")),
+        "the step-1 snapshot (epoch=2) must have been trimmed from the history by step 5"
     );
 }

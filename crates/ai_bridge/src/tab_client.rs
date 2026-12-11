@@ -23,8 +23,10 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
-use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer};
-use ipc_proto::types::{DomEpoch, RequestId, SemanticSnapshot, TabId, TaintedText};
+use ipc_proto::messages::{
+    AgentAction, DiffError, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer,
+};
+use ipc_proto::types::{DomEpoch, RequestId, SemanticDiff, SemanticSnapshot, TabId, TaintedText};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -210,6 +212,70 @@ impl GatedTabClient {
             })
     }
 
+    /// Send an unsolicited human key press to the renderer
+    /// (fire-and-forget): the renderer sends no RPC reply to
+    /// `HumanKeyInput`, so no waiter is registered — the resulting
+    /// `DomEpochAdvanced` / `FramePresented` / `NavigationCommitted`
+    /// pushes arrive via the push channel instead. Honors
+    /// `is_disconnected()` exactly like `send_human_click`.
+    pub async fn send_human_key(
+        &self,
+        key: impl Into<String>,
+        modifiers: u8,
+    ) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::HumanKeyInput {
+                key: key.into(),
+                modifiers,
+            },
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope)
+            .await
+            .map_err(|err| {
+                self.disconnected.store(true, Ordering::Release);
+                format!("ipc human key write failed: {err}")
+            })
+    }
+
+    /// Send a navigation-history RPC (`GoBack` / `GoForward` /
+    /// `Reload`) and return the fresh snapshot afterwards. The
+    /// renderer always answers with `NavigationCommitted` — directly
+    /// after traversing, or immediately with the current document at
+    /// a history bound / on a non-HTTP URL — so this never hangs on a
+    /// no-op traversal.
+    async fn navigate_history(&self, payload: ShellToRenderer) -> Result<SemanticSnapshot, String> {
+        match self.send_request(payload).await? {
+            RendererToShell::NavigationCommitted { .. } => self.snapshot(false).await,
+            other => Err(format!(
+                "unexpected IPC response to navigation history RPC: {other:?}"
+            )),
+        }
+    }
+
+    /// Go back one entry in the tab's session history.
+    pub async fn go_back(&self) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::GoBack).await
+    }
+
+    /// Go forward one entry in the tab's session history.
+    pub async fn go_forward(&self) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::GoForward).await
+    }
+
+    /// Re-fetch the current document. `bypass_cache` is accepted for
+    /// API compatibility; the renderer holds no cache, so it is
+    /// ignored there.
+    pub async fn reload(&self, bypass_cache: bool) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::Reload { bypass_cache })
+            .await
+    }
+
     /// Send one RPC and await the response paired by `RequestId`.
     ///
     /// Fail-fast: if the reader has already reported the renderer gone,
@@ -325,6 +391,25 @@ async fn reader_loop(
 impl SubagentTabHandle for GatedTabClient {
     fn tab_id(&self) -> TabId {
         self.tab_id
+    }
+
+    /// Ask the renderer for the `SemanticDiff` since `since_epoch`.
+    /// The outer `Err` is a transport/RPC failure; the inner `Err`
+    /// (`DiffError::EpochExpired`) means the ring evicted that epoch
+    /// and the caller must fall back to a full snapshot.
+    async fn diff_since(
+        &self,
+        since_epoch: DomEpoch,
+    ) -> Result<Result<SemanticDiff, DiffError>, String> {
+        match self
+            .send_request(ShellToRenderer::DiffSemanticTree { since_epoch })
+            .await?
+        {
+            RendererToShell::SemanticDiff(res) => Ok(res),
+            other => Err(format!(
+                "unexpected IPC response to DiffSemanticTree: {other:?}"
+            )),
+        }
     }
 
     async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String> {

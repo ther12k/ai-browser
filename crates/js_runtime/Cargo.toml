@@ -9,3 +9,4 @@ dom_css.workspace = true
 ipc_proto.workspace = true
 thiserror.workspace = true
 boa_engine.workspace = true
+url.workspace = true
