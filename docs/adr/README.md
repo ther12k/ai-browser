@@ -19,13 +19,18 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 
 | 0007 | Dynamic DOM (createElement/appendChild/remove) + SemanticDiff added/removed | Accepted 2026-12-11 (Task 17) |
 | 0008 | Connected-tree getElementById + querySelector + class toggling | Accepted 2026-12-11 (Task 18, Gemini approved 09:15 WIB) |
+| 0009 | addEventListener (click, input, submit) with real JS callbacks | Accepted 2026-12-11 (Task 19, Gemini approved 09:31 WIB; workspace 76 tests, 0 warnings) |
+| 0010 | getInnerText alias + this-binding for inline handlers | Accepted 2026-12-11 (Task 20, Gemini approved 09:43 WIB; workspace 79 tests, 0 warnings; Tier 3 "Clicks: 2" mismatch resolved as option (a), fix folded into Task 21) |
+| 0011 | event.preventDefault() & removeEventListener | Accepted 2026-12-11 (Task 21, Gemini approved 09:54 WIB; workspace 82 tests, 0 warnings; includes Task 20 Tier 3 option (a) fix) |
+| 0012 | event propagation control (stopPropagation/stopImmediatePropagation + live defaultPrevented) | Accepted 2026-12-11 (Task 22, Gemini approved 10:26 WIB; workspace 85 tests, 0 warnings; same-target semantics only, no bubbling) |
+| 0013 | click event bubbling + event.target & event.currentTarget | Accepted 2026-12-11 (Task 23, Gemini approved 10:32 WIB; workspace 88 tests, 0 warnings; snapshot bubble path, node-count cap) |
+| 0014 | this-binding in addEventListener callbacks + ancestor <a href> resolution | Accepted 2026-12-11 (Task 24, Gemini approved 10:45 WIB; workspace 91 tests, 0 warnings; shared currentTarget handle for this === e.currentTarget, bubble-path-first navigation) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 
-ADRs 0009–0011 follow in later PRs: 0009 addEventListener (Task 19),
-0010 getInnerText / this-binding (Task 20), 0011 preventDefault /
-removeEventListener (Task 21). ADRs 0009–0037 are reserved for Tasks 19–47
-(PRs 3–9); 0038 is the next free number after that range and was taken by
-this review fix, so future task ADRs continue from 0039.
+ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0037 are
+reserved for Tasks 25–47 (PRs 4–9); 0038 is the next free number after that
+range and was taken by the PR #5 review fix, so future task ADRs continue
+from 0039.
 
 ## How it works going forward
 

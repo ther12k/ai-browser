@@ -6,6 +6,43 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Task 24: `this` bound to the currentTarget element handle in
+  `addEventListener` callbacks (the same handle object exposed as
+  `event.currentTarget`, so `this === e.currentTarget` inside a regular
+  function listener) + Click resolves the default `<a href>` navigation
+  from the bubble path (nearest `<a>` with an href starting at the clicked
+  node). Workspace 91 tests, 0 warnings.
+- Task 23: click event bubbling — the Click arm pre-computes the bubble
+  path (target → parent → … → root, capped at the node count) and invokes
+  each node's "click" listeners in order, breaking on `stopPropagation`;
+  the event object gains read-only `target` (original node) and
+  `currentTarget` (node whose listeners are running) element handles.
+  Workspace 88 tests, 0 warnings.
+- Task 22: `stopPropagation()` / `stopImmediatePropagation()` + a live
+  read-only `defaultPrevented` getter on the event object; the Submit arm
+  skips the enclosing form's listeners when propagation is stopped;
+  `invoke_listeners` breaks out of the same-target loop on immediate stop.
+  Workspace 85 tests, 0 warnings.
+- Task 21: `event.preventDefault()` (cancelling `<a href>` navigation and
+  `<form>` GET submission) + `el.removeEventListener(eventType, callback)`
+  in js_runtime — lightweight event object (type + preventDefault) passed
+  as argument 0 to addEventListener callbacks; `removeEventListener`
+  matches by JS object identity via `JsObject::equals` (Boa 0.20,
+  verified). Also applies the Task 20 Tier 3 option (a) fix (onclick
+  appends `this.setText('Clicks: ' + c)`, asserts "Clicks: 2"). Workspace
+  82 tests, 0 warnings.
+- Task 20: `getInnerText()` (direct alias of `getText()`) + `this`-binding
+  for inline onclick/onsubmit handlers in js_runtime, so `this.getAttribute`
+  / `this.setAttribute` resolve to the clicked element / owning form;
+  shared error classification between eval paths. Workspace 79 tests,
+  0 warnings. Gemini approved 2026-12-11 09:43 WIB; the Tier 3 "Clicks: 2"
+  mismatch was resolved as option (a) — the onclick fix is folded into
+  Task 21.
+- Task 19: `addEventListener` (click, input, submit) with real JS callbacks
+  in js_runtime — HashMap registry on HostBridge, registration-order
+  dispatch (submit: target first, then form, deduplicated), listeners
+  cleared on navigation; 4 new tests (brief asked 3; extra submit-order
+  test required by test standard §4). Workspace 76 tests, 0 warnings.
 - Task 18: connected-tree `getElementById` (depth-first from root only) +
   `querySelector` (#id, .class, tag) + dynamic class helpers `addClass` /
   `removeClass` / `toggleClass` in dom_css + js_runtime; class toggling
