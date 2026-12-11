@@ -27,10 +27,11 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0014 | this-binding in addEventListener callbacks + ancestor <a href> resolution | Accepted 2026-12-11 (Task 24, Gemini approved 10:45 WIB; workspace 91 tests, 0 warnings; shared currentTarget handle for this === e.currentTarget, bubble-path-first navigation) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
+| 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
 
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0037 are
 reserved for Tasks 25–47 (PRs 4–9); 0038 was taken by the PR #5 review
-fix and 0039 by the PR #6 review fix, so the next free number is 0040.
+fix and 0039 by the PR #6 review fix, so the next free number is 0041.
 
 ## How it works going forward
 

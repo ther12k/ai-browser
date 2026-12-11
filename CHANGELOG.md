@@ -63,6 +63,12 @@ move to a release section when merged via PR.
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
 ### Fixed
+- PR #6 review 2/3 (89/100, merge held): a callback removed and then
+  re-registered during dispatch no longer runs in that dispatch — each
+  `addEventListener` registration now carries a distinct ID and
+  `invoke_listeners` checks liveness by ID; the re-registered copy runs
+  on later dispatches. Regression test covers remove-then-re-add across
+  two dispatches.
 - PR #6 review 1/3 (82/100, merge held): a canceled checkbox click no
   longer flips `checked` — the toggle is a default action cancelled by
   `preventDefault()`; an uncanceled click still toggles both ways.
