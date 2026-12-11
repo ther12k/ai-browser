@@ -1,0 +1,10 @@
+[package]
+name = "layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipc_proto.workspace = true
+dom_css.workspace = true
+taffy.workspace = true

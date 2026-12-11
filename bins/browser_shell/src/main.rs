@@ -1,0 +1,1120 @@
+mod compositor_pass;
+mod panel_state;
+mod ui_layout;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
+use std::time::Duration;
+
+use ai_bridge::adapters::anthropic::AnthropicProvider;
+use ai_bridge::adapters::gemini::GeminiProvider;
+use ai_bridge::adapters::openai_compat::OpenAiCompatProvider;
+use ai_bridge::dispatch::ModalPrompt;
+use ai_bridge::policy::SessionPolicy;
+use ai_bridge::provider::{ModelCapabilities, ModelTier};
+use ai_bridge::router::{ModelEndpoint, ModelRouter};
+use ai_bridge::subagent::{
+    BrowserSubagent, BrowserSubagentTask, HandoffState, ProfileIsolation, SubagentArtifact,
+    SubagentProgressEvent,
+};
+use ai_bridge::tab_client::GatedTabClient;
+use compositor::shm::ShmFrameStore;
+use compositor::som_overlay::{build_som_instances, SomBoxInstance};
+use compositor::{SOM_OVERLAY_WGSL, VIEWPORT_WGSL};
+use compositor_pass::ViewportRenderArgs;
+use ipc_proto::messages::RendererToShell;
+use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, ShmFrameDescriptor, TabId, TaintedText};
+use panel_state::{PanelUiAction, TabSidePanelState};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+/// Max Set-of-Mark badge instances uploaded per frame.
+const MAX_SOM_INSTANCES: usize = 256;
+
+/// Async events pushed from Tokio IPC/subagent tasks into the non-blocking `winit` loop.
+pub enum ShellWakeEvent {
+    SubagentProgress(SubagentProgressEvent),
+    /// Final artifact of a background `BrowserSubagent` run, delivered
+    /// after its `Completed` progress event.
+    SubagentCompleted(SubagentArtifact),
+    ModalRequested(ModalPrompt),
+    DomEpochAdvanced { tab_id: TabId, new_epoch: DomEpoch },
+    FramePresented { tab_id: TabId, frame: ShmFrameDescriptor },
+    NavigationCommitted {
+        tab_id: TabId,
+        url: String,
+        title: TaintedText,
+        epoch: DomEpoch,
+    },
+}
+
+/// wgpu + egui state created once the window exists (`ApplicationHandler::resumed`).
+struct GpuState {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    viewport_pipeline: wgpu::RenderPipeline,
+    som_pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    tab_texture: wgpu::Texture,
+    tab_bind_group: wgpu::BindGroup,
+    tab_texture_size: (u32, u32),
+    som_instance_buffer: wgpu::Buffer,
+    shm: ShmFrameStore,
+}
+
+impl GpuState {
+    /// Synchronous wrapper: wgpu adapter/device requests are async, so run
+    /// them on a scratch current-thread runtime inside `resumed`.
+    fn new(
+        window: &Arc<Window>,
+        egui_ctx: &egui::Context,
+        shm_dir: PathBuf,
+    ) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("scratch tokio runtime: {err}"))?;
+        rt.block_on(Self::new_async(window, egui_ctx, shm_dir))
+    }
+
+    async fn new_async(
+        window: &Arc<Window>,
+        egui_ctx: &egui::Context,
+        shm_dir: PathBuf,
+    ) -> Result<Self, String> {
+        let size = window.inner_size();
+        // wgpu 23: Instance::new takes the descriptor by value
+        // (wgpu 24 changed it to a reference).
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(Arc::clone(window))
+            .map_err(|err| format!("create_surface: {err}"))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| "no suitable wgpu adapter found".to_string())?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("browser_shell"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(|err| format!("request_device: {err}"))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb)
+            .or_else(|| {
+                caps.formats
+                    .iter()
+                    .copied()
+                    .find(|f| *f == wgpu::TextureFormat::Rgba8UnormSrgb)
+            })
+            .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| "surface has no default configuration".to_string())?;
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        if let Some(alpha) = caps.alpha_modes.first() {
+            config.alpha_mode = *alpha;
+        }
+        surface.configure(&device, &config);
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, None, 1, false);
+
+        let bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tab_texture_bind_group_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float {
+                                filterable: true,
+                            },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(
+                            wgpu::SamplerBindingType::Filtering,
+                        ),
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shell_pipeline_layout"),
+                bind_group_layouts: &[&bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let viewport_pipeline = Self::make_pipeline(
+            &device,
+            "viewport_pipeline",
+            VIEWPORT_WGSL,
+            &pipeline_layout,
+            &[],
+            format,
+            Some(wgpu::BlendState::REPLACE),
+        );
+        let som_pipeline = Self::make_pipeline(
+            &device,
+            "som_overlay_pipeline",
+            SOM_OVERLAY_WGSL,
+            &pipeline_layout,
+            &[SomBoxInstance::vertex_layout()],
+            format,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tab_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let (tab_texture, tab_bind_group) =
+            Self::make_tab_texture(&device, &bind_group_layout, &sampler, 1, 1);
+        let som_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("som_instance_buffer"),
+            size: (MAX_SOM_INSTANCES * std::mem::size_of::<SomBoxInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shm = ShmFrameStore::new(shm_dir).map_err(|err| format!("shm store: {err}"))?;
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            egui_state,
+            egui_renderer,
+            viewport_pipeline,
+            som_pipeline,
+            bind_group_layout,
+            sampler,
+            tab_texture,
+            tab_bind_group,
+            tab_texture_size: (1, 1),
+            som_instance_buffer,
+            shm,
+        })
+    }
+
+    fn make_pipeline(
+        device: &wgpu::Device,
+        label: &str,
+        shader_src: &str,
+        layout: &wgpu::PipelineLayout,
+        vertex_buffers: &[wgpu::VertexBufferLayout<'_>],
+        format: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: vertex_buffers,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    }
+
+    fn make_tab_texture(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tab_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tab_texture_bind_group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        (texture, bind_group)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.config.width == width && self.config.height == height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn configure(&mut self) {
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Upload the latest shared-memory RGBA frame, recreating the tab
+    /// texture + bind group when the frame size changed.
+    fn upload_frame(
+        &mut self,
+        frame: &ShmFrameDescriptor,
+    ) -> Result<(), compositor::shm::ShmError> {
+        if frame.width == 0 || frame.height == 0 {
+            return Ok(());
+        }
+        if (frame.width, frame.height) != self.tab_texture_size {
+            let (texture, bind_group) = Self::make_tab_texture(
+                &self.device,
+                &self.bind_group_layout,
+                &self.sampler,
+                frame.width,
+                frame.height,
+            );
+            self.tab_texture = texture;
+            self.tab_bind_group = bind_group;
+            self.tab_texture_size = (frame.width, frame.height);
+        }
+        self.shm
+            .upload_to_wgpu_texture(&self.queue, &self.tab_texture, frame)
+    }
+}
+
+struct BrowserShellApp {
+    window: Option<Arc<Window>>,
+    gpu: Option<GpuState>,
+    panel_state: TabSidePanelState,
+    egui_ctx: egui::Context,
+    tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
+    subagent_req_tx: mpsc::Sender<SubagentRequest>,
+    exiting: Arc<AtomicBool>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shm_dir: PathBuf,
+    pending_frame: Option<ShmFrameDescriptor>,
+}
+
+impl BrowserShellApp {
+    fn new(
+        tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
+        subagent_req_tx: mpsc::Sender<SubagentRequest>,
+        exiting: Arc<AtomicBool>,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        shm_dir: PathBuf,
+    ) -> Self {
+        Self {
+            window: None,
+            gpu: None,
+            panel_state: TabSidePanelState::new(TabId(1)),
+            egui_ctx: egui::Context::default(),
+            tab_client,
+            subagent_req_tx,
+            exiting,
+            shutdown_tx,
+            shm_dir,
+            pending_frame: None,
+        }
+    }
+
+    /// Run one egui pass and return the viewport rect plus the full output.
+    /// The side-panel state machine advances here, with or without a GPU.
+    fn run_shell_ui(&mut self, raw_input: egui::RawInput) -> (egui::Rect, egui::FullOutput) {
+        let mut viewport_rect = egui::Rect::NOTHING;
+        let egui_ctx = self.egui_ctx.clone();
+        let output = egui_ctx.run(raw_input, |ctx| {
+            let layout = ui_layout::build_shell_ui(ctx, &mut self.panel_state);
+            for action in layout.actions {
+                // StartTask is the one action the panel cannot complete on
+                // its own: it needs the background Tokio bridge (live
+                // GatedTabClient + ModelRouter). Hand it over there.
+                if let PanelUiAction::StartTask { goal, start_url } = &action {
+                    let goal = goal.clone();
+                    let start_url = start_url.clone();
+                    self.panel_state.handle_ui_action(action);
+                    self.start_subagent(goal, start_url);
+                    continue;
+                }
+                self.panel_state.handle_ui_action(action);
+            }
+            viewport_rect = layout.viewport_rect;
+        });
+        (viewport_rect, output)
+    }
+
+    /// Launch a live `BrowserSubagent` for the goal entered in the side
+    /// panel: fresh handoff channel (attached to the panel so Take Over /
+    /// Resume / Cancel work), then hand the request to the background
+    /// Tokio bridge, which owns the live `Arc<GatedTabClient>` and the
+    /// `Arc<ModelRouter>` built by `router_from_env()`. If the bridge is
+    /// gone the request is dropped with a log line; the panel stays Idle.
+    fn start_subagent(&mut self, goal: String, start_url: Option<String>) {
+        let (handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
+        self.panel_state.attach_handoff_channel(handoff_tx);
+        let req = SubagentRequest {
+            goal,
+            start_url,
+            handoff_rx,
+        };
+        if self.subagent_req_tx.try_send(req).is_err() {
+            tracing::warn!("subagent request channel closed; cannot start task");
+        }
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(win) = self.window.clone() else {
+            return;
+        };
+        let scale = win.scale_factor() as f32;
+
+        // --- egui input + UI pass (panel state advances even without a GPU) ---
+        let (viewport_rect, mut full_output) = if let Some(gpu) = self.gpu.as_mut() {
+            let raw_input = gpu.egui_state.take_egui_input(&win);
+            self.run_shell_ui(raw_input)
+        } else {
+            self.run_shell_ui(egui::RawInput::default())
+        };
+        if let Some(gpu) = self.gpu.as_mut() {
+            let platform_output = std::mem::take(&mut full_output.platform_output);
+            gpu.egui_state
+                .handle_platform_output(&win, platform_output);
+        }
+
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        // --- Upload the latest tab frame, if one arrived since last paint. ---
+        if let Some(frame) = self.pending_frame.take() {
+            if let Err(err) = gpu.upload_frame(&frame) {
+                tracing::warn!("tab frame upload failed: {err}");
+            }
+        }
+
+        // --- Set-of-Mark instances from the live semantic snapshot. ---
+        let mut som_instances: Vec<SomBoxInstance> = Vec::new();
+        if let Some(client) = self.tab_client.get() {
+            let snap = client.live_snapshot_receiver().borrow().clone();
+            let boxes: Vec<(AgentNodeId, Rect)> = snap
+                .nodes
+                .iter()
+                .filter(|n| n.interactive)
+                .map(|n| (n.id, n.bounds))
+                .collect();
+            som_instances =
+                build_som_instances(&boxes, snap.viewport.width, snap.viewport.height);
+        }
+        let som_count = som_instances.len().min(MAX_SOM_INSTANCES) as u32;
+        if som_count > 0 {
+            gpu.queue.write_buffer(
+                &gpu.som_instance_buffer,
+                0,
+                bytemuck::cast_slice(&som_instances[..som_count as usize]),
+            );
+        }
+
+        // --- Pixel scissor: viewport rect * scale, clamped to surface bounds. ---
+        let (surf_w, surf_h) = (gpu.config.width, gpu.config.height);
+        let sx = ((viewport_rect.min.x * scale).max(0.0) as u32).min(surf_w);
+        let sy = ((viewport_rect.min.y * scale).max(0.0) as u32).min(surf_h);
+        let sw = ((viewport_rect.width() * scale).max(0.0) as u32)
+            .min(surf_w.saturating_sub(sx));
+        let sh = ((viewport_rect.height() * scale).max(0.0) as u32)
+            .min(surf_h.saturating_sub(sy));
+
+        // --- Acquire the surface texture (reconfigure on Lost/Outdated). ---
+        let surface_texture = match gpu.surface.get_current_texture() {
+            Ok(t) => t,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.configure();
+                win.request_redraw();
+                return;
+            }
+            Err(wgpu::SurfaceError::Timeout) => return,
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                tracing::error!("wgpu out of memory; exiting shell");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        // --- egui tessellation + texture deltas. ---
+        let egui::FullOutput {
+            shapes,
+            textures_delta,
+            pixels_per_point,
+            ..
+        } = full_output;
+        let paint_jobs = self
+            .egui_ctx
+            .tessellate(shapes, pixels_per_point);
+        for (id, delta) in &textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+        for id in &textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        // --- One encoder: Pass 1-2 (viewport + SOM), then Pass 3-4 (egui, Load). ---
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [surf_w, surf_h],
+            pixels_per_point: scale,
+        };
+        let mut encoder = gpu.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("shell_frame"),
+            },
+        );
+        let egui_cmd_buffers = gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+        compositor_pass::encode_viewport_and_som_passes(
+            &mut encoder,
+            &ViewportRenderArgs {
+                target_view: &view,
+                tab_texture_bind_group: &gpu.tab_bind_group,
+                viewport_pipeline: &gpu.viewport_pipeline,
+                som_overlay_pipeline: &gpu.som_pipeline,
+                scissor: (sx, sy, sw, sh),
+                draw_som_badges: som_count > 0,
+                som_instance_buffer: &gpu.som_instance_buffer,
+                som_badge_count: som_count,
+            },
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            gpu.egui_renderer
+                .render(&mut pass, &paint_jobs, &screen_descriptor);
+        }
+        gpu.queue.submit(
+            egui_cmd_buffers
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        surface_texture.present();
+    }
+}
+
+impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            let attrs = Window::default_attributes()
+                .with_title("AI-Native Rust Browser")
+                .with_inner_size(winit::dpi::LogicalSize::new(1320.0, 840.0));
+            let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
+            match GpuState::new(&win, &self.egui_ctx, self.shm_dir.clone()) {
+                Ok(gpu) => {
+                    tracing::info!("browser_shell wgpu pipeline initialized");
+                    self.gpu = Some(gpu);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "wgpu init failed ({err}); shell continues without GPU rendering"
+                    );
+                }
+            }
+            self.window = Some(win);
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellWakeEvent) {
+        match event {
+            ShellWakeEvent::SubagentProgress(ev) => self.panel_state.on_progress_event(ev),
+            ShellWakeEvent::SubagentCompleted(artifact) => {
+                self.panel_state.on_subagent_completed(artifact)
+            }
+            ShellWakeEvent::ModalRequested(prompt) => self.panel_state.on_modal_prompt(prompt),
+            ShellWakeEvent::DomEpochAdvanced { new_epoch, .. } => {
+                self.panel_state.on_dom_epoch_advanced(new_epoch);
+            }
+            ShellWakeEvent::NavigationCommitted { epoch, .. } => {
+                self.panel_state.on_dom_epoch_advanced(epoch);
+            }
+            ShellWakeEvent::FramePresented { frame, .. } => {
+                self.pending_frame = Some(frame);
+            }
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                // Tell the IPC bridge to shut the tab_renderer down; `main`
+                // waits (bounded) for the child to exit before returning,
+                // so the child is never orphaned on the normal path.
+                self.exiting.store(true, Ordering::SeqCst);
+                if let Some(tx) = self.shutdown_tx.take() {
+                    let _ = tx.send(());
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.resize(size.width, size.height);
+                }
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(win) = self.window.clone() {
+                    let size = win.inner_size();
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.resize(size.width, size.height);
+                    }
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame(event_loop);
+            }
+            _ => {
+                // Forward to egui_winit first; egui-consumed input must not
+                // reach the viewport mouse handling below.
+                let consumed = match (&self.window, self.gpu.as_mut()) {
+                    (Some(win), Some(gpu)) => {
+                        gpu.egui_state.on_window_event(win, &event).consumed
+                    }
+                    _ => false,
+                };
+                if consumed {
+                    return;
+                }
+                if let WindowEvent::MouseInput { .. } = event {
+                    // If human clicks inside the viewport while the subagent is running,
+                    // immediately honor Take Over rather than racing synthetic actions.
+                    if !self.panel_state.allows_human_viewport_input()
+                        && self.panel_state.shows_agent_control_ring()
+                    {
+                        self.panel_state.handle_ui_action(PanelUiAction::TakeOver);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build a `ModelRouter` from the environment. Only the *presence* of a
+/// key is ever inspected here — key values are passed straight to the
+/// provider constructors and are never printed or logged.
+fn router_from_env() -> Arc<ModelRouter> {
+    let mut router = ModelRouter::new();
+    let cloud_caps = ModelCapabilities {
+        max_context_tokens: 128_000,
+        supports_tools: true,
+        supports_vision: true,
+        supports_prompt_cache: false,
+        supports_reasoning_effort: true,
+        is_local: false,
+    };
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        if !key.is_empty() {
+            let base_url = std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+            for (tier, model) in [
+                (ModelTier::Fast, "gpt-4o-mini"),
+                (ModelTier::Reasoning, "gpt-4o"),
+                (ModelTier::Vision, "gpt-4o"),
+            ] {
+                router.register(
+                    tier,
+                    ModelEndpoint {
+                        provider: Arc::new(OpenAiCompatProvider::new(
+                            "openai",
+                            base_url.clone(),
+                            Some(key.clone()),
+                            cloud_caps,
+                        )),
+                        model_id: model.to_string(),
+                        max_output_tokens: 4096,
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+        if !key.is_empty() {
+            for (tier, model) in [
+                (ModelTier::Fast, "claude-sonnet-4-20250514"),
+                (ModelTier::Reasoning, "claude-sonnet-4-20250514"),
+                (ModelTier::Vision, "claude-sonnet-4-20250514"),
+            ] {
+                router.register(
+                    tier,
+                    ModelEndpoint {
+                        provider: Arc::new(AnthropicProvider::new(
+                            "anthropic",
+                            "https://api.anthropic.com",
+                            key.clone(),
+                            cloud_caps,
+                        )),
+                        model_id: model.to_string(),
+                        max_output_tokens: 4096,
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(key) = std::env::var("GEMINI_API_KEY") {
+        if !key.is_empty() {
+            for (tier, model) in [
+                (ModelTier::Fast, "gemini-2.0-flash"),
+                (ModelTier::Reasoning, "gemini-2.5-pro"),
+                (ModelTier::Vision, "gemini-2.5-pro"),
+            ] {
+                router.register(
+                    tier,
+                    ModelEndpoint {
+                        provider: Arc::new(GeminiProvider::new("gemini", key.clone(), cloud_caps)),
+                        model_id: model.to_string(),
+                        max_output_tokens: 4096,
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(base_url) = std::env::var("OLLAMA_BASE_URL") {
+        if !base_url.is_empty() {
+            let local_caps = ModelCapabilities {
+                max_context_tokens: 32_768,
+                supports_tools: true,
+                supports_vision: false,
+                supports_prompt_cache: false,
+                supports_reasoning_effort: false,
+                is_local: true,
+            };
+            router.register(
+                ModelTier::LocalPrivate,
+                ModelEndpoint {
+                    provider: Arc::new(OpenAiCompatProvider::new(
+                        "ollama",
+                        base_url,
+                        None,
+                        local_caps,
+                    )),
+                    model_id: "llama3.1".to_string(),
+                    max_output_tokens: 4096,
+                },
+            );
+        }
+    }
+    Arc::new(router)
+}
+
+/// One live subagent launch requested from the side panel. Sent from the
+/// winit thread to the background Tokio bridge, which owns the runtime the
+/// `BrowserSubagent` runs on.
+struct SubagentRequest {
+    goal: String,
+    start_url: Option<String>,
+    handoff_rx: watch::Receiver<HandoffState>,
+}
+
+/// Background Tokio task: bind an ephemeral loopback listener, spawn the
+/// sibling `tab_renderer`, accept its connection, wrap it in a
+/// `GatedTabClient`, and forward renderer pushes + modal prompts into the
+/// winit event loop. Owns the child process until it exits or a shutdown
+/// is requested, then reaps it (Shutdown, 2s grace, then kill).
+/// Dispatcher for live side-panel tasks: for each `SubagentRequest` from
+/// the winit thread, spawn a `BrowserSubagent` against the live tab client
+/// and router. Progress events are forwarded into the winit event loop;
+/// the final artifact arrives as `ShellWakeEvent::SubagentCompleted`.
+async fn run_subagent_dispatcher(
+    client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
+    router: Arc<ModelRouter>,
+    proxy: EventLoopProxy<ShellWakeEvent>,
+    mut subagent_rx: mpsc::Receiver<SubagentRequest>,
+) {
+    let mut seq: u64 = 0;
+    while let Some(req) = subagent_rx.recv().await {
+        seq += 1;
+        let Some(client) = client_slot.get().cloned() else {
+            tracing::warn!("no live tab client yet; cannot start subagent task");
+            continue;
+        };
+        let task_router = Arc::clone(&router);
+        let task_proxy = proxy.clone();
+        let task = BrowserSubagentTask {
+            task_id: format!("shell-{seq}"),
+            goal: req.goal,
+            start_url: req.start_url,
+            done_condition: "Goal achieved as described by the user".to_string(),
+            allowed_domains: HashSet::new(),
+            denied_domains: HashSet::new(),
+            profile_isolation: ProfileIsolation::IsolatedEphemeral,
+            max_steps: 25,
+            timeout_secs: 600,
+            record_keyframes: false,
+        };
+        tokio::spawn(async move {
+            let (progress_tx, mut progress_rx) = mpsc::channel::<SubagentProgressEvent>(64);
+            let fwd_proxy = task_proxy.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = progress_rx.recv().await {
+                    if fwd_proxy
+                        .send_event(ShellWakeEvent::SubagentProgress(ev))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let mut agent = BrowserSubagent::spawn_new(
+                task,
+                SessionPolicy::default(),
+                req.handoff_rx,
+                progress_tx,
+            );
+            let artifact = agent.run(&*client, &task_router).await;
+            let _ = task_proxy.send_event(ShellWakeEvent::SubagentCompleted(artifact));
+        });
+    }
+}
+
+async fn run_ipc_bridge(
+    proxy: EventLoopProxy<ShellWakeEvent>,
+    client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
+    router: Arc<ModelRouter>,
+    subagent_rx: mpsc::Receiver<SubagentRequest>,
+    exiting: Arc<AtomicBool>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    done_tx: std::sync::mpsc::Sender<()>,
+    shm_dir: PathBuf,
+) {
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!("failed to bind IPC listener: {err}");
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::error!("IPC listener has no local addr: {err}");
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+    tracing::info!("browser_shell IPC listener bound on {addr}");
+
+    if exiting.load(Ordering::SeqCst) {
+        let _ = done_tx.send(());
+        return;
+    }
+
+    let renderer_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("tab_renderer")));
+    let renderer_exe = match renderer_exe {
+        Some(p) if p.exists() => p,
+        Some(p) => {
+            tracing::error!("tab_renderer binary not found at {}", p.display());
+            let _ = done_tx.send(());
+            return;
+        }
+        None => {
+            tracing::error!("cannot locate tab_renderer next to current exe");
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+
+    let mut child = match tokio::process::Command::new(&renderer_exe)
+        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
+        .env("AI_BROWSER_TAB_ID", "1")
+        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!("failed to spawn tab_renderer: {err}");
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+
+    let (stream, peer) = match listener.accept().await {
+        Ok(x) => x,
+        Err(err) => {
+            tracing::error!("IPC accept failed: {err}");
+            let _ = child.kill().await;
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+    tracing::info!(%peer, "sandboxed tab_renderer connected");
+
+    let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
+    let (push_tx, mut push_rx) = mpsc::channel::<RendererToShell>(32);
+
+    let forward_proxy = proxy.clone();
+    tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            if forward_proxy
+                .send_event(ShellWakeEvent::ModalRequested(prompt))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let push_proxy = proxy.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = push_rx.recv().await {
+            let event = match msg {
+                RendererToShell::DomEpochAdvanced { new_epoch, .. } => {
+                    Some(ShellWakeEvent::DomEpochAdvanced {
+                        tab_id: TabId(1),
+                        new_epoch,
+                    })
+                }
+                RendererToShell::FramePresented { frame, .. } => {
+                    Some(ShellWakeEvent::FramePresented {
+                        tab_id: TabId(1),
+                        frame,
+                    })
+                }
+                RendererToShell::NavigationCommitted {
+                    url,
+                    title,
+                    epoch,
+                } => Some(ShellWakeEvent::NavigationCommitted {
+                    tab_id: TabId(1),
+                    url,
+                    title,
+                    epoch,
+                }),
+                _ => None,
+            };
+            if let Some(event) = event {
+                if push_proxy.send_event(event).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Point the client at this process's shm dir so vision fallback
+    // (capture_som_png_base64) can encode real PNGs from live frames.
+    let client = Arc::new(
+        GatedTabClient::new(stream, TabId(1), modal_tx, Some(push_tx))
+            .with_shm_dir(shm_dir.clone()),
+    );
+    let _ = client_slot.set(Arc::clone(&client));
+
+    // Live side-panel tasks run on this same Tokio runtime.
+    tokio::spawn(run_subagent_dispatcher(
+        Arc::clone(&client_slot),
+        router,
+        proxy.clone(),
+        subagent_rx,
+    ));
+
+    tokio::select! {
+        status = child.wait() => {
+            tracing::info!(?status, "tab_renderer exited");
+        }
+        _ = &mut shutdown_rx => {
+            let _ = client.shutdown().await;
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(status) => {
+                    tracing::info!(?status, "tab_renderer exited after Shutdown");
+                }
+                Err(_) => {
+                    tracing::warn!("tab_renderer did not exit after Shutdown; killing");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+        }
+    }
+    let _ = done_tx.send(());
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
+
+    let event_loop = EventLoop::<ShellWakeEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+
+    // Per-process shared-memory dir, also handed to the tab_renderer child.
+    let shm_dir = std::env::temp_dir().join(format!("ai_browser_shm_{}", std::process::id()));
+    std::fs::create_dir_all(&shm_dir)?;
+
+    let tab_client: Arc<OnceLock<Arc<GatedTabClient>>> = Arc::new(OnceLock::new());
+    let exiting = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    // Model providers from the environment (no keys are logged here or
+    // anywhere else); the router lives on the Tokio bridge thread.
+    let router = router_from_env();
+    let (subagent_req_tx, subagent_req_rx) = mpsc::channel::<SubagentRequest>(8);
+
+    {
+        let bridge_proxy = proxy.clone();
+        let bridge_client = Arc::clone(&tab_client);
+        let bridge_router = Arc::clone(&router);
+        let bridge_exiting = Arc::clone(&exiting);
+        let bridge_shm_dir = shm_dir.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(run_ipc_bridge(
+                bridge_proxy,
+                bridge_client,
+                bridge_router,
+                subagent_req_rx,
+                bridge_exiting,
+                shutdown_rx,
+                done_tx,
+                bridge_shm_dir,
+            ));
+        });
+    }
+    let mut app = BrowserShellApp::new(tab_client, subagent_req_tx, exiting, Some(shutdown_tx), shm_dir);
+    event_loop.run_app(&mut app)?;
+    // Best-effort bounded wait for the tab_renderer child to exit cleanly
+    // before the process ends, so it is never orphaned on the normal path.
+    let _ = done_rx.recv_timeout(Duration::from_secs(3));
+    Ok(())
+}

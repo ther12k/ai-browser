@@ -1,0 +1,513 @@
+//! Concrete [`SubagentTabHandle`] implementation: `GatedTabClient`.
+//!
+//! Correlates `ShellToRenderer` / `RendererToShell` RPCs over
+//! `ipc_proto::framing` (length-prefixed postcard `IpcEnvelope`s, matching
+//! `bins/tab_renderer`), keeps a live `watch::Receiver<SemanticSnapshot>` so
+//! `dispatch_gated_action` / `dispatch_gated_navigate` always evaluate policy
+//! against the freshest DOM epoch (zero-TOCTOU), and forwards unsolicited
+//! push events to `browser_shell`.
+//!
+//! All navigation / action routing goes strictly through
+//! `dispatch::dispatch_gated_navigate` / `dispatch::dispatch_gated_action`.
+//! Those dispatchers take a synchronous `FnOnce(ShellToRenderer)` ipc hook,
+//! so the approved message is captured into a shared slot first and only
+//! actually written to the wire after the dispatcher returns `Ok` — a denied
+//! or user-rejected action therefore never reaches the renderer.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use ipc_proto::framing::{read_frame, write_frame};
+use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer};
+use ipc_proto::types::{DomEpoch, RequestId, SemanticSnapshot, TabId, TaintedText};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+
+use crate::dispatch::{self, ModalPrompt};
+use crate::policy::PolicyEngine;
+use crate::subagent::SubagentTabHandle;
+
+/// Placeholder snapshot used to seed the live watch channel until the first
+/// real `SemanticTree` arrives from the renderer.
+fn placeholder_snapshot(tab_id: TabId) -> SemanticSnapshot {
+    let _ = tab_id;
+    SemanticSnapshot {
+        epoch: DomEpoch(0),
+        url: String::new(),
+        title: TaintedText::from_untrusted(String::new()),
+        viewport: ipc_proto::types::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+        scroll_offset: (0.0, 0.0),
+        nodes: Vec::new(),
+        has_opaque_canvas_or_webgl: false,
+    }
+}
+
+/// Concrete `SubagentTabHandle` speaking IPC to one sandboxed `tab_renderer`.
+pub struct GatedTabClient {
+    tab_id: TabId,
+    write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
+    pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
+    next_request_id: AtomicU64,
+    snapshot_tx: watch::Sender<SemanticSnapshot>,
+    snapshot_rx: watch::Receiver<SemanticSnapshot>,
+    modal_tx: mpsc::Sender<ModalPrompt>,
+    /// Directory holding `<shm_key>.rgba` frame files, when the caller can
+    /// provide it. With `None`, `capture_som_png_base64` falls back to the
+    /// base64 JSON descriptor (pure mock tests without disk SHM).
+    shm_dir: Option<PathBuf>,
+    /// Set by the background reader task when it exits on EOF / framing /
+    /// transport error. Once set, `send_request` fails immediately instead
+    /// of registering a waiter that can never be resolved (Task 07 gap:
+    /// a dead renderer previously left pending RPCs hanging).
+    disconnected: Arc<AtomicBool>,
+    /// Bound on awaiting a single RPC response. On expiry the waiter is
+    /// removed from `pending` (no leak) and the caller gets a timeout
+    /// error; the client stays usable — a timeout is not a disconnect.
+    rpc_timeout: Duration,
+}
+
+/// Default bound on a single RPC response.
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl GatedTabClient {
+    /// Wrap an already-connected `TcpStream` (the shell side of the channel
+    /// `tab_renderer` connects to) and spawn the background reader task.
+    ///
+    /// `modal_tx` is the shell confirmation-UI channel consumed by
+    /// `browser_shell`; the test harness auto-approves from it.
+    /// `push_tx` receives unsolicited push events (`DomEpochAdvanced`,
+    /// `FramePresented`, `NavigationCommitted`, `StructuredApiIntercepted`)
+    /// for `browser_shell` to consume later; `None` drops them.
+    pub fn new(
+        stream: TcpStream,
+        tab_id: TabId,
+        modal_tx: mpsc::Sender<ModalPrompt>,
+        push_tx: Option<mpsc::Sender<RendererToShell>>,
+    ) -> Self {
+        let (read_half, write_half) = stream.into_split();
+        let pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (snapshot_tx, snapshot_rx) =
+            watch::channel(placeholder_snapshot(tab_id));
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader_pending = Arc::clone(&pending);
+        let reader_snapshot_tx = snapshot_tx.clone();
+        let reader_push_tx = push_tx.clone();
+        let reader_disconnected = Arc::clone(&disconnected);
+        tokio::spawn(async move {
+            reader_loop(
+                read_half,
+                reader_pending,
+                reader_snapshot_tx,
+                reader_push_tx,
+                reader_disconnected,
+            )
+            .await;
+        });
+
+        Self {
+            tab_id,
+            write_half: Mutex::new(write_half),
+            pending,
+            next_request_id: AtomicU64::new(1),
+            snapshot_tx,
+            snapshot_rx,
+            modal_tx,
+            shm_dir: None,
+            disconnected,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+        }
+    }
+
+    /// Point the client at the shared-memory directory holding
+    /// `<shm_key>.rgba` frames so `capture_som_png_base64` can return a
+    /// real PNG instead of the JSON-descriptor fallback. Builder style so
+    /// existing callers (`GatedTabClient::new(...)`) stay ergonomic.
+    pub fn with_shm_dir(mut self, dir: PathBuf) -> Self {
+        self.shm_dir = Some(dir);
+        self
+    }
+
+    /// Bound how long a single RPC waits for its response before failing
+    /// with a timeout error (default 10s). Builder style so existing
+    /// callers (`GatedTabClient::new(...)`) stay ergonomic.
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
+    }
+
+    /// True once the background reader has exited (EOF / framing /
+    /// transport error) or a write to the renderer has failed.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Live snapshot receiver for zero-TOCTOU policy evaluation.
+    pub fn live_snapshot_receiver(&self) -> watch::Receiver<SemanticSnapshot> {
+        self.snapshot_rx.clone()
+    }
+
+    /// Send `ShellToRenderer::Shutdown` without awaiting a reply: the
+    /// renderer exits its IPC loop without responding, so registering a
+    /// waiter would hang until the channel closes. Best-effort — returns
+    /// `Err` only if the frame cannot be written.
+    pub async fn shutdown(&self) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::Shutdown,
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope)
+            .await
+            .map_err(|err| {
+                self.disconnected.store(true, Ordering::Release);
+                format!("ipc shutdown write failed: {err}")
+            })
+    }
+
+    /// Send an unsolicited human pointer click to the renderer
+    /// (fire-and-forget): the renderer sends no RPC reply to
+    /// `HumanPointerClick`, so no waiter is registered — the resulting
+    /// `DomEpochAdvanced` / `FramePresented` pushes arrive via the push
+    /// channel instead. Honors `is_disconnected()`: a dead renderer
+    /// fails immediately, and a failed write marks the client
+    /// disconnected like `shutdown()` does.
+    pub async fn send_human_click(
+        &self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    ) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::HumanPointerClick { x, y, button },
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope)
+            .await
+            .map_err(|err| {
+                self.disconnected.store(true, Ordering::Release);
+                format!("ipc human click write failed: {err}")
+            })
+    }
+
+    /// Send one RPC and await the response paired by `RequestId`.
+    ///
+    /// Fail-fast: if the reader has already reported the renderer gone,
+    /// return immediately without registering a waiter. Bounded: the
+    /// response wait is wrapped in `self.rpc_timeout`; on expiry the
+    /// waiter is removed so a late response cannot leak it.
+    async fn send_request(&self, payload: ShellToRenderer) -> Result<RendererToShell, String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let id = RequestId(self.next_request_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: Some(id),
+            payload,
+        };
+        {
+            let mut writer = self.write_half.lock().await;
+            if let Err(err) = write_frame(&mut *writer, &envelope).await {
+                self.pending.lock().await.remove(&id);
+                self.disconnected.store(true, Ordering::Release);
+                return Err(format!("ipc write failed: {err}"));
+            }
+        }
+        match tokio::time::timeout(self.rpc_timeout, rx).await {
+            Ok(Ok(msg)) => Ok(msg),
+            Ok(Err(_closed)) => Err(
+                "ipc response channel closed (renderer disconnected)".to_string(),
+            ),
+            Err(_elapsed) => {
+                // The waiter is gone (or will never resolve): remove it so
+                // a late response cannot leak the entry, and report a
+                // clear timeout instead of hanging the caller.
+                self.pending.lock().await.remove(&id);
+                Err(format!(
+                    "ipc rpc timed out after {:?} (renderer unresponsive)",
+                    self.rpc_timeout
+                ))
+            }
+        }
+    }
+}
+
+/// Background reader: owns the read half, resolves `RequestId`-paired
+/// responses, keeps the live snapshot current, and forwards pushes.
+///
+/// On EOF / framing / transport error it marks the client disconnected
+/// and drains `pending`: dropping each `oneshot::Sender` closes its
+/// receiver, so every in-flight caller fails immediately instead of
+/// hanging on a renderer that will never answer.
+async fn reader_loop(
+    mut read_half: tokio::net::tcp::OwnedReadHalf,
+    pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
+    snapshot_tx: watch::Sender<SemanticSnapshot>,
+    push_tx: Option<mpsc::Sender<RendererToShell>>,
+    disconnected: Arc<AtomicBool>,
+) {
+    loop {
+        let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
+            Ok(env) => env,
+            Err(_) => {
+                disconnected.store(true, Ordering::Release);
+                // Fail every in-flight RPC now: dropping the senders
+                // closes their receivers, so `send_request` returns the
+                // closed-channel error instead of waiting for a timeout.
+                let mut waiters = pending.lock().await;
+                waiters.clear();
+                break;
+            }
+        };
+        let msg = envelope.payload;
+
+        // Keep the live snapshot current for zero-TOCTOU dispatch, even for
+        // messages that are also RPC responses.
+        match &msg {
+            RendererToShell::SemanticTree(snap) => {
+                let _ = snapshot_tx.send(snap.clone());
+            }
+            RendererToShell::DomEpochAdvanced { new_epoch, .. } => {
+                snapshot_tx.send_modify(|snap| snap.epoch = *new_epoch);
+            }
+            RendererToShell::NavigationCommitted { url, title, epoch } => {
+                snapshot_tx.send_modify(|snap| {
+                    snap.url = url.clone();
+                    snap.title = title.clone();
+                    snap.epoch = *epoch;
+                });
+            }
+            RendererToShell::ViewportCaptured { epoch, .. } => {
+                snapshot_tx.send_modify(|snap| snap.epoch = *epoch);
+            }
+            _ => {}
+        }
+
+        // Resolve the waiting RPC, if any.
+        if let Some(id) = envelope.request_id {
+            if let Some(tx) = pending.lock().await.remove(&id) {
+                let _ = tx.send(msg);
+                continue;
+            }
+        }
+
+        // Unsolicited push event: forward to browser_shell if it subscribed.
+        if let Some(tx) = &push_tx {
+            let _ = tx.try_send(msg);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SubagentTabHandle for GatedTabClient {
+    fn tab_id(&self) -> TabId {
+        self.tab_id
+    }
+
+    async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String> {
+        match self
+            .send_request(ShellToRenderer::GetSemanticTree {
+                viewport_only,
+                max_nodes: 512,
+            })
+            .await?
+        {
+            RendererToShell::SemanticTree(snap) => {
+                let _ = self.snapshot_tx.send(snap.clone());
+                Ok(snap)
+            }
+            other => Err(format!(
+                "unexpected IPC response to GetSemanticTree: {other:?}"
+            )),
+        }
+    }
+
+    /// Send `CaptureViewport { include_som_boxes: true }` and return a
+    /// base64-encoded PNG of the viewport frame. Pixel bytes live in shared
+    /// memory (`ShmFrameDescriptor` carries only an shm key): when
+    /// `shm_dir` is configured, the `<shm_key>.rgba` file is read and
+    /// encoded as an 8-bit RGBA PNG in memory (pure `png` crate — no wgpu
+    /// or compositor dependency in `ai_bridge`). When `shm_dir` is `None`
+    /// (pure mock tests without disk SHM), fall back to the base64-encoded
+    /// JSON frame descriptor so `ipc_subagent_e2e` passes unchanged.
+    async fn capture_som_png_base64(&self) -> Result<String, String> {
+        match self
+            .send_request(ShellToRenderer::CaptureViewport {
+                include_som_boxes: true,
+            })
+            .await?
+        {
+            RendererToShell::ViewportCaptured {
+                frame,
+                epoch,
+                som_boxes,
+            } => {
+                let _ = self
+                    .snapshot_tx
+                    .send_modify(|snap| snap.epoch = epoch);
+                let Some(shm_dir) = &self.shm_dir else {
+                    let descriptor = serde_json::json!({
+                        "shm_key": frame.shm_key,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "byte_len": frame.byte_len,
+                        "stride": frame.stride,
+                        "epoch": epoch.0,
+                        "som_boxes": som_boxes.len(),
+                    });
+                    return Ok(BASE64.encode(descriptor.to_string().as_bytes()));
+                };
+                if frame.width == 0 || frame.height == 0 {
+                    return Err("ViewportCaptured frame has zero width or height".to_string());
+                }
+                let rgba_path = shm_dir.join(format!("{}.rgba", frame.shm_key));
+                let rgba = std::fs::read(&rgba_path).map_err(|err| {
+                    format!("failed to read shm frame {}: {err}", rgba_path.display())
+                })?;
+                if rgba.len() != frame.byte_len {
+                    return Err(format!(
+                        "shm frame byte length mismatch: descriptor byte_len {}, file {}",
+                        frame.byte_len,
+                        rgba.len()
+                    ));
+                }
+                // Tighten rows to width*4 bytes per row when the renderer
+                // stride carries padding; the renderer currently writes
+                // stride == width*4, so this is normally a no-op copy.
+                let row_len = (frame.width as usize) * 4;
+                let stride = frame.stride as usize;
+                let tight: Vec<u8> = if stride == row_len {
+                    rgba
+                } else if stride > row_len {
+                    let mut out = Vec::with_capacity(row_len * frame.height as usize);
+                    for row in rgba.chunks_exact(stride).take(frame.height as usize) {
+                        out.extend_from_slice(&row[..row_len]);
+                    }
+                    out
+                } else {
+                    return Err(format!(
+                        "shm frame stride {} is smaller than row length {row_len}",
+                        frame.stride
+                    ));
+                };
+                let mut png_bytes = Vec::new();
+                {
+                    let mut encoder =
+                        png::Encoder::new(&mut png_bytes, frame.width, frame.height);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    let mut writer = encoder
+                        .write_header()
+                        .map_err(|err| format!("png header write failed: {err}"))?;
+                    writer
+                        .write_image_data(&tight)
+                        .map_err(|err| format!("png image write failed: {err}"))?;
+                }
+                Ok(BASE64.encode(&png_bytes))
+            }
+            other => Err(format!(
+                "unexpected IPC response to CaptureViewport: {other:?}"
+            )),
+        }
+    }
+
+    async fn navigate(
+        &self,
+        policy: &mut PolicyEngine,
+        url: &str,
+    ) -> Result<SemanticSnapshot, String> {
+        // Capture the dispatcher-approved message; it is only written to the
+        // wire after dispatch returns Ok (denied/rejected => never sent).
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
+            Arc::new(StdMutex::new(None));
+        let pending_msg_for_hook = Arc::clone(&pending_msg);
+        let live_rx = self.snapshot_rx.clone();
+        dispatch::dispatch_gated_navigate(
+            policy,
+            url.to_string(),
+            &live_rx,
+            &self.modal_tx,
+            move |msg| {
+                *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let msg = pending_msg
+            .lock()
+            .expect("pending msg lock")
+            .take()
+            .ok_or_else(|| {
+                "dispatch approved navigation but produced no IPC message".to_string()
+            })?;
+        match self.send_request(msg).await? {
+            RendererToShell::NavigationCommitted { .. } => self.snapshot(true).await,
+            other => Err(format!("unexpected IPC response to Navigate: {other:?}")),
+        }
+    }
+
+    async fn execute_gated_action(
+        &self,
+        policy: &mut PolicyEngine,
+        expected_epoch: DomEpoch,
+        action: AgentAction,
+    ) -> Result<SemanticSnapshot, String> {
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
+            Arc::new(StdMutex::new(None));
+        let pending_msg_for_hook = Arc::clone(&pending_msg);
+        let live_rx = self.snapshot_rx.clone();
+        dispatch::dispatch_gated_action(
+            policy,
+            expected_epoch,
+            action,
+            &live_rx,
+            &self.modal_tx,
+            move |msg| {
+                *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let msg = pending_msg
+            .lock()
+            .expect("pending msg lock")
+            .take()
+            .ok_or_else(|| {
+                "dispatch approved action but produced no IPC message".to_string()
+            })?;
+        match self.send_request(msg).await? {
+            RendererToShell::ActionResult(result) => match result {
+                Ok(_outcome) => self.snapshot(true).await,
+                Err(action_err) => {
+                    Err(format!("renderer rejected action: {action_err:?}"))
+                }
+            },
+            other => Err(format!(
+                "unexpected IPC response to PerformAction: {other:?}"
+            )),
+        }
+    }
+}

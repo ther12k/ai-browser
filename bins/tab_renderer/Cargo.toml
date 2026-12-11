@@ -1,0 +1,27 @@
+[package]
+name = "tab_renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipc_proto.workspace = true
+net.workspace = true
+dom_css.workspace = true
+layout.workspace = true
+js_runtime.workspace = true
+compositor.workspace = true
+url.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Dev-only: the headless two-process test drives the real renderer through
+# GatedTabClient. ai_bridge must NEVER move to [dependencies] — the
+# compile-time isolation boundary between privileged shell code and the
+# sandboxed renderer stays intact.
+[dev-dependencies]
+ai_bridge.workspace = true
+# Dev-only: deterministic mock LLM for the full-stack subagent E2E test.
+async-trait.workspace = true
+serde_json.workspace = true

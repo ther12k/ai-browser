@@ -1,0 +1,575 @@
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use boa_engine::object::ObjectInitializer;
+use boa_engine::property::Attribute;
+use boa_engine::{
+    js_string, Context, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Source,
+};
+use dom_css::{Document, DomNodeId};
+use ipc_proto::types::AgentNodeId;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JsError {
+    #[error("script exceeded instruction fuel budget ({0})")]
+    FuelExhausted(u64),
+    #[error("synthetic event target node #{0} not found")]
+    TargetNotFound(u32),
+    #[error("script error: {0}")]
+    ScriptError(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum SyntheticEvent {
+    Click { target: AgentNodeId },
+    Input { target: AgentNodeId, new_value: String },
+    Submit { target: AgentNodeId },
+    Focus { target: AgentNodeId },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EventDispatchReport {
+    pub dom_mutated: bool,
+    pub requested_navigation: Option<String>,
+}
+
+/// Fuel-metered JavaScript runtime backed by the pure-Rust Boa engine.
+///
+/// Scripts run only inside tab_renderer's sandbox. The runtime owns one
+/// persistent per-document Boa [`Context`]: functions and variables
+/// defined by a page's `<script>` blocks survive into later scripts and
+/// onclick handlers on the same document. Every eval applies a
+/// loop-iteration limit (the runtime's fuel budget) and a recursion
+/// limit of 64, so a hostile or broken script can abort with
+/// [`JsError::FuelExhausted`] but can never hang or stack-overflow the
+/// renderer, and can never reach the shell. [`JsRuntime::reset_for_navigation`]
+/// replaces the context on navigation, so no JS globals leak across
+/// navigations or origins.
+pub struct JsRuntime {
+    fuel_limit: u64,
+    // Declared before `bridge`: struct fields drop in declaration order,
+    // so the `Context` — whose host closures reference the bridge — is
+    // always dropped before the bridge it points at.
+    context: Context,
+    bridge: Rc<HostBridge>,
+    microtasks: VecDeque<String>,
+}
+
+/// Shared slot between the persistent Boa `Context` and the Rust host.
+///
+/// The `Context` outlives a single `eval_script` call, so the host
+/// closures registered on it cannot capture a per-call `&mut Document`.
+/// Instead they capture a raw pointer to this bridge (a `Copy` capture,
+/// so `NativeFunction::from_copy_closure` still applies) and read the
+/// active document pointer out of the `Cell` on every call. The pointer
+/// is only non-null while an `eval_script` is running: `eval_script`
+/// binds it on entry and an RAII guard clears it on exit, even on error
+/// or panic, so a stale or dangling pointer can never be dereferenced
+/// by a later script.
+struct HostBridge {
+    doc: Cell<*mut Document>,
+    mutated: Cell<bool>,
+}
+
+impl HostBridge {
+    /// Returns the active document, or `None` when no `eval_script` is
+    /// currently running (host called outside an eval).
+    fn active_doc(&self) -> Option<*mut Document> {
+        let ptr = self.doc.get();
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr)
+        }
+    }
+}
+
+/// RAII guard: clears the bridge's document pointer when it drops, so
+/// the pointer is unconditionally cleared when `eval_script` exits — on
+/// success, on error, or on panic unwinding.
+struct DocBindingGuard<'a> {
+    bridge: &'a HostBridge,
+}
+
+impl Drop for DocBindingGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge.doc.set(std::ptr::null_mut());
+    }
+}
+
+impl JsRuntime {
+    pub fn new(fuel_limit: u64) -> Self {
+        let bridge = Rc::new(HostBridge {
+            doc: Cell::new(std::ptr::null_mut()),
+            mutated: Cell::new(false),
+        });
+        let context = Self::build_context(fuel_limit, &bridge);
+        Self {
+            fuel_limit,
+            context,
+            bridge,
+            microtasks: VecDeque::new(),
+        }
+    }
+
+    /// Builds a fresh Boa `Context` with the fuel/recursion limits
+    /// applied and the `document` host object registered once. Called by
+    /// `new` and by `reset_for_navigation`.
+    fn build_context(fuel_limit: u64, bridge: &Rc<HostBridge>) -> Context {
+        let mut context = Context::default();
+        context
+            .runtime_limits_mut()
+            .set_loop_iteration_limit(fuel_limit);
+        context.runtime_limits_mut().set_recursion_limit(64);
+        let document = build_document_object(&mut context, Rc::as_ptr(bridge));
+        // Registering a property on a freshly built context cannot fail
+        // in practice; there is no caller that could recover from it.
+        context
+            .register_global_property(js_string!("document"), document, Attribute::all())
+            .expect("registering the document host object on a fresh context");
+        context
+    }
+
+    /// Replaces the persistent `Context` with a fresh one and clears any
+    /// queued microtasks, so no JS globals can leak across navigations
+    /// or origins. Dropping the old `Context` also drops its Boa job
+    /// queue. The bridge slot is cleared too, so no stale document
+    /// pointer survives the reset.
+    pub fn reset_for_navigation(&mut self) {
+        self.microtasks.clear();
+        self.bridge.doc.set(std::ptr::null_mut());
+        self.bridge.mutated.set(false);
+        self.context = Self::build_context(self.fuel_limit, &self.bridge);
+    }
+
+    pub fn enqueue_microtask(&mut self, script: String) {
+        self.microtasks.push_back(script);
+    }
+
+    pub fn drain_microtasks(&mut self) -> Result<usize, JsError> {
+        let mut executed = 0usize;
+        let mut fuel_used = 0u64;
+        while let Some(task) = self.microtasks.pop_front() {
+            fuel_used += task.len() as u64 + 1;
+            if fuel_used > self.fuel_limit {
+                return Err(JsError::FuelExhausted(self.fuel_limit));
+            }
+            executed += 1;
+        }
+        Ok(executed)
+    }
+
+    /// Evaluates `source` against `doc` in the persistent per-document
+    /// sandboxed Boa context, so globals defined by earlier scripts on
+    /// the same document (functions, `let`/`var` bindings) are visible
+    /// here and in later onclick handlers.
+    ///
+    /// Returns `Ok(dom_mutated)`: whether any `document` host call mutated
+    /// the DOM. A script that exceeds the loop-iteration or recursion limit
+    /// fails with [`JsError::FuelExhausted`]; any other script error is
+    /// reported as [`JsError::ScriptError`]. The runtime stays usable
+    /// after a fuel abort: the loop counter is per-frame, and the RAII
+    /// guard below always clears the bound document pointer.
+    pub fn eval_script(&mut self, doc: &mut Document, source: &str) -> Result<bool, JsError> {
+        // Bind the active document for the duration of this synchronous
+        // eval. The guard clears the pointer when it drops, even if the
+        // script errors or panics, so the persistent Context never
+        // retains a pointer to a `Document` that may have moved or been
+        // dropped.
+        self.bridge.doc.set(doc as *mut Document);
+        self.bridge.mutated.set(false);
+        let _guard = DocBindingGuard {
+            bridge: &self.bridge,
+        };
+
+        match self.context.eval(Source::from_bytes(source)) {
+            Ok(_) => Ok(self.bridge.mutated.get()),
+            Err(err) => {
+                let is_runtime_limit = err
+                    .try_native(&mut self.context)
+                    .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
+                    .unwrap_or(false)
+                    || format!("{err}").contains("Maximum loop iteration limit")
+                    || format!("{err}").contains("Maximum recursion limit");
+                if is_runtime_limit {
+                    Err(JsError::FuelExhausted(self.fuel_limit))
+                } else {
+                    Err(JsError::ScriptError(format!("{err}")))
+                }
+            }
+        }
+    }
+
+    /// Dispatches a synthetic DOM event originating from `PerformAction` or human input.
+    pub fn dispatch_synthetic_event(
+        &mut self,
+        doc: &mut Document,
+        event: SyntheticEvent,
+    ) -> Result<EventDispatchReport, JsError> {
+        let mut report = EventDispatchReport::default();
+
+        match event {
+            SyntheticEvent::Click { target } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if let dom_css::NodeKind::Element { attrs, .. } = &doc.get(dom_id).kind {
+                    if let Some(href) = attrs.get("href") {
+                        report.requested_navigation = Some(href.clone());
+                    }
+                }
+                // Inline onclick handler: run it in the sandboxed engine and
+                // fold its mutation result into the report. A broken or
+                // hostile handler must never fail the click dispatch or crash
+                // the renderer, so its error is swallowed here.
+                if let Some(onclick) = doc.get_attribute(dom_id, "onclick") {
+                    if let Ok(mutated) = self.eval_script(doc, &onclick) {
+                        report.dom_mutated = report.dom_mutated || mutated;
+                    }
+                }
+                if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
+                    *checked = !*checked;
+                    report.dom_mutated = true;
+                }
+                self.focus_node(doc, dom_id);
+                report.dom_mutated = true;
+            }
+            SyntheticEvent::Input { target, new_value } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                doc.get_mut(dom_id).value = Some(new_value);
+                self.focus_node(doc, dom_id);
+                report.dom_mutated = true;
+            }
+            SyntheticEvent::Submit { target } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                self.focus_node(doc, dom_id);
+                report.dom_mutated = true;
+            }
+            SyntheticEvent::Focus { target } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                self.focus_node(doc, dom_id);
+                report.dom_mutated = true;
+            }
+        }
+
+        let _ = self.drain_microtasks()?;
+        Ok(report)
+    }
+
+    fn focus_node(&self, doc: &mut Document, target: DomNodeId) {
+        for n in &mut doc.nodes {
+            n.focused = n.id == target;
+        }
+    }
+}
+
+/// Reads argument `index` as a string (coercing via Boa's `ToString`).
+/// Missing arguments read as an empty string.
+fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> JsResult<String> {
+    match args.get(index) {
+        Some(value) => Ok(value.to_string(context)?.to_std_string_lossy()),
+        None => Ok(String::new()),
+    }
+}
+
+/// Minimal `document` host object backed by the bridge's active
+/// document: `getElementById`, `setTitle` / `getTitle`.
+///
+/// The closures capture only the bridge pointer (a `Copy` capture).
+/// The bridge is owned by `JsRuntime` and outlives the `Context` that
+/// holds these closures (field drop order in `JsRuntime`), and every
+/// closure checks the active-document pointer for null before
+/// dereferencing it, so a host call outside an `eval_script` is a
+/// harmless no-op instead of a dangling-pointer dereference.
+fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
+    let mut init = ObjectInitializer::new(context);
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let id = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let node = unsafe { (*doc).get_element_by_id(&id) };
+            match node {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("getElementById"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let title = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).title = title;
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("setTitle"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let title = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).title.clone() },
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(title)))
+        }),
+        js_string!("getTitle"),
+        0,
+    );
+    init.build()
+}
+
+/// Element handle returned by `document.getElementById`: `setText`,
+/// `getText`, `setAttribute`, `getAttribute`.
+fn build_element_object(
+    context: &mut Context,
+    bridge: *const HostBridge,
+    id: DomNodeId,
+) -> JsObject {
+    let mut init = ObjectInitializer::new(context);
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let text = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).set_text_content(id, text);
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("setText"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let text = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).inner_text(id) },
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(text)))
+        }),
+        js_string!("getText"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let name = arg_string(args, 0, ctx)?;
+            let value = arg_string(args, 1, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            if let Some(doc) = bridge.active_doc() {
+                unsafe {
+                    (*doc).set_attribute(id, name, value);
+                }
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("setAttribute"),
+        2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let name = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let value = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).get_attribute(id, &name) },
+                None => None,
+            };
+            match value {
+                Some(value) => Ok(JsValue::from(JsString::from(value))),
+                None => Ok(JsValue::null()),
+            }
+        }),
+        js_string!("getAttribute"),
+        1,
+    );
+    init.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dom_css::Document;
+
+    fn doc_with(html: &str) -> Document {
+        Document::parse_simple_html("https://example.test/", html)
+    }
+
+    #[test]
+    fn eval_script_mutates_dom_via_get_element_by_id() {
+        let mut doc = doc_with("<html><body><div id=\"status\">Unpaid</div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(&mut doc, "document.getElementById(\"status\").setText(\"Paid\");")
+            .expect("script should run");
+        assert!(mutated, "setText must report dom_mutated");
+        let status = doc.get_element_by_id("status").expect("status node exists");
+        assert_eq!(doc.inner_text(status), "Paid");
+    }
+
+    #[test]
+    fn onclick_handler_mutates_dom() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"msg\">Waiting</div>\
+             <button id=\"pay\" onclick=\"document.getElementById('msg').setText('Done')\">Pay</button>\
+             </body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("pay")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("pay button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+            .expect("dispatch should succeed");
+        assert!(report.dom_mutated, "onclick must set report.dom_mutated");
+        let msg = doc.get_element_by_id("msg").expect("msg node exists");
+        assert_eq!(doc.inner_text(msg), "Done");
+    }
+
+    #[test]
+    fn script_with_less_than_operator_executes() {
+        let mut doc = doc_with(
+            "<html><body><p id=\"status\">Pending</p>\
+             <script>for (let i = 0; i < 3; i++) {} document.getElementById(\"status\").setText(\"Ready\");</script>\
+             </body></html>",
+        );
+        assert_eq!(
+            doc.scripts.len(),
+            1,
+            "script containing `i < 3` must parse intact, got {:?}",
+            doc.scripts
+        );
+        assert!(
+            doc.scripts[0].contains("i < 3"),
+            "script body must keep the `<` operator, got {:?}",
+            doc.scripts[0]
+        );
+        let scripts = std::mem::take(&mut doc.scripts);
+        let mut js = JsRuntime::new(100_000);
+        let mut mutated = false;
+        for script in &scripts {
+            mutated |= js
+                .eval_script(&mut doc, script)
+                .expect("script with `<` operator must execute");
+        }
+        assert!(mutated, "setText must report dom_mutated");
+        let status = doc.get_element_by_id("status").expect("status node exists");
+        assert_eq!(doc.inner_text(status), "Ready");
+    }
+
+    #[test]
+    fn infinite_loop_aborts_with_fuel_exhausted() {
+        let mut doc = doc_with("<html><body></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        let err = js
+            .eval_script(&mut doc, "while (true) {}")
+            .expect_err("infinite loop must abort cleanly");
+        assert!(
+            matches!(err, JsError::FuelExhausted(_)),
+            "expected FuelExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn script_state_persists_into_onclick_handler() {
+        let mut doc = doc_with(
+            "<html><body><p id=\"out\">Count: 0</p>\
+             <button id=\"btn\" onclick=\"inc()\">Inc</button>\
+             <script>let count = 0; function inc() { count += 1; document.getElementById('out').setText('Count: ' + count); }</script>\
+             </body></html>",
+        );
+        let scripts = std::mem::take(&mut doc.scripts);
+        assert_eq!(scripts.len(), 1, "page must carry one inline script");
+        let mut js = JsRuntime::new(100_000);
+        for script in &scripts {
+            js.eval_script(&mut doc, script)
+                .expect("inline script must execute");
+        }
+        let target = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        for expected in ["Count: 1", "Count: 2"] {
+            js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+                .expect("click dispatch must succeed");
+            assert_eq!(
+                doc.inner_text(out),
+                expected,
+                "onclick handler must see the persistent `count` binding"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_for_navigation_clears_previous_js_globals() {
+        let mut doc1 = doc_with("<html><body><p id=\"out\">?</p></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(&mut doc1, "var leaked = 'secret';")
+            .expect("first document script must execute");
+        js.reset_for_navigation();
+        let mut doc2 = doc_with("<html><body><p id=\"out\">?</p></body></html>");
+        js.eval_script(
+            &mut doc2,
+            "document.getElementById('out').setText(typeof leaked);",
+        )
+        .expect("second document script must execute");
+        let out = doc2.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc2.inner_text(out),
+            "undefined",
+            "`leaked` must not survive reset_for_navigation"
+        );
+    }
+
+    #[test]
+    fn runtime_recovers_after_fuel_exhausted() {
+        let mut doc = doc_with("<html><body><p id=\"status\">Pending</p></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        let err = js
+            .eval_script(&mut doc, "while (true) {}")
+            .expect_err("infinite loop must abort cleanly");
+        assert!(
+            matches!(err, JsError::FuelExhausted(_)),
+            "expected FuelExhausted, got {err:?}"
+        );
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "document.getElementById(\"status\").setText(\"Recovered\");",
+            )
+            .expect("runtime must stay usable after a fuel abort");
+        assert!(mutated, "setText must report dom_mutated");
+        let status = doc.get_element_by_id("status").expect("status node exists");
+        assert_eq!(doc.inner_text(status), "Recovered");
+    }
+}

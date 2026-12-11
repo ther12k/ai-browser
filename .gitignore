@@ -1,0 +1,12 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local environment / secrets (just in case)
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

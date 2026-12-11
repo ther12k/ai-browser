@@ -1,0 +1,152 @@
+use serde::{Deserialize, Serialize};
+use crate::types::{
+    AgentNodeId, DomEpoch, Rect, RequestId, SemanticDiff, SemanticSnapshot, ShmFrameDescriptor,
+    TabId, TaintedText,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEnvelope<P> {
+    pub tab_id: TabId,
+    pub request_id: Option<RequestId>,
+    pub payload: P,
+}
+
+/// Privileged Shell / AI Bridge -> Sandboxed Tab Renderer
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ShellToRenderer {
+    // --- Lifecycle & Navigation ---
+    Navigate { url: String },
+    Reload { bypass_cache: bool },
+    GoBack,
+    GoForward,
+    ResizeViewport { width: u32, height: u32, scale_factor: f32 },
+    Shutdown,
+
+    // --- Human Input Passthrough ---
+    HumanPointerMove { x: f32, y: f32 },
+    HumanPointerClick { x: f32, y: f32, button: MouseButton },
+    HumanKeyInput { key: String, modifiers: u8 },
+    HumanScroll { delta_x: f32, delta_y: f32 },
+
+    // --- AI Observation ---
+    GetSemanticTree {
+        viewport_only: bool,
+        max_nodes: u32,
+    },
+    DiffSemanticTree {
+        since_epoch: DomEpoch,
+    },
+    CaptureViewport {
+        /// When true, renderer returns bounding boxes for GPU Set-of-Mark badges.
+        include_som_boxes: bool,
+    },
+    WaitForNetworkIdle {
+        quiet_window_ms: u32,
+        timeout_ms: u32,
+    },
+
+    // --- AI Execution (already policy-approved in browser_shell) ---
+    PerformAction {
+        expected_epoch: DomEpoch,
+        action: AgentAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentAction {
+    Click {
+        node_id: AgentNodeId,
+        button: MouseButton,
+    },
+    TypeText {
+        node_id: AgentNodeId,
+        text: String,
+        clear_first: bool,
+        press_enter: bool,
+    },
+    SelectOption {
+        node_id: AgentNodeId,
+        option_value: String,
+    },
+    ScrollToNode {
+        node_id: AgentNodeId,
+    },
+    ScrollBy {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    Focus {
+        node_id: AgentNodeId,
+    },
+}
+
+/// Sandboxed Tab Renderer -> Privileged Shell / AI Bridge
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RendererToShell {
+    // --- RPC Responses (paired with RequestId) ---
+    SemanticTree(SemanticSnapshot),
+    SemanticDiff(Result<SemanticDiff, DiffError>),
+    ActionResult(Result<ActionOutcome, ActionError>),
+    ViewportCaptured {
+        frame: ShmFrameDescriptor,
+        epoch: DomEpoch,
+        /// Maps badge index -> (AgentNodeId, viewport Rect) for multimodal grounding.
+        som_boxes: Vec<(AgentNodeId, Rect)>,
+    },
+    NetworkIdleReached {
+        timed_out: bool,
+        in_flight_requests: u32,
+    },
+
+    // --- Unsolicited Push Events (request_id = None) ---
+    NavigationCommitted {
+        url: String,
+        title: TaintedText,
+        epoch: DomEpoch,
+    },
+    DomEpochAdvanced {
+        new_epoch: DomEpoch,
+        interactive_nodes_changed: bool,
+    },
+    FramePresented {
+        frame: ShmFrameDescriptor,
+        epoch: DomEpoch,
+    },
+    /// Emitted when the page exposes structured JSON over XHR/fetch for zero-scrape reading.
+    StructuredApiIntercepted {
+        url: String,
+        status: u16,
+        body_preview: TaintedText,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionOutcome {
+    pub new_epoch: DomEpoch,
+    pub triggered_navigation: bool,
+    pub focused_node: Option<AgentNodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionError {
+    /// Page mutated between observation and action; AI must re-fetch or diff the tree.
+    StaleEpoch { expected: DomEpoch, actual: DomEpoch },
+    NodeNotFound(AgentNodeId),
+    NodeNotInteractive(AgentNodeId),
+    NodeOccluded { target: AgentNodeId, occluded_by: Option<AgentNodeId> },
+    NodeOffscreen(AgentNodeId),
+    SensitiveFieldBlocked(AgentNodeId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffError {
+    /// Requested epoch was evicted from the renderer's ring buffer; caller must do full snapshot.
+    EpochExpired { oldest_available: DomEpoch },
+}

@@ -1,0 +1,451 @@
+use std::collections::HashMap;
+use dom_css::{Document, DomNodeId, NodeKind};
+use ipc_proto::types::{
+    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TaintedText,
+    VisibilityState,
+};
+use crate::paint_order::{
+    build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PositionKind,
+};
+use crate::style_parser::{
+    parse_style, resolve_style, text_size_estimate, to_taffy_style, DisplayValue, PositionValue,
+    ResolvedStyle,
+};
+use crate::taint_filter::{
+    check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractOptions {
+    pub viewport_only: bool,
+    pub max_nodes: usize,
+}
+
+pub struct SemanticExtractor {
+    taint_cfg: TaintFilterConfig,
+}
+
+impl SemanticExtractor {
+    pub fn new(taint_cfg: TaintFilterConfig) -> Self {
+        Self { taint_cfg }
+    }
+
+    /// Taffy-backed CSS Block/Flexbox layout: mirrors `doc.nodes` into a
+    /// `taffy::TaffyTree`, computes layout against the viewport, and converts
+    /// each computed taffy `Layout` (accumulating parent offsets) into a
+    /// `LayoutBox` whose `ComputedVisualStyle` is resolved from real inline
+    /// styles with inherited properties propagated down the tree.
+    pub fn layout_document(doc: &Document, viewport: Rect) -> LayoutTree {
+        // 1. Resolve styles in arena order (parents are always appended
+        // before their children, so a parent's resolved style is ready).
+        let mut resolved: Vec<ResolvedStyle> = Vec::with_capacity(doc.nodes.len());
+        let mut display_none: Vec<bool> = Vec::with_capacity(doc.nodes.len());
+        for node in &doc.nodes {
+            let parent_resolved = node
+                .parent
+                .and_then(|p| resolved.get(p.0))
+                .map(|r| r.clone());
+            let parsed = match &node.kind {
+                NodeKind::Document => crate::style_parser::ParsedStyle::default(),
+                NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
+                NodeKind::Element { attrs, .. } => parse_style(attrs),
+            };
+            let hidden_attr = match &node.kind {
+                NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
+                _ => false,
+            };
+            display_none.push(parsed.display == DisplayValue::None || hidden_attr);
+            let parent_ref = parent_resolved.as_ref();
+            resolved.push(resolve_style(parsed, parent_ref));
+        }
+
+        // 2. Build the taffy tree mirroring the DOM (post-order via recursion).
+        let mut taffy = taffy::TaffyTree::new();
+        let mut dom_to_taffy: HashMap<DomNodeId, taffy::NodeId> = HashMap::new();
+        fn build_node(
+            doc: &Document,
+            resolved: &[ResolvedStyle],
+            taffy: &mut taffy::TaffyTree<()>,
+            dom_to_taffy: &mut HashMap<DomNodeId, taffy::NodeId>,
+            viewport: Rect,
+            dom_id: DomNodeId,
+        ) -> taffy::NodeId {
+            let node = doc.get(dom_id);
+            let children: Vec<taffy::NodeId> = node
+                .children
+                .iter()
+                .map(|&c| build_node(doc, resolved, taffy, dom_to_taffy, viewport, c))
+                .collect();
+            let res = &resolved[dom_id.0];
+            let mut style = to_taffy_style(&res.parsed);
+            if dom_id == doc.root {
+                style.size = taffy::Size {
+                    width: taffy::Dimension::Length(viewport.width),
+                    height: taffy::Dimension::Length(viewport.height),
+                };
+            } else if let NodeKind::Text(text) = &node.kind {
+                // Text leaves have no intrinsic size in taffy; give them an
+                // estimated size so parents size to their content.
+                let (w, h) = text_size_estimate(text, res.font_size_px);
+                style.size = taffy::Size {
+                    width: taffy::Dimension::Length(w),
+                    height: taffy::Dimension::Length(h),
+                };
+            } else if children.is_empty() {
+                // Sized leaf elements with no explicit size and no children
+                // (e.g. an empty <button> or <input>) get a usable default
+                // instead of collapsing to 0x0.
+                let is_interactive = matches!(
+                    node.role,
+                    Some(
+                        SemanticRole::Button
+                            | SemanticRole::Link
+                            | SemanticRole::TextInput { .. }
+                            | SemanticRole::TextArea
+                            | SemanticRole::Checkbox
+                            | SemanticRole::Radio
+                            | SemanticRole::Select
+                    )
+                );
+                if is_interactive {
+                    if res.parsed.width.is_none() {
+                        style.size.width = taffy::Dimension::Length(120.0);
+                    }
+                    if res.parsed.height.is_none() {
+                        style.size.height = taffy::Dimension::Length(36.0);
+                    }
+                } else if let NodeKind::Element { tag, .. } = &node.kind {
+                    if tag == "img" {
+                        if res.parsed.width.is_none() {
+                            style.size.width = taffy::Dimension::Length(120.0);
+                        }
+                        if res.parsed.height.is_none() {
+                            style.size.height = taffy::Dimension::Length(90.0);
+                        }
+                    }
+                }
+            }
+            let taffy_id = if children.is_empty() {
+                taffy.new_leaf(style)
+            } else {
+                taffy.new_with_children(style, &children)
+            }
+            .expect("taffy node creation");
+            dom_to_taffy.insert(dom_id, taffy_id);
+            taffy_id
+        }
+        let root_taffy = build_node(
+            doc,
+            &resolved,
+            &mut taffy,
+            &mut dom_to_taffy,
+            viewport,
+            doc.root,
+        );
+
+        // 3. Compute layout against the viewport.
+        let _ = taffy.compute_layout(
+            root_taffy,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(viewport.width),
+                height: taffy::AvailableSpace::Definite(viewport.height),
+            },
+        );
+
+        // 4. Convert taffy layouts (parent-relative) to document-space boxes.
+        let mut abs_origin: Vec<(f32, f32)> = vec![(0.0, 0.0); doc.nodes.len()];
+        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(doc.nodes.len());
+        for node in &doc.nodes {
+            let layout_id = LayoutBoxId(boxes.len());
+            // Nodes orphaned in the arena (e.g. a text node detached by
+            // `Document::set_text_content`, unreachable from the tree) were
+            // never mirrored into the taffy tree; indexing `dom_to_taffy`
+            // for them panicked and killed the renderer. Treat such nodes
+            // as zero-size: they are unreachable from the root traversal
+            // in `extract`, so they never appear in a snapshot.
+            let layout = dom_to_taffy
+                .get(&node.id)
+                .and_then(|tid| taffy.layout(*tid).ok().copied())
+                .unwrap_or_default();
+            let (px, py) = node.parent.map(|p| abs_origin[p.0]).unwrap_or((0.0, 0.0));
+            let abs_x = px + layout.location.x;
+            let abs_y = py + layout.location.y;
+            abs_origin[node.id.0] = (abs_x, abs_y);
+
+            let (raw_name, raw_href, interactive, disabled, in_top_layer) = match &node.kind {
+                NodeKind::Document => (String::new(), None, false, false, false),
+                NodeKind::Text(t) => (t.clone(), None, false, false, false),
+                NodeKind::Element { tag, attrs } => {
+                    let name = attrs
+                        .get("aria-label")
+                        .or_else(|| attrs.get("placeholder"))
+                        .or_else(|| attrs.get("alt"))
+                        .cloned()
+                        .unwrap_or_else(|| doc.inner_text(node.id));
+                    let href = attrs.get("href").cloned();
+                    let is_interactive = matches!(
+                        node.role,
+                        Some(
+                            SemanticRole::Button
+                                | SemanticRole::Link
+                                | SemanticRole::TextInput { .. }
+                                | SemanticRole::TextArea
+                                | SemanticRole::Checkbox
+                                | SemanticRole::Radio
+                                | SemanticRole::Select
+                        )
+                    );
+                    let is_disabled = attrs.contains_key("disabled");
+                    let top = tag == "dialog" && attrs.contains_key("open");
+                    (name, href, is_interactive, is_disabled, top)
+                }
+            };
+
+            let res = &resolved[node.id.0];
+            let border_box = if node.id == doc.root {
+                viewport
+            } else if in_top_layer {
+                // Top-layer dialogs keep the established centred placement.
+                Rect {
+                    x: (viewport.width - 420.0).max(20.0) * 0.5,
+                    y: 120.0,
+                    width: 420.0,
+                    height: 240.0,
+                }
+            } else {
+                Rect {
+                    x: abs_x,
+                    y: abs_y,
+                    width: layout.size.width,
+                    height: layout.size.height,
+                }
+            };
+
+            let style = ComputedVisualStyle {
+                display_none: display_none[node.id.0],
+                visibility_hidden: res.parsed.visibility_hidden,
+                effective_opacity: res.effective_opacity,
+                font_size_px: res.font_size_px,
+                text_color: res.text_color,
+                effective_bg_color: res.effective_bg_color,
+                clipped_to_zero: false,
+                aria_hidden: res.parsed.aria_hidden,
+            };
+            let position = match res.parsed.position {
+                PositionValue::Static => PositionKind::Static,
+                PositionValue::Relative => PositionKind::Relative,
+                PositionValue::Absolute => PositionKind::Absolute,
+                PositionValue::Fixed => PositionKind::Fixed,
+                PositionValue::Sticky => PositionKind::Sticky,
+            };
+            let creates_stacking_context = in_top_layer
+                || res.effective_opacity < 1.0
+                || (res.parsed.z_index.is_some() && position != PositionKind::Static);
+
+            boxes.push(LayoutBox {
+                id: layout_id,
+                parent: node.parent.map(|p| LayoutBoxId(p.0)),
+                children: node.children.iter().map(|c| LayoutBoxId(c.0)).collect(),
+                agent_id: node.agent_id,
+                role: node.role,
+                raw_name,
+                raw_value: node.value.clone(),
+                raw_href,
+                interactive,
+                disabled,
+                focused: node.focused,
+                checked: node.checked,
+                border_box,
+                clips_children: res.parsed.overflow_hidden,
+                position,
+                z_index: res.parsed.z_index,
+                creates_stacking_context,
+                in_top_layer,
+                paints_opaque_surface: interactive || in_top_layer,
+                blocks_pointer_events: interactive || in_top_layer,
+                style,
+            });
+        }
+
+        LayoutTree {
+            root: LayoutBoxId(0),
+            boxes,
+        }
+    }
+
+    pub fn extract(
+        &self,
+        tree: &LayoutTree,
+        epoch: DomEpoch,
+        url: String,
+        raw_title: &str,
+        viewport: Rect,
+        scroll_offset: (f32, f32),
+        opts: ExtractOptions,
+    ) -> SemanticSnapshot {
+        let paint_list = build_paint_list(tree, viewport, scroll_offset);
+
+        let mut paint_index_by_box: HashMap<LayoutBoxId, usize> =
+            HashMap::with_capacity(paint_list.len());
+        for (idx, item) in paint_list.iter().enumerate() {
+            paint_index_by_box.insert(item.box_id, idx);
+        }
+
+        let mut kept_nodes: Vec<SemanticNode> = Vec::new();
+        let mut kept_agent_by_box: HashMap<LayoutBoxId, AgentNodeId> = HashMap::new();
+        let mut has_opaque_canvas_or_webgl = false;
+
+        let mut stack = vec![tree.root];
+        while let Some(box_id) = stack.pop() {
+            let b = tree.get(box_id);
+            if b.style.display_none {
+                continue;
+            }
+
+            for &child in b.children.iter().rev() {
+                stack.push(child);
+            }
+
+            let Some(&paint_idx) = paint_index_by_box.get(&box_id) else {
+                continue;
+            };
+            let paint_item = paint_list[paint_idx];
+            let occlusion = classify_visibility(tree, &paint_list, paint_idx, viewport);
+
+            if matches!(b.role, Some(SemanticRole::Canvas))
+                && !matches!(
+                    occlusion.visibility,
+                    VisibilityState::Offscreen | VisibilityState::FullyOccluded
+                )
+            {
+                has_opaque_canvas_or_webgl = true;
+            }
+
+            if opts.viewport_only && matches!(occlusion.visibility, VisibilityState::Offscreen) {
+                continue;
+            }
+
+            let (Some(agent_id), Some(role)) = (b.agent_id, b.role) else {
+                continue;
+            };
+
+            let bounds = paint_item.clipped_viewport_rect;
+            if check_visual_honesty(&b.style, bounds, occlusion.visibility, &self.taint_cfg)
+                .is_err()
+            {
+                continue;
+            }
+
+            let safe_name = extract_safe_tainted_text(
+                &b.raw_name,
+                &b.style,
+                bounds,
+                occlusion.visibility,
+                &self.taint_cfg,
+            );
+
+            if matches!(role, SemanticRole::Text) && safe_name.is_none() {
+                continue;
+            }
+
+            let safe_value = match (&role, &b.raw_value) {
+                (SemanticRole::TextInput { is_password: true }, _) => None,
+                (_, Some(v)) => extract_safe_tainted_text(
+                    v,
+                    &b.style,
+                    bounds,
+                    occlusion.visibility,
+                    &self.taint_cfg,
+                ),
+                _ => None,
+            };
+
+            let safe_href = b
+                .raw_href
+                .as_deref()
+                .filter(|h| !h.trim().is_empty())
+                .map(|h| TaintedText::from_untrusted(h.chars().take(512).collect()));
+
+            let semantic_parent = nearest_kept_ancestor(tree, b.parent, &kept_agent_by_box);
+            kept_agent_by_box.insert(box_id, agent_id);
+
+            kept_nodes.push(SemanticNode {
+                id: agent_id,
+                parent: semantic_parent,
+                role,
+                name: safe_name.unwrap_or_else(|| TaintedText::from_untrusted(String::new())),
+                value: safe_value,
+                href: safe_href,
+                bounds,
+                visibility: occlusion.visibility,
+                interactive: b.interactive,
+                disabled: b.disabled,
+                focused: b.focused,
+                checked: b.checked,
+            });
+        }
+
+        if kept_nodes.len() > opts.max_nodes {
+            truncate_preserving_interactive(&mut kept_nodes, opts.max_nodes);
+        }
+
+        SemanticSnapshot {
+            epoch,
+            url,
+            title: TaintedText::from_untrusted(raw_title.chars().take(256).collect()),
+            viewport,
+            scroll_offset,
+            nodes: kept_nodes,
+            has_opaque_canvas_or_webgl,
+        }
+    }
+}
+
+fn nearest_kept_ancestor(
+    tree: &LayoutTree,
+    mut parent: Option<LayoutBoxId>,
+    kept: &HashMap<LayoutBoxId, AgentNodeId>,
+) -> Option<AgentNodeId> {
+    while let Some(pid) = parent {
+        if let Some(&aid) = kept.get(&pid) {
+            return Some(aid);
+        }
+        parent = tree.get(pid).parent;
+    }
+    None
+}
+
+fn truncate_preserving_interactive(nodes: &mut Vec<SemanticNode>, max_nodes: usize) {
+    let mut prioritized: Vec<(u8, usize)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| {
+            let tier = match (n.interactive, n.visibility) {
+                (true, VisibilityState::Visible) => 0,
+                (true, VisibilityState::PartiallyOccluded) => 1,
+                (false, VisibilityState::Visible) => 2,
+                (true, _) => 3,
+                _ => 4,
+            };
+            (tier, idx)
+        })
+        .collect();
+
+    prioritized.sort_unstable();
+    let mut keep_indices: Vec<usize> = prioritized
+        .into_iter()
+        .take(max_nodes)
+        .map(|(_, idx)| idx)
+        .collect();
+    keep_indices.sort_unstable();
+
+    let mut next = Vec::with_capacity(keep_indices.len());
+    let mut cursor = 0usize;
+    for (idx, node) in nodes.drain(..).enumerate() {
+        if cursor < keep_indices.len() && keep_indices[cursor] == idx {
+            next.push(node);
+            cursor += 1;
+        }
+    }
+    *nodes = next;
+}

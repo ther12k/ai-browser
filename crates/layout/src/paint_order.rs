@@ -1,0 +1,404 @@
+use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
+use crate::taint_filter::ComputedVisualStyle;
+
+/// Arena index inside `LayoutTree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayoutBoxId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionKind {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutBox {
+    pub id: LayoutBoxId,
+    pub parent: Option<LayoutBoxId>,
+    pub children: Vec<LayoutBoxId>,
+    /// Assigned by `dom_css` for semantic or interactive nodes; `None` for pure layout wrappers.
+    pub agent_id: Option<AgentNodeId>,
+    pub role: Option<SemanticRole>,
+    pub raw_name: String,
+    pub raw_value: Option<String>,
+    pub raw_href: Option<String>,
+    pub interactive: bool,
+    pub disabled: bool,
+    pub focused: bool,
+    pub checked: Option<bool>,
+
+    /// Document-space border box before scroll/clip adjustment.
+    pub border_box: Rect,
+    /// True if `overflow: hidden | clip | scroll` clips descendants to `border_box`.
+    pub clips_children: bool,
+    pub position: PositionKind,
+    pub z_index: Option<i32>,
+    pub creates_stacking_context: bool,
+    /// True for `<dialog>::showModal()`, popovers, or fullscreen top-layer elements.
+    pub in_top_layer: bool,
+    /// True if the box paints an opaque fill/border/image or intercepts clicks.
+    pub paints_opaque_surface: bool,
+    pub blocks_pointer_events: bool,
+    pub style: ComputedVisualStyle,
+}
+
+/// Flattened paint-list item in back-to-front order (index 0 = bottom, last = top).
+#[derive(Debug, Clone, Copy)]
+pub struct PaintItem {
+    pub box_id: LayoutBoxId,
+    pub agent_id: Option<AgentNodeId>,
+    /// Viewport-space rectangle after scroll offset and ancestor clip intersection.
+    pub clipped_viewport_rect: Rect,
+    pub paints_opaque_surface: bool,
+    pub blocks_pointer_events: bool,
+    pub is_visible_paint: bool,
+}
+
+pub struct LayoutTree {
+    pub root: LayoutBoxId,
+    pub boxes: Vec<LayoutBox>,
+}
+
+impl LayoutTree {
+    #[inline]
+    pub fn get(&self, id: LayoutBoxId) -> &LayoutBox {
+        &self.boxes[id.0]
+    }
+
+    /// Returns true if `maybe_ancestor` is equal to `node` or sits above it in the DOM/layout tree.
+    pub fn is_ancestor_or_self(&self, maybe_ancestor: LayoutBoxId, mut node: LayoutBoxId) -> bool {
+        loop {
+            if node == maybe_ancestor {
+                return true;
+            }
+            match self.get(node).parent {
+                Some(p) => node = p,
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Flattens `LayoutTree` into back-to-front CSS paint order, computing viewport-clipped rects.
+pub fn build_paint_list(
+    tree: &LayoutTree,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+) -> Vec<PaintItem> {
+    let mut normal_items = Vec::with_capacity(tree.boxes.len());
+    let mut top_layer_roots = Vec::new();
+
+    collect_stacking_context(
+        tree,
+        tree.root,
+        None,
+        scroll_offset,
+        &mut normal_items,
+        &mut top_layer_roots,
+    );
+
+    // Top-layer elements always paint above all normal stacking contexts regardless of z-index.
+    for top_id in top_layer_roots {
+        let mut ignored = Vec::new();
+        collect_stacking_context(
+            tree,
+            top_id,
+            None,
+            scroll_offset,
+            &mut normal_items,
+            &mut ignored,
+        );
+    }
+
+    let _ = viewport;
+    normal_items
+}
+
+fn collect_stacking_context(
+    tree: &LayoutTree,
+    root_id: LayoutBoxId,
+    inherited_clip: Option<Rect>,
+    scroll_offset: (f32, f32),
+    out: &mut Vec<PaintItem>,
+    top_layer_roots: &mut Vec<LayoutBoxId>,
+) {
+    let root = tree.get(root_id);
+    if root.style.display_none {
+        return;
+    }
+
+    let vp_rect = to_viewport_rect(root, scroll_offset);
+    let clipped = match inherited_clip {
+        Some(clip) => intersect_rect(vp_rect, clip),
+        None => vp_rect,
+    };
+
+    out.push(PaintItem {
+        box_id: root_id,
+        agent_id: root.agent_id,
+        clipped_viewport_rect: clipped,
+        paints_opaque_surface: root.paints_opaque_surface,
+        blocks_pointer_events: root.blocks_pointer_events,
+        is_visible_paint: !root.style.visibility_hidden && root.style.effective_opacity >= 0.05,
+    });
+
+    let child_clip = if root.clips_children {
+        Some(clipped)
+    } else {
+        inherited_clip
+    };
+
+    let mut neg_z: Vec<(i32, LayoutBoxId, Option<Rect>)> = Vec::new();
+    let mut in_flow: Vec<(LayoutBoxId, Option<Rect>)> = Vec::new();
+    let mut positioned_zero: Vec<(LayoutBoxId, Option<Rect>)> = Vec::new();
+    let mut pos_z: Vec<(i32, LayoutBoxId, Option<Rect>)> = Vec::new();
+
+    gather_context_participants(
+        tree,
+        &root.children,
+        child_clip,
+        scroll_offset,
+        &mut neg_z,
+        &mut in_flow,
+        &mut positioned_zero,
+        &mut pos_z,
+        top_layer_roots,
+    );
+
+    neg_z.sort_by_key(|(z, _, _)| *z);
+    pos_z.sort_by_key(|(z, _, _)| *z);
+
+    for (_, cid, clip) in neg_z {
+        collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
+    }
+    for (cid, clip) in in_flow {
+        emit_non_stacking_box(tree, cid, clip, scroll_offset, out);
+    }
+    for (cid, clip) in positioned_zero {
+        let b = tree.get(cid);
+        if b.creates_stacking_context {
+            collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
+        } else {
+            emit_non_stacking_box(tree, cid, clip, scroll_offset, out);
+        }
+    }
+    for (_, cid, clip) in pos_z {
+        collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_context_participants(
+    tree: &LayoutTree,
+    children: &[LayoutBoxId],
+    clip: Option<Rect>,
+    scroll_offset: (f32, f32),
+    neg_z: &mut Vec<(i32, LayoutBoxId, Option<Rect>)>,
+    in_flow: &mut Vec<(LayoutBoxId, Option<Rect>)>,
+    positioned_zero: &mut Vec<(LayoutBoxId, Option<Rect>)>,
+    pos_z: &mut Vec<(i32, LayoutBoxId, Option<Rect>)>,
+    top_layer_roots: &mut Vec<LayoutBoxId>,
+) {
+    for &cid in children {
+        let b = tree.get(cid);
+        if b.style.display_none {
+            continue;
+        }
+        if b.in_top_layer {
+            top_layer_roots.push(cid);
+            continue;
+        }
+        if b.creates_stacking_context {
+            match b.z_index.unwrap_or(0) {
+                z if z < 0 => neg_z.push((z, cid, clip)),
+                0 => positioned_zero.push((cid, clip)),
+                z => pos_z.push((z, cid, clip)),
+            }
+            continue;
+        }
+
+        if b.position != PositionKind::Static {
+            positioned_zero.push((cid, clip));
+        } else {
+            in_flow.push((cid, clip));
+        }
+
+        let next_clip = if b.clips_children {
+            let vp = to_viewport_rect(b, scroll_offset);
+            Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
+        } else {
+            clip
+        };
+        gather_context_participants(
+            tree,
+            &b.children,
+            next_clip,
+            scroll_offset,
+            neg_z,
+            in_flow,
+            positioned_zero,
+            pos_z,
+            top_layer_roots,
+        );
+    }
+}
+
+fn emit_non_stacking_box(
+    tree: &LayoutTree,
+    id: LayoutBoxId,
+    clip: Option<Rect>,
+    scroll_offset: (f32, f32),
+    out: &mut Vec<PaintItem>,
+) {
+    let b = tree.get(id);
+    let vp_rect = to_viewport_rect(b, scroll_offset);
+    let clipped = clip.map_or(vp_rect, |c| intersect_rect(vp_rect, c));
+    out.push(PaintItem {
+        box_id: id,
+        agent_id: b.agent_id,
+        clipped_viewport_rect: clipped,
+        paints_opaque_surface: b.paints_opaque_surface,
+        blocks_pointer_events: b.blocks_pointer_events,
+        is_visible_paint: !b.style.visibility_hidden && b.style.effective_opacity >= 0.05,
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OcclusionResult {
+    pub visibility: VisibilityState,
+    pub occluded_by: Option<AgentNodeId>,
+}
+
+/// Samples a 5-point stencil (center + 4 inset quadrants) in reverse paint order
+/// to determine whether a box is visible, partially occluded, fully occluded, or offscreen.
+pub fn classify_visibility(
+    tree: &LayoutTree,
+    paint_list: &[PaintItem],
+    target_paint_idx: usize,
+    viewport: Rect,
+) -> OcclusionResult {
+    let target = paint_list[target_paint_idx];
+    let visible_rect = intersect_rect(target.clipped_viewport_rect, viewport);
+
+    if visible_rect.width < 1.0 || visible_rect.height < 1.0 {
+        return OcclusionResult {
+            visibility: VisibilityState::Offscreen,
+            occluded_by: None,
+        };
+    }
+
+    let dx = visible_rect.width * 0.15;
+    let dy = visible_rect.height * 0.15;
+    let cx = visible_rect.x + visible_rect.width * 0.5;
+    let cy = visible_rect.y + visible_rect.height * 0.5;
+    let samples = [
+        (cx, cy),
+        (visible_rect.x + dx, visible_rect.y + dy),
+        (visible_rect.x + visible_rect.width - dx, visible_rect.y + dy),
+        (visible_rect.x + dx, visible_rect.y + visible_rect.height - dy),
+        (
+            visible_rect.x + visible_rect.width - dx,
+            visible_rect.y + visible_rect.height - dy,
+        ),
+    ];
+
+    let mut blocked_samples = 0usize;
+    let mut primary_occluder: Option<AgentNodeId> = None;
+
+    for (px, py) in samples {
+        if let Some(occluder) =
+            find_occluder_at_point(tree, paint_list, target_paint_idx, target.box_id, px, py)
+        {
+            blocked_samples += 1;
+            if primary_occluder.is_none() {
+                primary_occluder = occluder.agent_id;
+            }
+        }
+    }
+
+    let visibility = match blocked_samples {
+        0 => VisibilityState::Visible,
+        5 => VisibilityState::FullyOccluded,
+        _ => VisibilityState::PartiallyOccluded,
+    };
+
+    OcclusionResult {
+        visibility,
+        occluded_by: primary_occluder,
+    }
+}
+
+/// Front-to-back point hit test used by both `classify_visibility` and `PerformAction::Click`.
+pub fn hit_test_point(paint_list: &[PaintItem], x: f32, y: f32) -> Option<PaintItem> {
+    paint_list.iter().rev().copied().find(|item| {
+        item.is_visible_paint
+            && item.blocks_pointer_events
+            && rect_contains(item.clipped_viewport_rect, x, y)
+    })
+}
+
+fn find_occluder_at_point(
+    tree: &LayoutTree,
+    paint_list: &[PaintItem],
+    target_paint_idx: usize,
+    target_box: LayoutBoxId,
+    x: f32,
+    y: f32,
+) -> Option<PaintItem> {
+    for item in paint_list[target_paint_idx + 1..].iter().rev() {
+        if !item.is_visible_paint {
+            continue;
+        }
+        if !(item.paints_opaque_surface || item.blocks_pointer_events) {
+            continue;
+        }
+        if !rect_contains(item.clipped_viewport_rect, x, y) {
+            continue;
+        }
+        if tree.is_ancestor_or_self(target_box, item.box_id) {
+            continue;
+        }
+        return Some(*item);
+    }
+    None
+}
+
+fn to_viewport_rect(b: &LayoutBox, scroll_offset: (f32, f32)) -> Rect {
+    if b.position == PositionKind::Fixed || b.in_top_layer {
+        b.border_box
+    } else {
+        Rect {
+            x: b.border_box.x - scroll_offset.0,
+            y: b.border_box.y - scroll_offset.1,
+            width: b.border_box.width,
+            height: b.border_box.height,
+        }
+    }
+}
+
+#[inline]
+pub fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    Rect {
+        x: x1,
+        y: y1,
+        width: (x2 - x1).max(0.0),
+        height: (y2 - y1).max(0.0),
+    }
+}
+
+#[inline]
+fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+    r.width > 0.0
+        && r.height > 0.0
+        && x >= r.x
+        && x <= r.x + r.width
+        && y >= r.y
+        && y <= r.y + r.height
+}
