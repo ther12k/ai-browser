@@ -1811,3 +1811,126 @@ async fn stylesheet_rules_drive_real_renderer_taint_filter_and_layout() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: dynamic DOM creation/removal must surface as real
+/// SemanticDiff added/removed entries — clicking #swap removes #old
+/// and appends a new "NewBtn" button via the new createElement /
+/// appendChild / remove APIs.
+///
+/// NOTE (constructed onclick): the Tier 3 page's onclick was truncated
+/// in the browser view after `document.getElementById('old').remove();`
+/// — the remainder creating "NewBtn" was NOT visible and is NOT
+/// Gemini's verbatim text. The onclick below was constructed for this
+/// test from the new APIs to meet the stated assertions (remove #old,
+/// create a new button named "NewBtn", append it to #list); the exact
+/// string is recorded in TASK17-RESULT.md as constructed-for-the-test.
+#[tokio::test]
+async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
+    // 1. Live local HTTP page: #swap removes #old and appends "NewBtn".
+    let page_html = "<!DOCTYPE html><html><head><title>Dynamic DOM Page</title></head><body>\
+        <div id=\"list\"><p id=\"old\">OldItem</p></div>\
+        <button id=\"swap\" style=\"width:120px; height:40px\" onclick=\"document.getElementById('old').remove(); document.getElementById('list').appendChild(document.createElement('button')).setText('NewBtn')\">SwapBtn</button>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("dynamic_dom").await;
+
+    // 3. Navigate. The test origin is allow-listed so the first
+    // navigate from about:blank (opaque origin) is AutoAllow and no
+    // modal prompt is needed.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to test page");
+
+    // 4. Record the pre-click epoch and #old's AgentNodeId, and find
+    // the #swap button's bounds center from the live snapshot.
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let old_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("OldItem"))
+        .expect("OldItem node must be in the snapshot");
+    let old_agent_id = old_node.id;
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("SwapBtn"))
+        .expect("SwapBtn button must be in the snapshot");
+    let cx = button.bounds.x + button.bounds.width * 0.5;
+    let cy = button.bounds.y + button.bounds.height * 0.5;
+    let epoch_before = snap.epoch;
+
+    // Drain stale pushes from the navigation so the await below only
+    // sees post-click events.
+    while push_rx.try_recv().is_ok() {}
+
+    // 5. Click #swap via the human passthrough, then await the
+    // DomEpochAdvanced push — channel sync, no fixed sleeps.
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "one click must advance DomEpoch by exactly one"
+    );
+
+    // 6. The diff since the pre-click epoch must report the removal
+    // of #old and the addition of the new "NewBtn" button.
+    let diff = client
+        .diff_since(epoch_before)
+        .await
+        .expect("diff_since RPC must answer")
+        .expect("diff_since must return Ok(diff)");
+    assert_eq!(diff.base_epoch, epoch_before);
+    assert_eq!(diff.new_epoch, new_epoch);
+    assert!(
+        diff.removed.contains(&old_agent_id),
+        "diff.removed must contain #old's AgentNodeId {old_agent_id:?}, got: {diff:?}"
+    );
+    assert!(
+        diff.added
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("NewBtn")),
+        "diff.added must contain a node named 'NewBtn', got: {diff:?}"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the dynamic-DOM click"
+    );
+
+    // 7. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

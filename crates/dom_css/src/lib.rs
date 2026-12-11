@@ -107,6 +107,80 @@ impl Document {
         }
     }
 
+    /// Allocates a new element that is not attached to any parent: it
+    /// lives only in the arena until `append_child` attaches it. The
+    /// tag's semantic role is inferred as in `append_element`, and a
+    /// fresh monotonic `AgentNodeId` is allocated (if the role is
+    /// `Some`); detached nodes never reuse an id.
+    pub fn create_detached_element(&mut self, tag: &str) -> DomNodeId {
+        let tag_lower = tag.to_ascii_lowercase();
+        let role = infer_semantic_role(&tag_lower, &HashMap::new());
+        let agent_id = role.map(|_| {
+            let aid = AgentNodeId(self.next_agent_id);
+            self.next_agent_id += 1;
+            aid
+        });
+        let checked = if matches!(role, Some(SemanticRole::Checkbox | SemanticRole::Radio)) {
+            Some(false)
+        } else {
+            None
+        };
+
+        let id = DomNodeId(self.nodes.len());
+        if let Some(aid) = agent_id {
+            self.agent_index.insert(aid, id);
+        }
+
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Element {
+                tag: tag_lower,
+                attrs: HashMap::new(),
+            },
+            agent_id,
+            role,
+            value: None,
+            checked,
+            focused: false,
+        });
+        id
+    }
+
+    /// Attaches `child` under `parent`, detaching it from any previous
+    /// parent first (a move, not a copy). Attaching the root, or a node
+    /// to itself, is a safe no-op, as are out-of-range ids.
+    pub fn append_child(&mut self, parent: DomNodeId, child: DomNodeId) {
+        if child == self.root || child == parent {
+            return;
+        }
+        if parent.0 >= self.nodes.len() || child.0 >= self.nodes.len() {
+            return;
+        }
+        if let Some(old_parent) = self.nodes[child.0].parent {
+            self.nodes[old_parent.0]
+                .children
+                .retain(|c| *c != child);
+        }
+        self.nodes[child.0].parent = Some(parent);
+        self.nodes[parent.0].children.push(child);
+    }
+
+    /// Detaches `id` from its parent (if any) and leaves it parentless
+    /// in the arena. Removing the root is a safe no-op. The node's
+    /// `AgentNodeId` is never reused: `agent_index` keeps pointing at
+    /// the detached node, so a later allocation is strictly greater.
+    pub fn remove_node(&mut self, id: DomNodeId) {
+        if id == self.root || id.0 >= self.nodes.len() {
+            return;
+        }
+        if let Some(parent) = self.nodes[id.0].parent {
+            self.nodes[parent.0].children.retain(|c| *c != id);
+        }
+        self.nodes[id.0].parent = None;
+    }
+
     /// Replaces the element's text content: detaches existing child text
     /// nodes (they stay orphaned in the arena, unreachable from the tree)
     /// and appends a single new text node, if `text` is non-empty.
@@ -501,5 +575,70 @@ mod tests {
             doc.inner_text(doc.root)
         );
         assert!(doc.scripts.is_empty(), "style must not be collected as a script");
+    }
+
+    #[test]
+    fn create_append_and_remove_node_updates_tree_without_reusing_agent_ids() {
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p>Hi</p></body></html>",
+        );
+        // Detached creation: parentless, but already has an agent id.
+        let btn = doc.create_detached_element("button");
+        assert_eq!(
+            doc.get(btn).parent,
+            None,
+            "a freshly created element must start detached"
+        );
+        let first_agent = doc
+            .get(btn)
+            .agent_id
+            .expect("a <button> must get an AgentNodeId on creation");
+
+        // Append: visible under the root.
+        doc.append_child(doc.root, btn);
+        assert_eq!(doc.get(btn).parent, Some(doc.root));
+        assert!(
+            doc.get(doc.root).children.contains(&btn),
+            "appended button must be in the root's children"
+        );
+
+        // Remove: detached again, agent id kept (never reused).
+        doc.remove_node(btn);
+        assert_eq!(doc.get(btn).parent, None, "removed node must be detached");
+        assert!(
+            !doc.get(doc.root).children.contains(&btn),
+            "removed button must leave the root's children"
+        );
+
+        // A second creation allocates a strictly greater agent id.
+        let btn2 = doc.create_detached_element("button");
+        let second_agent = doc
+            .get(btn2)
+            .agent_id
+            .expect("a second <button> must get an AgentNodeId");
+        assert!(
+            second_agent.0 > first_agent.0,
+            "AgentNodeIds must be monotonic and never reused: first {first_agent:?}, second {second_agent:?}"
+        );
+
+        // Root removal and self-append are safe no-ops.
+        let root_children_before = doc.get(doc.root).children.clone();
+        doc.remove_node(doc.root);
+        assert_eq!(doc.get(doc.root).parent, None, "root stays parentless");
+        assert_eq!(
+            doc.get(doc.root).children, root_children_before,
+            "remove_node(root) must not touch the root's children"
+        );
+        doc.append_child(doc.root, doc.root);
+        assert_eq!(
+            doc.get(doc.root).children, root_children_before,
+            "append_child(root, root) must be a safe no-op"
+        );
+        doc.append_child(btn2, btn2);
+        assert_eq!(
+            doc.get(btn2).parent, None,
+            "append_child(node, node) must be a safe no-op"
+        );
     }
 }
