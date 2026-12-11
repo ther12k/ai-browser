@@ -2090,3 +2090,119 @@ async fn js_class_toggle_hides_and_shows_element_in_semantic_snapshot() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: a click listener registered via `addEventListener` inside a
+/// <script> block must fire on a real human click in the two-process
+/// renderer and mutate the DOM — #out starts "Idle" and becomes
+/// "ListenerFired" after one click on #go.
+#[tokio::test]
+async fn add_event_listener_click_mutates_dom_in_real_renderer() {
+    // 1. Live local HTTP page: the <script> registers the listener
+    // (verbatim from the recovered Task 19 assignment); the button
+    // has no inline onclick.
+    let page_html = "<!DOCTYPE html><html><head><title>Listener Page</title></head><body>\
+        <p id=\"out\">Idle</p>\
+        <button id=\"go\" style=\"width:120px; height:40px\">Run</button>\
+        <script>document.getElementById('go').addEventListener('click', function() { document.getElementById('out').setText('ListenerFired'); });</script>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("listener_click").await;
+
+    // 3. Navigate. The test origin is allow-listed so the first
+    // navigate from about:blank is AutoAllow and no modal prompt is
+    // needed.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to test page");
+
+    // 4. Initial snapshot must contain "Idle" (listener registered but
+    // not yet fired) and the Run button; record the button center and
+    // epoch.
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Idle")),
+        "initial snapshot must contain Idle, nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Run"))
+        .expect("Run button must be in the snapshot");
+    let cx = button.bounds.x + button.bounds.width * 0.5;
+    let cy = button.bounds.y + button.bounds.height * 0.5;
+    let epoch_before = snap.epoch;
+
+    // 5. Click #go: await the epoch advance (channel sync, no fixed
+    // sleeps; 5s outer timeout is only a safety net), then the
+    // snapshot must contain "ListenerFired".
+    while push_rx.try_recv().is_ok() {}
+    client
+        .send_human_click(cx, cy, MouseButton::Left)
+        .await
+        .expect("send human click");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "listener click must advance DomEpoch by exactly one"
+    );
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after listener click");
+    assert_eq!(snap.epoch, new_epoch);
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("ListenerFired")),
+        "snapshot must contain ListenerFired after the click, nodes: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the listener click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

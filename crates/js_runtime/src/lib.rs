@@ -1,5 +1,5 @@
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use boa_engine::object::ObjectInitializer;
@@ -71,6 +71,19 @@ pub struct JsRuntime {
 struct HostBridge {
     doc: Cell<*mut Document>,
     mutated: Cell<bool>,
+    /// Registered `addEventListener` callbacks, keyed by
+    /// (`DomNodeId`, event type) in registration order. Lives on the
+    /// bridge (not inside the Boa `Context`) so the `addEventListener`
+    /// host closure — which captures only the bridge pointer — can
+    /// register callbacks, and so `JsRuntime` can clear it in
+    /// `reset_for_navigation`. `RefCell` is enough: the runtime is
+    /// single-threaded (`Rc` bridge, `Cell` slots already), and the
+    /// `JsObject` handles keep callbacks rooted in Rust memory so
+    /// Boa's GC cannot collect them between `eval_script` and a later
+    /// `dispatch_synthetic_event`; otherwise listeners accumulate
+    /// for the current document until `reset_for_navigation` clears
+    /// them.
+    listeners: RefCell<HashMap<(DomNodeId, String), Vec<JsObject>>>,
 }
 
 impl HostBridge {
@@ -104,6 +117,7 @@ impl JsRuntime {
         let bridge = Rc::new(HostBridge {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
+            listeners: RefCell::new(HashMap::new()),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -141,6 +155,10 @@ impl JsRuntime {
         self.microtasks.clear();
         self.bridge.doc.set(std::ptr::null_mut());
         self.bridge.mutated.set(false);
+        // Drop every registered listener with the old context: the
+        // `JsObject` handles belong to the replaced `Context`, and no
+        // callback may leak across navigations or origins.
+        self.bridge.listeners.borrow_mut().clear();
         self.context = Self::build_context(self.fuel_limit, &self.bridge);
     }
 
@@ -229,6 +247,11 @@ impl JsRuntime {
                         report.dom_mutated = report.dom_mutated || mutated;
                     }
                 }
+                // Registered "click" listeners, after any inline
+                // onclick, in registration order.
+                if self.invoke_listeners(doc, dom_id, "click") {
+                    report.dom_mutated = true;
+                }
                 if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
                     *checked = !*checked;
                     report.dom_mutated = true;
@@ -240,7 +263,20 @@ impl JsRuntime {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
-                doc.get_mut(dom_id).value = Some(new_value);
+                doc.get_mut(dom_id).value = Some(new_value.clone());
+                // Keep the JS-visible `value` attribute in sync with
+                // the dispatched value: the parser seeds the `value`
+                // field from the `value` attribute, and an "input"
+                // listener can only observe the updated value through
+                // the DOM (e.g. `getAttribute('value')`), so the
+                // attribute must track the field.
+                doc.set_attribute(dom_id, "value".to_string(), new_value);
+                // Registered "input" listeners, in registration order.
+                // They run after the value is updated, so a listener
+                // reading the field from the DOM observes the new value.
+                if self.invoke_listeners(doc, dom_id, "input") {
+                    report.dom_mutated = true;
+                }
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
             }
@@ -270,6 +306,21 @@ impl JsRuntime {
                         if let Ok(mutated) = self.eval_script(doc, &onsubmit) {
                             report.dom_mutated = report.dom_mutated || mutated;
                         }
+                    }
+                }
+                // Registered "submit" listeners: target first (in
+                // registration order), then the enclosing <form> (if
+                // any and distinct from the target — deduplicated when
+                // the target IS the form, so its listeners fire once).
+                // They run before the GET submission below, so a
+                // listener that mutates a field is reflected in the
+                // query string, like a real submit handler.
+                if self.invoke_listeners(doc, dom_id, "submit") {
+                    report.dom_mutated = true;
+                }
+                if let Some(form_id) = form_id {
+                    if form_id != dom_id && self.invoke_listeners(doc, form_id, "submit") {
+                        report.dom_mutated = true;
                     }
                 }
                 if let Some(form_id) = form_id {
@@ -313,6 +364,49 @@ impl JsRuntime {
 
         let _ = self.drain_microtasks()?;
         Ok(report)
+    }
+
+    /// Invokes the `addEventListener` callbacks registered for
+    /// (`target`, `event_type`) in registration order, with the
+    /// bridge's document pointer bound so host calls inside a
+    /// callback (`setText`, `addClass`, ...) mutate `doc` and set
+    /// `report.dom_mutated`. Callbacks are invoked with no arguments.
+    ///
+    /// Returns whether any callback mutated the DOM. Errors from a
+    /// broken listener — including fuel exhaustion — are swallowed: a
+    /// broken listener must never fail the dispatch or crash the
+    /// renderer. The listener list is cloned out of the registry
+    /// before invoking, so a callback that registers another listener
+    /// (re-entrant `addEventListener`) cannot panic on the registry's
+    /// `RefCell` borrow.
+    fn invoke_listeners(
+        &mut self,
+        doc: &mut Document,
+        target: DomNodeId,
+        event_type: &str,
+    ) -> bool {
+        let listeners = self
+            .bridge
+            .listeners
+            .borrow()
+            .get(&(target, event_type.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        let mut mutated_any = false;
+        for callback in &listeners {
+            // Bind the active document for the duration of this
+            // synchronous call; the guard clears the pointer when it
+            // drops, even if the callback errors or panics.
+            self.bridge.doc.set(doc as *mut Document);
+            self.bridge.mutated.set(false);
+            let _guard = DocBindingGuard {
+                bridge: &self.bridge,
+            };
+            if callback.call(&JsValue::undefined(), &[], &mut self.context).is_ok() {
+                mutated_any |= self.bridge.mutated.get();
+            }
+        }
+        mutated_any
     }
 
     fn focus_node(&self, doc: &mut Document, target: DomNodeId) {
@@ -660,6 +754,38 @@ fn build_element_object(
         }),
         js_string!("toggleClass"),
         1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let event_type = arg_string(args, 0, ctx)?;
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Validate first: an empty event type or a non-callable
+            // second argument is a safe no-op — never a panic, and
+            // nothing is registered. `JsValue::as_callable` is the
+            // verified Boa 0.20 API (the Canvas sketch's
+            // `arg.as_object().and_then(|o| o.as_callable()...)` does
+            // not exist on `JsObject`).
+            if event_type.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            let Some(callback) = args
+                .get(1)
+                .and_then(|value| value.as_callable())
+                .map(|object| object.clone())
+            else {
+                return Ok(JsValue::undefined());
+            };
+            bridge
+                .listeners
+                .borrow_mut()
+                .entry((id, event_type))
+                .or_default()
+                .push(callback);
+            Ok(JsValue::undefined())
+        }),
+        js_string!("addEventListener"),
+        2,
     );
     init.build()
 }
@@ -1104,6 +1230,178 @@ mod tests {
             doc.get_element_by_id("target"),
             None,
             "removed #target must be invisible to the Rust-side lookup too"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_click_and_input_fire_multiple_callbacks() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button>\
+             <input id=\"field\" value=\"\">\
+             <p id=\"log\"></p><p id=\"seen\"></p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Two click listeners on #btn must run in registration order
+        // (each appends its marker to #log), and one input listener on
+        // #field must observe the updated value.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '1'); }); \
+             document.getElementById('btn').addEventListener('click', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + '2'); }); \
+             document.getElementById('field').addEventListener('input', function() { \
+             document.getElementById('seen').setText(document.getElementById('field').getAttribute('value')); });",
+        )
+        .expect("addEventListener registration script must run");
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        assert!(report.dom_mutated, "click listeners must set report.dom_mutated");
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "12",
+            "both click listeners must run in registration order, got {:?}",
+            doc.inner_text(log)
+        );
+        // Input: dispatch with a new value; the listener must observe
+        // the updated input value and DOM state via getAttribute('value').
+        let field = doc
+            .get_element_by_id("field")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("field input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(
+                &mut doc,
+                SyntheticEvent::Input {
+                    target: field,
+                    new_value: "hello".to_string(),
+                },
+            )
+            .expect("input dispatch must succeed");
+        assert!(report.dom_mutated, "input listener must set report.dom_mutated");
+        let seen = doc.get_element_by_id("seen").expect("seen node exists");
+        assert_eq!(
+            doc.inner_text(seen),
+            "hello",
+            "input listener must observe the updated input value, got {:?}",
+            doc.inner_text(seen)
+        );
+        // The Rust-side view agrees: the `value` field and the
+        // `value` attribute stay in sync after an Input dispatch.
+        let field_id = doc.get_element_by_id("field").expect("field node exists");
+        assert_eq!(doc.get(field_id).value.as_deref(), Some("hello"));
+        assert_eq!(
+            doc.get_attribute(field_id, "value").as_deref(),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn add_event_listener_ignores_non_callable_and_resets_on_navigation() {
+        let mut doc = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Non-callable callbacks and an empty event type are safe
+        // no-ops: they must not error, panic, or register anything.
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             btn.addEventListener('click', null); \
+             btn.addEventListener('click', 123); \
+             btn.addEventListener('click', 'not a function'); \
+             btn.addEventListener('', function() {}); \
+             btn.addEventListener('click', function() { document.getElementById('out').setText('Fired'); });",
+        );
+        assert!(
+            result.is_ok(),
+            "non-callable addEventListener calls must complete without error, got {result:?}"
+        );
+        let btn = doc
+            .get_element_by_id("btn")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
+            .expect("click dispatch must succeed");
+        let out = doc.get_element_by_id("out").expect("out node exists");
+        assert_eq!(
+            doc.inner_text(out),
+            "Fired",
+            "the valid listener must still fire after the no-op registrations"
+        );
+        // reset_for_navigation clears all registered listeners: the
+        // old listener must no longer fire on the next document.
+        js.reset_for_navigation();
+        let mut doc2 = doc_with(
+            "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
+        );
+        let btn2 = doc2
+            .get_element_by_id("btn")
+            .and_then(|id| doc2.get(id).agent_id)
+            .expect("doc2 btn button has an agent id");
+        js.dispatch_synthetic_event(&mut doc2, SyntheticEvent::Click { target: btn2 })
+            .expect("click dispatch on the new document must succeed");
+        let out2 = doc2.get_element_by_id("out").expect("doc2 out node exists");
+        assert_eq!(
+            doc2.inner_text(out2),
+            "Idle",
+            "registered listener must not survive reset_for_navigation"
+        );
+    }
+
+    #[test]
+    fn add_event_listener_submit_fires_on_target_then_form() {
+        // Extra test beyond the brief's three (same Task 13 precedent:
+        // the standing test standard requires every new dispatch path
+        // to be covered, and the brief's three tests never exercise
+        // "submit" listeners). Covers Gemini's clarification 2:
+        // target first, then the enclosing <form>.
+        //
+        // The clarification's dedupe case (target IS the form) is not
+        // exercised here: `infer_semantic_role` assigns no role to
+        // <form>, so a form has no `AgentNodeId` and can never be a
+        // `SyntheticEvent::Submit` target through the dispatch path
+        // (targets resolve via `lookup_agent_node`). The
+        // `form_id != dom_id` guard in dispatch stays as cheap
+        // defense-in-depth for a future form role.
+        let mut doc = doc_with(
+            "<html><body><form id=\"f\" action=\"/go\">\
+             <input id=\"q\" name=\"q\" value=\"x\"></form><p id=\"log\"></p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('q').addEventListener('submit', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + 'T'); }); \
+             document.getElementById('f').addEventListener('submit', function() { \
+             document.getElementById('log').setText(document.getElementById('log').getText() + 'F'); });",
+        )
+        .expect("submit listener registration must run");
+        let q = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
+            .expect("submit dispatch must succeed");
+        assert!(report.dom_mutated, "submit listeners must set report.dom_mutated");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/go?q=x"),
+            "GET submission must still work after listener dispatch"
+        );
+        let log = doc.get_element_by_id("log").expect("log node exists");
+        assert_eq!(
+            doc.inner_text(log),
+            "TF",
+            "submit listeners must fire target first, then the enclosing form, got {:?}",
+            doc.inner_text(log)
         );
     }
 }
