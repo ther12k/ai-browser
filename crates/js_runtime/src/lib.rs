@@ -273,19 +273,30 @@ impl JsRuntime {
                     }
                 }
                 if let Some(form_id) = form_id {
-                    // GET submission (the form's method defaults to
-                    // GET): collect the form's named fields and append
-                    // them as a query string to the action URL.
-                    if let Some(action) = doc.get_attribute(form_id, "action") {
-                        let query = self.form_query_string(doc, form_id);
-                        let url_with_query = if query.is_empty() {
-                            action.clone()
-                        } else if action.contains('?') {
-                            format!("{action}&{query}")
-                        } else {
-                            format!("{action}?{query}")
-                        };
-                        report.requested_navigation = Some(url_with_query);
+                    // The form's `method` defaults to GET per HTML
+                    // (absent or invalid values submit as GET); only
+                    // GET is submitted here. A POST form must never be
+                    // sent as a GET: its field values would leak into
+                    // the URL and history. POST submission is not
+                    // supported in this codebase, so a POST form does
+                    // not submit at all — fail safe, no navigation and
+                    // no query string. (Review 1/3 on PR #4.)
+                    let is_post = doc
+                        .get_attribute(form_id, "method")
+                        .map(|m| m.trim().eq_ignore_ascii_case("post"))
+                        .unwrap_or(false);
+                    if !is_post {
+                        if let Some(action) = doc.get_attribute(form_id, "action") {
+                            let query = self.form_query_string(doc, form_id);
+                            let url_with_query = if query.is_empty() {
+                                action.clone()
+                            } else if action.contains('?') {
+                                format!("{action}&{query}")
+                            } else {
+                                format!("{action}?{query}")
+                            };
+                            report.requested_navigation = Some(url_with_query);
+                        }
                     }
                 }
                 self.focus_node(doc, dom_id);
@@ -720,6 +731,90 @@ mod tests {
             report.requested_navigation.as_deref(),
             Some("/results?q=rust"),
             "password values must never land in the GET query string, and unnamed inputs are skipped"
+        );
+    }
+
+    #[test]
+    fn submit_post_form_does_not_navigate() {
+        // Review 1/3 on PR #4: a form asking for POST must never be
+        // sent as a GET — its field values would leak into the URL
+        // and history. POST submission is unsupported, so the form
+        // does not submit at all: no navigation, no query string.
+        // The onsubmit handler still runs (it is a script handler,
+        // not the submission itself).
+        let mut doc = doc_with(
+            "<html><body>\
+             <form id=\"f\" action=\"/results\" method=\"post\" onsubmit=\"document.getElementById('flag').setText('submitted')\">\
+             <input id=\"q\" name=\"q\" value=\"rust\">\
+             </form><p id=\"flag\">no</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "POST form must not navigate anywhere, and its values must not appear in a URL"
+        );
+        let flag = doc.get_element_by_id("flag").expect("flag node exists");
+        assert_eq!(
+            doc.inner_text(flag),
+            "submitted",
+            "onsubmit handler must still run even though the POST does not submit"
+        );
+    }
+
+    #[test]
+    fn submit_post_method_is_case_insensitive() {
+        // HTML enumerated attributes are ASCII case-insensitive:
+        // method="POST" is a POST form too.
+        let mut doc = doc_with(
+            "<html><body>\
+             <form action=\"/results\" method=\"POST\">\
+             <input id=\"q\" name=\"q\" value=\"rust\">\
+             </form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation, None,
+            "method=\"POST\" must not submit as GET either"
+        );
+    }
+
+    #[test]
+    fn submit_invalid_method_defaults_to_get() {
+        // Per HTML, an absent or invalid method value submits as
+        // GET — only an explicit (case-insensitive) "post" is held
+        // back.
+        let mut doc = doc_with(
+            "<html><body>\
+             <form action=\"/results\" method=\"dialog\">\
+             <input id=\"q\" name=\"q\" value=\"rust\">\
+             </form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/results?q=rust"),
+            "an invalid method value must fall back to GET submission"
         );
     }
 }
