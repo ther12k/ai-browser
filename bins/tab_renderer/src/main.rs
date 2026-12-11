@@ -18,6 +18,68 @@ use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
 use tokio::net::TcpStream;
 
+/// Per-tab session history: a stack of visited URLs with a cursor.
+/// Seeded with "about:blank" at index 0, matching the renderer's
+/// initial document. `push` truncates any forward branch (the
+/// standard browser behaviour when navigating after going back).
+struct NavHistory {
+    entries: Vec<String>,
+    cursor: usize,
+}
+
+impl NavHistory {
+    fn new() -> Self {
+        Self {
+            entries: vec!["about:blank".to_string()],
+            cursor: 0,
+        }
+    }
+
+    fn push(&mut self, url: String) {
+        self.entries.truncate(self.cursor + 1);
+        self.entries.push(url);
+        self.cursor = self.entries.len() - 1;
+    }
+
+    fn go_back(&mut self) -> Option<&str> {
+        if self.cursor == 0 {
+            None
+        } else {
+            self.cursor -= 1;
+            Some(&self.entries[self.cursor])
+        }
+    }
+
+    fn go_forward(&mut self) -> Option<&str> {
+        if self.cursor + 1 >= self.entries.len() {
+            None
+        } else {
+            self.cursor += 1;
+            Some(&self.entries[self.cursor])
+        }
+    }
+
+    fn current(&self) -> &str {
+        &self.entries[self.cursor]
+    }
+}
+
+/// Whether a `navigate_to` call records a new history entry (`Push`,
+/// for Navigate / link clicks / form submits) or replays an existing
+/// entry (`Traverse`, for GoBack / GoForward / Reload) so traversing
+/// or reloading never corrupts the history stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryMode {
+    Push,
+    Traverse,
+}
+
+/// True when `url` is an absolute http/https URL (the only schemes
+/// the renderer fetches).
+fn is_http_url(url: &str) -> bool {
+    url::Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")) == Ok(true)
+}
+
 struct RendererState {
     tab_id: TabId,
     net: TabNetworkClient,
@@ -25,6 +87,7 @@ struct RendererState {
     layout_tree: LayoutTree,
     extractor: SemanticExtractor,
     history: SemanticHistory,
+    nav_history: NavHistory,
     js: JsRuntime,
     shm: ShmFrameStore,
     viewport: Rect,
@@ -73,6 +136,7 @@ impl RendererState {
             layout_tree,
             extractor,
             history,
+            nav_history: NavHistory::new(),
             js: JsRuntime::new(100_000),
             shm: ShmFrameStore::new(shm_dir).expect("failed to init shm frame store"),
             viewport,
@@ -105,11 +169,15 @@ impl RendererState {
     /// `None` when navigation is a push triggered by a click (the RPC
     /// response is the ActionResult sent by the caller). Returns the
     /// new epoch, or `None` when the fetch failed (document unchanged).
+    /// `mode` records the destination in the session history only for
+    /// `HistoryMode::Push`; `Traverse` replays an existing entry
+    /// (GoBack / GoForward / Reload) without touching the stack.
     async fn navigate_to(
         &mut self,
         stream: &mut TcpStream,
         url: &str,
         response_id: Option<RequestId>,
+        mode: HistoryMode,
     ) -> Option<DomEpoch> {
         let resp = self.net.fetch_document(url).await.ok()?;
         if let Some(preview) = resp.json_api_preview {
@@ -128,6 +196,9 @@ impl RendererState {
             .await;
         }
         self.doc = Document::parse_simple_html(resp.final_url.clone(), &resp.body);
+        if mode == HistoryMode::Push {
+            self.nav_history.push(resp.final_url.clone());
+        }
         // Fresh document, fresh JS state: no globals from the
         // previous page may leak across this navigation.
         self.js.reset_for_navigation();
@@ -188,6 +259,35 @@ impl RendererState {
             },
         )
         .await;
+    }
+
+    /// No-hang reply for a navigation-history RPC that cannot move:
+    /// GoBack at index 0, GoForward at the end of history, Reload on
+    /// a non-HTTP URL, or a GoBack/GoForward target that is not
+    /// http/https. Answers with the *current* document so the RPC
+    /// caller (which awaits `NavigationCommitted`) never hangs. Only
+    /// sends when `response_id` is `Some` — an unsolicited history
+    /// message has no waiter to resolve.
+    async fn send_navigation_committed_reply(
+        &self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) {
+        if let Some(req_id) = response_id {
+            let _ = write_frame(
+                stream,
+                &IpcEnvelope {
+                    tab_id: self.tab_id,
+                    request_id: Some(req_id),
+                    payload: RendererToShell::NavigationCommitted {
+                        url: self.doc.url.clone(),
+                        title: TaintedText::from_untrusted(self.doc.title.clone()),
+                        epoch: self.epoch,
+                    },
+                },
+            )
+            .await;
+        }
     }
 
     /// Paint-order software rasterizer emitting a real RGBA frame into
@@ -334,7 +434,7 @@ impl RendererState {
         // returned outcome carries the post-navigation epoch.
         if let Some(href) = report.requested_navigation {
             if let Some(url) = resolve_href(&self.doc.url, &href) {
-                if let Some(new_epoch) = self.navigate_to(stream, &url, None).await {
+                if let Some(new_epoch) = self.navigate_to(stream, &url, None, HistoryMode::Push).await {
                     return Ok(ActionOutcome {
                         new_epoch,
                         triggered_navigation: true,
@@ -406,7 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             }
             ShellToRenderer::Navigate { url } => {
-                let _ = state.navigate_to(&mut stream, &url, req_id).await;
+                let _ = state.navigate_to(&mut stream, &url, req_id, HistoryMode::Push).await;
             }
             ShellToRenderer::GetSemanticTree { viewport_only, max_nodes } => {
                 let snap = state.extractor.extract(
@@ -541,7 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(href) = report.requested_navigation {
                                 if let Some(url) = resolve_href(&state.doc.url, &href) {
                                     navigated = state
-                                        .navigate_to(&mut stream, &url, None)
+                                        .navigate_to(&mut stream, &url, None, HistoryMode::Push)
                                         .await
                                         .is_some();
                                 }
@@ -586,7 +686,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Some(href) = report.requested_navigation {
                                     if let Some(url) = resolve_href(&state.doc.url, &href) {
                                         navigated = state
-                                            .navigate_to(&mut stream, &url, None)
+                                            .navigate_to(
+                                                &mut stream,
+                                                &url,
+                                                None,
+                                                HistoryMode::Push,
+                                            )
                                             .await
                                             .is_some();
                                     }
@@ -642,9 +747,144 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            ShellToRenderer::GoBack => {
+                // Replay the previous history entry without pushing a
+                // new one (Traverse). At index 0 there is nowhere to
+                // go, and a non-HTTP target (the seeded about:blank)
+                // cannot be fetched — both answer immediately with the
+                // current document so the RPC caller never hangs. If
+                // the re-fetch fails, answer with the current document
+                // too instead of leaving the RPC unanswered.
+                match state.nav_history.go_back().map(|url| url.to_string()) {
+                    Some(target) if is_http_url(&target) => {
+                        if state
+                            .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
+                            .await
+                            .is_none()
+                        {
+                            state
+                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .await;
+                        }
+                    }
+                    _ => {
+                        state
+                            .send_navigation_committed_reply(&mut stream, req_id)
+                            .await;
+                    }
+                }
+            }
+            ShellToRenderer::GoForward => {
+                // Mirror of GoBack: replay the next entry, or answer
+                // immediately at the end of history / on a non-HTTP
+                // target so the RPC caller never hangs.
+                match state
+                    .nav_history
+                    .go_forward()
+                    .map(|url| url.to_string())
+                {
+                    Some(target) if is_http_url(&target) => {
+                        if state
+                            .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
+                            .await
+                            .is_none()
+                        {
+                            state
+                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .await;
+                        }
+                    }
+                    _ => {
+                        state
+                            .send_navigation_committed_reply(&mut stream, req_id)
+                            .await;
+                    }
+                }
+            }
+            ShellToRenderer::Reload { bypass_cache: _ } => {
+                // Re-fetch the current document without pushing a new
+                // history entry (Traverse): the JS context is reset
+                // and inline scripts re-run inside navigate_to. A
+                // non-HTTP document (about:blank) has nothing to
+                // re-fetch, so answer immediately with the current
+                // document instead of hanging the RPC caller. The
+                // renderer holds no cache, so bypass_cache is ignored.
+                // The history cursor tracks the current document
+                // (every Push records the fetched final URL and every
+                // Traverse moves the cursor onto the document it
+                // loads), so `current()` is the URL to re-fetch.
+                let current_url = state.nav_history.current().to_string();
+                if is_http_url(&current_url) {
+                    if state
+                        .navigate_to(&mut stream, &current_url, req_id, HistoryMode::Traverse)
+                        .await
+                        .is_none()
+                    {
+                        state
+                            .send_navigation_committed_reply(&mut stream, req_id)
+                            .await;
+                    }
+                } else {
+                    state
+                        .send_navigation_committed_reply(&mut stream, req_id)
+                        .await;
+                }
+            }
             _ => {}
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_history_push_back_forward_truncates_forward_branch() {
+        let mut history = NavHistory::new();
+        assert_eq!(history.current(), "about:blank");
+        history.push("/a".to_string());
+        history.push("/b".to_string());
+        assert_eq!(history.current(), "/b");
+        assert_eq!(history.go_back(), Some("/a"));
+        assert_eq!(history.current(), "/a");
+        // Navigating after going back drops the forward branch (/b).
+        history.push("/c".to_string());
+        assert_eq!(history.current(), "/c");
+        assert_eq!(
+            history.go_forward(),
+            None,
+            "forward branch must be truncated after a new push"
+        );
+        assert_eq!(history.go_back(), Some("/a"));
+    }
+
+    #[test]
+    fn nav_history_bounds_return_none_without_panicking() {
+        let mut history = NavHistory::new();
+        assert_eq!(
+            history.go_back(),
+            None,
+            "go_back at index 0 must return None"
+        );
+        assert_eq!(
+            history.go_forward(),
+            None,
+            "go_forward at the end must return None"
+        );
+        history.push("/a".to_string());
+        assert_eq!(
+            history.go_forward(),
+            None,
+            "go_forward at the end after one push must return None"
+        );
+        assert_eq!(history.go_back(), Some("about:blank"));
+        assert_eq!(
+            history.go_back(),
+            None,
+            "go_back at index 0 after returning must return None again"
+        );
+    }
 }

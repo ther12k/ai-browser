@@ -241,6 +241,39 @@ impl GatedTabClient {
             })
     }
 
+    /// Send a navigation-history RPC (`GoBack` / `GoForward` /
+    /// `Reload`) and return the fresh snapshot afterwards. The
+    /// renderer always answers with `NavigationCommitted` — directly
+    /// after traversing, or immediately with the current document at
+    /// a history bound / on a non-HTTP URL — so this never hangs on a
+    /// no-op traversal.
+    async fn navigate_history(&self, payload: ShellToRenderer) -> Result<SemanticSnapshot, String> {
+        match self.send_request(payload).await? {
+            RendererToShell::NavigationCommitted { .. } => self.snapshot(false).await,
+            other => Err(format!(
+                "unexpected IPC response to navigation history RPC: {other:?}"
+            )),
+        }
+    }
+
+    /// Go back one entry in the tab's session history.
+    pub async fn go_back(&self) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::GoBack).await
+    }
+
+    /// Go forward one entry in the tab's session history.
+    pub async fn go_forward(&self) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::GoForward).await
+    }
+
+    /// Re-fetch the current document. `bypass_cache` is accepted for
+    /// API compatibility; the renderer holds no cache, so it is
+    /// ignored there.
+    pub async fn reload(&self, bypass_cache: bool) -> Result<SemanticSnapshot, String> {
+        self.navigate_history(ShellToRenderer::Reload { bypass_cache })
+            .await
+    }
+
     /// Send one RPC and await the response paired by `RequestId`.
     ///
     /// Fail-fast: if the reader has already reported the renderer gone,
