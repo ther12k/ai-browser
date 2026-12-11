@@ -138,6 +138,36 @@ mod tests {
     }
 
     #[test]
+    fn reparented_child_under_later_created_parent_inherits_styles() {
+        // Regression (Dot Review 1/3 on PR #5, P1): `append_child` can move
+        // an older node under a later-allocated parent. Style resolution
+        // used to run in arena order, so the child was resolved before its
+        // new parent and got defaults instead of inheriting from it.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<p id=\"kid\">Kid</p><div id=\"late\" style=\"font-size: 30px; color: #ff0000\"></div>",
+        );
+        let kid = doc.get_element_by_id("kid").expect("kid node");
+        let late = doc.get_element_by_id("late").expect("late node");
+        assert!(kid.0 < late.0, "test setup: kid must predate late in the arena");
+        let kid_agent = doc.get(kid).agent_id.expect("kid agent id");
+        doc.append_child(late, kid);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let kid_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(kid_agent))
+            .expect("kid box");
+        assert_eq!(
+            kid_box.style.font_size_px, 30.0,
+            "kid must inherit its new parent's font-size"
+        );
+        assert_eq!(kid_box.style.text_color.r, 255, "kid must inherit red text color");
+        assert_eq!(kid_box.style.text_color.g, 0, "kid must inherit red text color");
+        assert_eq!(kid_box.style.text_color.b, 0, "kid must inherit red text color");
+    }
+
+    #[test]
     fn stylesheet_hidden_class_blocks_prompt_injection() {
         // Stylesheet-driven hiding / camouflage must reach the taint
         // filter exactly like the same inline styles do.
