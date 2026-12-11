@@ -338,6 +338,29 @@ fn parse_declarations(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Find the first `;` or `{` in `text` that is not inside a single- or
+/// double-quoted string, returning its byte index and which one it is.
+/// A backslash escapes the next character inside a string.
+fn first_unquoted_terminator(text: &str) -> Option<(usize, u8)> {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, byte) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, byte) {
+            (Some(_), b'\\') => escaped = true,
+            (Some(q), b) if b == q => quote = None,
+            (None, b'"') | (None, b'\'') => quote = Some(byte),
+            (None, b';') => return Some((idx, b';')),
+            (None, b'{') => return Some((idx, b'{')),
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Stylesheet {
     /// Parse one `<style>` body into rules.
     pub fn parse(css: &str) -> Self {
@@ -352,7 +375,24 @@ impl Stylesheet {
         for sheet in sheets {
             let cleaned = strip_css_comments(sheet);
             let mut rest = cleaned.as_str();
-            while let Some(open) = rest.find('{') {
+            loop {
+                // Consume unsupported statement-form at-rules
+                // (`@charset "utf-8";`, `@import "...";`) separately:
+                // without this, the text up to the next `{` is treated as
+                // one selector, so a valid rule following the at-rule is
+                // discarded with it. A `@`-rule whose prelude ends at `{`
+                // first is block-form (e.g. `@media { ... }`) and is left
+                // for the brace-matching skip below.
+                let trimmed = rest.trim_start();
+                if trimmed.starts_with('@') {
+                    if let Some((term_idx, b';')) = first_unquoted_terminator(trimmed) {
+                        rest = &trimmed[term_idx + 1..];
+                        continue;
+                    }
+                }
+                let Some(open) = rest.find('{') else {
+                    break;
+                };
                 let selector_text = &rest[..open];
                 // Find the matching close brace, counting nested braces
                 // so an `@`-rule block (e.g. `@media { ... }`) is

@@ -168,6 +168,58 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_statement_form_at_rule_does_not_discard_next_rule() {
+        // Regression (Dot Review 1/3 on PR #5, P2): an unsupported
+        // semicolon-terminated at-rule before a normal selector used to
+        // glue onto that selector, and the whole combined block was then
+        // skipped, discarding a valid rule.
+        use super::style_parser::{CssSelector, Stylesheet};
+
+        let sheet = Stylesheet::parse("@charset \"utf-8\"; div { color: #ff0000; }");
+        assert_eq!(sheet.rules.len(), 1, "the div rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("div".to_string()));
+
+        let sheet = Stylesheet::parse("@import \"reset.css\"; p { color: #00ff00; }");
+        assert_eq!(sheet.rules.len(), 1, "the p rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
+
+        // A quoted `;` inside the at-rule must not end it early.
+        let sheet = Stylesheet::parse("@charset \"a;b\"; span { color: #0000ff; }");
+        assert_eq!(sheet.rules.len(), 1, "the span rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("span".to_string()));
+
+        // A block-form at-rule is still skipped whole, and the rule after
+        // it is still parsed.
+        let sheet = Stylesheet::parse(
+            "@media screen { div { color: #0000ff; } } p { color: #00ff00; }",
+        );
+        assert_eq!(sheet.rules.len(), 1, "only the p rule must survive, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
+    }
+
+    #[test]
+    fn stylesheet_after_charset_at_rule_applies_to_elements() {
+        // End-to-end half of the P2 regression: the rule after a
+        // statement-form at-rule must reach the cascade. (Look the box up
+        // by agent id: ancestor boxes share the same `raw_name` text.)
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>@charset \"utf-8\"; p { color: #ff0000; }</style></head><body><p id=\"para\">Hi</p></body></html>",
+        );
+        let para = doc.get_element_by_id("para").expect("para node");
+        let para_agent = doc.get(para).agent_id.expect("para agent id");
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let p_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(para_agent))
+            .expect("p box");
+        assert_eq!(p_box.style.text_color.r, 255, "p must be red after @charset");
+        assert_eq!(p_box.style.text_color.g, 0, "p must be red after @charset");
+        assert_eq!(p_box.style.text_color.b, 0, "p must be red after @charset");
+    }
+
+    #[test]
     fn stylesheet_hidden_class_blocks_prompt_injection() {
         // Stylesheet-driven hiding / camouflage must reach the taint
         // filter exactly like the same inline styles do.
