@@ -63,6 +63,20 @@ move to a release section when merged via PR.
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
 ### Fixed
+- PR #6 review 1/3 (82/100, merge held): a canceled checkbox click no
+  longer flips `checked` — the toggle is a default action cancelled by
+  `preventDefault()`; an uncanceled click still toggles both ways.
+  Regression tests cover canceled and uncanceled checkbox clicks.
+- PR #6 review 1/3: a listener removed by an earlier listener in the
+  same dispatch no longer runs — `invoke_listeners` checks the live
+  registry (by JS object identity) before invoking each snapshotted
+  callback; listeners added mid-dispatch still do not run in that
+  dispatch.
+- PR #6 review 1/3: the default `<a href>` navigation now resolves the
+  link's current href at apply time instead of the pre-dispatch value,
+  so a listener that updates href during dispatch is honoured; no
+  navigation if the href is gone by then. The activation target stays
+  the nearest `<a>` with an href on the pre-dispatch bubble path.
 - PR #5 review 1/3 (78/100, merge held): styles are now resolved in
   connected-tree parent-first order, so a node reparented under a
   later-allocated parent inherits from its new parent instead of falling
