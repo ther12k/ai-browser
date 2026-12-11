@@ -27,6 +27,11 @@ move to a release section when merged via PR.
   reference snapshot was trimmed from the 12-message history window or
   the previous observation was truncated by the token budget, instead of
   sending a dangling diff.
+- PR #4 review 2/3 (87/100, merge held): the subagent now predicts
+  whether this step's own push+trim would remove the diff's reference
+  snapshot and sends a full snapshot in the same turn instead of a
+  diff whose base is about to disappear — the fallback no longer
+  arrives one turn late.
 
 ### Security
 - Redteam security suite green throughout Tasks 13–15; PolicyEngine,
