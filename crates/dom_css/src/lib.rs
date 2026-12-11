@@ -82,14 +82,160 @@ impl Document {
         self.agent_index.get(&id).copied()
     }
 
-    /// Finds the first element whose `id` attribute equals `id`.
+    /// Finds the first element whose `id` attribute equals `id`,
+    /// traversing depth-first from `self.root` only. Detached or
+    /// removed nodes live on in the arena but are unreachable from
+    /// the root, so they are never returned (the Task 17 quirk where
+    /// the old arena scan still found removed nodes).
     pub fn get_element_by_id(&self, id: &str) -> Option<DomNodeId> {
-        self.nodes.iter().find_map(|n| match &n.kind {
-            NodeKind::Element { attrs, .. } if attrs.get("id").map(|v| v.as_str()) == Some(id) => {
-                Some(n.id)
+        self.find_connected(|n| match &n.kind {
+            NodeKind::Element { attrs, .. } => {
+                attrs.get("id").map(|v| v.as_str()) == Some(id)
             }
-            _ => None,
+            _ => false,
         })
+    }
+
+    /// Depth-first pre-order traversal from `self.root` (document
+    /// order), returning the first node matching `pred`. Only nodes
+    /// connected to the tree are visited.
+    fn find_connected<F: Fn(&DomNode) -> bool>(&self, pred: F) -> Option<DomNodeId> {
+        let mut stack = vec![self.root];
+        while let Some(cur) = stack.pop() {
+            if pred(&self.nodes[cur.0]) {
+                return Some(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Simple `querySelector`: `#id`, `.class`, or a tag name
+    /// (case-insensitive), matched in document order from the root.
+    /// Returns `None` cleanly for empty selectors and for unsupported
+    /// complex selectors (descendant/combinator/attribute/pseudo).
+    pub fn query_selector(&self, selector: &str) -> Option<DomNodeId> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        // Reject anything with selector syntax beyond a single simple
+        // token: whitespace, combinators, attribute brackets, commas,
+        // pseudo-classes, or a second simple selector glued on.
+        if selector
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
+        {
+            return None;
+        }
+        if let Some(id) = selector.strip_prefix('#') {
+            if id.is_empty() || id.contains(['.', '#']) {
+                return None;
+            }
+            return self.get_element_by_id(id);
+        }
+        if let Some(class) = selector.strip_prefix('.') {
+            if class.is_empty() || class.contains(['.', '#']) {
+                return None;
+            }
+            return self.find_connected(|n| match &n.kind {
+                NodeKind::Element { attrs, .. } => attrs
+                    .get("class")
+                    .map(|v| v.split_whitespace().any(|t| t == class))
+                    .unwrap_or(false),
+                _ => false,
+            });
+        }
+        // Plain tag name: letters, digits, hyphens only.
+        if !selector
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let tag = selector.to_ascii_lowercase();
+        self.find_connected(|n| {
+            matches!(&n.kind, NodeKind::Element { tag: t, .. } if *t == tag)
+        })
+    }
+
+    /// Adds `class_name` to the element's whitespace-separated `class`
+    /// attribute (no-op on non-elements, out-of-range ids, or empty /
+    /// whitespace-containing names; never duplicates a token).
+    pub fn add_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            if !tokens.iter().any(|t| t == class_name) {
+                tokens.push(class_name.to_string());
+                attrs.insert("class".to_string(), tokens.join(" "));
+            }
+        }
+    }
+
+    /// Removes `class_name` from the element's `class` attribute
+    /// (no-op when absent; drops the attribute entirely when no
+    /// tokens remain).
+    pub fn remove_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(class) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = class
+                    .split_whitespace()
+                    .filter(|t| *t != class_name)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
+    }
+
+    /// Toggles `class_name` on the element: returns `true` if the
+    /// class is now present, `false` if it was removed. Invalid
+    /// names are a no-op returning `false`.
+    pub fn toggle_class(&mut self, id: DomNodeId, class_name: &str) -> bool {
+        let class_name = class_name.trim();
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return false;
+        }
+        let present = match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_whitespace().any(|t| t == class_name))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if present {
+            self.remove_class(id, class_name);
+            false
+        } else {
+            self.add_class(id, class_name);
+            true
+        }
     }
 
     /// Returns the value of attribute `name` on element `id`, if present.
@@ -639,6 +785,116 @@ mod tests {
         assert_eq!(
             doc.get(btn2).parent, None,
             "append_child(node, node) must be a safe no-op"
+        );
+    }
+
+    #[test]
+    fn get_element_by_id_ignores_detached_nodes_and_query_selector_finds_connected() {
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"card\" class=\"card\">Box</div>\
+             <p id=\"target\" class=\"note\">First</p>\
+             <span class=\"note\">Second</span></body></html>",
+        );
+        let target = doc
+            .get_element_by_id("target")
+            .expect("connected #target must be found");
+        assert_eq!(
+            doc.query_selector("#target"),
+            Some(target),
+            "querySelector('#target') must find the connected node"
+        );
+        assert_eq!(
+            doc.query_selector(".note"),
+            Some(target),
+            "querySelector('.note') must find the first .note in document order"
+        );
+        let card = doc.get_element_by_id("card").expect("connected #card");
+        assert_eq!(
+            doc.query_selector(".card"),
+            Some(card),
+            "querySelector('.card') must find #card"
+        );
+        assert_eq!(
+            doc.query_selector("p"),
+            Some(target),
+            "querySelector('p') must find the <p>"
+        );
+        assert_eq!(
+            doc.query_selector("P"),
+            Some(target),
+            "tag matching must be case-insensitive"
+        );
+
+        // Detached nodes are invisible to both queries: remove #target.
+        doc.remove_node(target);
+        assert_eq!(
+            doc.get_element_by_id("target"),
+            None,
+            "get_element_by_id must not return a removed node (Task 17 quirk)"
+        );
+        assert_eq!(
+            doc.query_selector("#target"),
+            None,
+            "querySelector('#target') must not return a removed node"
+        );
+        assert_eq!(
+            doc.query_selector("p"),
+            None,
+            "querySelector('p') must not return a removed <p>"
+        );
+        let span = doc
+            .query_selector(".note")
+            .expect("the still-connected <span class=\"note\"> must be found");
+        assert_ne!(span, target, "the remaining .note must be the <span>, not #target");
+
+        // A freshly created detached element is invisible until appended.
+        let dyn_btn = doc.create_detached_element("button");
+        doc.set_attribute(dyn_btn, "id".to_string(), "dyn".to_string());
+        assert_eq!(
+            doc.get_element_by_id("dyn"),
+            None,
+            "a detached element must not be found by id"
+        );
+        assert_eq!(
+            doc.query_selector("#dyn"),
+            None,
+            "a detached element must not be found by querySelector"
+        );
+        doc.append_child(doc.root, dyn_btn);
+        assert_eq!(
+            doc.get_element_by_id("dyn"),
+            Some(dyn_btn),
+            "an appended element must become findable"
+        );
+        assert_eq!(
+            doc.query_selector("#dyn"),
+            Some(dyn_btn),
+            "an appended element must become findable by querySelector"
+        );
+
+        // Empty and unsupported complex selectors return None cleanly.
+        for bad in ["", "#", ".", "div.card", "div p", "div > p", "p.note", "[id=card]", "p:first-child", "*"] {
+            assert_eq!(
+                doc.query_selector(bad),
+                None,
+                "unsupported selector {bad:?} must return None"
+            );
+        }
+        assert_eq!(
+            doc.query_selector("#missing"),
+            None,
+            "a missing id must return None"
+        );
+        assert_eq!(
+            doc.query_selector(".missing"),
+            None,
+            "a missing class must return None"
+        );
+        assert_eq!(
+            doc.query_selector("table"),
+            None,
+            "a missing tag must return None"
         );
     }
 }
