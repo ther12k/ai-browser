@@ -298,6 +298,68 @@ impl Document {
         None
     }
 
+    /// Whether connected node `target` is `ancestor` itself or a
+    /// descendant of it (Task 31). `false` when either id is
+    /// out-of-range or disconnected, so a detached subtree never
+    /// leaks its tree relations (Task 27 contract). The parent-chain
+    /// walk is capped at the arena size and the parent index is
+    /// range-checked, so a corrupted parent cycle can never loop
+    /// forever or panic.
+    pub fn contains(&self, ancestor: DomNodeId, target: DomNodeId) -> bool {
+        if !self.is_connected(ancestor) || !self.is_connected(target) {
+            return false;
+        }
+        let mut cur = target;
+        for _ in 0..=self.nodes.len() {
+            if cur == ancestor {
+                return true;
+            }
+            let Some(parent) = self.nodes[cur.0].parent else {
+                return false;
+            };
+            if parent.0 >= self.nodes.len() {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// First direct child of `id` that is an element node, skipping
+    /// text nodes at the start (Task 31). `None` when `id` is
+    /// out-of-range, detached (`!is_connected`), or has no element
+    /// child. Child indices are range-checked, so a corrupted
+    /// children list can never panic.
+    pub fn first_element_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        self.nodes[id.0].children.iter().copied().find(|&child| {
+            child.0 < self.nodes.len()
+                && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+        })
+    }
+
+    /// Last direct child of `id` that is an element node, skipping
+    /// text nodes at the end (Task 31). `None` when `id` is
+    /// out-of-range, detached (`!is_connected`), or has no element
+    /// child. Child indices are range-checked, so a corrupted
+    /// children list can never panic.
+    pub fn last_element_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| {
+                child.0 < self.nodes.len()
+                    && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+            })
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have

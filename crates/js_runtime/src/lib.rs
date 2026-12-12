@@ -1049,10 +1049,12 @@ fn build_event_object(
 /// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
 /// `closest` (Task 26), plus `cloneNode` / `replaceChild`
 /// (Task 29), plus `hasAttribute` / `removeAttribute` and the
-/// live read-only `tagName` accessor (Task 30), plus live
-/// read-only `parentElement` / `children` /
-/// `nextElementSibling` / `previousElementSibling` accessors
-/// (Task 27), plus `insertBefore` / `remove` (Task 28).
+/// live read-only `tagName` accessor (Task 30), plus `contains`
+/// and the live read-only `firstElementChild` /
+/// `lastElementChild` accessors (Task 31), plus live read-only
+/// `parentElement` / `children` / `nextElementSibling` /
+/// `previousElementSibling` accessors (Task 27), plus
+/// `insertBefore` / `remove` (Task 28).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1169,6 +1171,52 @@ fn build_element_object(
         }),
     )
     .name(js_string!("get tagName"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `firstElementChild` / `lastElementChild` getters (Task
+    // 31) are built here with the traversal getters for the same
+    // reason: they need `context.realm()` before the
+    // `ObjectInitializer` borrows `context` mutably. Each reads the
+    // live DOM at access time and returns the boundary element
+    // child, or `null` with no active document / when there is no
+    // element child / when this element is detached — never a
+    // panic.
+    let get_first_element_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.first_element_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get firstElementChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_last_element_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.last_element_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get lastElementChild"))
     .length(0)
     .constructor(false)
     .build();
@@ -1685,6 +1733,30 @@ fn build_element_object(
         js_string!("replaceChild"),
         2,
     );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.contains(other)` (Task 31): whether `other`
+            // is this element or a descendant of it. A missing,
+            // null, undefined, or non-handle argument, or no active
+            // document, is `false` — never a panic
+            // (`child_node_id` returns `None` for all of those).
+            // The `is_connected` gate lives in `doc.contains`, so
+            // the Task 27 isolation contract holds: a detached
+            // subtree never reports containment.
+            let Some(other_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::from(false));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.contains(id, other_id)))
+        }),
+        js_string!("contains"),
+        1,
+    );
     // Live read-only traversal accessors (Task 27): the getters
     // above read the DOM at access time, so they track mutations.
     // `tagName` (Task 30), `firstElementChild` /
@@ -1721,6 +1793,18 @@ fn build_element_object(
     init.accessor(
         js_string!("tagName"),
         Some(get_tag_name),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("firstElementChild"),
+        Some(get_first_element_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("lastElementChild"),
+        Some(get_last_element_child),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -3755,6 +3839,77 @@ mod tests {
             !mutated,
             "removing an attribute on a detached element must not report dom_mutated"
         );
+    }
+
+
+    #[test]
+    fn element_contains_and_boundary_children_resolve_correctly() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\">lead<section id=\"mid\"><button id=\"btn\">Go</button></section><p id=\"tail\">End</p>trail</div><div id=\"sibling\">Other</div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Boundary children skip the "lead" and "trail" text nodes;
+        // `contains` is reflexive, reaches deep descendants, and
+        // is one-directional across subtrees (Task 31).
+        js.eval_script(
+            &mut doc,
+            "let outer = document.getElementById('outer'); \
+             let mid = document.getElementById('mid'); \
+             let btn = document.getElementById('btn'); \
+             let sibling = document.getElementById('sibling'); \
+             if (outer.firstElementChild.getAttribute('id') !== 'mid') { throw new Error('outer.firstElementChild must be mid'); } \
+             if (outer.lastElementChild.getAttribute('id') !== 'tail') { throw new Error('outer.lastElementChild must be tail'); } \
+             if (sibling.firstElementChild !== null) { throw new Error('sibling.firstElementChild must be null'); } \
+             if (sibling.lastElementChild !== null) { throw new Error('sibling.lastElementChild must be null'); } \
+             if (outer.contains(outer) !== true) { throw new Error('outer must contain itself'); } \
+             if (outer.contains(mid) !== true) { throw new Error('outer must contain mid'); } \
+             if (outer.contains(btn) !== true) { throw new Error('outer must contain btn'); } \
+             if (mid.contains(outer) !== false) { throw new Error('mid must not contain outer'); } \
+             if (outer.contains(sibling) !== false) { throw new Error('outer must not contain sibling'); }",
+        )
+        .expect("contains/boundary children script must run");
+    }
+
+
+    #[test]
+    fn element_contains_and_boundary_children_handle_invalid_and_detached() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\"><section id=\"mid\"></section></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments are safe `false` results, never an
+        // error (Task 31).
+        let result = js.eval_script(
+            &mut doc,
+            "let outer = document.getElementById('outer'); \
+             if (outer.contains(null) !== false) { throw new Error('contains(null) must be false'); } \
+             if (outer.contains(undefined) !== false) { throw new Error('contains(undefined) must be false'); } \
+             if (outer.contains(123) !== false) { throw new Error('contains(123) must be false'); } \
+             if (outer.contains() !== false) { throw new Error('contains() must be false'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid contains args must not error, got {result:?}"
+        );
+        // A detached subtree stays gated on connectedness: its
+        // boundary children read as `null` and it contains nothing
+        // — not even itself — and no connected element contains it
+        // (Task 27 `is_connected` contract, Task 31).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             let kid = document.createElement('span'); \
+             kid.setAttribute('id', 'kid'); \
+             ghost.appendChild(kid); \
+             if (ghost.firstElementChild !== null) { throw new Error('detached firstElementChild must be null'); } \
+             if (ghost.lastElementChild !== null) { throw new Error('detached lastElementChild must be null'); } \
+             if (ghost.contains(ghost) !== false) { throw new Error('detached ghost must not contain itself'); } \
+             if (ghost.contains(kid) !== false) { throw new Error('detached ghost must not contain kid'); } \
+             let outer2 = document.getElementById('outer'); \
+             if (outer2.contains(ghost) !== false) { throw new Error('outer must not contain detached ghost'); }",
+        )
+        .expect("detached contains script must run");
     }
 
 }
