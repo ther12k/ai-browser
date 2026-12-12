@@ -828,6 +828,119 @@ impl Document {
         }
     }
 
+    /// A class-list token is valid when it is non-empty and contains
+    /// no ASCII whitespace (Task 44). This is stricter than the
+    /// Task 18 helpers' `trim()`: a token with leading/trailing
+    /// whitespace is invalid here, not trimmed into a valid token.
+    fn valid_class_token(class: &str) -> bool {
+        !class.is_empty() && !class.chars().any(|c| c.is_ascii_whitespace())
+    }
+
+    /// Whether element `id`'s `class` attribute contains the exact
+    /// token `class` (Task 44, `classList.contains`). `false` for
+    /// out-of-range ids, non-elements, and invalid tokens — never
+    /// a panic.
+    pub fn class_list_contains(&self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Adds token `class` to element `id`'s `class` attribute
+    /// (Task 44, `classList.add`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// out-of-range ids, non-elements, invalid tokens, or a token
+    /// that is already present. Token splitting uses ASCII
+    /// whitespace only (PR #44 review P2), matching
+    /// `valid_class_token`: a token containing a nonbreaking
+    /// space is one token here, so it round-trips through
+    /// `class_list_contains` / `class_list_remove`. (The Task 18
+    /// `add_class` rejects Unicode-whitespace tokens, so this
+    /// does its own token manipulation instead of delegating.)
+    pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        if self.class_list_contains(id, class) {
+            return false;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            tokens.push(class.to_string());
+            attrs.insert("class".to_string(), tokens.join(" "));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes token `class` from element `id`'s `class` attribute
+    /// (Task 44, `classList.remove`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// invalid tokens, or when the token is absent — the
+    /// `class_list_contains` check also covers out-of-range ids
+    /// and non-elements. ASCII-whitespace splitting only (PR #44
+    /// review P2), dropping the attribute entirely when no tokens
+    /// remain.
+    pub fn class_list_remove(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) {
+            return false;
+        }
+        if !self.class_list_contains(id, class) {
+            return false;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(current) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = current
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != class)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
+        true
+    }
+
+    /// Toggles token `class` on element `id` (Task 44,
+    /// `classList.toggle`), following the `toggle_attribute`
+    /// pattern (Task 37): returns `(present_after, mutated)`.
+    /// An invalid token returns `(false, false)` without mutation.
+    /// Unlike the Task 18 `toggle_class`, this does its own
+    /// element check first: `toggle_class` returns `true` without
+    /// mutating for a non-element (it reads `present == false`
+    /// and then `add_class` no-ops), which would lie about the
+    /// mutation here. Delegates the token manipulation to the
+    /// Task 18 `add_class` / `remove_class`.
+    pub fn class_list_toggle(&mut self, id: DomNodeId, class: &str) -> (bool, bool) {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return (false, false);
+        }
+        if self.class_list_contains(id, class) {
+            self.class_list_remove(id, class);
+            (false, true)
+        } else {
+            self.class_list_add(id, class);
+            (true, true)
+        }
+    }
+
     /// Returns the value of attribute `name` on element `id`, if present.
     pub fn get_attribute(&self, id: DomNodeId, name: &str) -> Option<String> {
         match &self.nodes[id.0].kind {
@@ -937,6 +1050,19 @@ impl Document {
         }
     }
 
+    /// Returns `true` if element `id` owns at least one
+    /// attribute. `false` for out-of-range ids and non-elements
+    /// (Task 41).
+    pub fn has_attributes(&self, id: DomNodeId) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => !attrs.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Returns the tag name of element `id` in ASCII uppercase (e.g.
     /// "DIV", "BUTTON"), or `None` for out-of-range ids and
     /// non-elements (Task 30).
@@ -948,6 +1074,86 @@ impl Document {
             NodeKind::Element { tag, .. } => Some(tag.to_ascii_uppercase()),
             _ => None,
         }
+    }
+
+    /// Returns the DOM `Node.nodeType` code for node `id`: 1
+    /// (ELEMENT_NODE) for elements, 3 (TEXT_NODE) for text nodes,
+    /// 9 (DOCUMENT_NODE) for the document root (whose kind is
+    /// `NodeKind::Document`), and 0 for out-of-range ids. Text
+    /// nodes are real arena nodes here (`NodeKind::Text`), so 3
+    /// is reachable. Never a panic (Task 42).
+    pub fn node_type(&self, id: DomNodeId) -> u8 {
+        if id.0 >= self.nodes.len() {
+            return 0;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Document => 9,
+            NodeKind::Element { .. } => 1,
+            NodeKind::Text(_) => 3,
+        }
+    }
+
+    /// Moves focus to element `id` (Task 43): requires
+    /// `is_connected(id)` and an element node; out-of-range,
+    /// detached, or non-element ids return `false` without
+    /// mutation and without panic. An already-focused target is
+    /// a no-op returning `false` — checked before the clear, so
+    /// a re-focus does not clear-and-reset anything. Otherwise
+    /// clears `focused` on every node in the arena and sets it
+    /// on the target, returning `true`.
+    pub fn focus_element(&mut self, id: DomNodeId) -> bool {
+        if !self.is_connected(id) {
+            return false;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        if self.nodes[id.0].focused {
+            return false;
+        }
+        for node in self.nodes.iter_mut() {
+            node.focused = false;
+        }
+        self.nodes[id.0].focused = true;
+        true
+    }
+
+    /// Removes focus from element `id` (Task 43): out-of-range
+    /// ids or a not-focused node return `false` (no-op). No
+    /// `is_connected` check is required here — a node that was
+    /// focused and then detached via `remove()` can still be
+    /// blurred (returns `true`, clears its flag); the JS
+    /// binding decides separately whether that dirties the DOM.
+    /// Never a panic.
+    pub fn blur_element(&mut self, id: DomNodeId) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if !node.focused {
+            return false;
+        }
+        node.focused = false;
+        true
+    }
+
+    /// Returns the currently active element (Task 43): the first
+    /// element node in arena order that is connected
+    /// (`is_connected`) and `focused`. When no connected element
+    /// is focused, falls back to the standard DOM default,
+    /// `body_element()` — `None` when there is no `<body>`.
+    /// A focused node detached by `remove()` keeps its flag
+    /// (removal never clears focus), but it is skipped here
+    /// because it is no longer connected.
+    pub fn active_element(&self) -> Option<DomNodeId> {
+        for (i, node) in self.nodes.iter().enumerate() {
+            if matches!(node.kind, NodeKind::Element { .. })
+                && node.focused
+                && self.is_connected(DomNodeId(i))
+            {
+                return Some(DomNodeId(i));
+            }
+        }
+        self.body_element()
     }
 
     /// Returns the stored form-control `value` of node `id` as a
@@ -1200,6 +1406,32 @@ impl Document {
             .position(|c| *c == target)
             .and_then(|i| self.nodes[parent.0].children.get(i + 1).copied());
         self.insert_before(parent, new_node, next_child)
+    }
+
+    /// Inserts `new_node` adjacent to `target` at `position`,
+    /// unifying the Tasks 38–40 insertion helpers under the
+    /// standard DOM API. `position` is matched case-insensitively
+    /// (ASCII): "beforebegin" delegates to
+    /// `insert_before_sibling`, "afterbegin" to `prepend_child`,
+    /// "beforeend" to `append_child_node`, and "afterend" to
+    /// `insert_after_sibling`, so all their guards (valid index,
+    /// parent range, self no-op, cycle guard, move semantics)
+    /// apply automatically. Any other position (including an
+    /// empty string) returns `false` without mutating and without
+    /// panicking. (Task 41.)
+    pub fn insert_adjacent_element(
+        &mut self,
+        target: DomNodeId,
+        position: &str,
+        new_node: DomNodeId,
+    ) -> bool {
+        match position.to_ascii_lowercase().as_str() {
+            "beforebegin" => self.insert_before_sibling(target, new_node),
+            "afterbegin" => self.prepend_child(target, new_node),
+            "beforeend" => self.append_child_node(target, new_node),
+            "afterend" => self.insert_after_sibling(target, new_node),
+            _ => false,
+        }
     }
 
     /// Inserts `new_child` as the first child of `parent`.
