@@ -1939,3 +1939,109 @@ fn inline_sibling_separator_space_preserved_as_single_space_node() {
     let p = doc.query_selector("p").expect("p");
     assert_eq!(doc.inner_text(p), "alpha beta");
 }
+
+#[test]
+fn inset_shorthand_two_values_expands_vertical_horizontal() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { inset: 10px 20%; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(
+        style.inset,
+        [
+            Some(LengthSpec::Px(10.0)),
+            Some(LengthSpec::Percent(0.2)),
+            Some(LengthSpec::Px(10.0)),
+            Some(LengthSpec::Percent(0.2)),
+        ],
+        "two values expand to [vertical, horizontal, vertical, horizontal]"
+    );
+    // Longhands after the shorthand override one side; `auto`
+    // is a valid reset back to the initial value.
+    let sheet = Stylesheet::parse("div { inset: 10px; left: -5px; top: auto; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.inset[0], None, "top:auto resets the shorthand");
+    assert_eq!(
+        style.inset[3],
+        Some(LengthSpec::Px(-5.0)),
+        "negative inset lengths are valid CSS"
+    );
+    assert_eq!(style.inset[1], Some(LengthSpec::Px(10.0)));
+}
+
+#[test]
+fn inset_invalid_value_keeps_cascade_winner() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    use std::collections::HashMap;
+    // An invalid later declaration is dropped whole; the
+    // earlier winner survives (Dot PR #72 rule), for both
+    // the shorthand and a longhand.
+    let sheet =
+        Stylesheet::parse("div { inset: 10px 20px; inset: bogus; left: 30px; left: 12qw; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(
+        style.inset,
+        [
+            Some(LengthSpec::Px(10.0)),
+            Some(LengthSpec::Px(20.0)),
+            Some(LengthSpec::Px(10.0)),
+            Some(LengthSpec::Px(30.0)),
+        ]
+    );
+}
+
+#[test]
+fn isolation_isolate_parses_and_auto_resets() {
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sheet =
+        Stylesheet::parse("div { isolation: isolate; } p { isolation: isolate; isolation: auto; }");
+    assert!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).isolation_isolate);
+    assert!(
+        !cascaded_style("p", &HashMap::new(), &sheet, 1280.0).isolation_isolate,
+        "isolation:auto resets an earlier isolate"
+    );
+}
+
+#[test]
+fn visibility_inherits_through_resolve_style_and_explicit_visible_wins() {
+    use crate::style_parser::{parse_style, resolve_style, VisibilityValue};
+    use std::collections::HashMap;
+    let attrs = |css: &str| {
+        let mut m = HashMap::new();
+        m.insert("style".to_string(), css.to_string());
+        m
+    };
+    let parent = resolve_style(parse_style(&attrs("visibility: hidden")), None);
+    assert!(parent.visibility_hidden);
+    // Undeclared (the text-node shape) inherits hidden.
+    let child = resolve_style(parse_style(&HashMap::new()), Some(&parent));
+    assert_eq!(child.parsed.visibility, None);
+    assert!(child.visibility_hidden, "undeclared child inherits hidden");
+    // Explicit visible is real CSS semantics: it re-shows.
+    let shown = resolve_style(parse_style(&attrs("visibility: visible")), Some(&parent));
+    assert_eq!(shown.parsed.visibility, Some(VisibilityValue::Visible));
+    assert!(!shown.visibility_hidden);
+    // collapse hides outside table internals.
+    let collapsed = resolve_style(parse_style(&attrs("visibility: collapse")), None);
+    assert!(collapsed.visibility_hidden);
+}
+
+#[test]
+fn inset_em_resolves_against_own_font_size_percent_stays() {
+    use crate::style_parser::{parse_style, resolve_style, LengthSpec};
+    use std::collections::HashMap;
+    let mut attrs = HashMap::new();
+    attrs.insert(
+        "style".to_string(),
+        "font-size: 20px; top: 1em; left: 50%; right: 1rem".to_string(),
+    );
+    let resolved = resolve_style(parse_style(&attrs), None);
+    assert_eq!(resolved.parsed.inset[0], Some(LengthSpec::Px(20.0)));
+    assert_eq!(
+        resolved.parsed.inset[3],
+        Some(LengthSpec::Percent(0.5)),
+        "percent inset resolves against the containing block in layout, not here"
+    );
+    assert_eq!(resolved.parsed.inset[1], Some(LengthSpec::Px(16.0)));
+}

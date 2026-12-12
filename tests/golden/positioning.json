@@ -1,0 +1,57 @@
+{
+  "fixture": "positioning",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "d4b1d63c749c4a6e437e3de36c2f8ad49e33e813984888745194fc87c7d3bfcd",
+  "rgba_sha256": "dff867a44d181d81627d3e3ad3ede0bc2db93001f539ad6b6c8adf8916d889dc",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Relative card is the containing block.",
+      "x": 63.0,
+      "y": 63.0,
+      "width": 560.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Badge",
+      "x": 541.0,
+      "y": 25.0,
+      "width": 120.0,
+      "height": 19.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Shifted relative box",
+      "x": 105.0,
+      "y": 102.0,
+      "width": 220.0,
+      "height": 19.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "Percent inset box",
+      "x": 345.0,
+      "y": 250.0,
+      "width": 140.0,
+      "height": 37.0
+    },
+    {
+      "id": 5,
+      "role": "Text",
+      "name": "Fixed bottom bar",
+      "x": 0.0,
+      "y": 668.0,
+      "width": 1280.0,
+      "height": 19.0
+    }
+  ],
+  "snapshot": "1 Text \"Relative card is the containing block.\" 63.0,63.0 560.0x19.0\n2 Text \"Badge\" 541.0,25.0 120.0x19.0\n3 Text \"Shifted relative box\" 105.0,102.0 220.0x19.0\n4 Text \"Percent inset box\" 345.0,250.0 140.0x37.0\n5 Text \"Fixed bottom bar\" 0.0,668.0 1280.0x19.0"
+}

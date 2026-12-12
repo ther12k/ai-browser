@@ -128,6 +128,88 @@ impl SemanticExtractor {
             })
             .collect();
 
+        // 1b. Positioning context per node (PR3), computed
+        // parent-first over the connected tree: containing
+        // block (nearest positioned ancestor for absolute,
+        // viewport for fixed), fixed/top-layer subtree
+        // membership, and inline-level classification.
+        // Orphans get parent-based defaults; they are never
+        // painted or snapshotted.
+        let is_top_layer_node = |id: DomNodeId| {
+            matches!(&doc.get(id).kind,
+                NodeKind::Element { tag, attrs } if tag == "dialog" && attrs.contains_key("open"))
+        };
+        let mut containing_block: Vec<Option<usize>> = vec![None; doc.nodes.len()];
+        let mut in_fixed_subtree: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut is_inline_level_box: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut display_none_chain: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut parent_is_flex_box: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut connected: Vec<bool> = vec![false; doc.nodes.len()];
+        // (id, nearest positioned ancestor, in fixed subtree,
+        // parent is flex, display:none on chain)
+        let mut walk: Vec<(DomNodeId, Option<usize>, bool, bool, bool)> =
+            vec![(doc.root, None, false, false, false)];
+        while let Some((id, nearest_positioned, parent_fixed, parent_is_flex, parent_dn)) =
+            walk.pop()
+        {
+            if connected[id.0] {
+                continue;
+            }
+            connected[id.0] = true;
+            parent_is_flex_box[id.0] = parent_is_flex;
+            let node = doc.get(id);
+            let parsed = &resolved[id.0].parsed;
+            let top_layer = is_top_layer_node(id);
+            let fixed_subtree =
+                parent_fixed || parsed.position == PositionValue::Fixed || top_layer;
+            in_fixed_subtree[id.0] = fixed_subtree;
+            display_none_chain[id.0] = parent_dn || display_none[id.0];
+            containing_block[id.0] = match parsed.position {
+                PositionValue::Absolute => Some(nearest_positioned.unwrap_or(doc.root.0)),
+                PositionValue::Fixed => None,
+                _ => node.parent.map(|parent| parent.0),
+            };
+            is_inline_level_box[id.0] = match &node.kind {
+                NodeKind::Text(_) => true,
+                NodeKind::Element { .. } => {
+                    parsed.display.is_inline_level()
+                        && !parent_is_flex
+                        && !matches!(
+                            parsed.position,
+                            PositionValue::Absolute | PositionValue::Fixed
+                        )
+                }
+                NodeKind::Document => false,
+            };
+            let next_nearest = if parsed.position != PositionValue::Static || top_layer {
+                Some(id.0)
+            } else {
+                nearest_positioned
+            };
+            let self_is_flex = matches!(
+                parsed.display,
+                DisplayValue::Flex | DisplayValue::InlineFlex
+            ) && !display_none[id.0];
+            for &child in node.children.iter().rev() {
+                walk.push((
+                    child,
+                    next_nearest,
+                    fixed_subtree,
+                    self_is_flex,
+                    display_none_chain[id.0],
+                ));
+            }
+        }
+        for node in &doc.nodes {
+            if !connected[node.id.0] {
+                containing_block[node.id.0] = node.parent.map(|parent| parent.0);
+                in_fixed_subtree[node.id.0] = resolved[node.id.0].parsed.position
+                    == PositionValue::Fixed
+                    || is_top_layer_node(node.id);
+                display_none_chain[node.id.0] = display_none[node.id.0];
+            }
+        }
+
         // 2. Build the taffy tree mirroring the DOM (post-order via recursion).
         // Text leaves carry a measure context so wrapped text
         // reserves its real multi-line height (PR #73: the
@@ -501,63 +583,153 @@ impl SemanticExtractor {
             false,
         );
 
-        // 3. Compute layout against the viewport.
-        let _ = taffy.compute_layout_with_measure(
-            root_taffy,
-            taffy::Size {
-                width: taffy::AvailableSpace::Definite(viewport.width),
-                height: taffy::AvailableSpace::Definite(viewport.height),
-            },
-            |known, available, _node_id, context, _style| {
-                let Some(ctx) = context else {
-                    return taffy::Size::ZERO;
-                };
-                let (text_w, line_h) = text_size_estimate(&ctx.text, ctx.font_size_px);
-                let line_h = line_h / 1.25 * ctx.line_height_mult;
-                let avail_w = known.width.or(match available.width {
-                    taffy::AvailableSpace::Definite(w) => Some(w),
-                    // Min-content width is the longest word:
-                    // returning the full unwrapped width here
-                    // would stop flex items (text leaves in a
-                    // line container) from ever shrinking or
-                    // wrapping. Max-content stays unwrapped.
-                    taffy::AvailableSpace::MinContent => Some(
-                        ctx.text
-                            .split_whitespace()
-                            .map(|word| word.chars().count() as f32 * ctx.font_size_px * 0.55)
-                            .fold(0.0f32, f32::max),
-                    ),
-                    taffy::AvailableSpace::MaxContent => None,
-                });
-                match avail_w {
-                    Some(w) if w > 0.0 && text_w > w => {
-                        // Greedy word wrap estimate, mirroring
-                        // the rasterizer's line breaking.
-                        let char_w = ctx.font_size_px * 0.55;
-                        let mut lines = 1.0f32;
-                        let mut line_w = 0.0f32;
-                        for word in ctx.text.split_whitespace() {
-                            let word_w = word.chars().count() as f32 * char_w;
-                            let sep = if line_w > 0.0 { char_w } else { 0.0 };
-                            if line_w > 0.0 && line_w + sep + word_w > w {
-                                lines += 1.0;
-                                line_w = word_w;
-                            } else {
-                                line_w += sep + word_w;
-                            }
-                        }
-                        taffy::Size {
-                            width: known.width.unwrap_or(w),
-                            height: known.height.unwrap_or(lines * line_h),
+        // 3. Compute layout against the viewport. The
+        // measure closure is shared by the static-position
+        // probe pass and the final pass (below).
+        let measure = |known: taffy::Size<Option<f32>>,
+                       available: taffy::Size<taffy::AvailableSpace>,
+                       _node_id: taffy::NodeId,
+                       context: Option<&mut TextMeasure>,
+                       _style: &taffy::Style| {
+            let Some(ctx) = context else {
+                return taffy::Size::ZERO;
+            };
+            let (text_w, line_h) = text_size_estimate(&ctx.text, ctx.font_size_px);
+            let line_h = line_h / 1.25 * ctx.line_height_mult;
+            let avail_w = known.width.or(match available.width {
+                taffy::AvailableSpace::Definite(w) => Some(w),
+                // Min-content width is the longest word:
+                // returning the full unwrapped width here
+                // would stop flex items (text leaves in a
+                // line container) from ever shrinking or
+                // wrapping. Max-content stays unwrapped.
+                taffy::AvailableSpace::MinContent => Some(
+                    ctx.text
+                        .split_whitespace()
+                        .map(|word| word.chars().count() as f32 * ctx.font_size_px * 0.55)
+                        .fold(0.0f32, f32::max),
+                ),
+                taffy::AvailableSpace::MaxContent => None,
+            });
+            match avail_w {
+                Some(w) if w > 0.0 && text_w > w => {
+                    // Greedy word wrap estimate, mirroring
+                    // the rasterizer's line breaking.
+                    let char_w = ctx.font_size_px * 0.55;
+                    let mut lines = 1.0f32;
+                    let mut line_w = 0.0f32;
+                    for word in ctx.text.split_whitespace() {
+                        let word_w = word.chars().count() as f32 * char_w;
+                        let sep = if line_w > 0.0 { char_w } else { 0.0 };
+                        if line_w > 0.0 && line_w + sep + word_w > w {
+                            lines += 1.0;
+                            line_w = word_w;
+                        } else {
+                            line_w += sep + word_w;
                         }
                     }
-                    _ => taffy::Size {
-                        width: known.width.unwrap_or(text_w),
-                        height: known.height.unwrap_or(line_h),
-                    },
+                    taffy::Size {
+                        width: known.width.unwrap_or(w),
+                        height: known.height.unwrap_or(lines * line_h),
+                    }
                 }
-            },
-        );
+                _ => taffy::Size {
+                    width: known.width.unwrap_or(text_w),
+                    height: known.height.unwrap_or(line_h),
+                },
+            }
+        };
+        let available = taffy::Size {
+            width: taffy::AvailableSpace::Definite(viewport.width),
+            height: taffy::AvailableSpace::Definite(viewport.height),
+        };
+        // Taffy 0.7 positions an absolutely positioned box
+        // against its immediate parent's padding box
+        // (characterization probe, PR3), not against the
+        // CSS containing block (nearest positioned
+        // ancestor's padding box; the viewport for fixed).
+        // So abs/fixed taffy nodes are reparented onto
+        // their containing block before the final layout:
+        // inset, percentage size/inset, and both-insets
+        // stretch then all resolve against the containing
+        // block in the solver, with no manual geometry
+        // correction. A probe pass first records the
+        // static position of abs/fixed boxes with an auto
+        // inset axis (taffy's static position in the DOM
+        // parent is the CSS static position); step 4
+        // restores that axis after reparenting, which
+        // would otherwise anchor it to the containing
+        // block. Boxes under `display: none` are not
+        // reparented: they generate no box, and moving
+        // them out could resurrect them in layout.
+        let needs_static_probe = doc.nodes.iter().any(|node| {
+            connected[node.id.0]
+                && !display_none_chain[node.id.0]
+                && matches!(
+                    resolved[node.id.0].parsed.position,
+                    PositionValue::Absolute | PositionValue::Fixed
+                )
+                && {
+                    let inset = resolved[node.id.0].parsed.inset;
+                    (inset[3].is_none() && inset[1].is_none())
+                        || (inset[0].is_none() && inset[2].is_none())
+                }
+        });
+        fn taffy_origin_of(
+            taffy: &taffy::TaffyTree<TextMeasure>,
+            mut id: taffy::NodeId,
+        ) -> (f32, f32) {
+            let (mut x, mut y) = (0.0, 0.0);
+            loop {
+                let layout = taffy.layout(id).copied().unwrap_or_default();
+                x += layout.location.x;
+                y += layout.location.y;
+                match taffy.parent(id) {
+                    Some(parent) => id = parent,
+                    None => return (x, y),
+                }
+            }
+        }
+        let mut static_origin: Vec<Option<(f32, f32)>> = vec![None; doc.nodes.len()];
+        if needs_static_probe {
+            let _ = taffy.compute_layout_with_measure(root_taffy, available, measure);
+            for node in &doc.nodes {
+                if matches!(
+                    resolved[node.id.0].parsed.position,
+                    PositionValue::Absolute | PositionValue::Fixed
+                ) {
+                    if let Some(&tid) = dom_to_taffy.get(&node.id) {
+                        static_origin[node.id.0] = Some(taffy_origin_of(&taffy, tid));
+                    }
+                }
+            }
+        }
+        for node in &doc.nodes {
+            let position = resolved[node.id.0].parsed.position;
+            if !connected[node.id.0]
+                || display_none_chain[node.id.0]
+                || !matches!(position, PositionValue::Absolute | PositionValue::Fixed)
+            {
+                continue;
+            }
+            let Some(&tid) = dom_to_taffy.get(&node.id) else {
+                continue;
+            };
+            let cb_dom = match position {
+                PositionValue::Fixed => doc.root,
+                _ => DomNodeId(containing_block[node.id.0].unwrap_or(doc.root.0)),
+            };
+            let Some(&cb_taffy) = dom_to_taffy.get(&cb_dom) else {
+                continue;
+            };
+            if taffy.parent(tid) != Some(cb_taffy) {
+                if let Some(parent) = taffy.parent(tid) {
+                    let _ = taffy.remove_child(parent, tid);
+                }
+                let _ = taffy.add_child(cb_taffy, tid);
+            }
+        }
+        let _ = taffy.compute_layout_with_measure(root_taffy, available, measure);
 
         // 4. Convert taffy layouts (parent-relative) to document-space boxes.
         // Absolute origins accumulate through the *taffy*
@@ -592,6 +764,84 @@ impl SemanticExtractor {
         for node in &doc.nodes {
             if let Some(&tid) = dom_to_taffy.get(&node.id) {
                 abs_origin[node.id.0] = taffy_abs_origin(&taffy, tid, &mut origin_memo);
+            }
+        }
+        // Per-node origin correction (PR3), parent-first:
+        // abs/fixed boxes with an auto inset axis keep
+        // their probe-pass static position on that axis
+        // (reparenting anchored it to the containing
+        // block); fixed and top-layer subtrees reset the
+        // accumulated shift because their coordinates are
+        // viewport space, not document space. In-flow
+        // descendants inherit the shift so a corrected
+        // ancestor carries its subtree with it.
+        let mut origin_shift: Vec<(f32, f32)> = vec![(0.0, 0.0); doc.nodes.len()];
+        let mut shift_walk: Vec<(DomNodeId, (f32, f32))> = vec![(doc.root, (0.0, 0.0))];
+        let mut shift_seen: Vec<bool> = vec![false; doc.nodes.len()];
+        while let Some((id, parent_shift)) = shift_walk.pop() {
+            if shift_seen[id.0] {
+                continue;
+            }
+            shift_seen[id.0] = true;
+            let parsed = &resolved[id.0].parsed;
+            let (ox, oy) = abs_origin[id.0];
+            let shift = if id == doc.root {
+                (0.0, 0.0)
+            } else if is_top_layer_node(id) {
+                // Established centred top-layer placement,
+                // reached through the same fixed-subtree
+                // rebase as `position: fixed` (children
+                // inherit the shift and follow the dialog).
+                ((viewport.width - 420.0).max(20.0) * 0.5 - ox, 120.0 - oy)
+            } else if parsed.position == PositionValue::Fixed {
+                let auto_axis = |auto: bool, static_pos: f32, parent: f32, origin: f32| {
+                    if auto {
+                        static_pos + parent - origin
+                    } else {
+                        0.0
+                    }
+                };
+                match static_origin[id.0] {
+                    Some((sx, sy)) => (
+                        auto_axis(
+                            parsed.inset[3].is_none() && parsed.inset[1].is_none(),
+                            sx,
+                            parent_shift.0,
+                            ox,
+                        ),
+                        auto_axis(
+                            parsed.inset[0].is_none() && parsed.inset[2].is_none(),
+                            sy,
+                            parent_shift.1,
+                            oy,
+                        ),
+                    ),
+                    None => (0.0, 0.0),
+                }
+            } else if parsed.position == PositionValue::Absolute {
+                match static_origin[id.0] {
+                    Some((sx, sy)) => (
+                        parent_shift.0
+                            + if parsed.inset[3].is_none() && parsed.inset[1].is_none() {
+                                sx - ox
+                            } else {
+                                0.0
+                            },
+                        parent_shift.1
+                            + if parsed.inset[0].is_none() && parsed.inset[2].is_none() {
+                                sy - oy
+                            } else {
+                                0.0
+                            },
+                    ),
+                    None => parent_shift,
+                }
+            } else {
+                parent_shift
+            };
+            origin_shift[id.0] = shift;
+            for &child in doc.get(id).children.iter().rev() {
+                shift_walk.push((child, shift));
             }
         }
         // Document order: preorder walk of the connected tree.
@@ -663,20 +913,24 @@ impl SemanticExtractor {
             };
 
             let res = &resolved[node.id.0];
+            let (shift_x, shift_y) = origin_shift[node.id.0];
             let border_box = if node.id == doc.root {
                 viewport
             } else if in_top_layer {
-                // Top-layer dialogs keep the established centred placement.
+                // Top-layer dialogs keep the established
+                // centred 420x240 placement; the origin
+                // arrives via the fixed-subtree shift above
+                // so descendants follow the dialog.
                 Rect {
-                    x: (viewport.width - 420.0).max(20.0) * 0.5,
-                    y: 120.0,
+                    x: abs_x + shift_x,
+                    y: abs_y + shift_y,
                     width: 420.0,
                     height: 240.0,
                 }
             } else {
                 Rect {
-                    x: abs_x,
-                    y: abs_y,
+                    x: abs_x + shift_x,
+                    y: abs_y + shift_y,
                     width: layout.size.width,
                     height: layout.size.height,
                 }
@@ -684,7 +938,7 @@ impl SemanticExtractor {
 
             let style = ComputedVisualStyle {
                 display_none: display_none[node.id.0],
-                visibility_hidden: res.parsed.visibility_hidden,
+                visibility_hidden: res.visibility_hidden,
                 effective_opacity: res.effective_opacity,
                 font_size_px: res.font_size_px,
                 text_color: res.text_color,
@@ -699,9 +953,38 @@ impl SemanticExtractor {
                 PositionValue::Fixed => PositionKind::Fixed,
                 PositionValue::Sticky => PositionKind::Sticky,
             };
-            let creates_stacking_context = in_top_layer
-                || res.effective_opacity < 1.0
-                || (res.parsed.z_index.is_some() && position != PositionKind::Static);
+            // Stacking-context creation for the supported
+            // subset (PR3): root/top-layer, fixed/sticky
+            // always, positioned with z-index, flex item
+            // with z-index (even static), own opacity < 1,
+            // and isolation: isolate. Ancestor opacity does
+            // not contextualize ordinary descendants: the
+            // effective (ancestor-multiplied) opacity stays
+            // a visibility input only, so a positioned
+            // descendant still competes with positioned
+            // siblings inside the translucent ancestor's
+            // context. Transform/filter are not parsed, so
+            // they create no context here; adding those
+            // properties must add rules here too.
+            // Stack level resolves independently of context
+            // creation: `z-index` applies only to positioned
+            // boxes and static flex items. A static non-flex
+            // box that creates a context via opacity or
+            // isolation keeps stack level 0 (auto), so its
+            // inapplicable authored z-index cannot sort it
+            // above/below positioned siblings. The layout box
+            // stores this resolved level, never the raw value.
+            let stack_level = if position != PositionKind::Static || parent_is_flex_box[node.id.0] {
+                res.parsed.z_index
+            } else {
+                None
+            };
+            let creates_stacking_context = node.id == doc.root
+                || in_top_layer
+                || matches!(position, PositionKind::Fixed | PositionKind::Sticky)
+                || stack_level.is_some()
+                || res.parsed.opacity.unwrap_or(1.0) < 1.0
+                || res.parsed.isolation_isolate;
 
             // Paint defaults a real UA sheet would give:
             // headings bold, links underlined, unless CSS
@@ -779,7 +1062,11 @@ impl SemanticExtractor {
                 doc_order: doc_order[node.id.0],
                 clips_children: res.parsed.overflow_hidden,
                 position,
-                z_index: res.parsed.z_index,
+                containing_block: containing_block[node.id.0].map(LayoutBoxId),
+                in_fixed_subtree: in_fixed_subtree[node.id.0],
+                is_inline_level: is_inline_level_box[node.id.0],
+                sticky_top: None,
+                z_index: stack_level,
                 creates_stacking_context,
                 in_top_layer,
                 paints_opaque_surface: interactive || in_top_layer,
@@ -790,9 +1077,30 @@ impl SemanticExtractor {
             });
         }
 
+        // Sticky thresholds resolve after boxes exist:
+        // a percentage `top` is relative to the containing
+        // block (parent) height.
+        for index in 0..boxes.len() {
+            if boxes[index].position != PositionKind::Sticky {
+                continue;
+            }
+            let parent_height = boxes[index]
+                .parent
+                .map(|parent| boxes[parent.0].border_box.height)
+                .unwrap_or(viewport.height);
+            boxes[index].sticky_top = match resolved[index].parsed.inset[0] {
+                Some(crate::style_parser::LengthSpec::Px(px)) => Some(px),
+                Some(crate::style_parser::LengthSpec::Percent(frac)) => Some(frac * parent_height),
+                Some(crate::style_parser::LengthSpec::Em(em)) => Some(em * 16.0),
+                Some(crate::style_parser::LengthSpec::Rem(rem)) => Some(rem * 16.0),
+                _ => None,
+            };
+        }
+
         LayoutTree {
             root: LayoutBoxId(0),
             boxes,
+            epoch,
         }
     }
 

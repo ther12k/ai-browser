@@ -67,6 +67,10 @@ mod tests {
             doc_order: id,
             clips_children: false,
             position: PositionKind::Static,
+            containing_block: parent.map(LayoutBoxId),
+            in_fixed_subtree: false,
+            is_inline_level: false,
+            sticky_top: None,
             z_index: None,
             creates_stacking_context: false,
             in_top_layer: false,
@@ -450,6 +454,7 @@ mod tests {
         modal.style.display_none = true;
         let tree_open = LayoutTree {
             root: LayoutBoxId(0),
+            epoch: DomEpoch(1),
             boxes: vec![root.clone(), btn.clone(), inner_span.clone(), modal.clone()],
         };
         let snap1 = extractor.extract(
@@ -471,6 +476,7 @@ mod tests {
         modal.style.display_none = false;
         let tree_modal = LayoutTree {
             root: LayoutBoxId(0),
+            epoch: DomEpoch(2),
             boxes: vec![root, btn, inner_span, modal],
         };
         let snap2 = extractor.extract(
@@ -942,5 +948,676 @@ mod tests {
                 b.border_box
             );
         }
+    }
+
+    // --- PR3 positioning (ADR-0067) ---
+
+    fn paint_rect(tree: &LayoutTree, id: LayoutBoxId, scroll: (f32, f32)) -> Rect {
+        super::paint_order::build_paint_list(tree, viewport(), scroll)
+            .iter()
+            .find(|item| item.box_id == id)
+            .expect("paint item")
+            .clipped_viewport_rect
+    }
+
+    #[test]
+    fn relative_offset_left_top_shifts_box_not_siblings() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:400px\">\
+             <div id=\"a\" style=\"position:relative;left:30px;top:10px;width:100px;height:40px\"></div>\
+             <div id=\"b\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!((a.x, a.y), (30.0, 10.0), "relative offset: {a:?}");
+        assert_eq!(
+            (b.x, b.y),
+            (0.0, 40.0),
+            "sibling keeps the unshifted flow position: {b:?}"
+        );
+    }
+
+    #[test]
+    fn relative_offset_right_bottom_shifts_box_negative() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:400px;padding:50px\">\
+             <div id=\"a\" style=\"position:relative;right:20px;bottom:15px;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!((a.x, a.y), (30.0, 35.0), "right/bottom shift back: {a:?}");
+    }
+
+    #[test]
+    fn relative_both_left_right_left_wins_ltr() {
+        // Characterization: taffy already implements the
+        // CSS LTR rule (left beats right, top beats bottom).
+        let (doc, tree) = layout_html(
+            "<div style=\"width:400px\">\
+             <div id=\"a\" style=\"position:relative;left:10px;right:100px;top:5px;bottom:100px;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!((a.x, a.y), (10.0, 5.0), "left/top win: {a:?}");
+    }
+
+    #[test]
+    fn absolute_inset_against_positioned_ancestor_padding_box() {
+        // Containing block is the positioned ancestor's
+        // padding box: border 10 + inset 0 lands at 10,10
+        // relative to the ancestor border box, and right:0
+        // aligns to the padding-box right edge (10 + 440).
+        let (doc, tree) = layout_html(
+            "<div id=\"card\" style=\"position:relative;width:400px;height:300px;padding:20px;border:10px solid black;margin:100px\">\
+             <div style=\"width:50px;height:50px;margin:60px\">\
+             <div id=\"badge\" style=\"position:absolute;left:0;top:0;width:50px;height:50px\"></div>\
+             <div id=\"corner\" style=\"position:absolute;right:0;bottom:0;width:50px;height:50px\"></div>\
+             </div></div>",
+        );
+        let card = box_by_id(&doc, &tree, "card");
+        let badge = box_by_id(&doc, &tree, "badge");
+        let corner = box_by_id(&doc, &tree, "corner").border_box;
+        assert_eq!(
+            badge.border_box.x, card.padding_box.x,
+            "badge at padding-box left: {:?} vs {:?}",
+            badge.border_box, card.padding_box
+        );
+        assert_eq!(badge.border_box.y, card.padding_box.y);
+        assert_eq!(
+            corner.x + corner.width,
+            card.padding_box.x + card.padding_box.width,
+            "corner at padding-box right: {corner:?}"
+        );
+        assert_eq!(
+            corner.y + corner.height,
+            card.padding_box.y + card.padding_box.height
+        );
+        assert_eq!(
+            badge.containing_block,
+            Some(card.id),
+            "containing block is the positioned ancestor, not the DOM parent"
+        );
+    }
+
+    #[test]
+    fn absolute_without_positioned_ancestor_uses_initial_containing_block() {
+        let (doc, tree) = layout_html(
+            "<div style=\"margin:100px;width:200px;height:200px\">\
+             <div id=\"a\" style=\"position:absolute;left:0;top:0;width:50px;height:50px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a");
+        assert_eq!(
+            (a.border_box.x, a.border_box.y),
+            (0.0, 0.0),
+            "initial containing block origin, not the static parent: {:?}",
+            a.border_box
+        );
+        assert_eq!(a.containing_block, Some(tree.root));
+    }
+
+    #[test]
+    fn absolute_removed_from_flow_siblings_close_gap() {
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px\">\
+             <div id=\"a\" style=\"height:40px\"></div>\
+             <div id=\"abs\" style=\"position:absolute;left:0;top:0;width:50px;height:200px\"></div>\
+             <div id=\"b\" style=\"height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.y, a.y + 40.0, "abs height leaves no gap: {b:?}");
+    }
+
+    #[test]
+    fn absolute_percent_left_resolves_against_containing_block_width() {
+        // Padding-box width 440 (400 content + 40 padding):
+        // left:50% = 220 from the padding-box left edge.
+        let (doc, tree) = layout_html(
+            "<div id=\"card\" style=\"position:relative;width:400px;height:300px;padding:20px;border:10px solid black\">\
+             <div id=\"a\" style=\"position:absolute;left:50%;top:50%;width:50px;height:50px\"></div></div>",
+        );
+        let card = box_by_id(&doc, &tree, "card");
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!(a.x, card.padding_box.x + 220.0, "{a:?}");
+        assert_eq!(a.y, card.padding_box.y + 170.0, "{a:?}");
+    }
+
+    #[test]
+    fn absolute_both_insets_auto_width_stretches_to_containing_block() {
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px;padding:20px\">\
+             <div id=\"a\" style=\"position:absolute;left:10px;right:10px;top:10px;bottom:10px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!(a.width, 420.0, "440 padding box - 20 insets: {a:?}");
+        assert_eq!(a.height, 320.0, "{a:?}");
+    }
+
+    #[test]
+    fn absolute_auto_inset_keeps_static_position() {
+        // Only top is authored: left stays at the static
+        // position inside the DOM parent (after the 40px
+        // sibling's line, at the parent content edge),
+        // not at the containing block edge.
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px;margin-left:200px\">\
+             <div style=\"margin-left:60px\">\
+             <div style=\"height:40px\"></div>\
+             <div id=\"a\" style=\"position:absolute;top:10px;width:50px;height:50px\"></div>\
+             </div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!(a.y, 10.0, "authored top against containing block: {a:?}");
+        assert_eq!(a.x, 260.0, "auto left keeps static x: {a:?}");
+    }
+
+    #[test]
+    fn fixed_inset_anchors_to_viewport_after_scroll() {
+        let (doc, tree) = layout_html(
+            "<div style=\"margin:200px;width:300px;height:2000px\">\
+             <div id=\"bar\" style=\"position:fixed;left:20px;top:10px;width:100px;height:40px\"></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        assert_eq!(
+            (bar.border_box.x, bar.border_box.y),
+            (20.0, 10.0),
+            "fixed border box is viewport space: {:?}",
+            bar.border_box
+        );
+        assert_eq!(
+            bar.containing_block, None,
+            "fixed containing block is the viewport"
+        );
+        assert!(bar.in_fixed_subtree);
+        let rect = paint_rect(&tree, bar.id, (0.0, 500.0));
+        assert_eq!(
+            (rect.x, rect.y),
+            (20.0, 10.0),
+            "scroll does not move fixed: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_child_inherits_viewport_space_after_scroll() {
+        let (doc, tree) = layout_html(
+            "<div style=\"height:2000px\">\
+             <div id=\"bar\" style=\"position:fixed;right:0;bottom:0;width:200px;height:60px\">\
+             <button id=\"cta\" style=\"width:80px;height:30px\">Go</button></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        let cta = box_by_id(&doc, &tree, "cta");
+        assert!(cta.in_fixed_subtree, "fixed membership is per-subtree");
+        assert_eq!(
+            bar.border_box.x, 1080.0,
+            "right:0 against viewport: {:?}",
+            bar.border_box
+        );
+        assert_eq!(
+            bar.border_box.y, 740.0,
+            "bottom:0 against viewport: {:?}",
+            bar.border_box
+        );
+        let rect = paint_rect(&tree, cta.id, (0.0, 500.0));
+        assert_eq!(
+            (rect.x, rect.y),
+            (cta.border_box.x, cta.border_box.y),
+            "fixed child does not scroll away: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn visibility_hidden_parent_hides_text_child() {
+        // G14: text under visibility:hidden must not reach
+        // the snapshot or paint as its own visible box.
+        let (doc, tree) = layout_html(
+            "<div style=\"visibility:hidden;width:300px;height:60px\">\
+             <p>Secret hidden words</p></div><button>Visible action</button>",
+        );
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap = extractor.extract(
+            &tree,
+            DomEpoch(1),
+            "https://example.test".into(),
+            "Test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
+        );
+        let names: Vec<String> = snap
+            .nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("Secret")),
+            "hidden text must not leak: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("Visible action")),
+            "{names:?}"
+        );
+        let _ = doc;
+    }
+
+    #[test]
+    fn visibility_visible_child_overrides_hidden_parent() {
+        // Real CSS semantics: an explicit visible child
+        // re-shows, but its undeclared siblings and the
+        // parent's own text stay hidden. The re-shown
+        // button is genuinely painted, so the taint filter
+        // correctly lets it through; nothing else does.
+        let (_doc, tree) = layout_html(
+            "<div style=\"visibility:hidden;width:300px\">\
+             <p>Secret sibling words</p>\
+             <button style=\"visibility:visible\">Shown action</button></div>",
+        );
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap = extractor.extract(
+            &tree,
+            DomEpoch(1),
+            "https://example.test".into(),
+            "Test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
+        );
+        let names: Vec<String> = snap
+            .nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.contains("Shown action")),
+            "explicit visible child shows: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("Secret")),
+            "undeclared sibling stays hidden: {names:?}"
+        );
+        // Paint agrees with the snapshot: hidden boxes are
+        // not visible paint, the shown button is.
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        for item in &paint {
+            let b = tree.get(item.box_id);
+            if b.is_text && b.raw_name.contains("Secret") {
+                assert!(!item.is_visible_paint, "hidden text must not paint");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_tree_carries_epoch_from_diagnostics_entry_point() {
+        let doc = dom_css::Document::parse_simple_html("https://example.test", "<p>Hi</p>");
+        let mut diag = dom_css::CssDiagnostics::default();
+        let tree = SemanticExtractor::layout_document_with_diagnostics(
+            &doc,
+            viewport(),
+            DomEpoch(42),
+            &mut diag,
+        );
+        assert_eq!(tree.epoch, DomEpoch(42));
+        let plain = SemanticExtractor::layout_document(&doc, viewport());
+        assert_eq!(plain.epoch, DomEpoch(0));
+    }
+
+    // --- PR3 stacking + paint order + sticky ---
+
+    fn paint_index(tree: &LayoutTree, id: LayoutBoxId) -> usize {
+        super::paint_order::build_paint_list(tree, viewport(), (0.0, 0.0))
+            .iter()
+            .position(|item| item.box_id == id)
+            .expect("paint item")
+    }
+
+    #[test]
+    fn sticky_top_clamps_at_threshold_within_parent() {
+        let (doc, tree) = layout_html(
+            "<div style=\"height:1000px\">\
+             <div style=\"height:100px\"></div>\
+             <div id=\"bar\" style=\"position:sticky;top:10px;height:40px\"></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        assert_eq!(bar.sticky_top, Some(10.0));
+        assert!(
+            bar.creates_stacking_context,
+            "sticky always creates a context"
+        );
+        // Not yet scrolled to the threshold: natural place.
+        assert_eq!(paint_rect(&tree, bar.id, (0.0, 0.0)).y, 100.0);
+        // Scrolled past: sticks at top:10, child text too.
+        assert_eq!(paint_rect(&tree, bar.id, (0.0, 500.0)).y, 10.0);
+        // Bounded by the parent's bottom edge.
+        assert_eq!(
+            paint_rect(&tree, bar.id, (0.0, 2000.0)).y,
+            -1040.0,
+            "parent bottom (1000) - bar height (40) - scroll (2000)"
+        );
+    }
+
+    #[test]
+    fn sticky_without_top_behaves_like_relative() {
+        let (doc, tree) = layout_html(
+            "<div style=\"height:1000px\">\
+             <div style=\"height:100px\"></div>\
+             <div id=\"bar\" style=\"position:sticky;height:40px\"></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        assert_eq!(bar.sticky_top, None);
+        assert_eq!(
+            paint_rect(&tree, bar.id, (0.0, 500.0)).y,
+            -400.0,
+            "no top threshold: scrolls with the document"
+        );
+    }
+
+    #[test]
+    fn stacking_negative_z_paints_below_in_flow_blocks() {
+        let (doc, tree) = layout_html(
+            "<div id=\"card\" style=\"position:relative;z-index:0;width:400px;height:300px\">\
+             <div id=\"neg\" style=\"position:absolute;z-index:-1;left:0;top:0;width:100px;height:100px\"></div>\
+             <div id=\"flow\" style=\"width:100px;height:100px\"></div></div>",
+        );
+        let card = paint_index(&tree, box_by_id(&doc, &tree, "card").id);
+        let neg = paint_index(&tree, box_by_id(&doc, &tree, "neg").id);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        assert!(card < neg, "negative z above context root background");
+        assert!(neg < flow, "negative z below in-flow blocks");
+    }
+
+    #[test]
+    fn stacking_equal_z_falls_back_to_document_order() {
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px\">\
+             <div id=\"hi\" style=\"position:absolute;z-index:5;left:0;top:0;width:50px;height:50px\"></div>\
+             <div id=\"lo\" style=\"position:absolute;z-index:3;left:0;top:0;width:50px;height:50px\"></div>\
+             <div id=\"hi2\" style=\"position:absolute;z-index:5;left:0;top:0;width:50px;height:50px\"></div></div>",
+        );
+        let hi = paint_index(&tree, box_by_id(&doc, &tree, "hi").id);
+        let lo = paint_index(&tree, box_by_id(&doc, &tree, "lo").id);
+        let hi2 = paint_index(&tree, box_by_id(&doc, &tree, "hi2").id);
+        assert!(lo < hi, "lower z paints first regardless of document order");
+        assert!(hi < hi2, "equal z falls back to document order");
+    }
+
+    #[test]
+    fn stacking_flex_item_z_index_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">\
+             <div id=\"a\" style=\"z-index:2;width:100px;height:40px\"></div>\
+             <div id=\"b\" style=\"width:100px;height:40px\"></div></div>\
+             <div id=\"plain\" style=\"z-index:2;width:100px;height:40px\"></div>",
+        );
+        assert!(
+            box_by_id(&doc, &tree, "a").creates_stacking_context,
+            "static flex item with z-index creates a context"
+        );
+        assert!(
+            !box_by_id(&doc, &tree, "plain").creates_stacking_context,
+            "static block with z-index does not"
+        );
+        let a = paint_index(&tree, box_by_id(&doc, &tree, "a").id);
+        let b = paint_index(&tree, box_by_id(&doc, &tree, "b").id);
+        assert!(
+            b < a,
+            "flex item z-index paints above the later in-flow item"
+        );
+    }
+
+    #[test]
+    fn stacking_opacity_context_traps_child_z_index() {
+        let (doc, tree) = layout_html(
+            "<div id=\"fade\" style=\"opacity:0.5;width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:999;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"outer\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "fade").creates_stacking_context);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        assert!(
+            inner < outer,
+            "z-index 999 inside an opacity context still paints below z-index 1 outside"
+        );
+    }
+
+    #[test]
+    fn stacking_ancestor_opacity_does_not_contextualize_ordinary_wrapper() {
+        // Regression (Dot PR #82 P2-1): only the panel's own
+        // opacity < 1 creates a stacking context. The ordinary
+        // wrapper inherits effective opacity for visibility, but
+        // must not trap its positioned descendant behind the
+        // panel's positioned sibling: inside the panel context,
+        // z-index 2 paints above z-index 1.
+        let (doc, tree) = layout_html(
+            "<div id=\"panel\" style=\"opacity:0.5;width:300px;height:300px\">\
+             <div id=\"wrapper\" style=\"width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:2;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"sibling\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "panel").creates_stacking_context);
+        let wrapper = box_by_id(&doc, &tree, "wrapper");
+        assert!(
+            !wrapper.creates_stacking_context,
+            "ancestor opacity alone must not create a context on an ordinary descendant"
+        );
+        assert!(
+            (wrapper.style.effective_opacity - 0.5).abs() < f32::EPSILON,
+            "effective opacity still applies to visibility: {}",
+            wrapper.style.effective_opacity
+        );
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let sibling = paint_index(&tree, box_by_id(&doc, &tree, "sibling").id);
+        assert!(
+            sibling < inner,
+            "positioned descendant z-index 2 paints above positioned sibling z-index 1"
+        );
+    }
+
+    #[test]
+    fn stacking_isolation_isolate_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div id=\"iso\" style=\"isolation:isolate;width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:999;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"outer\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "iso").creates_stacking_context);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        assert!(
+            inner < outer,
+            "isolation traps descendant z-index like opacity"
+        );
+    }
+
+    #[test]
+    fn stacking_static_non_flex_z_index_does_not_set_stack_level() {
+        // Regression (Dot PR #82 P2-2): z-index does not apply
+        // to a static non-flex box, even when opacity or
+        // isolation makes it a stacking context. Its stack
+        // level stays 0, resolved independently of context
+        // creation; the static flex-item exception keeps its
+        // authored level.
+        let (doc, tree) = layout_html(
+            "<div id=\"panel\" style=\"opacity:0.5;z-index:5;width:200px;height:200px\"></div>\
+             <div id=\"sibling\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        let panel = box_by_id(&doc, &tree, "panel");
+        assert!(panel.creates_stacking_context, "opacity creates a context");
+        assert_eq!(
+            panel.z_index, None,
+            "inapplicable z-index resolves to auto, not stack level 5"
+        );
+        let panel_idx = paint_index(&tree, panel.id);
+        let sibling = paint_index(&tree, box_by_id(&doc, &tree, "sibling").id);
+        assert!(
+            panel_idx < sibling,
+            "static opacity context at level 0 paints below positioned z-index 1"
+        );
+
+        let (doc, tree) = layout_html(
+            "<div id=\"flow\" style=\"width:100px;height:100px\"></div>\
+             <div id=\"iso\" style=\"isolation:isolate;z-index:-5;width:100px;height:100px\"></div>",
+        );
+        let iso = box_by_id(&doc, &tree, "iso");
+        assert!(iso.creates_stacking_context, "isolation creates a context");
+        assert_eq!(iso.z_index, None);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        let iso_idx = paint_index(&tree, iso.id);
+        assert!(
+            flow < iso_idx,
+            "static isolation context at level 0 paints above in-flow blocks, \
+             not in the negative-z layer"
+        );
+
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">\
+             <div id=\"item\" style=\"z-index:2;width:100px;height:40px\"></div>\
+             <div id=\"other\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let item = box_by_id(&doc, &tree, "item");
+        assert_eq!(
+            item.z_index,
+            Some(2),
+            "static flex item keeps its applicable z-index"
+        );
+        let item_idx = paint_index(&tree, item.id);
+        let other = paint_index(&tree, box_by_id(&doc, &tree, "other").id);
+        assert!(other < item_idx, "flex item z-index 2 still paints above");
+    }
+
+    #[test]
+    fn stacking_fixed_always_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div id=\"flow\" style=\"width:100px;height:100px\"></div>\
+             <div id=\"bar\" style=\"position:fixed;left:0;top:0;width:100px;height:40px\"></div>\
+             <div id=\"over\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "bar").creates_stacking_context);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        let bar = paint_index(&tree, box_by_id(&doc, &tree, "bar").id);
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        assert!(flow < bar, "fixed z-auto paints in the positioned layer");
+        assert!(bar < over, "positive z-index paints above fixed z-auto");
+    }
+
+    #[test]
+    fn paint_order_inline_paints_above_block_background() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:400px\">\
+             <span id=\"inl\" style=\"display:inline-block;width:100px;height:40px\"></span>\
+             <div id=\"blk\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let inl = paint_index(&tree, box_by_id(&doc, &tree, "inl").id);
+        let blk = paint_index(&tree, box_by_id(&doc, &tree, "blk").id);
+        assert!(
+            blk < inl,
+            "inline layer paints above block layer despite document order"
+        );
+    }
+
+    #[test]
+    fn paint_order_positioned_pseudo_unit_carries_in_flow_descendants() {
+        let (doc, tree) = layout_html(
+            "<div id=\"rel\" style=\"position:relative;width:200px;height:100px\">\
+             <div id=\"kid\" style=\"width:100px;height:50px\"></div></div>\
+             <div id=\"sib\" style=\"width:200px;height:100px\"></div>",
+        );
+        let rel = paint_index(&tree, box_by_id(&doc, &tree, "rel").id);
+        let kid = paint_index(&tree, box_by_id(&doc, &tree, "kid").id);
+        let sib = paint_index(&tree, box_by_id(&doc, &tree, "sib").id);
+        assert!(
+            sib < rel && rel < kid,
+            "pseudo-unit paints together above in-flow sibling"
+        );
+    }
+
+    #[test]
+    fn paint_order_top_layer_above_max_z_index() {
+        let (doc, tree) = layout_html(
+            "<div id=\"over\" style=\"position:absolute;z-index:9999;left:0;top:0;width:50px;height:50px\"></div>\
+             <dialog id=\"dlg\" open><p>Modal words</p></dialog>",
+        );
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        let dlg = paint_index(&tree, box_by_id(&doc, &tree, "dlg").id);
+        assert!(over < dlg, "top layer paints above any z-index");
+        let dlg_box = box_by_id(&doc, &tree, "dlg");
+        assert_eq!(dlg_box.border_box.width, 420.0, "centred dialog size kept");
+        assert!(dlg_box.in_fixed_subtree);
+        let rect = paint_rect(&tree, dlg_box.id, (0.0, 500.0));
+        assert_eq!(rect.y, 120.0, "top layer does not scroll");
+    }
+
+    #[test]
+    fn paint_order_nested_top_layer_paints_inside_parent() {
+        let (doc, tree) = layout_html(
+            "<dialog id=\"outer\" open><p>Outer modal</p>\
+             <dialog id=\"inner\" open><p>Inner modal</p></dialog></dialog>\
+             <div id=\"over\" style=\"position:absolute;z-index:9999;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        assert!(over < outer, "top layer above z-index");
+        assert!(
+            outer < inner,
+            "nested top layer paints inside its parent, not dropped"
+        );
+    }
+
+    #[test]
+    fn paint_order_is_deterministic_across_rebuilds() {
+        let html = "<div style=\"position:relative;z-index:0;width:400px;height:300px\">\
+             <div style=\"position:absolute;z-index:-2;left:0;top:0;width:50px;height:50px\"></div>\
+             <span style=\"display:inline-block;width:80px;height:30px\"></span>\
+             <div style=\"width:100px;height:40px\"></div>\
+             <div style=\"position:relative;left:5px;width:60px;height:30px\">\
+             <div style=\"width:30px;height:20px\"></div></div>\
+             <div style=\"position:absolute;z-index:7;left:0;top:0;width:50px;height:50px\"></div>\
+             <div style=\"opacity:0.5;width:90px;height:90px\">\
+             <div style=\"position:absolute;z-index:99;left:0;top:0;width:20px;height:20px\"></div></div>\
+             </div>";
+        let sequence = |tree: &LayoutTree| {
+            super::paint_order::build_paint_list(tree, viewport(), (0.0, 0.0))
+                .iter()
+                .map(|item| (item.box_id, item.layer, item.doc_order))
+                .collect::<Vec<_>>()
+        };
+        let (_doc1, tree1) = layout_html(html);
+        let (_doc2, tree2) = layout_html(html);
+        assert_eq!(
+            sequence(&tree1),
+            sequence(&tree2),
+            "rebuilds paint identically"
+        );
+        assert_eq!(
+            sequence(&tree1),
+            sequence(&tree1),
+            "same tree paints identically"
+        );
+    }
+
+    #[test]
+    fn paint_order_pseudo_unit_text_paints_above_positioned_fill() {
+        // Regression from visual verification: a badge
+        // (abs z-auto) inside a relative card (z-auto)
+        // must paint its fill before its own text, even
+        // though both are nested pseudo-units.
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px\">\
+             <div id=\"badge\" style=\"position:absolute;right:0;top:0;width:120px;height:36px\">\
+             <p id=\"label\">Badge</p></div></div>",
+        );
+        let badge = paint_index(&tree, box_by_id(&doc, &tree, "badge").id);
+        let label = paint_index(&tree, box_by_id(&doc, &tree, "label").id);
+        assert!(badge < label, "badge fill paints before its label");
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let text = paint
+            .iter()
+            .position(|item| tree.get(item.box_id).is_text)
+            .expect("text paint item");
+        assert!(badge < text, "badge fill paints before its text leaf");
     }
 }

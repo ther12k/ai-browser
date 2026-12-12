@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><title>Positioning</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.card { position: relative; width: 560px; height: 300px; margin: 36px; padding: 24px; background-color: #ffffff; border: 3px solid #3366aa; }
+.badge { position: absolute; top: -14px; right: -14px; width: 120px; height: 36px; background-color: #cc3333; }
+.percent { position: absolute; left: 50%; top: 60%; width: 140px; height: 44px; background-color: #dde8f5; border: 2px solid #3366aa; }
+.shifted { position: relative; left: 40px; top: 18px; width: 220px; height: 48px; background-color: #e2f5e8; border: 2px solid #339966; }
+.bar { position: fixed; left: 0; bottom: 0; width: 1280px; height: 52px; background-color: #223344; }
+p { font-size: 15px; margin: 0; color: #222222; }
+.light { color: #ffffff; }
+</style></head><body>
+<div class="card">
+<p>Relative card is the containing block.</p>
+<div class="badge"><p class="light">Badge</p></div>
+<div class="shifted"><p>Shifted relative box</p></div>
+<div class="percent"><p>Percent inset box</p></div>
+</div>
+<div class="bar"><p class="light">Fixed bottom bar</p></div>
+</body></html>

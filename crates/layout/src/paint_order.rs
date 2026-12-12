@@ -1,6 +1,6 @@
 use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
-use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
+use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticRole, VisibilityState};
 
 /// Paint-only style resolved from CSS for the display-list
 /// builder (PR #73): own background (not the effective/
@@ -81,6 +81,34 @@ pub struct LayoutBox {
     /// True if `overflow: hidden | clip | scroll` clips descendants to `border_box`.
     pub clips_children: bool,
     pub position: PositionKind,
+    /// Containing block for positioned layout (PR3): for
+    /// `absolute`, the nearest positioned ancestor (its
+    /// padding box is the reference), else the root
+    /// (initial containing block); for `fixed`, `None`
+    /// (the viewport); otherwise the parent. PR5 uses this
+    /// for overflow clip-escape.
+    pub containing_block: Option<LayoutBoxId>,
+    /// True for a `fixed` box, a top-layer box, and all
+    /// their descendants: their `border_box` is stored in
+    /// viewport space and paint must not subtract scroll
+    /// (per-subtree, not per-box — SPEC G9).
+    pub in_fixed_subtree: bool,
+    /// Inline-level box (text, `display:inline*` not
+    /// blockified by a flex parent or abs/fixed
+    /// positioning): paints in the inline layer above
+    /// in-flow block backgrounds.
+    pub is_inline_level: bool,
+    /// Resolved `top` threshold for `position: sticky`
+    /// in px (percentages resolved against the parent
+    /// height); `None` = no sticky clamp.
+    pub sticky_top: Option<f32>,
+    /// Resolved stack level, not the raw authored
+    /// `z-index`: `Some` only where z-index applies
+    /// (positioned boxes and static flex items); `None`
+    /// is auto, including a static non-flex box whose
+    /// authored z-index is inapplicable even when opacity
+    /// or isolation makes it a stacking context (it then
+    /// sorts at level 0). Paint sorting reads this field.
     pub z_index: Option<i32>,
     pub creates_stacking_context: bool,
     /// True for `<dialog>::showModal()`, popovers, or fullscreen top-layer elements.
@@ -106,11 +134,27 @@ pub struct PaintItem {
     pub paints_opaque_surface: bool,
     pub blocks_pointer_events: bool,
     pub is_visible_paint: bool,
+    /// Paint layer within the owning stacking context
+    /// (PR3): 0 = context root, 1 = negative-z child
+    /// contexts, 2 = in-flow blocks, 3 = in-flow
+    /// inline-level, 4 = positioned z-auto/0 (and
+    /// pseudo-units), 5 = positive-z child contexts.
+    /// A child context root carries its layer in the
+    /// parent context; a top-layer root carries 6.
+    pub layer: u8,
+    /// Document order of the box; the explicit tie-break
+    /// for every paint sort.
+    pub doc_order: usize,
 }
 
 pub struct LayoutTree {
     pub root: LayoutBoxId,
     pub boxes: Vec<LayoutBox>,
+    /// Epoch this layout was computed from (PR3, SPEC
+    /// G18): actionability (PR4) binds hit-testing to the
+    /// epoch the agent observed. `layout_document` without
+    /// an epoch argument records `DomEpoch(0)`.
+    pub epoch: DomEpoch,
 }
 
 impl LayoutTree {
@@ -134,45 +178,110 @@ impl LayoutTree {
 }
 
 /// Flattens `LayoutTree` into back-to-front CSS paint order, computing viewport-clipped rects.
+///
+/// Layered order inside each stacking context (CSS 2.1
+/// Appendix E, simplified to the supported subset):
+/// context root, negative-z child contexts, in-flow
+/// blocks, in-flow inline-level, positioned z-auto/0,
+/// positive-z child contexts. Every sort key is explicit
+/// `(layer, z, doc_order)`;
+/// nothing relies on gather order or sort stability, so
+/// the result is a pure function of the tree. Top-layer
+/// boxes paint after all normal contexts, in document
+/// order, with nested top-layer boxes inside their
+/// top-layer ancestor. This list is the single paint
+/// order source for snapshot, display list, raster, and
+/// hit-testing.
 pub fn build_paint_list(
     tree: &LayoutTree,
     viewport: Rect,
     scroll_offset: (f32, f32),
 ) -> Vec<PaintItem> {
-    let mut normal_items = Vec::with_capacity(tree.boxes.len());
+    let mut items = Vec::with_capacity(tree.boxes.len());
     let mut top_layer_roots = Vec::new();
-
     collect_stacking_context(
         tree,
         tree.root,
         None,
+        (0.0, 0.0),
         scroll_offset,
-        &mut normal_items,
+        0,
+        &mut items,
         &mut top_layer_roots,
     );
-
-    // Top-layer elements always paint above all normal stacking contexts regardless of z-index.
+    top_layer_roots.sort_by_key(|id| tree.get(*id).doc_order);
+    top_layer_roots.dedup();
     for top_id in top_layer_roots {
-        let mut ignored = Vec::new();
-        collect_stacking_context(
-            tree,
-            top_id,
-            None,
-            scroll_offset,
-            &mut normal_items,
-            &mut ignored,
-        );
+        paint_top_layer(tree, top_id, scroll_offset, &mut items);
     }
-
     let _ = viewport;
-    normal_items
+    items
 }
 
+/// Paint one top-layer box and, after its own stacking
+/// context, any top-layer boxes nested inside it (they
+/// are not dropped and do not escape to the global
+/// top-layer sequence).
+fn paint_top_layer(
+    tree: &LayoutTree,
+    top_id: LayoutBoxId,
+    scroll_offset: (f32, f32),
+    out: &mut Vec<PaintItem>,
+) {
+    let mut nested = Vec::new();
+    collect_stacking_context(
+        tree,
+        top_id,
+        None,
+        (0.0, 0.0),
+        scroll_offset,
+        6,
+        out,
+        &mut nested,
+    );
+    nested.sort_by_key(|id| tree.get(*id).doc_order);
+    nested.dedup();
+    for nested_id in nested {
+        paint_top_layer(tree, nested_id, scroll_offset, out);
+    }
+}
+
+/// One participant in a stacking context's paint order:
+/// a child stacking context (painted recursively), a
+/// positioned z-auto pseudo-unit (painted recursively,
+/// its context descendants escape to this context), or a
+/// single in-flow box (its descendants are participants
+/// of the same context, gathered flat).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParticipantKind {
+    Context,
+    PseudoUnit,
+    Box,
+}
+
+struct Participant {
+    id: LayoutBoxId,
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    layer: u8,
+    z: i32,
+    kind: ParticipantKind,
+}
+
+impl Participant {
+    fn sort_key(&self, tree: &LayoutTree) -> (u8, i32, usize) {
+        (self.layer, self.z, tree.get(self.id).doc_order)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_stacking_context(
     tree: &LayoutTree,
     root_id: LayoutBoxId,
     inherited_clip: Option<Rect>,
+    inherited_offset: (f32, f32),
     scroll_offset: (f32, f32),
+    root_layer: u8,
     out: &mut Vec<PaintItem>,
     top_layer_roots: &mut Vec<LayoutBoxId>,
 ) {
@@ -180,77 +289,119 @@ fn collect_stacking_context(
     if root.style.display_none {
         return;
     }
-
-    let vp_rect = to_viewport_rect(root, scroll_offset);
-    let clipped = match inherited_clip {
-        Some(clip) => intersect_rect(vp_rect, clip),
-        None => vp_rect,
-    };
-
-    out.push(PaintItem {
-        box_id: root_id,
-        agent_id: root.agent_id,
-        clipped_viewport_rect: clipped,
-        paints_opaque_surface: root.paints_opaque_surface,
-        blocks_pointer_events: root.blocks_pointer_events,
-        is_visible_paint: !root.style.visibility_hidden && root.style.effective_opacity >= 0.05,
-    });
-
-    let child_clip = if root.clips_children {
-        Some(clipped)
+    // Fixed/top-layer roots reset clip and accumulated
+    // paint offset: their subtree is viewport space and
+    // no ancestor overflow or sticky shift applies.
+    let (clip, mut offset) = if root.position == PositionKind::Fixed || root.in_top_layer {
+        (None, (0.0, 0.0))
     } else {
-        inherited_clip
+        (inherited_clip, inherited_offset)
     };
-
-    let mut neg_z: Vec<(i32, LayoutBoxId, Option<Rect>)> = Vec::new();
-    let mut in_flow: Vec<(LayoutBoxId, Option<Rect>)> = Vec::new();
-    let mut positioned_zero: Vec<(LayoutBoxId, Option<Rect>)> = Vec::new();
-    let mut pos_z: Vec<(i32, LayoutBoxId, Option<Rect>)> = Vec::new();
-
+    // Sticky clamp (minimal, vertical + top only): the
+    // box sticks at `sticky_top` once scrolled past it,
+    // bounded by its containing block's bottom edge. The
+    // delta shifts the whole subtree via `offset`.
+    if root.position == PositionKind::Sticky {
+        if let Some(threshold) = root.sticky_top {
+            let rect = viewport_rect(root, scroll_offset, offset);
+            let max_y = match root.parent {
+                Some(parent_id) => {
+                    let parent = viewport_rect(tree.get(parent_id), scroll_offset, offset);
+                    parent.y + parent.height - rect.height
+                }
+                None => f32::INFINITY,
+            };
+            let delta = (threshold - rect.y).clamp(0.0, (max_y - rect.y).max(0.0));
+            offset.1 += delta;
+        }
+    }
+    emit_box(tree, root_id, clip, offset, scroll_offset, root_layer, out);
+    let child_clip = if root.clips_children {
+        let vp = viewport_rect(root, scroll_offset, offset);
+        Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
+    } else {
+        clip
+    };
+    let mut participants = Vec::new();
     gather_context_participants(
         tree,
         &root.children,
         child_clip,
+        offset,
         scroll_offset,
-        &mut neg_z,
-        &mut in_flow,
-        &mut positioned_zero,
-        &mut pos_z,
+        &mut participants,
         top_layer_roots,
     );
-
-    neg_z.sort_by_key(|(z, _, _)| *z);
-    pos_z.sort_by_key(|(z, _, _)| *z);
-
-    for (_, cid, clip) in neg_z {
-        collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
-    }
-    for (cid, clip) in in_flow {
-        emit_non_stacking_box(tree, cid, clip, scroll_offset, out);
-    }
-    for (cid, clip) in positioned_zero {
-        let b = tree.get(cid);
-        if b.creates_stacking_context {
-            collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
-        } else {
-            emit_non_stacking_box(tree, cid, clip, scroll_offset, out);
+    participants.sort_by_key(|participant| participant.sort_key(tree));
+    for participant in &participants {
+        match participant.kind {
+            ParticipantKind::Context => collect_stacking_context(
+                tree,
+                participant.id,
+                participant.clip,
+                participant.offset,
+                scroll_offset,
+                participant.layer,
+                out,
+                top_layer_roots,
+            ),
+            ParticipantKind::PseudoUnit => paint_pseudo_unit(
+                tree,
+                participant.id,
+                participant.clip,
+                participant.offset,
+                scroll_offset,
+                out,
+            ),
+            ParticipantKind::Box => emit_box(
+                tree,
+                participant.id,
+                participant.clip,
+                participant.offset,
+                scroll_offset,
+                participant.layer,
+                out,
+            ),
         }
-    }
-    for (_, cid, clip) in pos_z {
-        collect_stacking_context(tree, cid, clip, scroll_offset, out, top_layer_roots);
     }
 }
 
+fn context_layer(z: i32) -> u8 {
+    match z {
+        z if z < 0 => 1,
+        0 => 4,
+        _ => 5,
+    }
+}
+
+/// Clip for descendants of `b`, given the clip inherited
+/// by `b` itself.
+fn descendant_clip(
+    b: &LayoutBox,
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    scroll_offset: (f32, f32),
+) -> Option<Rect> {
+    if b.clips_children {
+        let vp = viewport_rect(b, scroll_offset, offset);
+        Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
+    } else {
+        clip
+    }
+}
+
+/// Gather every descendant that participates in this
+/// stacking context: child contexts and positioned
+/// pseudo-units as units, in-flow boxes flat (descending
+/// through them).
 #[allow(clippy::too_many_arguments)]
 fn gather_context_participants(
     tree: &LayoutTree,
     children: &[LayoutBoxId],
     clip: Option<Rect>,
+    offset: (f32, f32),
     scroll_offset: (f32, f32),
-    neg_z: &mut Vec<(i32, LayoutBoxId, Option<Rect>)>,
-    in_flow: &mut Vec<(LayoutBoxId, Option<Rect>)>,
-    positioned_zero: &mut Vec<(LayoutBoxId, Option<Rect>)>,
-    pos_z: &mut Vec<(i32, LayoutBoxId, Option<Rect>)>,
+    participants: &mut Vec<Participant>,
     top_layer_roots: &mut Vec<LayoutBoxId>,
 ) {
     for &cid in children {
@@ -262,50 +413,226 @@ fn gather_context_participants(
             top_layer_roots.push(cid);
             continue;
         }
+        // A fixed box starts a viewport-space subtree:
+        // ancestor clip and sticky offset do not apply.
+        let (clip, offset) = if b.position == PositionKind::Fixed {
+            (None, (0.0, 0.0))
+        } else {
+            (clip, offset)
+        };
         if b.creates_stacking_context {
-            match b.z_index.unwrap_or(0) {
-                z if z < 0 => neg_z.push((z, cid, clip)),
-                0 => positioned_zero.push((cid, clip)),
-                z => pos_z.push((z, cid, clip)),
-            }
+            let z = b.z_index.unwrap_or(0);
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: context_layer(z),
+                z,
+                kind: ParticipantKind::Context,
+            });
             continue;
         }
-
+        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
         if b.position != PositionKind::Static {
-            positioned_zero.push((cid, clip));
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: 4,
+                z: 0,
+                kind: ParticipantKind::PseudoUnit,
+            });
+            // Context/top-layer descendants escape the
+            // pseudo-unit into this context's layers; the
+            // rest paint inside the unit.
+            gather_escaping_participants(
+                tree,
+                &b.children,
+                child_clip,
+                offset,
+                scroll_offset,
+                participants,
+                top_layer_roots,
+            );
         } else {
-            in_flow.push((cid, clip));
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: if b.is_inline_level { 3 } else { 2 },
+                z: 0,
+                kind: ParticipantKind::Box,
+            });
+            gather_context_participants(
+                tree,
+                &b.children,
+                child_clip,
+                offset,
+                scroll_offset,
+                participants,
+                top_layer_roots,
+            );
         }
+    }
+}
 
-        let next_clip = if b.clips_children {
-            let vp = to_viewport_rect(b, scroll_offset);
-            Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
+/// Inside a pseudo-unit, only stacking-context and
+/// top-layer descendants participate in the ancestor
+/// context; everything else paints inside the unit.
+#[allow(clippy::too_many_arguments)]
+fn gather_escaping_participants(
+    tree: &LayoutTree,
+    children: &[LayoutBoxId],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    scroll_offset: (f32, f32),
+    participants: &mut Vec<Participant>,
+    top_layer_roots: &mut Vec<LayoutBoxId>,
+) {
+    for &cid in children {
+        let b = tree.get(cid);
+        if b.style.display_none {
+            continue;
+        }
+        if b.in_top_layer {
+            top_layer_roots.push(cid);
+            continue;
+        }
+        let (clip, offset) = if b.position == PositionKind::Fixed {
+            (None, (0.0, 0.0))
         } else {
-            clip
+            (clip, offset)
         };
-        gather_context_participants(
+        if b.creates_stacking_context {
+            let z = b.z_index.unwrap_or(0);
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: context_layer(z),
+                z,
+                kind: ParticipantKind::Context,
+            });
+            continue;
+        }
+        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
+        gather_escaping_participants(
             tree,
             &b.children,
-            next_clip,
+            child_clip,
+            offset,
             scroll_offset,
-            neg_z,
-            in_flow,
-            positioned_zero,
-            pos_z,
+            participants,
             top_layer_roots,
         );
     }
 }
 
-fn emit_non_stacking_box(
+/// Paint a positioned z-auto pseudo-unit: the root, then
+/// its in-flow block/inline descendants and nested
+/// pseudo-units in local layered order, as one unit.
+/// Context descendants are skipped here; they escaped to
+/// the ancestor context during gather.
+fn paint_pseudo_unit(
     tree: &LayoutTree,
-    id: LayoutBoxId,
+    root_id: LayoutBoxId,
     clip: Option<Rect>,
+    offset: (f32, f32),
     scroll_offset: (f32, f32),
     out: &mut Vec<PaintItem>,
 ) {
+    let root = tree.get(root_id);
+    emit_box(tree, root_id, clip, offset, scroll_offset, 4, out);
+    let child_clip = descendant_clip(root, clip, offset, scroll_offset);
+    let mut participants = Vec::new();
+    gather_pseudo_participants(
+        tree,
+        &root.children,
+        child_clip,
+        offset,
+        scroll_offset,
+        &mut participants,
+    );
+    participants.sort_by_key(|participant| participant.sort_key(tree));
+    for participant in &participants {
+        match participant.kind {
+            ParticipantKind::PseudoUnit => paint_pseudo_unit(
+                tree,
+                participant.id,
+                participant.clip,
+                participant.offset,
+                scroll_offset,
+                out,
+            ),
+            _ => emit_box(
+                tree,
+                participant.id,
+                participant.clip,
+                participant.offset,
+                scroll_offset,
+                participant.layer,
+                out,
+            ),
+        }
+    }
+}
+
+fn gather_pseudo_participants(
+    tree: &LayoutTree,
+    children: &[LayoutBoxId],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    scroll_offset: (f32, f32),
+    participants: &mut Vec<Participant>,
+) {
+    for &cid in children {
+        let b = tree.get(cid);
+        if b.style.display_none || b.in_top_layer || b.creates_stacking_context {
+            continue;
+        }
+        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
+        if b.position != PositionKind::Static {
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: 4,
+                z: 0,
+                kind: ParticipantKind::PseudoUnit,
+            });
+            // Nested unit paints its own subtree.
+        } else {
+            participants.push(Participant {
+                id: cid,
+                clip,
+                offset,
+                layer: if b.is_inline_level { 3 } else { 2 },
+                z: 0,
+                kind: ParticipantKind::Box,
+            });
+            gather_pseudo_participants(
+                tree,
+                &b.children,
+                child_clip,
+                offset,
+                scroll_offset,
+                participants,
+            );
+        }
+    }
+}
+
+fn emit_box(
+    tree: &LayoutTree,
+    id: LayoutBoxId,
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    scroll_offset: (f32, f32),
+    layer: u8,
+    out: &mut Vec<PaintItem>,
+) {
     let b = tree.get(id);
-    let vp_rect = to_viewport_rect(b, scroll_offset);
+    let vp_rect = viewport_rect(b, scroll_offset, offset);
     let clipped = clip.map_or(vp_rect, |c| intersect_rect(vp_rect, c));
     out.push(PaintItem {
         box_id: id,
@@ -314,7 +641,21 @@ fn emit_non_stacking_box(
         paints_opaque_surface: b.paints_opaque_surface,
         blocks_pointer_events: b.blocks_pointer_events,
         is_visible_paint: !b.style.visibility_hidden && b.style.effective_opacity >= 0.05,
+        layer,
+        doc_order: b.doc_order,
     });
+}
+
+/// Border box in viewport space plus accumulated paint
+/// offset (sticky ancestor deltas).
+fn viewport_rect(b: &LayoutBox, scroll_offset: (f32, f32), offset: (f32, f32)) -> Rect {
+    let rect = to_viewport_rect(b, scroll_offset);
+    Rect {
+        x: rect.x + offset.0,
+        y: rect.y + offset.1,
+        width: rect.width,
+        height: rect.height,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -424,7 +765,9 @@ fn find_occluder_at_point(
 }
 
 fn to_viewport_rect(b: &LayoutBox, scroll_offset: (f32, f32)) -> Rect {
-    if b.position == PositionKind::Fixed || b.in_top_layer {
+    // Fixed/top-layer subtrees are stored in viewport
+    // space already; everything else is document space.
+    if b.in_fixed_subtree {
         b.border_box
     } else {
         Rect {

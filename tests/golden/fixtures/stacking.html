@@ -1,0 +1,20 @@
+<!DOCTYPE html><html><head><title>Stacking</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.stage { position: relative; z-index: 0; width: 640px; height: 340px; margin: 36px; background-color: #ffffff; border: 3px solid #555555; }
+.neg { position: absolute; z-index: -1; left: 40px; top: 40px; width: 220px; height: 150px; background-color: #f5e3dd; }
+.flow { width: 220px; height: 150px; margin: 90px 0 0 140px; background-color: #dde8f5; }
+.pos { position: absolute; z-index: 2; left: 260px; top: 60px; width: 220px; height: 150px; background-color: #e2f5e8; }
+.trap { opacity: 0.55; width: 240px; height: 120px; margin: 24px 0 0 36px; background-color: #e8e2f5; }
+.inner { position: absolute; z-index: 999; left: 420px; top: 420px; width: 180px; height: 90px; background-color: #cc3333; }
+.over { position: absolute; z-index: 1; left: 500px; top: 450px; width: 180px; height: 90px; background-color: #223344; }
+p { font-size: 15px; margin: 0; color: #222222; }
+.light { color: #ffffff; }
+</style></head><body>
+<div class="stage">
+<div class="neg"><p>Negative z</p></div>
+<div class="flow"><p>In-flow block</p></div>
+<div class="pos"><p>Positive z</p></div>
+</div>
+<div class="trap"><p>Opacity trap</p><div class="inner"><p class="light">Trapped z 999</p></div></div>
+<div class="over"><p class="light">Outside z 1</p></div>
+</body></html>
