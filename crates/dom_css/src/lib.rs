@@ -1202,6 +1202,29 @@ impl Document {
         self.insert_before(parent, new_node, next_child)
     }
 
+    /// Inserts `new_child` as the first child of `parent`.
+    /// Returns `false` without mutating when `parent` is out of
+    /// range or a text node. When `new_child` is already the
+    /// first child, it is a safe no-op returning `false` (no order
+    /// change) — this check runs before delegating, because
+    /// `insert_before`'s before-itself path would return `true`
+    /// after detaching and reinserting it. Otherwise delegates
+    /// to `insert_before`, so the valid-index, non-root, cycle,
+    /// and move guards all apply. (Task 39.)
+    pub fn prepend_child(&mut self, parent: DomNodeId, new_child: DomNodeId) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        let first_child = self.nodes[parent.0].children.first().copied();
+        if first_child == Some(new_child) {
+            return false;
+        }
+        self.insert_before(parent, new_child, first_child)
+    }
+
     /// Copies one node (type + data, no children, no parent) into the
     /// arena and returns its new id. Returns `None` for an out-of-range
     /// id or the root. A source `AgentNodeId` is replaced by a fresh
@@ -1358,6 +1381,23 @@ impl Document {
         }
         self.remove_node(old_child);
         true
+    }
+
+    /// Replaces `target` under its parent with `new_node`, so the
+    /// caller needs no parent reference. Returns `false` without
+    /// mutating when `target` is out of range, `target` has no
+    /// parent (detached or root), or `new_node == target` (a safe
+    /// self no-op). Otherwise delegates to `replace_child`, so
+    /// the valid-index, non-root, cycle, and move guards all
+    /// apply. (Task 39.)
+    pub fn replace_with_node(&mut self, target: DomNodeId, new_node: DomNodeId) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        self.replace_child(parent, new_node, target)
     }
 
     /// Replaces the element's text content: detaches existing child text
