@@ -813,4 +813,23 @@ mod tests {
         let span = box_by_id(&doc, &tree, "s").border_box;
         assert_eq!(span.x, container.x + 150.0, "centred run: {span:?}");
     }
+
+    #[test]
+    fn inline_long_text_wraps_inside_line_container() {
+        // A long text leaf beside a link must shrink and wrap
+        // within the column (min-content = longest word), not
+        // overflow at its unwrapped width on one line.
+        let (doc, tree) = layout_html(
+            "<p id=\"p\" style=\"width:300px;margin:0\">Today we review the              headless capture pipeline and the golden fixture gates that keep              the meeting companion honest.              <a href=\"https://example.test\">link</a></p>",
+        );
+        let p = box_by_id(&doc, &tree, "p").border_box;
+        assert!(p.height >= 60.0, "wrapped text reserves height: {p:?}");
+        for b in tree.boxes.iter().filter(|b| b.is_text) {
+            assert!(
+                b.border_box.width <= 300.0,
+                "text leaf stays in the column: {:?}",
+                b.border_box
+            );
+        }
+    }
 }

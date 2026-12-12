@@ -442,7 +442,18 @@ impl SemanticExtractor {
                 let line_h = line_h / 1.25 * ctx.line_height_mult;
                 let avail_w = known.width.or(match available.width {
                     taffy::AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
+                    // Min-content width is the longest word:
+                    // returning the full unwrapped width here
+                    // would stop flex items (text leaves in a
+                    // line container) from ever shrinking or
+                    // wrapping. Max-content stays unwrapped.
+                    taffy::AvailableSpace::MinContent => Some(
+                        ctx.text
+                            .split_whitespace()
+                            .map(|word| word.chars().count() as f32 * ctx.font_size_px * 0.55)
+                            .fold(0.0f32, f32::max),
+                    ),
+                    taffy::AvailableSpace::MaxContent => None,
                 });
                 match avail_w {
                     Some(w) if w > 0.0 && text_w > w => {
