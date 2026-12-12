@@ -138,6 +138,21 @@ pub struct ParsedStyle {
     pub background_color: Option<Rgba>,
     pub overflow_hidden: bool,
     pub aria_hidden: bool,
+    /// Inherited text properties (PR #73 paint): `None` means
+    /// inherit from the parent in `resolve_style`.
+    pub text_align: Option<TextAlignValue>,
+    pub font_weight_bold: Option<bool>,
+    pub text_underline: Option<bool>,
+    /// line-height multiplier (unitless or %/px resolved
+    /// against font-size at paint time via ratio store).
+    pub line_height: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignValue {
+    Left,
+    Center,
+    Right,
 }
 
 impl Default for ParsedStyle {
@@ -163,6 +178,10 @@ impl Default for ParsedStyle {
             background_color: None,
             overflow_hidden: false,
             aria_hidden: false,
+            text_align: None,
+            font_weight_bold: None,
+            text_underline: None,
+            line_height: None,
         }
     }
 }
@@ -320,6 +339,38 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         "color" => style.color = parse_color(&value),
         "background-color" => style.background_color = parse_color(&value),
         "background" => style.background_color = parse_color(&value),
+        "text-align" => {
+            style.text_align = match value.as_str() {
+                "center" => Some(TextAlignValue::Center),
+                "right" | "end" => Some(TextAlignValue::Right),
+                "left" | "start" | "justify" => Some(TextAlignValue::Left),
+                _ => style.text_align,
+            };
+        }
+        "font-weight" => {
+            style.font_weight_bold = match value.as_str() {
+                "bold" | "bolder" => Some(true),
+                "normal" | "lighter" => Some(false),
+                _ => value
+                    .parse::<u32>()
+                    .ok()
+                    .map(|w| w >= 600)
+                    .or(style.font_weight_bold),
+            };
+        }
+        "text-decoration" | "text-decoration-line" => {
+            if value.contains("underline") {
+                style.text_underline = Some(true);
+            } else if value == "none" {
+                style.text_underline = Some(false);
+            }
+        }
+        "line-height" => {
+            style.line_height = parse_line_height(&value).or(style.line_height);
+        }
+        // Single pinned capture font: font-family is a
+        // recognized no-op (see FINDINGS), not an error.
+        "font-family" => {}
         "overflow" => {
             style.overflow_hidden =
                 value == "hidden" || value == "clip" || value == "scroll";
@@ -407,6 +458,30 @@ enum DeclarationStatus {
     Unsupported,
 }
 
+/// line-height: `normal` -> 1.25, unitless multiplier,
+/// percentage, or px (stored as ratio of 16px root is wrong
+/// for px; px values are converted by caller context-free
+/// approximation: stored as px/16 multiplier is avoided by
+/// returning px value tagged > 4 as absolute handled at
+/// paint). Keep simple: unitless/%/normal only, px -> ratio
+/// against 16px default font-size.
+fn parse_line_height(value: &str) -> Option<f32> {
+    let v = value.trim();
+    if v == "normal" {
+        return Some(1.25);
+    }
+    if let Some(pct) = v.strip_suffix('%') {
+        let n: f32 = pct.parse().ok()?;
+        return (n.is_finite() && n > 0.0).then_some(n / 100.0);
+    }
+    if let Some(px) = v.strip_suffix("px") {
+        let n: f32 = px.parse().ok()?;
+        return (n.is_finite() && n > 0.0).then_some(n / 16.0);
+    }
+    let n: f32 = v.parse().ok()?;
+    (n.is_finite() && n > 0.0 && n <= 10.0).then_some(n)
+}
+
 fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
     let value = value.trim().to_ascii_lowercase();
     let valid = match property {
@@ -453,6 +528,20 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
             ),
         "color" | "background-color" => parse_color(&value).is_some(),
         "background" => parse_color(&value).is_some(),
+        "text-align" => matches!(
+            value.as_str(),
+            "left" | "right" | "center" | "justify" | "start" | "end"
+        ),
+        "font-weight" => matches!(value.as_str(), "normal" | "bold" | "bolder" | "lighter")
+            || value.parse::<u32>().is_ok(),
+        "text-decoration" | "text-decoration-line" => {
+            value == "none"
+                || value
+                    .split_whitespace()
+                    .all(|t| matches!(t, "underline" | "overline" | "line-through"))
+        }
+        "line-height" => parse_line_height(&value).is_some(),
+        "font-family" => !value.is_empty(),
         "overflow" | "overflow-x" | "overflow-y" => matches!(
             value.as_str(),
             "visible" | "hidden" | "clip" | "scroll" | "auto"
@@ -1338,6 +1427,23 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     parsed.height = resolve_dim(parsed.height);
     parsed.max_width = resolve_dim(parsed.max_width);
     parsed.min_width = resolve_dim(parsed.min_width);
+    // aria-hidden hides the whole subtree from assistive
+    // tech and from the agent snapshot/capture alike.
+    if parent.is_some_and(|p| p.parsed.aria_hidden) {
+        parsed.aria_hidden = true;
+    }
+    if parsed.text_align.is_none() {
+        parsed.text_align = parent.and_then(|p| p.parsed.text_align);
+    }
+    if parsed.font_weight_bold.is_none() {
+        parsed.font_weight_bold = parent.and_then(|p| p.parsed.font_weight_bold);
+    }
+    if parsed.line_height.is_none() {
+        parsed.line_height = parent.and_then(|p| p.parsed.line_height);
+    }
+    if parsed.text_underline.is_none() {
+        parsed.text_underline = parent.and_then(|p| p.parsed.text_underline);
+    }
     let text_color = parsed
         .color
         .or_else(|| parent.map(|p| p.text_color))

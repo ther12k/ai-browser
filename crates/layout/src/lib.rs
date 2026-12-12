@@ -1,4 +1,5 @@
 pub mod diff_ring;
+pub mod display_list;
 pub mod paint_order;
 pub mod semantic_extractor;
 pub mod style_parser;
@@ -7,7 +8,7 @@ pub mod taint_filter;
 #[cfg(test)]
 mod tests {
     use super::diff_ring::SemanticHistory;
-    use super::paint_order::{LayoutBox, LayoutBoxId, LayoutTree, PositionKind};
+    use super::paint_order::{LayoutBox, LayoutBoxId, LayoutTree, PaintStyle, PositionKind};
     use super::semantic_extractor::{ExtractOptions, SemanticExtractor};
     use super::taint_filter::{ComputedVisualStyle, Rgba, TaintFilterConfig};
     use ipc_proto::messages::DiffError;
@@ -53,6 +54,8 @@ mod tests {
             paints_opaque_surface: false,
             blocks_pointer_events: false,
             style: style_visible(),
+            paint: PaintStyle::default(),
+            is_text: false,
         }
     }
 

@@ -1,5 +1,35 @@
 use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
+use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
+
+/// Paint-only style resolved from CSS for the display-list
+/// builder (PR #73): own background (not the effective/
+/// inherited one), corner radius, and inherited text
+/// properties. Kept separate from `ComputedVisualStyle`
+/// (the taint filter's input) so the honesty checks keep
+/// their exact existing shape.
+#[derive(Debug, Clone, Copy)]
+pub struct PaintStyle {
+    pub background_color: Option<Rgba>,
+    pub border_radius_px: f32,
+    pub text_align: TextAlignValue,
+    pub bold: bool,
+    pub underline: bool,
+    pub line_height_mult: f32,
+}
+
+impl Default for PaintStyle {
+    fn default() -> Self {
+        Self {
+            background_color: None,
+            border_radius_px: 0.0,
+            text_align: TextAlignValue::Left,
+            bold: false,
+            underline: false,
+            line_height_mult: 1.25,
+        }
+    }
+}
 
 /// Arena index inside `LayoutTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +73,11 @@ pub struct LayoutBox {
     pub paints_opaque_surface: bool,
     pub blocks_pointer_events: bool,
     pub style: ComputedVisualStyle,
+    pub paint: PaintStyle,
+    /// True for DOM text nodes (their `role` is often `None`
+    /// when the parent carries the semantic role, e.g. text
+    /// inside `<h1>`/`<button>`/`<a>`).
+    pub is_text: bool,
 }
 
 /// Flattened paint-list item in back-to-front order (index 0 = bottom, last = top).

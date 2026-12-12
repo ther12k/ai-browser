@@ -24,7 +24,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    AgentAction, DiffError, IpcEnvelope, MouseButton, RendererToShell, ShellToRenderer,
+    AgentAction, CapturedFramePng, DiffError, IpcEnvelope, MouseButton, RendererToShell,
+    ShellToRenderer,
 };
 use ipc_proto::types::{DomEpoch, RequestId, SemanticDiff, SemanticSnapshot, TabId, TaintedText};
 use tokio::net::TcpStream;
@@ -158,6 +159,51 @@ impl GatedTabClient {
     /// Live snapshot receiver for zero-TOCTOU policy evaluation.
     pub fn live_snapshot_receiver(&self) -> watch::Receiver<SemanticSnapshot> {
         self.snapshot_rx.clone()
+    }
+
+    /// Policy-gated deterministic PNG capture (PR #73):
+    /// dispatch evaluates `PolicyEngine::evaluate_capture`
+    /// against the live snapshot first; a denied or stale
+    /// capture never reaches the renderer.
+    pub async fn capture_frame_png(
+        &self,
+        policy: &mut PolicyEngine,
+        expected_epoch: DomEpoch,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> Result<CapturedFramePng, String> {
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
+            Arc::new(StdMutex::new(None));
+        let pending_msg_for_hook = Arc::clone(&pending_msg);
+        let live_rx = self.snapshot_rx.clone();
+        dispatch::dispatch_gated_capture(
+            policy,
+            expected_epoch,
+            viewport_width,
+            viewport_height,
+            scale,
+            &live_rx,
+            move |msg| {
+                *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let msg = pending_msg
+            .lock()
+            .expect("pending msg lock")
+            .take()
+            .ok_or_else(|| {
+                "dispatch approved capture but produced no IPC message".to_string()
+            })?;
+        match self.send_request(msg).await? {
+            RendererToShell::FramePngCapture(result) => {
+                result.map_err(|err| format!("capture failed: {err:?}"))
+            }
+            other => Err(format!(
+                "unexpected IPC response to CaptureFramePng: {other:?}"
+            )),
+        }
     }
 
     /// Send `ShellToRenderer::Shutdown` without awaiting a reply: the

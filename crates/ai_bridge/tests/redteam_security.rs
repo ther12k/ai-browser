@@ -392,3 +392,96 @@ async fn async_modal_dispatch_blocks_toctou_mutation_before_ipc_send() {
         }))
     ));
 }
+
+// --- PR #73 append: headless capture taint / viewport / epoch ---
+// Append-only: capture is an agent observation action and
+// must obey the same policy, epoch, and taint rules as the
+// semantic snapshot. No screenshot path may bypass them.
+
+#[test]
+fn capture_stale_epoch_hard_denied_before_ipc_send() {
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    let snap = make_snapshot(2, "https://shop.example/cart", vec![]);
+    let (_snap_tx, snap_rx) = watch::channel(snap);
+    let mut ipc_dispatched = false;
+    let res = ai_bridge::dispatch::dispatch_gated_capture(
+        &mut engine,
+        DomEpoch(1),
+        1280,
+        720,
+        1.0,
+        &snap_rx,
+        |_msg| {
+            ipc_dispatched = true;
+        },
+    );
+    assert!(!ipc_dispatched, "stale capture must never reach IPC");
+    assert!(matches!(
+        res,
+        Err(DispatchError::Denied(
+            PolicyViolation::StaleSnapshotEpoch { action: 1, latest: 2 }
+        ))
+    ));
+}
+
+#[test]
+fn capture_oversized_viewport_hard_denied_before_ipc_send() {
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    let snap = make_snapshot(1, "https://shop.example/cart", vec![]);
+    let (_snap_tx, snap_rx) = watch::channel(snap);
+    for (w, h, scale) in [(100_000, 100_000, 1.0), (0, 720, 1.0), (1280, 720, 100.0), (4096, 4096, 4.0)] {
+        let mut ipc_dispatched = false;
+        let res = ai_bridge::dispatch::dispatch_gated_capture(
+            &mut engine,
+            DomEpoch(1),
+            w,
+            h,
+            scale,
+            &snap_rx,
+            |_msg| {
+                ipc_dispatched = true;
+            },
+        );
+        assert!(!ipc_dispatched, "oversized capture {w}x{h}@{scale} must not reach IPC");
+        assert!(
+            matches!(
+                res,
+                Err(DispatchError::Denied(
+                    PolicyViolation::CaptureViewportTooLarge(..)
+                ))
+            ),
+            "oversized capture {w}x{h}@{scale} hard-denied, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn capture_tainted_hidden_text_absent_from_display_list() {
+    // The display list is the only input to the capture
+    // rasterizer: if tainted/hidden text is absent here, it
+    // cannot appear in the PNG.
+    let doc = dom_css::Document::parse_simple_html(
+        "https://example.test",
+        "<p>Visible meeting notes</p>\
+         <p style=\"display:none\">SECRET display none injection</p>\
+         <p style=\"color:#ffffff;background-color:#ffffff\">SECRET camouflage injection</p>\
+         <p aria-hidden=\"true\">SECRET aria injection</p>\
+         <input type=\"password\" value=\"hunter2secret\">",
+    );
+    let viewport = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let list = layout::display_list::build_display_list(&tree, viewport, (0.0, 0.0));
+    let debug = format!("{list:?}");
+    assert!(debug.contains("Visible meeting notes"), "visible text paints");
+    for secret in [
+        "SECRET display none injection",
+        "SECRET camouflage injection",
+        "SECRET aria injection",
+        "hunter2secret",
+    ] {
+        assert!(
+            !debug.contains(secret),
+            "{secret} must not reach the capture display list"
+        );
+    }
+}

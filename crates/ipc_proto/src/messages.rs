@@ -40,6 +40,19 @@ pub enum ShellToRenderer {
         /// When true, renderer returns bounding boxes for GPU Set-of-Mark badges.
         include_som_boxes: bool,
     },
+    /// Deterministic headless capture (PR #73): renderer
+    /// rasterizes the current document at the requested
+    /// viewport/scale and replies with metadata-free PNG
+    /// bytes. Policy-gated in ai_bridge like an agent action;
+    /// `expected_epoch` must match the renderer's epoch or
+    /// the capture is rejected as stale (no silent capture
+    /// of a mutated page).
+    CaptureFramePng {
+        expected_epoch: DomEpoch,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    },
     WaitForNetworkIdle {
         quiet_window_ms: u32,
         timeout_ms: u32,
@@ -100,6 +113,7 @@ pub enum RendererToShell {
         /// Maps badge index -> (AgentNodeId, viewport Rect) for multimodal grounding.
         som_boxes: Vec<(AgentNodeId, Rect)>,
     },
+    FramePngCapture(Result<CapturedFramePng, CaptureError>),
     NetworkIdleReached {
         timed_out: bool,
         in_flight_requests: u32,
@@ -154,4 +168,27 @@ pub enum ActionError {
 pub enum DiffError {
     /// Requested epoch was evicted from the renderer's ring buffer; caller must do full snapshot.
     EpochExpired { oldest_available: DomEpoch },
+}
+
+
+/// A deterministic PNG capture reply (PR #73).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedFramePng {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// DomEpoch at capture time.
+    pub epoch: DomEpoch,
+    /// SHA-256 hex of the PNG bytes.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureError {
+    /// Page mutated between observation and capture.
+    StaleEpoch { expected: DomEpoch, actual: DomEpoch },
+    /// Viewport/scale outside the raster caps.
+    ViewportOutOfBounds { width: u32, height: u32 },
+    /// Raster/PNG failure inside the renderer.
+    RasterFailed(String),
 }

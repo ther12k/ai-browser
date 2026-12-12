@@ -121,3 +121,44 @@ pub async fn dispatch_gated_navigate(
         }
     }
 }
+
+
+/// Evaluates a `CaptureFramePng` against the live snapshot
+/// (same zero-TOCTOU pattern as actions): policy must allow
+/// it at dispatch time or the IPC message is never sent.
+pub fn dispatch_gated_capture(
+    policy: &mut PolicyEngine,
+    expected_epoch: DomEpoch,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale: f32,
+    latest_snapshot_rx: &watch::Receiver<SemanticSnapshot>,
+    ipc_send: impl FnOnce(ShellToRenderer),
+) -> Result<(), DispatchError> {
+    let decision = {
+        let snap = latest_snapshot_rx.borrow();
+        policy.evaluate_capture(
+            expected_epoch,
+            &snap,
+            viewport_width,
+            viewport_height,
+            scale,
+        )
+    };
+    match decision {
+        PolicyDecision::AutoAllow => {
+            ipc_send(ShellToRenderer::CaptureFramePng {
+                expected_epoch,
+                viewport_width,
+                viewport_height,
+                scale,
+            });
+            Ok(())
+        }
+        PolicyDecision::HardDeny(violation) => Err(DispatchError::Denied(violation)),
+        // Capture never requires confirmation today; treat a
+        // future confirmation requirement as a denial rather
+        // than sending ungated.
+        PolicyDecision::RequireConfirmation(_) => Err(DispatchError::UserRejected),
+    }
+}

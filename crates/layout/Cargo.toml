@@ -8,3 +8,4 @@ license.workspace = true
 ipc_proto.workspace = true
 dom_css.workspace = true
 taffy.workspace = true
+compositor.workspace = true
