@@ -6,8 +6,8 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
-    js_string, Context, JsArgs, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue,
-    NativeFunction, Source,
+    js_string, Context, JsArgs, JsNativeError, JsNativeErrorKind, JsObject, JsResult, JsString,
+    JsValue, NativeFunction, Source,
 };
 use dom_css::{Document, DomNodeId};
 use ipc_proto::types::AgentNodeId;
@@ -121,6 +121,16 @@ struct HostBridge {
     /// `invoke_listeners` to skip the remaining listeners on the
     /// same target immediately. Task 22.
     immediate_propagation_stopped: Cell<bool>,
+    /// The realm's intrinsic `Proxy` constructor, captured in
+    /// `build_context` before any page script runs (Task 48).
+    /// The `dataset` getter constructs its proxy through this
+    /// handle instead of reading `globalThis.Proxy` at access
+    /// time, so a page that overwrites or deletes the global
+    /// cannot break or hijack `element.dataset`. Refreshed on
+    /// every `build_context` (the handle belongs to that
+    /// context, like the listener callbacks); `None` only
+    /// before the first context is built.
+    proxy_ctor: RefCell<Option<JsObject>>,
 }
 
 impl HostBridge {
@@ -159,6 +169,7 @@ impl JsRuntime {
             default_prevented: Cell::new(false),
             propagation_stopped: Cell::new(false),
             immediate_propagation_stopped: Cell::new(false),
+            proxy_ctor: RefCell::new(None),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -178,6 +189,17 @@ impl JsRuntime {
             .runtime_limits_mut()
             .set_loop_iteration_limit(fuel_limit);
         context.runtime_limits_mut().set_recursion_limit(64);
+        // Capture the intrinsic `Proxy` constructor before any
+        // page script can overwrite the global (Task 48); the
+        // `dataset` getter builds its proxy through this handle.
+        // A fresh context always has the intrinsic, so a failed
+        // read simply leaves the slot empty and the getter falls
+        // back to a plain object.
+        *bridge.proxy_ctor.borrow_mut() = context
+            .global_object()
+            .get(js_string!("Proxy"), &mut context)
+            .ok()
+            .and_then(|v| v.as_object().cloned());
         let document = build_document_object(&mut context, Rc::as_ptr(bridge));
         // Registering a property on a freshly built context cannot fail
         // in practice; there is no caller that could recover from it.
@@ -783,6 +805,28 @@ fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> JsResult
 /// missing arguments read as `None` — unlike `arg_string`, which
 /// coerces via `ToString`. `querySelectorAll` (Task 25) returns an
 /// empty array for a non-string selector instead of coercing it.
+/// Builds the property descriptor object the `dataset`
+/// `getOwnPropertyDescriptor` trap returns for a present
+/// property (Task 48): a writable, enumerable, configurable
+/// data descriptor, so `Object.keys` and spread see the
+/// property exactly like a plain object's.
+fn build_dataset_descriptor(context: &mut Context, value: JsValue) -> JsObject {
+    let mut descriptor = ObjectInitializer::new(context);
+    descriptor.property(js_string!("value"), value, Attribute::all());
+    descriptor.property(js_string!("writable"), JsValue::from(true), Attribute::all());
+    descriptor.property(
+        js_string!("enumerable"),
+        JsValue::from(true),
+        Attribute::all(),
+    );
+    descriptor.property(
+        js_string!("configurable"),
+        JsValue::from(true),
+        Attribute::all(),
+    );
+    descriptor.build()
+}
+
 fn arg_string_strict(args: &[JsValue], index: usize) -> Option<String> {
     args.get(index)
         .and_then(|v| v.as_string())
@@ -1332,7 +1376,9 @@ fn build_event_object(
 /// `nextSibling` / `previousSibling` accessors, including text
 /// nodes (Task 45),
 /// plus the live read/write `nodeValue` accessor — a string for
-/// text nodes, `null` for elements / the document (Task 47).
+/// text nodes, `null` for elements / the document (Task 47),
+/// plus the live read-only `dataset` accessor — a Proxy over
+/// the element's `data-*` attributes (Task 48).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -2030,6 +2076,243 @@ fn build_element_object(
         }),
     )
     .name(js_string!("get classList"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `dataset` getter (Task 48) is built here with the
+    // other live read-only accessors for the same reason: it
+    // needs `context.realm()` before the `ObjectInitializer`
+    // borrows `context` mutably. Each access builds a FRESH
+    // proxy (no identity is promised across accesses, the
+    // `classList` pattern), but every trap closes over the same
+    // `(bridge, element id)` and reads/writes the live arena at
+    // trap time, so the object is a live two-way view of the
+    // element's `data-*` attributes (HTML `DOMStringMap`).
+    // The proxy is constructed through the intrinsic `Proxy`
+    // constructor captured on the bridge in `build_context`,
+    // never through `globalThis.Proxy`, so page script cannot
+    // break or hijack it. Symbol properties pass through to
+    // the (empty) target object; string properties convert
+    // camelCase <-> kebab-case in the `dom_css` helpers. An
+    // invalid set name (containing `-` + lowercase) throws
+    // `SyntaxError`; writes/deletes mark the DOM dirty only on
+    // a real change to a connected element.
+    let get_dataset = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let target = ObjectInitializer::new(ctx).build();
+            let mut handler = ObjectInitializer::new(ctx);
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
+                    // `get` trap: `dataset.prop` reads the live
+                    // `data-*` attribute, `undefined` when
+                    // absent (or no active document). Symbols
+                    // pass through to the target.
+                    if let Some(symbol) = args.get(1).and_then(|v| v.as_symbol()) {
+                        return match args.first().and_then(|v| v.as_object()) {
+                            Some(target) => target.get(symbol, ctx),
+                            None => Ok(JsValue::undefined()),
+                        };
+                    }
+                    let Some(prop) = arg_string_strict(args, 1) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    match bridge.active_doc() {
+                        Some(doc) => match unsafe { (*doc).dataset_get(id, &prop) } {
+                            Some(value) => Ok(JsValue::from(JsString::from(value))),
+                            None => Ok(JsValue::undefined()),
+                        },
+                        None => Ok(JsValue::undefined()),
+                    }
+                }),
+                js_string!("get"),
+                3,
+            );
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
+                    // `set` trap: `dataset.prop = value` writes
+                    // the converted attribute (`value` coerced
+                    // with ToString, per spec). An invalid name
+                    // throws `SyntaxError` even with no active
+                    // document; the DOM is marked dirty only
+                    // when the attribute actually changed on a
+                    // connected element. Symbols pass through
+                    // to the target.
+                    if let Some(symbol) = args.get(1).and_then(|v| v.as_symbol()) {
+                        let value = args.get(2).cloned().unwrap_or_else(JsValue::undefined);
+                        return match args.first().and_then(|v| v.as_object()) {
+                            Some(target) => {
+                                target.set(symbol, value, false, ctx)?;
+                                Ok(JsValue::from(true))
+                            }
+                            None => Ok(JsValue::from(true)),
+                        };
+                    }
+                    let Some(prop) = arg_string_strict(args, 1) else {
+                        return Ok(JsValue::from(true));
+                    };
+                    let value = args
+                        .get(2)
+                        .cloned()
+                        .unwrap_or_else(JsValue::undefined)
+                        .to_string(ctx)?
+                        .to_std_string_lossy();
+                    // Validate first so the SyntaxError fires
+                    // even with no active document.
+                    if !Document::dataset_name_valid(&prop) {
+                        return Err(JsNativeError::syntax()
+                            .with_message(
+                                "dataset property name must not contain '-' followed by a lowercase letter",
+                            )
+                            .into());
+                    }
+                    if let Some(doc) = bridge.active_doc() {
+                        // The name is valid, so `dataset_set`
+                        // cannot fail here.
+                        if let Ok(changed) =
+                            unsafe { (*doc).dataset_set(id, &prop, &value) }
+                        {
+                            if changed && unsafe { (*doc).is_connected(id) } {
+                                bridge.mutated.set(true);
+                            }
+                        }
+                    }
+                    Ok(JsValue::from(true))
+                }),
+                js_string!("set"),
+                4,
+            );
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
+                    // `has` trap: `'prop' in dataset`. Symbols
+                    // pass through to the target.
+                    if let Some(symbol) = args.get(1).and_then(|v| v.as_symbol()) {
+                        return match args.first().and_then(|v| v.as_object()) {
+                            Some(target) => {
+                                Ok(JsValue::from(target.has_property(symbol, ctx)?))
+                            }
+                            None => Ok(JsValue::from(false)),
+                        };
+                    }
+                    let Some(prop) = arg_string_strict(args, 1) else {
+                        return Ok(JsValue::from(false));
+                    };
+                    let found = match bridge.active_doc() {
+                        Some(doc) => unsafe { (*doc).dataset_has(id, &prop) },
+                        None => false,
+                    };
+                    Ok(JsValue::from(found))
+                }),
+                js_string!("has"),
+                2,
+            );
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
+                    // `deleteProperty` trap: `delete
+                    // dataset.prop` removes the attribute and
+                    // always reports success; dirty only when
+                    // an attribute was actually removed from a
+                    // connected element. Symbols pass through
+                    // to the target.
+                    if let Some(symbol) = args.get(1).and_then(|v| v.as_symbol()) {
+                        return match args.first().and_then(|v| v.as_object()) {
+                            Some(target) => Ok(JsValue::from(
+                                target.delete_property_or_throw(symbol, ctx)?,
+                            )),
+                            None => Ok(JsValue::from(true)),
+                        };
+                    }
+                    let Some(prop) = arg_string_strict(args, 1) else {
+                        return Ok(JsValue::from(true));
+                    };
+                    if let Some(doc) = bridge.active_doc() {
+                        let removed = unsafe { (*doc).dataset_remove(id, &prop) };
+                        if removed && unsafe { (*doc).is_connected(id) } {
+                            bridge.mutated.set(true);
+                        }
+                    }
+                    Ok(JsValue::from(true))
+                }),
+                js_string!("deleteProperty"),
+                2,
+            );
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, _, ctx| {
+                    // `ownKeys` trap: `Object.keys(dataset)`
+                    // lists the live data properties (sorted,
+                    // the `attribute_names` determinism pattern).
+                    let keys: Vec<JsValue> = match bridge.active_doc() {
+                        Some(doc) => unsafe { (*doc).dataset_entries(id) }
+                            .into_iter()
+                            .map(|(prop, _)| JsValue::from(JsString::from(prop)))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    Ok(JsValue::from(JsArray::from_iter(keys, ctx)))
+                }),
+                js_string!("ownKeys"),
+                1,
+            );
+            handler.function(
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
+                    // `getOwnPropertyDescriptor` trap: a present
+                    // data property reports a writable,
+                    // enumerable, configurable descriptor (so
+                    // `Object.keys` / spread see it); absent
+                    // properties read `undefined`. Symbols pass
+                    // through to the target: a symbol stored
+                    // there reports its descriptor, an absent
+                    // one reads `undefined`.
+                    if let Some(symbol) = args.get(1).and_then(|v| v.as_symbol()) {
+                        let Some(target) = args.first().and_then(|v| v.as_object()) else {
+                            return Ok(JsValue::undefined());
+                        };
+                        if !target.has_own_property(symbol.clone(), ctx)? {
+                            return Ok(JsValue::undefined());
+                        }
+                        let value = target.get(symbol, ctx)?;
+                        return Ok(build_dataset_descriptor(ctx, value).into());
+                    }
+                    let Some(prop) = arg_string_strict(args, 1) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    let value = match bridge.active_doc() {
+                        Some(doc) => unsafe { (*doc).dataset_get(id, &prop) },
+                        None => None,
+                    };
+                    match value {
+                        Some(value) => Ok(build_dataset_descriptor(
+                            ctx,
+                            JsValue::from(JsString::from(value)),
+                        )
+                        .into()),
+                        None => Ok(JsValue::undefined()),
+                    }
+                }),
+                js_string!("getOwnPropertyDescriptor"),
+                2,
+            );
+            let handler = handler.build();
+            // Construct through the captured intrinsic; the
+            // plain-object fallback only fires if the capture
+            // somehow failed on a fresh context.
+            let proxy_ctor = bridge.proxy_ctor.borrow().clone();
+            match proxy_ctor {
+                Some(ctor) => {
+                    let proxy = ctor.construct(
+                        &[target.into(), handler.into()],
+                        None,
+                        ctx,
+                    )?;
+                    Ok(proxy.into())
+                }
+                None => Ok(target.into()),
+            }
+        }),
+    )
+    .name(js_string!("get dataset"))
     .length(0)
     .constructor(false)
     .build();
@@ -3324,6 +3607,16 @@ fn build_element_object(
     init.accessor(
         js_string!("classList"),
         Some(get_class_list),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read-only `dataset` accessor (Task 48): the getter
+    // builds a fresh Proxy per access whose traps read/write
+    // the live `data-*` attributes, so the object behaves like
+    // the standard live `DOMStringMap`.
+    init.accessor(
+        js_string!("dataset"),
+        Some(get_dataset),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -7567,6 +7860,169 @@ mod tests {
              if (document.getTitle() !== 'Edited') { throw new Error('unrelated edit must not change cached title'); }",
         )
         .expect("unrelated nodeValue edit script must run");
+    }
+
+    #[test]
+    fn dataset_reads_and_writes_data_attributes_live() {
+        let mut doc = doc_with(
+            "<div id=\"box\" data-user-id=\"42\" data-role=\"admin\"></div>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Parsed `data-*` attributes read back camelCased;
+        // writing a camelCase property creates the kebab-case
+        // attribute, and both directions stay live through
+        // `getAttribute` / `setAttribute`. Non-string values
+        // coerce with ToString (Task 48).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box = document.getElementById('box'); \
+                 if (box.dataset.userId !== '42') { throw new Error('dataset.userId must read data-user-id'); } \
+                 if (box.dataset.role !== 'admin') { throw new Error('dataset.role must read data-role'); } \
+                 if (box.dataset.missing !== undefined) { throw new Error('missing dataset prop must be undefined'); } \
+                 box.dataset.userName = 'Rizky'; \
+                 if (box.getAttribute('data-user-name') !== 'Rizky') { throw new Error('dataset.userName must write data-user-name'); } \
+                 box.setAttribute('data-user-id', '43'); \
+                 if (box.dataset.userId !== '43') { throw new Error('setAttribute must be visible through dataset'); } \
+                 box.dataset.count = 7; \
+                 if (box.dataset.count !== '7') { throw new Error('dataset must coerce values to strings'); } \
+                 if (box.getAttribute('data-count') !== '7') { throw new Error('coerced value must land in data-count'); }",
+            )
+            .expect("dataset read/write script must run");
+        assert!(
+            mutated,
+            "dataset writes on a connected element must mark dom_mutated"
+        );
+    }
+
+    #[test]
+    fn dataset_keys_in_delete_and_descriptor_reflect_live_attributes() {
+        let mut doc = doc_with(
+            "<div id=\"box\" data-user-id=\"42\" data-role=\"admin\" title=\"t\"></div>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `Object.keys` lists only data properties (sorted),
+        // `in` probes presence, the descriptor is writable /
+        // enumerable / configurable, spread copies live values,
+        // and `delete` removes the attribute (Task 48).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box2 = document.getElementById('box'); \
+                 if (Object.keys(box2.dataset).join(',') !== 'role,userId') { throw new Error('Object.keys must list role,userId'); } \
+                 if (!('userId' in box2.dataset)) { throw new Error('userId must be in dataset'); } \
+                 if ('title' in box2.dataset) { throw new Error('non-data attributes must not be in dataset'); } \
+                 const desc = Object.getOwnPropertyDescriptor(box2.dataset, 'userId'); \
+                 if (!desc || desc.value !== '42' || desc.writable !== true || desc.enumerable !== true || desc.configurable !== true) { throw new Error('descriptor must be writable/enumerable/configurable with the live value'); } \
+                 if (Object.getOwnPropertyDescriptor(box2.dataset, 'missing') !== undefined) { throw new Error('missing descriptor must be undefined'); } \
+                 const copy = { ...box2.dataset }; \
+                 if (copy.userId !== '42' || copy.role !== 'admin') { throw new Error('spread must copy live dataset values'); } \
+                 if (delete box2.dataset.role !== true) { throw new Error('delete must return true'); } \
+                 if ('role' in box2.dataset) { throw new Error('deleted prop must leave dataset'); } \
+                 if (box2.hasAttribute('data-role')) { throw new Error('delete must remove the data-role attribute'); } \
+                 if (Object.keys(box2.dataset).join(',') !== 'userId') { throw new Error('keys must shrink after delete'); }",
+            )
+            .expect("dataset keys/in/delete script must run");
+        assert!(
+            mutated,
+            "dataset delete on a connected element must mark dom_mutated"
+        );
+    }
+
+    #[test]
+    fn dataset_invalid_name_throws_syntax_error_without_mutating() {
+        let mut doc = doc_with("<div id=\"box\" data-user-id=\"42\"></div>");
+        let mut js = JsRuntime::new(100_000);
+        // A property name containing `-` + lowercase cannot
+        // round-trip, so setting it throws `SyntaxError` and
+        // creates no attribute. `-` + digit and leading
+        // uppercase are valid and convert spec-exactly
+        // (Task 48).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box3 = document.getElementById('box'); \
+                 let caught = ''; \
+                 try { box3.dataset['user-id'] = 'x'; } catch (e) { caught = e.name; } \
+                 if (caught !== 'SyntaxError') { throw new Error('invalid dataset name must throw SyntaxError, got ' + caught); } \
+                 if (box3.getAttribute('data-user-id') !== '42') { throw new Error('rejected write must not touch data-user-id'); } \
+                 box3.dataset['x-1'] = 'digit'; \
+                 if (box3.getAttribute('data-x-1') !== 'digit') { throw new Error('dash-digit name must write data-x-1'); } \
+                 if (box3.dataset['x-1'] !== 'digit') { throw new Error('dash-digit name must read back'); }",
+            )
+            .expect("dataset invalid-name script must run");
+        assert!(
+            mutated,
+            "the valid dash-digit write must mark dom_mutated"
+        );
+        // The rejected write alone must not dirty the DOM.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box4 = document.getElementById('box'); \
+                 try { box4.dataset['bad-name'] = 'y'; } catch (e) {} \
+                 if (box4.hasAttribute('data-bad-name')) { throw new Error('rejected write must create no attribute'); }",
+            )
+            .expect("dataset rejected-write script must run");
+        assert!(
+            !mutated,
+            "a rejected dataset write must not mark dom_mutated"
+        );
+    }
+
+    #[test]
+    fn dataset_detached_same_value_and_symbol_writes_behave() {
+        let mut doc = doc_with("<div id=\"box\" data-state=\"on\"></div>");
+        let mut js = JsRuntime::new(100_000);
+        // Same-value writes and deleting a missing property are
+        // no-ops that stay clean; symbol properties pass
+        // through to the target without touching attributes
+        // or `Object.keys` (Task 48). Each `dataset` access
+        // builds a fresh proxy (identity not promised, the
+        // classList pattern), so the symbol check holds one
+        // reference.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box5 = document.getElementById('box'); \
+                 box5.dataset.state = 'on'; \
+                 delete box5.dataset.absent; \
+                 const sym = Symbol('tag'); \
+                 const ds5 = box5.dataset; \
+                 ds5[sym] = 'kept'; \
+                 if (ds5[sym] !== 'kept') { throw new Error('symbol prop must pass through'); } \
+                 if (Object.keys(ds5).join(',') !== 'state') { throw new Error('symbol props must not appear in Object.keys'); } \
+                 if (box5.getAttribute('data-state') !== 'on') { throw new Error('data-state must stay on'); }",
+            )
+            .expect("dataset no-op script must run");
+        assert!(
+            !mutated,
+            "same-value / missing-delete / symbol writes must not mark dom_mutated"
+        );
+        // A detached ghost's dataset works inside its subtree
+        // but never dirties the live DOM (classList pattern).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             globalThis.__ghost48 = ghost;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost48 = globalThis.__ghost48; \
+                 ghost48.dataset.mode = 'detached'; \
+                 if (ghost48.dataset.mode !== 'detached') { throw new Error('detached dataset must read back'); } \
+                 if (ghost48.getAttribute('data-mode') !== 'detached') { throw new Error('detached write must land in the attribute'); } \
+                 delete ghost48.dataset.mode; \
+                 if ('mode' in ghost48.dataset) { throw new Error('detached delete must remove the prop'); }",
+            )
+            .expect("detached dataset script must run");
+        assert!(
+            !mutated,
+            "detached dataset writes must not mark dom_mutated"
+        );
     }
 
 }
