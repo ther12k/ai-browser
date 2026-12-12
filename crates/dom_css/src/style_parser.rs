@@ -239,12 +239,13 @@ pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
     style
 }
 
-/// One simple CSS selector: a tag name, a `.class`, or an `#id`.
-/// Specificity follows the usual weights: tag 1, `.class` 10, `#id` 100.
+/// One stylesheet rule: a selector in the unified grammar
+/// plus its declarations. Specificity is the CSS
+/// lexicographic tuple `(ids, classes, tags)` (PR #72).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssRule {
     pub selector: CssSelector,
-    pub specificity: u32,
+    pub specificity: (u32, u32, u32),
     pub order: usize,
     pub declarations: Vec<(String, String)>,
 }
@@ -426,7 +427,7 @@ pub fn cascaded_style(
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
-    let mut matched: Vec<(u32, usize, &(String, String))> = Vec::new();
+    let mut matched: Vec<((u32, u32, u32), usize, &(String, String))> = Vec::new();
     for rule in &stylesheet.rules {
         if rule.selector.matches(tag, &classes, id) {
             for decl in &rule.declarations {

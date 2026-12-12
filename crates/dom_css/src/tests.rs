@@ -219,7 +219,8 @@ fn get_element_by_id_ignores_detached_nodes_and_query_selector_finds_connected()
     );
 
     // Empty and unsupported complex selectors return None cleanly.
-    for bad in ["", "#", ".", "div.card", "div p", "div > p", "p.note", "[id=card]", "p:first-child", "*"] {
+    // (Compound `div.card` / `p.note` became supported in PR #72.)
+    for bad in ["", "#", ".", "div p", "div > p", "[id=card]", "p:first-child", "*"] {
         assert_eq!(
             doc.query_selector(bad),
             None,
@@ -735,4 +736,86 @@ fn selector_unicode_id_class_query_matches_and_cascade_parse() {
     assert_eq!(sheet.rules.len(), 1);
     // ASCII punctuation still rejected.
     assert!(crate::CssSelector::parse("#a$b").is_none());
+}
+
+#[test]
+fn selector_compound_tag_class_matches_only_both() {
+    let sel = crate::CssSelector::parse("div.card").expect("compound parses");
+    assert!(sel.matches("div", &["card", "wide"], None));
+    assert!(!sel.matches("span", &["card"], None), "tag must match");
+    assert!(!sel.matches("div", &["wide"], None), "class must match");
+    let sel = crate::CssSelector::parse("div#hero.card").expect("compound parses");
+    assert!(sel.matches("DIV", &["card"], Some("hero")));
+    assert!(!sel.matches("div", &["card"], Some("other")));
+    assert_eq!(sel.specificity(), (1, 1, 1));
+    // Eleven classes must not beat one id (tuple, not 1/10/100).
+    let many = crate::CssSelector::parse(".a.b.c.d.e.f.g.h.i.j.k").expect("classes parse");
+    assert!(many.specificity() < crate::CssSelector::parse("#x").unwrap().specificity());
+    assert!(crate::CssSelector::parse("div .card").is_none(), "combinators deferred");
+    assert!(crate::CssSelector::parse("a:link").is_none(), "pseudo-classes unsupported");
+}
+
+#[test]
+fn cascade_id_beats_class_beats_tag_regardless_of_order() {
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    // Highest specificity first in source order: order must not rescue tag/class.
+    let sheet = Stylesheet::parse(
+        "#cta { width: 160px; } .primary { width: 120px; } button { width: 80px; }",
+    );
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("class".to_string(), "primary".to_string());
+    let style = cascaded_style("button", &attrs, &sheet);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(160.0)));
+    attrs.remove("id");
+    let style = cascaded_style("button", &attrs, &sheet);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(120.0)));
+    attrs.remove("class");
+    let style = cascaded_style("button", &attrs, &sheet);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(80.0)));
+}
+
+#[test]
+fn cascade_equal_specificity_later_rule_wins() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(".a { width: 10px; } .b { width: 20px; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("class".to_string(), "a b".to_string());
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet).width,
+        Some(DimensionSpec::Length(20.0))
+    );
+}
+
+#[test]
+fn cascade_inline_style_beats_stylesheet_id() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("#cta { width: 160px; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("style".to_string(), "width: 42px".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet).width,
+        Some(DimensionSpec::Length(42.0))
+    );
+}
+
+#[test]
+fn query_selector_and_cascade_share_selector_grammar() {
+    // Regression for the unification: a compound selector must
+    // behave identically in querySelector and in the cascade.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div class=\"card\">a</div><span class=\"card\">b</span>",
+    );
+    let div = doc.query_selector("div.card").expect("compound query matches div");
+    assert!(doc.matches_selector(div, "div.card"));
+    assert_eq!(doc.query_selector("span.card").map(|n| n != div), Some(true));
+    let sheet = crate::style_parser::Stylesheet::parse("div.card { width: 33px; }");
+    assert_eq!(sheet.rules.len(), 1);
+    assert!(sheet.rules[0].selector.matches("div", &["card"], None));
+    assert!(!sheet.rules[0].selector.matches("span", &["card"], None));
 }
