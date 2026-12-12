@@ -6,6 +6,12 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #57 review P2: `dataset` `ownKeys` now appends the
+  target's own symbol keys after the live data-property
+  names, so symbol properties stored through a held proxy
+  appear in `Reflect.ownKeys` and spread like a plain
+  object's (`Object.keys` still excludes them).
+  Workspace 179 tests, 0 warnings.
 - PR #45 review P2: editing the active `<title>` element's
   text node through `nodeValue` now refreshes the cached
   document title, so `document.title` and
