@@ -5196,7 +5196,11 @@ mod tests {
         // f1's group even though it sits outside the form.
         let r4 = doc.get_element_by_id("r4").expect("r4");
         let r5 = doc.get_element_by_id("r5").expect("r5");
-        assert_eq!(doc.get(r5).checked, Some(true), "r5 starts checked");
+        // r5 (form="f1") was already cleared by the first r1
+        // click above — owner-group exclusivity. Re-check it
+        // to prove the final r1 click clears it again.
+        assert_eq!(doc.get(r5).checked, Some(false), "r5 cleared via owner");
+        doc.set_node_checked(r5, true);
         let detached = doc.create_detached_element("input");
         doc.set_attribute(detached, "type".to_string(), "radio".to_string());
         doc.set_attribute(detached, "name".to_string(), "size".to_string());
