@@ -5,6 +5,20 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Changed
+- PR #70 structural refactor (zero behavior change): split
+  `crates/js_runtime/src/lib.rs` (8,406 lines) into `bridge.rs`
+  (HostBridge + DocBindingGuard RAII; audit found all three
+  non-null document-pointer binds already guard-protected, now
+  routed through `DocBindingGuard::bind` so the pointer is never
+  set without a live guard), `document.rs`, `element.rs`,
+  `events.rs`, and `dataset.rs`, with unit tests in `tests.rs`;
+  `lib.rs` keeps the JsRuntime core and public API. Extracted
+  the `process_ipc` integration-test harness (spawn/shutdown,
+  loopback HTTP servers, MockProvider) into
+  `bins/tab_renderer/tests/common/mod.rs`. Every test keeps its
+  name and body. Workspace 203 tests, 0 warnings.
+
 ### Fixed
 - Issues #60/#61/#62/#63 (Dot audit, medium round C):
   SelectOption validates against the dropdown's options
