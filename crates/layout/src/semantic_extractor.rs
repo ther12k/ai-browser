@@ -1,6 +1,6 @@
 use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
-    PositionKind,
+    PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
 };
 use crate::style_parser::{
     cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
@@ -883,9 +883,17 @@ impl SemanticExtractor {
                 .unwrap_or_default();
             let (abs_x, abs_y) = abs_origin[node.id.0];
 
-            let (raw_name, raw_href, interactive, disabled, in_top_layer) = match &node.kind {
-                NodeKind::Document => (String::new(), None, false, false, false),
-                NodeKind::Text(t) => (t.clone(), None, false, false, false),
+            let (
+                raw_name,
+                raw_href,
+                interactive,
+                disabled,
+                in_top_layer,
+                has_default_fill,
+                is_replaced,
+            ) = match &node.kind {
+                NodeKind::Document => (String::new(), None, false, false, false, false, false),
+                NodeKind::Text(t) => (t.clone(), None, false, false, false, false, false),
                 NodeKind::Element { tag, attrs } => {
                     let name = attrs
                         .get("aria-label")
@@ -908,7 +916,31 @@ impl SemanticExtractor {
                     );
                     let is_disabled = attrs.contains_key("disabled");
                     let top = tag == "dialog" && attrs.contains_key("open");
-                    (name, href, is_interactive, is_disabled, top)
+                    // Controls the display list paints with a
+                    // default opaque fill (keep in step with
+                    // `display_list`): a link has no fill, so
+                    // it is not an opaque surface by itself.
+                    let default_fill = matches!(
+                        node.role,
+                        Some(
+                            SemanticRole::Button
+                                | SemanticRole::TextInput { .. }
+                                | SemanticRole::TextArea
+                                | SemanticRole::Checkbox
+                                | SemanticRole::Radio
+                                | SemanticRole::Select
+                        )
+                    );
+                    let replaced = matches!(tag.as_str(), "img" | "canvas" | "video");
+                    (
+                        name,
+                        href,
+                        is_interactive,
+                        is_disabled,
+                        top,
+                        default_fill,
+                        replaced,
+                    )
                 }
             };
 
@@ -1069,8 +1101,29 @@ impl SemanticExtractor {
                 z_index: stack_level,
                 creates_stacking_context,
                 in_top_layer,
-                paints_opaque_surface: interactive || in_top_layer,
-                blocks_pointer_events: interactive || in_top_layer,
+                // PR4 (SPEC G12): visual occlusion and
+                // pointer blocking are separate facts. A
+                // plain overlay div with an opaque
+                // background occludes; a transparent one
+                // still blocks the click. Text alone is
+                // not opaque (glyphs do not cover the box).
+                paints_opaque_surface: {
+                    // An authored background replaces the
+                    // default control fill at paint time, so
+                    // its alpha is the surface alpha; only a
+                    // missing/transparent background falls
+                    // back to the default-filled/replaced/
+                    // top-layer surface.
+                    let surface_alpha = match res.parsed.background_color {
+                        Some(bg) if bg.a > 0.0 => bg.a,
+                        _ if has_default_fill || is_replaced || in_top_layer => 1.0,
+                        _ => 0.0,
+                    };
+                    surface_alpha * res.effective_opacity >= OPAQUE_SURFACE_MIN_ALPHA
+                },
+                blocks_pointer_events: !res.pointer_events_none
+                    && !res.visibility_hidden
+                    && !display_none[node.id.0],
                 style,
                 paint,
                 is_text: matches!(node.kind, NodeKind::Text(_)),
