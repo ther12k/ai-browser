@@ -704,7 +704,67 @@ mod tests {
         let a = box_by_id(&doc, &tree, "a").border_box;
         let b = box_by_id(&doc, &tree, "b").border_box;
         assert_eq!(a.y, b.y, "same line: {a:?} {b:?}");
-        assert_eq!(b.x, a.x + 100.0, "adjacent, no gap: {a:?} {b:?}");
+        // The source whitespace between the divs collapses
+        // to one separator space (16px font * 0.55 estimate).
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "one separator space gap: {a:?} {b:?}"
+        );
+    }
+
+    #[test]
+    fn inline_spans_single_source_space_keep_separator_gap() {
+        // Dot PR #79 P3: adjacent spans separated by one
+        // source space keep a one-space gap (8.8px estimate,
+        // taffy rounds layout to whole px); the unspaced
+        // pair stays flush.
+        let tag = "display:inline-block;width:100px;height:40px";
+        let (doc, tree) = layout_html(&format!(
+            "<div style=\"width:500px\"><span id=\"a\" style=\"{tag}\">alpha</span> \
+             <span id=\"b\" style=\"{tag}\">beta</span></div>\
+             <div style=\"width:500px\"><span id=\"c\" style=\"{tag}\">gamma</span>\
+             <span id=\"d\" style=\"{tag}\">delta</span></div>"
+        ));
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.y, b.y, "spaced pair shares a line: {a:?} {b:?}");
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "single source space is a one-space gap: {a:?} {b:?}"
+        );
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        let d = box_by_id(&doc, &tree, "d").border_box;
+        assert_eq!(d.x, c.x + 100.0, "unspaced pair flush: {c:?} {d:?}");
+    }
+
+    #[test]
+    fn block_siblings_source_whitespace_keeps_margin_collapsing() {
+        // Whitespace-only text between blocks generates no
+        // line box, so adjacent vertical margins still
+        // collapse to one 8px gap instead of stacking.
+        let (doc, tree) = layout_html(
+            "<div><div id=\"a\" style=\"height:20px;margin:8px 0\"></div>\n\
+             <div id=\"b\" style=\"height:20px;margin:8px 0\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.y, a.y + 28.0, "collapsed 8px margin: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn flex_items_source_whitespace_adds_no_item_or_gap() {
+        // Formatted flex source: whitespace-only text between
+        // items is not a flex item, so only the authored
+        // gap separates them.
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;gap:12px;width:500px\">\n  \
+             <div id=\"a\" style=\"width:100px;height:40px\"></div>\n  \
+             <div id=\"b\" style=\"width:100px;height:40px\"></div>\n</div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.x, a.x + 112.0, "authored gap only: {a:?} {b:?}");
+        assert_eq!(a.y, b.y);
     }
 
     #[test]
@@ -839,13 +899,19 @@ mod tests {
     }
 
     #[test]
-    fn display_none_inline_child_leaves_no_gap() {
+    fn display_none_inline_child_keeps_single_separator_space() {
         let (doc, tree) = layout_html(
             "<div style=\"width:500px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <span style=\"display:none\">hidden</span>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
         );
         let a = box_by_id(&doc, &tree, "a").border_box;
         let b = box_by_id(&doc, &tree, "b").border_box;
-        assert_eq!(b.x, a.x + 100.0, "no gap from display:none: {a:?} {b:?}");
+        // The hidden span generates no box; the whitespace
+        // on both sides of it collapses to one separator
+        // space, not two and not zero.
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "one collapsed separator around display:none: {a:?} {b:?}"
+        );
         assert_eq!(a.y, b.y);
     }
 

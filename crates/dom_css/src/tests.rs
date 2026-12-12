@@ -1910,3 +1910,32 @@ fn inline_boundary_whitespace_preserved_as_single_space() {
         .collect();
     assert_eq!(texts, vec!["Hello ".to_string(), " world".to_string()]);
 }
+
+#[test]
+fn inline_sibling_separator_space_preserved_as_single_space_node() {
+    // Dot PR #79 P3: whitespace-only text between adjacent
+    // inline elements must survive parsing (collapsed to
+    // one space) or layout can never render the gap.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p><span>alpha</span> <span>beta</span></p>\
+         <p><span>gamma</span>\n   <span>delta</span></p>\
+         <p><span>one</span><span>two</span></p>",
+    );
+    let separators: Vec<String> = doc
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            NodeKind::Text(t) if t.trim().is_empty() => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        separators,
+        vec![" ".to_string(), " ".to_string()],
+        "one collapsed separator per spaced pair, none for the unspaced pair"
+    );
+    // inner_text still reads as separated words.
+    let p = doc.query_selector("p").expect("p");
+    assert_eq!(doc.inner_text(p), "alpha beta");
+}

@@ -22,6 +22,7 @@ const FIXTURES: &[(&str, &str, u32, u32)] = &[
     ("flex_core", "flex_core", 1280, 720),
     ("inline_block", "inline_block", 1280, 720),
     ("box_sizing", "box_sizing", 1280, 720),
+    ("inline_separator", "inline_separator", 1280, 720),
 ];
 
 fn golden_root() -> PathBuf {

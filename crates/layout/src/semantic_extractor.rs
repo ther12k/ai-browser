@@ -143,8 +143,9 @@ impl SemanticExtractor {
         /// whitespace-only text between inline-level siblings
         /// collapses to one space; at the edges of a run (or
         /// alone between blocks) it generates no box. The HTML
-        /// parser already drops whitespace-only chunks, so this
-        /// covers JS-created text nodes.
+        /// parser preserves such separators as one space node
+        /// (Dot PR #79 P3); JS-created text nodes take the
+        /// same path.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum TextRole {
             Normal,
@@ -209,6 +210,13 @@ impl SemanticExtractor {
             let mut children: Vec<taffy::NodeId> = Vec::new();
             if parent_is_flex {
                 for &child in &node.children {
+                    // Whitespace-only text between flex items
+                    // generates no flex item (CSS Flexbox §4:
+                    // only text runs with content are wrapped),
+                    // so formatted source adds no item or gap.
+                    if is_whitespace_text(doc, child) {
+                        continue;
+                    }
                     children.push(build_node(
                         doc,
                         resolved,
@@ -261,20 +269,77 @@ impl SemanticExtractor {
                             false,
                         )),
                         Segment::Run(run) => {
-                            let first_content =
-                                run.iter().position(|&id| !is_whitespace_text(doc, id));
-                            let last_content =
-                                run.iter().rposition(|&id| !is_whitespace_text(doc, id));
+                            // A separator space generates a box
+                            // only between two content siblings,
+                            // and a run of separators (split by
+                            // display:none boxes, which generate
+                            // no box) collapses to a single
+                            // space, as does a separator next to
+                            // a boundary space already carried by
+                            // an adjacent text node.
+                            let content: Vec<bool> = run
+                                .iter()
+                                .map(|&id| !is_whitespace_text(doc, id) && !display_none[id.0])
+                                .collect();
+                            if !content.iter().any(|&c| c) {
+                                // Whitespace-only run (e.g.
+                                // formatted source between block
+                                // siblings) generates no line
+                                // box at all: an empty wrapper
+                                // would block margin collapsing
+                                // between the surrounding blocks.
+                                // display:none children still get
+                                // their (boxless) taffy nodes.
+                                for &child in &run {
+                                    if display_none[child.0] {
+                                        children.push(build_node(
+                                            doc,
+                                            resolved,
+                                            display_none,
+                                            taffy,
+                                            dom_to_taffy,
+                                            viewport,
+                                            child,
+                                            TextRole::Normal,
+                                            false,
+                                            false,
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                            let text_boundary_space = |id: DomNodeId, leading: bool| {
+                                matches!(&doc.get(id).kind, NodeKind::Text(t)
+                                if if leading {
+                                    t.starts_with(char::is_whitespace)
+                                } else {
+                                    t.ends_with(char::is_whitespace)
+                                })
+                            };
                             let mut line_children = Vec::with_capacity(run.len());
+                            let mut separator_emitted = false;
                             for (idx, &child) in run.iter().enumerate() {
                                 let role = if is_whitespace_text(doc, child) {
-                                    match (first_content, last_content) {
-                                        (Some(first), Some(last)) if idx > first && idx < last => {
-                                            TextRole::CollapsedSpace
-                                        }
-                                        _ => TextRole::ZeroSize,
+                                    let prev_content =
+                                        (0..idx).rev().find(|&i| content[i]).map(|i| run[i]);
+                                    let next_content =
+                                        (idx + 1..run.len()).find(|&i| content[i]).map(|i| run[i]);
+                                    let between_content =
+                                        prev_content.is_some() && next_content.is_some();
+                                    let boundary_already = prev_content
+                                        .is_some_and(|id| text_boundary_space(id, false))
+                                        || next_content
+                                            .is_some_and(|id| text_boundary_space(id, true));
+                                    if between_content && !separator_emitted && !boundary_already {
+                                        separator_emitted = true;
+                                        TextRole::CollapsedSpace
+                                    } else {
+                                        TextRole::ZeroSize
                                     }
                                 } else {
+                                    if content[idx] {
+                                        separator_emitted = false;
+                                    }
                                     TextRole::Normal
                                 };
                                 line_children.push(build_node(
