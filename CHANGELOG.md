@@ -5,6 +5,38 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+- PR #70 amendment (Gemini Neon High adoption, 87/100): host-owned
+  boundary codified in `js_runtime` module docs (host sole authority
+  for PolicyEngine / TaintFilterConfig / DomEpoch / AgentNodeId ref
+  tables; engine receives only `&mut Document` and returns a
+  mutation/navigation report) and Boa placed behind a `JsEngine`
+  trait (`tab_renderer` holds `Box<dyn JsEngine>`; `JsRuntime`
+  inherent API unchanged). Deterministic resource caps at the JS
+  boundary: `MAX_SCRIPT_BYTES` 1 MiB, microtask queue 1024 tasks /
+  1 MiB, `MAX_LISTENERS` 8192, pinned Boa stack size — Boa 0.20
+  `RuntimeLimits` has no heap limit, documented honestly rather
+  than claimed. Deterministic IPC tamper tests
+  (`crates/ai_bridge/tests/ipc_tamper.rs`): exhaustive payload
+  byte-flips, truncated/oversized/zero length prefixes, seeded
+  garbage, trailing garbage, replayed stale epoch, NonceFramer
+  forged/embedded tags, newline injection, truncated-frame
+  closure. Workspace 222 tests (203 + 19 new), 0 warnings.
+
+### Changed
+- PR #70 structural refactor (zero behavior change): split
+  `crates/js_runtime/src/lib.rs` (8,406 lines) into `bridge.rs`
+  (HostBridge + DocBindingGuard RAII; audit found all three
+  non-null document-pointer binds already guard-protected, now
+  routed through `DocBindingGuard::bind` so the pointer is never
+  set without a live guard), `document.rs`, `element.rs`,
+  `events.rs`, and `dataset.rs`, with unit tests in `tests.rs`;
+  `lib.rs` keeps the JsRuntime core and public API. Extracted
+  the `process_ipc` integration-test harness (spawn/shutdown,
+  loopback HTTP servers, MockProvider) into
+  `bins/tab_renderer/tests/common/mod.rs`. Every test keeps its
+  name and body. Workspace 203 tests, 0 warnings.
+
 ### Fixed
 - Issues #60/#61/#62/#63 (Dot audit, medium round C):
   SelectOption validates against the dropdown's options

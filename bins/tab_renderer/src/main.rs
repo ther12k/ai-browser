@@ -11,7 +11,7 @@ use ipc_proto::messages::{
     ShellToRenderer,
 };
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
-use js_runtime::{JsRuntime, SyntheticEvent};
+use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
 use layout::diff_ring::SemanticHistory;
 use layout::paint_order::{build_paint_list, hit_test_point, LayoutTree};
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
@@ -146,7 +146,10 @@ struct RendererState {
     extractor: SemanticExtractor,
     history: SemanticHistory,
     nav_history: NavHistory,
-    js: JsRuntime,
+    /// Boa behind the `JsEngine` trait: the host owns policy /
+    /// taint / epoch / ref tables; the engine only gets a
+    /// `&mut Document` and returns a mutation/navigation report.
+    js: Box<dyn JsEngine>,
     shm: ShmFrameStore,
     viewport: Rect,
     scroll_offset: (f32, f32),
@@ -195,7 +198,7 @@ impl RendererState {
             extractor,
             history,
             nav_history: NavHistory::new(),
-            js: JsRuntime::new(100_000),
+            js: Box::new(JsRuntime::new(100_000)),
             shm: ShmFrameStore::new(shm_dir).expect("failed to init shm frame store"),
             viewport,
             scroll_offset: (0.0, 0.0),
