@@ -6452,3 +6452,102 @@ async fn human_scroll_presents_new_frame_to_shell() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 regression (#58): a non-navigating PerformAction (ordinary
+/// ScrollBy) must publish a fresh FramePresented for the new epoch so
+/// the desktop shell replaces its pending frame instead of displaying
+/// stale pixels. Navigation already presents its frame; actions must
+/// not leave the shell behind.
+#[tokio::test]
+async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
+    // 1. Live local HTTP page taller than the viewport.
+    let page_html = "<!DOCTYPE html><html><head><title>Scroll Frame</title></head><body>\
+        <div style=\"height:2000px\">TallContent</div>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("scroll_frame").await;
+
+    // 3. Navigate (allow-listed origin, no modal).
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to test page");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let epoch_before = snap.epoch;
+
+    // Drain navigation pushes (NavigationCommitted / FramePresented /
+    // DomEpochAdvanced) so only post-action pushes are observed. The
+    // navigation FramePresented proves the push path itself works.
+    let mut saw_nav_frame = false;
+    while let Ok(msg) = push_rx.try_recv() {
+        if matches!(msg, RendererToShell::FramePresented { .. }) {
+            saw_nav_frame = true;
+        }
+    }
+    assert!(
+        saw_nav_frame,
+        "test setup: navigation must present a frame via the push channel"
+    );
+
+    // 4. Ordinary non-navigating ScrollBy through the gated action path.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            epoch_before,
+            AgentAction::ScrollBy {
+                delta_x: 0.0,
+                delta_y: 300.0,
+            },
+        )
+        .await
+        .expect("scroll-by action");
+    assert!(
+        snap.epoch.0 > epoch_before.0,
+        "scroll-by must advance the epoch, {} -> {}",
+        epoch_before.0,
+        snap.epoch.0
+    );
+    let action_epoch = snap.epoch;
+
+    // 5. A FramePresented for the action epoch must arrive on the push
+    // channel. Bounded wait only as a failure detector: on current
+    // main no frame is ever sent, so this times out and fails.
+    let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::FramePresented { epoch, .. }) => break epoch,
+                Some(_) => continue,
+                None => panic!("push channel closed before FramePresented"),
+            }
+        }
+    })
+    .await
+    .expect("FramePresented after scroll-by timed out: desktop would keep stale pixels");
+    assert_eq!(
+        frame_epoch, action_epoch,
+        "presented frame must carry the post-scroll epoch"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for scroll-by"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

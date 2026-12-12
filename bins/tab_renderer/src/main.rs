@@ -696,7 +696,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let result = state
                     .execute_action(&mut stream, expected_epoch, action)
                     .await;
-                let advanced_epoch = result.as_ref().ok().map(|o| o.new_epoch);
+                let outcome = result.as_ref().ok().map(|o| {
+                    (o.new_epoch, o.triggered_navigation)
+                });
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -706,7 +708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
-                if let Some(new_epoch) = advanced_epoch {
+                if let Some((new_epoch, triggered_navigation)) = outcome {
                     let _ = write_frame(
                         &mut stream,
                         &IpcEnvelope {
@@ -719,6 +721,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     )
                     .await;
+                    // Non-navigating actions (scroll, type, click, ...)
+                    // relayout but previously presented no frame, so
+                    // the desktop kept stale pixels (#58). Navigation
+                    // already presented its frame inside navigate_to;
+                    // presenting again would duplicate it.
+                    if !triggered_navigation {
+                        state.push_frame_presented(&mut stream, new_epoch).await;
+                    }
                 }
             }
             ShellToRenderer::HumanPointerClick { x, y, button: _ } => {
