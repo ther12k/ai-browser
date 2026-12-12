@@ -2,8 +2,8 @@
   "fixture": "hidden_tainted",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "eab3359b337d3990aba37d158725a576ad6f0bb589412214c92335ee0e845895",
-  "rgba_sha256": "2c4ab4b80da30f6653d4940bca708a703b1557ee0b8f982d8a50e9a652b1c378",
+  "png_sha256": "9ea48f8d8032725523dc93be7038f35697e300fc3849035733a42d50cb54d2a3",
+  "rgba_sha256": "8b1a349586618cd6f5e29bbc21986a437bdb967801e7ac5229e1399571323cdc",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -11,20 +11,20 @@
       "id": 1,
       "role": "Heading { level: 1 }",
       "name": "Visible Summary",
-      "x": 428.0,
+      "x": 400.0,
       "y": 68.0,
-      "width": 424.0,
+      "width": 480.0,
       "height": 33.0
     },
     {
       "id": 2,
       "role": "Text",
       "name": "Only this summary may reach the agent.",
-      "x": 428.0,
+      "x": 400.0,
       "y": 113.0,
-      "width": 424.0,
+      "width": 480.0,
       "height": 18.0
     }
   ],
-  "snapshot": "1 Heading { level: 1 } \"Visible Summary\" 428.0,68.0 424.0x33.0\n2 Text \"Only this summary may reach the agent.\" 428.0,113.0 424.0x18.0"
+  "snapshot": "1 Heading { level: 1 } \"Visible Summary\" 400.0,68.0 480.0x33.0\n2 Text \"Only this summary may reach the agent.\" 400.0,113.0 480.0x18.0"
 }
