@@ -5,6 +5,20 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Changed
+- Main hygiene + oracle hardening (Gemini Neon review
+  86/100 follow-up): combined main verified at 286 tests
+  (actual count, not summed estimate; one process_ipc
+  flake under full parallel compile load, green on rerun);
+  `cargo fmt --all` mechanical commit (461 diffs, isolated)
+  and zero clippy warnings workspace-wide, both now CI
+  gates (`fmt --check`, `clippy -D warnings`). Chromium
+  oracle PNG decode is color-type aware (RGB stride 3 vs
+  RGBA 4; alpha-only diff is blank) with regression tests,
+  and CI runs the oracle as a required gate
+  (`AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1`) instead of
+  silently skipping. 5 new oracle tests; 286 -> 291 tests.
+
 ### Fixed
 - Medium CSS bug bundle (#73 #74 #75, found by Dot's static
   review of `main` after PR #72; each reproduced with a
