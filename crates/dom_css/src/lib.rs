@@ -2373,28 +2373,45 @@ fn find_tag_end(input: &str) -> Option<usize> {
     if matches!(bytes.get(1), Some(b'!') | Some(b'?') | Some(b'/')) {
         return input.find('>');
     }
-    let mut quote: Option<u8> = None;
-    // A quote only opens a quoted value when it starts an
-    // attribute value, i.e. the previous non-whitespace byte
-    // is `=` (PR #67 review P2). An apostrophe inside an
-    // already-started unquoted value (`title=O'Reilly`) is
-    // part of that value per HTML unquoted-value recovery.
-    let mut prev_non_ws: u8 = 0;
+    // Explicit attribute-value state machine (PR #67 reviews):
+    // a quote only opens a quoted value as the first byte of
+    // a value after `=`. Inside an already-started unquoted
+    // value, quotes and `=` are part of the value per HTML
+    // unquoted-value recovery (`title=O'Reilly`, `title=a='b`).
+    #[derive(PartialEq)]
+    enum Scan {
+        InTag,
+        BeforeValue,
+        Quoted(u8),
+        Unquoted,
+    }
+    let mut state = Scan::InTag;
     for (idx, &b) in bytes.iter().enumerate().skip(1) {
-        match quote {
-            Some(q) => {
+        match state {
+            Scan::Quoted(q) => {
                 if b == q {
-                    quote = None;
+                    state = Scan::InTag;
                 }
             }
-            None => match b {
-                b'"' | b'\'' if prev_non_ws == b'=' => quote = Some(b),
+            Scan::Unquoted => {
+                if b == b'>' {
+                    return Some(idx);
+                }
+                if b.is_ascii_whitespace() {
+                    state = Scan::InTag;
+                }
+            }
+            Scan::BeforeValue => match b {
+                b'"' | b'\'' => state = Scan::Quoted(b),
+                b'>' => return Some(idx),
+                _ if b.is_ascii_whitespace() => {}
+                _ => state = Scan::Unquoted,
+            },
+            Scan::InTag => match b {
+                b'=' => state = Scan::BeforeValue,
                 b'>' => return Some(idx),
                 _ => {}
             },
-        }
-        if !b.is_ascii_whitespace() {
-            prev_non_ws = b;
         }
     }
     None
@@ -2965,6 +2982,26 @@ mod tests {
         assert!(
             doc.get_element_by_id("after").is_some(),
             "sibling after unquoted apostrophe value must survive"
+        );
+        // An '=' inside an unquoted value is also part of the
+        // value; a quote after it must not open quote mode
+        // either (PR #67 follow-up review).
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p id=\"eq\" title=a='b>Eq</p>\
+             <p id=\"after2\">After</p></body></html>",
+        );
+        let eq = doc
+            .get_element_by_id("eq")
+            .expect("element with '=' in unquoted value must parse");
+        assert_eq!(
+            doc.get_attribute(eq, "title").as_deref(),
+            Some("a='b"),
+            "unquoted value must keep its '=' and apostrophe"
+        );
+        assert!(
+            doc.get_element_by_id("after2").is_some(),
+            "sibling after '='-in-unquoted-value must survive"
         );
     }
 
