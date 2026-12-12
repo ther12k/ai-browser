@@ -38,12 +38,42 @@ fn rect_f(rect: Rect) -> RectF {
     }
 }
 
-const CONTROL_BORDER: Rgba8 = Rgba8 { r: 118, g: 118, b: 118, a: 255 };
-const CONTROL_FILL: Rgba8 = Rgba8 { r: 240, g: 240, b: 240, a: 255 };
-const INPUT_FILL: Rgba8 = Rgba8 { r: 255, g: 255, b: 255, a: 255 };
-const CHECKED_FILL: Rgba8 = Rgba8 { r: 37, g: 99, b: 235, a: 255 };
-const LINK_COLOR: Rgba = Rgba { r: 0x38, g: 0x48, b: 0x8f, a: 1.0 };
-const PLACEHOLDER_COLOR: Rgba = Rgba { r: 117, g: 117, b: 117, a: 1.0 };
+const CONTROL_BORDER: Rgba8 = Rgba8 {
+    r: 118,
+    g: 118,
+    b: 118,
+    a: 255,
+};
+const CONTROL_FILL: Rgba8 = Rgba8 {
+    r: 240,
+    g: 240,
+    b: 240,
+    a: 255,
+};
+const INPUT_FILL: Rgba8 = Rgba8 {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 255,
+};
+const CHECKED_FILL: Rgba8 = Rgba8 {
+    r: 37,
+    g: 99,
+    b: 235,
+    a: 255,
+};
+const LINK_COLOR: Rgba = Rgba {
+    r: 0x38,
+    g: 0x48,
+    b: 0x8f,
+    a: 1.0,
+};
+const PLACEHOLDER_COLOR: Rgba = Rgba {
+    r: 117,
+    g: 117,
+    b: 117,
+    a: 1.0,
+};
 
 /// Build the display list for `tree` at `viewport` with
 /// `scroll_offset`, in back-to-front paint order.
@@ -121,10 +151,7 @@ pub fn build_display_list(
             },
         };
         if let Some(color) = fill {
-            let fill_radius = if matches!(
-                b.role,
-                Some(SemanticRole::Radio)
-            ) {
+            let fill_radius = if matches!(b.role, Some(SemanticRole::Radio)) {
                 rect.width.min(rect.height) / 2.0
             } else if radius > 0.0 {
                 radius
@@ -141,10 +168,8 @@ pub fn build_display_list(
         }
 
         // Checked checkbox/radio marker.
-        if matches!(
-            b.role,
-            Some(SemanticRole::Checkbox | SemanticRole::Radio)
-        ) && b.checked == Some(true)
+        if matches!(b.role, Some(SemanticRole::Checkbox | SemanticRole::Radio))
+            && b.checked == Some(true)
         {
             let inset = (rect.width.min(rect.height) * 0.22).max(2.0);
             ops.push(DisplayOp::FillRect {
@@ -169,11 +194,11 @@ pub fn build_display_list(
             b.role,
             Some(
                 SemanticRole::Button
-                | SemanticRole::TextInput { .. }
-                | SemanticRole::TextArea
-                | SemanticRole::Select
-                | SemanticRole::Checkbox
-                | SemanticRole::Radio
+                    | SemanticRole::TextInput { .. }
+                    | SemanticRole::TextArea
+                    | SemanticRole::Select
+                    | SemanticRole::Checkbox
+                    | SemanticRole::Radio
             )
         );
         if is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))) {
@@ -204,12 +229,22 @@ pub fn build_display_list(
             let ax = rect.x + rect.width - 16.0;
             let ay = rect.y + rect.height / 2.0 - 2.0;
             ops.push(DisplayOp::FillRect {
-                rect: RectF { x: ax, y: ay, width: 8.0, height: 2.0 },
+                rect: RectF {
+                    x: ax,
+                    y: ay,
+                    width: 8.0,
+                    height: 2.0,
+                },
                 color: CONTROL_BORDER,
                 radius: 0.0,
             });
             ops.push(DisplayOp::FillRect {
-                rect: RectF { x: ax + 2.0, y: ay + 2.0, width: 4.0, height: 2.0 },
+                rect: RectF {
+                    x: ax + 2.0,
+                    y: ay + 2.0,
+                    width: 4.0,
+                    height: 2.0,
+                },
                 color: CONTROL_BORDER,
                 radius: 0.0,
             });
@@ -222,27 +257,28 @@ pub fn build_display_list(
             (b.raw_name.clone(), false)
         } else {
             match b.role {
-            Some(SemanticRole::TextInput { is_password }) => {
-                if is_password {
-                    // Never paint password values, even masked
-                    // length is information; paint fixed dots
-                    // only when a value exists.
-                    let dots = if b.raw_value.as_deref().is_some_and(|v| !v.is_empty()) {
-                        "••••••••".to_string()
+                Some(SemanticRole::TextInput { is_password }) => {
+                    if is_password {
+                        // Never paint password values, even masked
+                        // length is information; paint fixed dots
+                        // only when a value exists.
+                        let dots = if b.raw_value.as_deref().is_some_and(|v| !v.is_empty()) {
+                            "••••••••".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (dots, false)
                     } else {
-                        String::new()
-                    };
-                    (dots, false)
-                } else {
-                    match b.raw_value.clone().filter(|v| !v.is_empty()) {
-                        Some(v) => (v, false),
-                        None => (b.raw_name.clone(), true),
+                        match b.raw_value.clone().filter(|v| !v.is_empty()) {
+                            Some(v) => (v, false),
+                            None => (b.raw_name.clone(), true),
+                        }
                     }
                 }
-            }
-            Some(SemanticRole::TextArea | SemanticRole::Select) => {
-                (b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()), false)
-            }
+                Some(SemanticRole::TextArea | SemanticRole::Select) => (
+                    b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()),
+                    false,
+                ),
                 _ => (String::new(), false),
             }
         };
@@ -315,15 +351,15 @@ pub fn build_display_list(
         let (tx, ty) = if let Some(btn) = button_rect {
             (
                 btn.x,
-                btn.y
-                    + (btn.height
-                        - b.style.font_size_px * b.paint.line_height_mult)
-                        / 2.0,
+                btn.y + (btn.height - b.style.font_size_px * b.paint.line_height_mult) / 2.0,
             )
         } else if b.is_text {
             (rect.x, rect.y)
         } else {
-            (rect.x + 6.0, rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0)
+            (
+                rect.x + 6.0,
+                rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0,
+            )
         };
         ops.push(DisplayOp::Text {
             x: tx,
@@ -357,7 +393,12 @@ mod tests {
     use compositor::raster::{CpuRasterBackend, RasterBackend, RasterTarget};
 
     fn viewport() -> Rect {
-        Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        }
     }
 
     fn text_ops(list: &DisplayList) -> Vec<String> {
@@ -384,7 +425,10 @@ mod tests {
         let tree = SemanticExtractor::layout_document(&doc, viewport());
         let list = build_display_list(&tree, viewport(), (0.0, 0.0));
         let texts = text_ops(&list).join(" | ");
-        assert!(texts.contains("Visible hello"), "visible text paints: {texts}");
+        assert!(
+            texts.contains("Visible hello"),
+            "visible text paints: {texts}"
+        );
         for secret in [
             "Secret display none",
             "Secret camouflage",
@@ -399,7 +443,11 @@ mod tests {
         let frame = backend
             .rasterize(
                 &list,
-                RasterTarget { width: 800, height: 600, scale: 1.0 },
+                RasterTarget {
+                    width: 800,
+                    height: 600,
+                    scale: 1.0,
+                },
             )
             .expect("raster");
         assert!(!frame.is_blank());

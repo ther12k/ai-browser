@@ -5,9 +5,7 @@
 use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyKey};
-use boa_engine::{
-    js_string, Context, JsNativeError, JsObject, JsString, JsValue, NativeFunction,
-};
+use boa_engine::{js_string, Context, JsNativeError, JsObject, JsString, JsValue, NativeFunction};
 use dom_css::{Document, DomNodeId};
 
 use crate::bridge::HostBridge;
@@ -21,7 +19,11 @@ use crate::element::arg_string_strict;
 fn build_dataset_descriptor(context: &mut Context, value: JsValue) -> JsObject {
     let mut descriptor = ObjectInitializer::new(context);
     descriptor.property(js_string!("value"), value, Attribute::all());
-    descriptor.property(js_string!("writable"), JsValue::from(true), Attribute::all());
+    descriptor.property(
+        js_string!("writable"),
+        JsValue::from(true),
+        Attribute::all(),
+    );
     descriptor.property(
         js_string!("enumerable"),
         JsValue::from(true),

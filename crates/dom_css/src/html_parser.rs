@@ -51,8 +51,8 @@
 //! already past the caps.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
@@ -275,12 +275,10 @@ impl SinkState {
             }
             let (parent, before) = match target {
                 TextTarget::ChildOf(parent) => (parent, None),
-                TextTarget::BeforeSibling(sibling) => {
-                    match self.doc.nodes[sibling.0].parent {
-                        Some(parent) => (parent, Some(sibling)),
-                        None => continue,
-                    }
-                }
+                TextTarget::BeforeSibling(sibling) => match self.doc.nodes[sibling.0].parent {
+                    Some(parent) => (parent, Some(sibling)),
+                    None => continue,
+                },
             };
             if self.dropped[parent.0] || self.depth[parent.0] + 1 > MAX_HTML_DEPTH {
                 continue;
@@ -352,9 +350,7 @@ impl SinkState {
             || child_depth > MAX_HTML_DEPTH
             || self.attached >= MAX_HTML_ATTACHED_NODES
         {
-            if child_depth > MAX_HTML_DEPTH + 1024
-                || self.attached >= MAX_HTML_ATTACHED_NODES
-            {
+            if child_depth > MAX_HTML_DEPTH + 1024 || self.attached >= MAX_HTML_ATTACHED_NODES {
                 self.over_limit.set(true);
             }
             let in_template = self.in_template[parent.0];
@@ -364,8 +360,8 @@ impl SinkState {
             }
             return;
         }
-        let in_template = self.in_template[parent.0]
-            || self.template_contents_ids.contains(&parent.0);
+        let in_template =
+            self.in_template[parent.0] || self.template_contents_ids.contains(&parent.0);
         let count = self.set_subtree_state(child, child_depth, false, in_template);
         self.attached += count;
         if let Some(&contents) = self.template_contents.get(&child.0) {
@@ -630,8 +626,8 @@ impl TreeSink for ArenaSink {
         } = &mut state.doc.nodes[target.0].kind
         {
             for (key, value) in attrs_to_map(attrs) {
-                if !existing.contains_key(&key) {
-                    existing.insert(key, value);
+                if let std::collections::hash_map::Entry::Vacant(e) = existing.entry(key) {
+                    e.insert(value);
                     changed = true;
                 }
             }

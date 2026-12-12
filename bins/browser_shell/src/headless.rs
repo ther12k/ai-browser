@@ -68,9 +68,7 @@ pub fn parse_headless_args(args: &[String]) -> Result<Option<HeadlessArgs>, Stri
                     h.parse().map_err(|_| format!("bad viewport height {h}"))?,
                 );
                 if viewport.0 == 0 || viewport.1 == 0 || viewport.0 > 4096 || viewport.1 > 4096 {
-                    return Err(format!(
-                        "--viewport {raw} outside 1..=4096 per side"
-                    ));
+                    return Err(format!("--viewport {raw} outside 1..=4096 per side"));
                 }
             }
             "--scale" => {
@@ -104,8 +102,7 @@ fn origin_of(url: &str) -> Option<String> {
 /// Serve one local fixture file over loopback HTTP so the
 /// renderer only ever fetches http://. Returns the URL.
 async fn serve_file_fixture(path: &str) -> Result<String, String> {
-    let html = std::fs::read(path)
-        .map_err(|err| format!("cannot read fixture {path}: {err}"))?;
+    let html = std::fs::read(path).map_err(|err| format!("cannot read fixture {path}: {err}"))?;
     if html.len() > 8 * 1024 * 1024 {
         return Err("fixture file exceeds 8 MiB cap".to_string());
     }

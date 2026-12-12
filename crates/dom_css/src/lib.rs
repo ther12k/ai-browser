@@ -8,13 +8,14 @@ mod arena;
 pub mod diagnostics;
 mod element;
 mod html_parser;
-mod semantic;
 pub mod selector;
+mod semantic;
 pub mod style_parser;
 mod traversal;
 
 pub use arena::{Document, DomNode, DomNodeId, NodeKind};
 pub use diagnostics::{CssDiagnostics, Diag, DiagKind};
+pub use element::InvalidDatasetName;
 pub use selector::CssSelector;
 pub use style_parser::Rgba;
 

@@ -1,10 +1,10 @@
-use std::time::Duration;
-use egui::{
-    Color32, Context, Frame, RichText, Rounding, ScrollArea, SidePanel, TopBottomPanel, Vec2,
-};
 use crate::panel_state::{
     format_risk_reason, CardBadge, PanelPhase, PanelUiAction, TabSidePanelState,
 };
+use egui::{
+    Color32, Context, Frame, RichText, Rounding, ScrollArea, SidePanel, TopBottomPanel, Vec2,
+};
+use std::time::Duration;
 
 const SIDE_PANEL_WIDTH: f32 = 360.0;
 const MODAL_ARM_DELAY: Duration = Duration::from_millis(350);
@@ -49,8 +49,16 @@ pub fn build_shell_ui(ctx: &Context, state: &mut TabSidePanelState) -> LayoutOut
     if state.shows_agent_control_ring() || matches!(state.phase, PanelPhase::UserTakenOver { .. }) {
         TopBottomPanel::top("handoff_viewport_strip").show(ctx, |ui| {
             ui.horizontal(|ui| match &state.phase {
-                PanelPhase::Running { current_step, vision_active, .. } => {
-                    let mode = if *vision_active { "Vision + DOM" } else { "Semantic DOM" };
+                PanelPhase::Running {
+                    current_step,
+                    vision_active,
+                    ..
+                } => {
+                    let mode = if *vision_active {
+                        "Vision + DOM"
+                    } else {
+                        "Semantic DOM"
+                    };
                     ui.label(
                         RichText::new(format!(
                             "AI Subagent controlling tab • Step {current_step} ({mode})"
@@ -93,7 +101,10 @@ pub fn build_shell_ui(ctx: &Context, state: &mut TabSidePanelState) -> LayoutOut
     }
 
     let viewport_rect = ctx.available_rect();
-    LayoutOutput { viewport_rect, actions }
+    LayoutOutput {
+        viewport_rect,
+        actions,
+    }
 }
 
 fn draw_task_prompt(
@@ -102,7 +113,11 @@ fn draw_task_prompt(
     actions: &mut Vec<PanelUiAction>,
 ) {
     ui.add_space(6.0);
-    ui.label(RichText::new("New task").small().color(Color32::from_gray(190)));
+    ui.label(
+        RichText::new("New task")
+            .small()
+            .color(Color32::from_gray(190)),
+    );
     ui.text_edit_singleline(&mut state.goal_input)
         .on_hover_text("What should the subagent do on this tab?");
     ui.text_edit_singleline(&mut state.url_input)
@@ -139,7 +154,10 @@ fn draw_handoff_bar(
                 draw_task_prompt(ui, state, actions);
                 return;
             }
-            if let PanelPhase::Running { goal, current_step, .. } = &state.phase {
+            if let PanelPhase::Running {
+                goal, current_step, ..
+            } = &state.phase
+            {
                 ui.label(RichText::new(format!("Running • Step {current_step}")).strong());
                 ui.label(RichText::new(goal).small().color(Color32::from_gray(190)));
                 ui.add_space(6.0);
@@ -153,16 +171,25 @@ fn draw_handoff_bar(
                 });
                 return;
             }
-            if let PanelPhase::UserTakenOver { goal, reason, since, .. } = &state.phase {
+            if let PanelPhase::UserTakenOver {
+                goal,
+                reason,
+                since,
+                ..
+            } = &state.phase
+            {
                 ui.label(
                     RichText::new("Human Takeover Active")
                         .strong()
                         .color(Color32::from_rgb(245, 190, 65)),
                 );
-                ui.label(RichText::new(format!(
-                    "{goal} ({reason}) • {}s",
-                    since.elapsed().as_secs()
-                )).small());
+                ui.label(
+                    RichText::new(format!(
+                        "{goal} ({reason}) • {}s",
+                        since.elapsed().as_secs()
+                    ))
+                    .small(),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Resume Subagent").clicked() {
@@ -198,7 +225,11 @@ fn draw_handoff_bar(
                 });
                 if let Some(summary) = summary {
                     if !summary.is_empty() {
-                        ui.label(RichText::new(summary).small().color(Color32::from_gray(190)));
+                        ui.label(
+                            RichText::new(summary)
+                                .small()
+                                .color(Color32::from_gray(190)),
+                        );
                     }
                 }
                 draw_task_prompt(ui, state, actions);
@@ -224,7 +255,11 @@ fn draw_progress_card(ui: &mut egui::Ui, card: &crate::panel_state::ProgressCard
         .show(ui, |ui| {
             ui.label(RichText::new(&card.title).strong().color(accent));
             if !card.detail.is_empty() {
-                ui.label(RichText::new(&card.detail).small().color(Color32::from_gray(205)));
+                ui.label(
+                    RichText::new(&card.detail)
+                        .small()
+                        .color(Color32::from_gray(205)),
+                );
             }
         });
 }

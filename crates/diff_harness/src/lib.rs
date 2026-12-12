@@ -21,8 +21,7 @@
 //! promoting a baseline is a deliberate, reviewed commit.
 
 use compositor::raster::{
-    encode_png, sha256_hex, CpuRasterBackend, DisplayList, RasterBackend, RasterTarget,
-    RgbaFrame,
+    encode_png, sha256_hex, CpuRasterBackend, DisplayList, RasterBackend, RasterTarget, RgbaFrame,
 };
 use dom_css::diagnostics::CssDiagnostics;
 use dom_css::Document;
@@ -120,7 +119,12 @@ pub fn render_fixture(html: &str, viewport_width: u32, viewport_height: u32) -> 
         });
         lines.push(format!(
             "{} {} {:?} {:.1},{:.1} {:.1}x{:.1}",
-            node.id.0, role, name, node.bounds.x, node.bounds.y, node.bounds.width,
+            node.id.0,
+            role,
+            name,
+            node.bounds.x,
+            node.bounds.y,
+            node.bounds.width,
             node.bounds.height
         ));
     }
@@ -257,8 +261,8 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     };
 
     let png_sha = sha256_hex(&actual.png);
-    let raster_exact_actual = png_sha == baseline.png_sha256
-        && actual.frame.sha256_hex() == baseline.rgba_sha256;
+    let raster_exact_actual =
+        png_sha == baseline.png_sha256 && actual.frame.sha256_hex() == baseline.rgba_sha256;
     let raster_verdict = if baseline.raster_exact && !raster_exact_actual {
         notes.push(format!(
             "raster gate: PNG sha {png_sha} != baseline {}",
@@ -278,7 +282,8 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     // Semantic identity (id/role/name) is compared exactly;
     // bounds are the geometry gate's job (4px tolerance), so
     // a within-tolerance geometry change must not fail here.
-    let snapshot_ok = snapshot_identity(&actual.snapshot_text) == snapshot_identity(&baseline.snapshot);
+    let snapshot_ok =
+        snapshot_identity(&actual.snapshot_text) == snapshot_identity(&baseline.snapshot);
     if !snapshot_ok {
         notes.push("snapshot gate: semantic identity differs from baseline".to_string());
     }
@@ -309,20 +314,22 @@ pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, S
         .map(std::path::PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| {
-            ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]
-                .iter()
-                .find_map(|name| {
-                    std::env::var_os("PATH").and_then(|paths| {
-                        std::env::split_paths(&paths)
-                            .map(|dir| dir.join(name))
-                            .find(|p| p.exists())
-                    })
+            [
+                "chromium",
+                "chromium-browser",
+                "google-chrome",
+                "google-chrome-stable",
+            ]
+            .iter()
+            .find_map(|name| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join(name))
+                        .find(|p| p.exists())
                 })
+            })
         })?;
-    let out = std::env::temp_dir().join(format!(
-        "ai_browser_oracle_{}.png",
-        std::process::id()
-    ));
+    let out = std::env::temp_dir().join(format!("ai_browser_oracle_{}.png", std::process::id()));
     let status = std::process::Command::new(&bin)
         .args([
             "--headless=new",
@@ -339,27 +346,104 @@ pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, S
     Some(match status {
         Ok(s) if s.success() => std::fs::read(&out)
             .map_err(|err| format!("oracle screenshot unreadable: {err}"))
-            .and_then(|bytes| {
-                // Decode and verify non-blank pixels; file
-                // size alone proves nothing about content.
-                let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
-                let mut reader = decoder
-                    .read_info()
-                    .map_err(|err| format!("oracle PNG decode failed: {err}"))?;
-                let mut buf = vec![0u8; reader.output_buffer_size()];
-                let info = reader
-                    .next_frame(&mut buf)
-                    .map_err(|err| format!("oracle PNG frame failed: {err}"))?;
-                let px = &buf[..info.buffer_size()];
-                let first = px.get(..4).unwrap_or(&[]);
-                let nonblank = px.chunks_exact(4).any(|p| p != first);
-                if nonblank {
-                    Ok(bytes.len())
-                } else {
-                    Err("oracle screenshot is blank".to_string())
-                }
+            .and_then(|bytes| match png_is_nonblank(&bytes) {
+                Ok(true) => Ok(bytes.len()),
+                Ok(false) => Err("oracle screenshot is blank".to_string()),
+                Err(err) => Err(err),
             }),
         Ok(s) => Err(format!("chromium oracle exited with {s}")),
         Err(err) => Err(format!("chromium oracle spawn failed: {err}")),
     })
+}
+
+/// Decode a PNG and report whether any pixel differs from
+/// the first. Stride comes from the decoded color type —
+/// Chromium screenshots may be RGB (3 bytes/px) or RGBA
+/// (4 bytes/px); assuming 4 misaligns RGB rows and can
+/// report a blank RGB frame as non-blank (or vice versa).
+/// Alpha-only differences do not count as content.
+pub fn png_is_nonblank(bytes: &[u8]) -> Result<bool, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("oracle PNG decode failed: {err}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| format!("oracle PNG frame failed: {err}"))?;
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => {
+            return Err("oracle PNG decode failed: indexed color not expanded".to_string())
+        }
+    };
+    // Compare color channels only (drop trailing alpha).
+    let color_channels = if channels == 2 || channels == 4 {
+        channels - 1
+    } else {
+        channels
+    };
+    let px = &buf[..info.buffer_size()];
+    let first = px.get(..color_channels).unwrap_or(&[]);
+    Ok(px
+        .chunks_exact(channels)
+        .any(|p| &p[..color_channels] != first))
+}
+
+#[cfg(test)]
+mod oracle_png_tests {
+    use super::png_is_nonblank;
+
+    fn encode(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn oracle_png_rgb_solid_color_reports_blank() {
+        // 2x2 solid red RGB: with the old chunks_exact(4)
+        // stride the 3-byte pixels misalign into varying
+        // 4-byte groups, so this fails on the old code and
+        // passes only with color-type-aware stride.
+        let data: Vec<u8> = [255, 0, 0].repeat(4);
+        let png = encode(2, 2, png::ColorType::Rgb, &data);
+        assert_eq!(png_is_nonblank(&png), Ok(false));
+    }
+
+    #[test]
+    fn oracle_png_rgb_one_dark_pixel_reports_nonblank() {
+        let mut data = [255u8; 12];
+        data[9..12].copy_from_slice(&[0, 0, 0]);
+        let png = encode(2, 2, png::ColorType::Rgb, &data);
+        assert_eq!(png_is_nonblank(&png), Ok(true));
+    }
+
+    #[test]
+    fn oracle_png_rgba_alpha_only_difference_reports_blank() {
+        let data = [255, 255, 255, 255, 255, 255, 255, 0];
+        let png = encode(2, 1, png::ColorType::Rgba, &data);
+        assert_eq!(png_is_nonblank(&png), Ok(false));
+    }
+
+    #[test]
+    fn oracle_png_grayscale_dark_pixel_reports_nonblank() {
+        let png = encode(2, 1, png::ColorType::Grayscale, &[255, 0]);
+        assert_eq!(png_is_nonblank(&png), Ok(true));
+    }
+
+    #[test]
+    fn oracle_png_garbage_bytes_reports_error() {
+        assert!(png_is_nonblank(b"not a png").is_err());
+    }
 }

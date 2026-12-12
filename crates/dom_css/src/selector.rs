@@ -10,22 +10,22 @@
 //! are "simple names" — non-empty, ASCII alphanumeric, `-`,
 //! `_`, or any non-ASCII character (CSS ident code points
 //! >= U+0080, e.g. `#café`, `.日本語`, NBSP inside a class
-//! token) — or CSS escape sequences (`\:` , `\63 `), which are
-//! decoded before matching, so an escaped punctuation
-//! character can be part of a name. Tag names are stored
-//! lowercased and matched ASCII-case-insensitively. Anything
-//! else (empty, whitespace/combinators, attribute selectors,
-//! other pseudo-classes, `*`) parses to `None` and matches
-//! nothing. The two link pseudo-classes are supported
-//! (mailbox review of the PR #72 prep spec): `:link` matches
-//! an `<a>` with an `href`, `:visited` is recognised but
-//! never matches (visited-state styling would leak history
-//! into the agent snapshot) — so example.com's
-//! `a:link, a:visited { … }` styles links with zero
-//! diagnostics.
-//! Combinators (descendant/child) are deliberately deferred
-//! (ADR-0064); the cascade does not need them yet and a wrong
-//! combinator implementation would silently mis-style pages.
+//! > token) — or CSS escape sequences (`\:` , `\63 `), which are
+//! > decoded before matching, so an escaped punctuation
+//! > character can be part of a name. Tag names are stored
+//! > lowercased and matched ASCII-case-insensitively. Anything
+//! > else (empty, whitespace/combinators, attribute selectors,
+//! > other pseudo-classes, `*`) parses to `None` and matches
+//! > nothing. The two link pseudo-classes are supported
+//! > (mailbox review of the PR #72 prep spec): `:link` matches
+//! > an `<a>` with an `href`, `:visited` is recognised but
+//! > never matches (visited-state styling would leak history
+//! > into the agent snapshot) — so example.com's
+//! > `a:link, a:visited { … }` styles links with zero
+//! > diagnostics.
+//! > Combinators (descendant/child) are deliberately deferred
+//! > (ADR-0064); the cascade does not need them yet and a wrong
+//! > combinator implementation would silently mis-style pages.
 
 use crate::arena::{DomNode, NodeKind};
 

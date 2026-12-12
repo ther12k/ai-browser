@@ -21,3 +21,10 @@ png.workspace = true
 [dev-dependencies]
 layout.workspace = true
 dom_css.workspace = true
+
+# tests/redteam_security.rs is append-only (sha-pinned); its
+# one field_reassign_with_default site cannot be rewritten
+# without breaking that contract, so allow the lint for this
+# package only. All other clippy lints stay denied in CI.
+[lints.clippy]
+field_reassign_with_default = "allow"

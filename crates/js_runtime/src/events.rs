@@ -123,8 +123,6 @@ pub(crate) fn build_event_object(
     init.build()
 }
 
-
-
 impl JsRuntime {
     /// Invokes the `addEventListener` callbacks registered for
     /// (`target`, `event_type`) in registration order, with the
@@ -194,9 +192,7 @@ impl JsRuntime {
                 .listeners
                 .borrow()
                 .get(&registry_key)
-                .is_some_and(|live| {
-                    live.iter().any(|(id, _)| id == registration_id)
-                });
+                .is_some_and(|live| live.iter().any(|(id, _)| id == registration_id));
             if !still_registered {
                 continue;
             }
@@ -249,5 +245,4 @@ impl JsRuntime {
         }
         mutated_any
     }
-
 }

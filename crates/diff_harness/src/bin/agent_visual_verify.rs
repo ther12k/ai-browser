@@ -46,11 +46,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let rendered = diff_harness::render_fixture(
-        &html,
-        baseline.viewport_width,
-        baseline.viewport_height,
-    );
+    let rendered =
+        diff_harness::render_fixture(&html, baseline.viewport_width, baseline.viewport_height);
     if let Some(out_path) = &out {
         if let Err(err) = std::fs::write(out_path, &rendered.png) {
             eprintln!("cannot write {}: {err}", out_path.display());
@@ -60,7 +57,10 @@ fn main() {
     }
     let report = diff_harness::evaluate(&rendered, &baseline);
     println!("fixture: {fixture}");
-    println!("profile gate: {}", if report.profile_ok { "PASS" } else { "FAIL" });
+    println!(
+        "profile gate: {}",
+        if report.profile_ok { "PASS" } else { "FAIL" }
+    );
     println!(
         "geometry gate: {:?} (worst drift {:.2}px, tolerance {}px)",
         report.geometry_verdict,
@@ -68,16 +68,34 @@ fn main() {
         diff_harness::GEOMETRY_TOLERANCE_PX
     );
     println!("raster gate: {:?}", report.raster_verdict);
-    println!("snapshot gate: {}", if report.snapshot_ok { "PASS" } else { "FAIL" });
+    println!(
+        "snapshot gate: {}",
+        if report.snapshot_ok { "PASS" } else { "FAIL" }
+    );
     println!("blank frame: {}", report.blank);
     for note in &report.notes {
         println!("note: {note}");
     }
-    match diff_harness::chromium_oracle(&html_path) {
-        None => println!("chromium oracle: skipped (no chromium binary; non-blocking)"),
-        Some(Ok(bytes)) => println!("chromium oracle: screenshot {bytes} bytes (non-blocking)"),
-        Some(Err(err)) => println!("chromium oracle: {err} (non-blocking)"),
+    let oracle_required =
+        std::env::var_os("AI_BROWSER_REQUIRE_CHROMIUM_ORACLE").is_some_and(|v| v == "1");
+    let oracle_ok = match diff_harness::chromium_oracle(&html_path) {
+        None => {
+            println!("chromium oracle: skipped (no chromium binary)");
+            !oracle_required
+        }
+        Some(Ok(bytes)) => {
+            println!("chromium oracle: screenshot {bytes} bytes");
+            true
+        }
+        Some(Err(err)) => {
+            println!("chromium oracle: {err}");
+            !oracle_required
+        }
+    };
+    if oracle_required && !oracle_ok {
+        println!("chromium oracle: REQUIRED but unavailable/failed");
     }
-    println!("verdict: {}", if report.passed() { "PASS" } else { "FAIL" });
-    std::process::exit(if report.passed() { 0 } else { 1 });
+    let passed = report.passed() && oracle_ok;
+    println!("verdict: {}", if passed { "PASS" } else { "FAIL" });
+    std::process::exit(if passed { 0 } else { 1 });
 }

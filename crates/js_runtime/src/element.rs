@@ -12,12 +12,16 @@ use boa_engine::{
 use dom_css::DomNodeId;
 
 use crate::bridge::HostBridge;
-use crate::MAX_LISTENERS;
 use crate::dataset::build_dataset_getter;
+use crate::MAX_LISTENERS;
 
 /// Reads argument `index` as a string (coercing via Boa's `ToString`).
 /// Missing arguments read as an empty string.
-pub(crate) fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> JsResult<String> {
+pub(crate) fn arg_string(
+    args: &[JsValue],
+    index: usize,
+    context: &mut Context,
+) -> JsResult<String> {
     match args.get(index) {
         Some(value) => Ok(value.to_string(context)?.to_std_string_lossy()),
         None => Ok(String::new()),
@@ -463,8 +467,7 @@ pub(crate) fn build_element_object(
             // text-only children suffice there.
             let already_plain = unsafe {
                 (*doc).is_plain_text_content(id, &val)
-                    || ((*doc).is_current_title_element(id)
-                        && (*doc).has_no_element_children(id))
+                    || ((*doc).is_current_title_element(id) && (*doc).has_no_element_children(id))
             };
             if previous == val && already_plain {
                 return Ok(JsValue::undefined());
@@ -1318,8 +1321,8 @@ pub(crate) fn build_element_object(
                 // Dirty when either side affects the live tree:
                 // moving a connected node into a detached subtree
                 // still changes the live tree (PR #43 review).
-                let affects_live = unsafe { (*doc).is_connected(id) }
-                    || unsafe { (*doc).is_connected(child_id) };
+                let affects_live =
+                    unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).insert_before_sibling(id, child_id) };
                 if affects_live && inserted {
                     bridge.mutated.set(true);
@@ -1342,8 +1345,8 @@ pub(crate) fn build_element_object(
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let affects_live = unsafe { (*doc).is_connected(id) }
-                    || unsafe { (*doc).is_connected(child_id) };
+                let affects_live =
+                    unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).insert_after_sibling(id, child_id) };
                 if affects_live && inserted {
                     bridge.mutated.set(true);
@@ -1372,8 +1375,8 @@ pub(crate) fn build_element_object(
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let affects_live = unsafe { (*doc).is_connected(id) }
-                    || unsafe { (*doc).is_connected(child_id) };
+                let affects_live =
+                    unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).prepend_child(id, child_id) };
                 if affects_live && inserted {
                     bridge.mutated.set(true);
@@ -1404,8 +1407,8 @@ pub(crate) fn build_element_object(
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let affects_live = unsafe { (*doc).is_connected(id) }
-                    || unsafe { (*doc).is_connected(child_id) };
+                let affects_live =
+                    unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
                 let replaced = unsafe { (*doc).replace_with_node(id, child_id) };
                 if affects_live && replaced {
                     bridge.mutated.set(true);
@@ -1434,8 +1437,8 @@ pub(crate) fn build_element_object(
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let affects_live = unsafe { (*doc).is_connected(id) }
-                    || unsafe { (*doc).is_connected(child_id) };
+                let affects_live =
+                    unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
                 let appended = unsafe { (*doc).append_child_node(id, child_id) };
                 if affects_live && appended {
                     bridge.mutated.set(true);
@@ -1473,8 +1476,7 @@ pub(crate) fn build_element_object(
             };
             if let Some(doc) = bridge.active_doc() {
                 let affects_live = unsafe { (*doc).is_connected(id) }
-                    || new_child
-                        .is_some_and(|nc| unsafe { (*doc).is_connected(nc) });
+                    || new_child.is_some_and(|nc| unsafe { (*doc).is_connected(nc) });
                 let mutated = unsafe { (*doc).replace_children(id, new_child) };
                 if affects_live && mutated {
                     bridge.mutated.set(true);
@@ -1514,8 +1516,8 @@ pub(crate) fn build_element_object(
             let Some(doc) = bridge.active_doc() else {
                 return Ok(JsValue::null());
             };
-            let affects_live = unsafe { (*doc).is_connected(id) }
-                || unsafe { (*doc).is_connected(child_id) };
+            let affects_live =
+                unsafe { (*doc).is_connected(id) } || unsafe { (*doc).is_connected(child_id) };
             let inserted = unsafe { (*doc).insert_adjacent_element(id, &pos, child_id) };
             if !inserted {
                 return Ok(JsValue::null());
@@ -1639,11 +1641,7 @@ pub(crate) fn build_element_object(
             if event_type.is_empty() {
                 return Ok(JsValue::undefined());
             }
-            let Some(callback) = args
-                .get(1)
-                .and_then(|value| value.as_callable())
-                .map(|object| object.clone())
-            else {
+            let Some(callback) = args.get(1).and_then(|value| value.as_callable()).cloned() else {
                 return Ok(JsValue::undefined());
             };
             // Registry cap: past MAX_LISTENERS live registrations
@@ -1701,7 +1699,7 @@ pub(crate) fn build_element_object(
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
                 let before = list.len();
-                list.retain(|(_, registered)| !JsObject::equals(registered, &callback));
+                list.retain(|(_, registered)| !JsObject::equals(registered, callback));
                 let removed = before - list.len();
                 bridge
                     .listener_count
@@ -2131,4 +2129,3 @@ pub(crate) fn build_element_object(
     );
     init.build()
 }
-

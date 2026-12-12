@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::provider::{
-    CompletionRequest, CompletionResponse, ContentPart, LlmProvider, ModelCapabilities,
-    ModelTier, ProviderError,
+    CompletionRequest, CompletionResponse, ContentPart, LlmProvider, ModelCapabilities, ModelTier,
+    ProviderError,
 };
 use ai_bridge::router::{ModelEndpoint, ModelRouter};
 use ai_bridge::subagent::{
@@ -27,8 +27,8 @@ use async_trait::async_trait;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{IpcEnvelope, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId,
-    TaintedText, VisibilityState,
+    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId, TaintedText,
+    VisibilityState,
 };
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -172,9 +172,9 @@ async fn mock_renderer(
                             })
                         }
                     } else {
-                        Err(ipc_proto::messages::ActionError::NodeNotFound(
-                            AgentNodeId(0),
-                        ))
+                        Err(ipc_proto::messages::ActionError::NodeNotFound(AgentNodeId(
+                            0,
+                        )))
                     }
                 };
                 // Only push DomEpochAdvanced when the epoch actually moved.
@@ -212,8 +212,7 @@ async fn mock_renderer(
                 // ring (older than the floor) or is more than one epoch
                 // behind the current one; otherwise return a compact
                 // diff carrying the current first node as "updated".
-                let result = if since_epoch < floor || epoch.0.saturating_sub(since_epoch.0) > 1
-                {
+                let result = if since_epoch < floor || epoch.0.saturating_sub(since_epoch.0) > 1 {
                     Err(ipc_proto::messages::DiffError::EpochExpired {
                         oldest_available: floor,
                     })
@@ -292,10 +291,7 @@ impl LlmProvider for MockProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        _req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let mut calls = self.calls.lock().expect("mock calls lock");
         let idx = *calls;
         *calls += 1;
@@ -363,10 +359,7 @@ impl LlmProvider for TakeoverMockProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         {
             let mut seen = self.observed.lock().expect("observed lock");
             for message in &req.messages {
@@ -508,7 +501,9 @@ async fn ipc_subagent_e2e() {
         Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
-    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect mock renderer");
 
     // Modal approver: auto-approve the Checkout confirmation.
     let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
@@ -530,8 +525,7 @@ async fn ipc_subagent_e2e() {
     });
 
     let (push_tx, mut push_rx) = mpsc::channel::<RendererToShell>(16);
-    let (progress_tx, mut progress_rx) =
-        mpsc::channel::<SubagentProgressEvent>(64);
+    let (progress_tx, mut progress_rx) = mpsc::channel::<SubagentProgressEvent>(64);
 
     let client = GatedTabClient::new(stream, TabId(1), modal_tx, Some(push_tx));
 
@@ -607,7 +601,10 @@ async fn ipc_subagent_e2e() {
         artifact.trace[1].epoch_after.0, 4,
         "Checkout click must advance epoch 3 -> 4"
     );
-    assert_eq!(approved_modals, 1, "exactly one Checkout modal approval expected");
+    assert_eq!(
+        approved_modals, 1,
+        "exactly one Checkout modal approval expected"
+    );
 
     // Progress events streamed in order.
     let mut labels = Vec::new();
@@ -665,7 +662,9 @@ async fn subagent_pauses_on_user_takeover_and_resumes_at_fresh_epoch() {
         Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
-    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect mock renderer");
 
     // Modal approver: auto-approve the Checkout confirmation.
     let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
@@ -755,9 +754,7 @@ async fn subagent_pauses_on_user_takeover_and_resumes_at_fresh_epoch() {
                         *guard
                     };
                     mutated_epoch = Some(fresh);
-                    handoff_tx
-                        .send(HandoffState::Running)
-                        .expect("send resume");
+                    handoff_tx.send(HandoffState::Running).expect("send resume");
                 }
                 SubagentProgressEvent::ResumedFromHumanTakeover { new_epoch } => {
                     resumed_epoch = Some(*new_epoch);
@@ -795,7 +792,10 @@ async fn subagent_pauses_on_user_takeover_and_resumes_at_fresh_epoch() {
     server.abort();
 
     // --- Assertions ---
-    assert!(saw_pause, "expected a PausedForHumanTakeover event, labels: {labels:?}");
+    assert!(
+        saw_pause,
+        "expected a PausedForHumanTakeover event, labels: {labels:?}"
+    );
     assert!(
         labels.contains(&"PausedForHumanTakeover".to_string()),
         "progress must include the pause, got: {labels:?}"
@@ -826,7 +826,10 @@ async fn subagent_pauses_on_user_takeover_and_resumes_at_fresh_epoch() {
         "a post-resume step must start from the fresh epoch {mutated:?}, trace: {:?}",
         artifact.trace
     );
-    assert_eq!(approved_modals, 1, "exactly one Checkout modal approval expected");
+    assert_eq!(
+        approved_modals, 1,
+        "exactly one Checkout modal approval expected"
+    );
 
     // The mock LLM's post-resume observation must carry the fresh epoch.
     let observed = observed.lock().expect("observed lock");
@@ -870,10 +873,7 @@ impl LlmProvider for StuckFastProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        _req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
             parts: vec![ContentPart::ToolCall {
                 id: "stuck-call".to_string(),
@@ -918,10 +918,7 @@ impl LlmProvider for StuckVisionProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let has_image = req.messages.iter().any(|message| {
             message
                 .parts
@@ -965,7 +962,9 @@ async fn subagent_escalates_to_vision_on_stuck_epoch_and_aborts_if_still_stuck()
         Arc::new(Mutex::new(DomEpoch(0))),
     ));
 
-    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect mock renderer");
 
     // No modal can fire (node 1 is the safe button), but the client
     // still needs the modal channel.
@@ -1114,10 +1113,7 @@ struct DiffRecordingProvider {
 }
 
 impl DiffRecordingProvider {
-    fn new(
-        observed: Arc<Mutex<Vec<Vec<String>>>>,
-        diff_floor: Arc<Mutex<DomEpoch>>,
-    ) -> Self {
+    fn new(observed: Arc<Mutex<Vec<Vec<String>>>>, diff_floor: Arc<Mutex<DomEpoch>>) -> Self {
         Self {
             calls: Mutex::new(0),
             observed,
@@ -1143,10 +1139,7 @@ impl LlmProvider for DiffRecordingProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let mut calls = self.calls.lock().expect("mock calls lock");
         let idx = *calls;
         *calls += 1;
@@ -1171,10 +1164,7 @@ impl LlmProvider for DiffRecordingProvider {
             1 => {
                 // Evict epoch 3 from the mock ring before the next step,
                 // so step 3's diff_since(3) expires and must fall back.
-                *self
-                    .diff_floor
-                    .lock()
-                    .expect("diff floor lock") = DomEpoch(4);
+                *self.diff_floor.lock().expect("diff floor lock") = DomEpoch(4);
                 ContentPart::ToolCall {
                     id: "diff-call-2".to_string(),
                     name: "click".to_string(),
@@ -1219,7 +1209,9 @@ async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_
         Arc::clone(&diff_floor),
     ));
 
-    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect mock renderer");
 
     // Modal approver: auto-approve the Checkout confirmation.
     let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
@@ -1322,7 +1314,10 @@ async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_
         "artifact: {artifact:?}"
     );
     assert_eq!(artifact.total_steps, 2, "trace: {:?}", artifact.trace);
-    assert_eq!(approved_modals, 1, "exactly one Checkout modal approval expected");
+    assert_eq!(
+        approved_modals, 1,
+        "exactly one Checkout modal approval expected"
+    );
 
     let observed = observed.lock().expect("observed lock");
     assert_eq!(
@@ -1404,10 +1399,7 @@ impl LlmProvider for TrimRecordingProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let mut calls = self.calls.lock().expect("mock calls lock");
         let idx = *calls;
         *calls += 1;
@@ -1472,7 +1464,9 @@ async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed()
         Arc::clone(&diff_floor),
     ));
 
-    let stream = TcpStream::connect(addr).await.expect("connect mock renderer");
+    let stream = TcpStream::connect(addr)
+        .await
+        .expect("connect mock renderer");
 
     // No modal is expected: only Continue (node 1) is ever clicked.
     let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
@@ -1595,9 +1589,7 @@ async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed()
     // And the reference snapshot itself must actually be gone from
     // the history the model sees on step 5 — not merely unused.
     assert!(
-        !observed[4]
-            .iter()
-            .any(|text| text.contains("epoch=2 url=")),
+        !observed[4].iter().any(|text| text.contains("epoch=2 url=")),
         "the step-1 snapshot (epoch=2) must have been trimmed from the history by step 5"
     );
 }

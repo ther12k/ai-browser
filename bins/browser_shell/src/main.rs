@@ -57,8 +57,14 @@ pub enum ShellWakeEvent {
     /// after its `Completed` progress event.
     SubagentCompleted(SubagentArtifact),
     ModalRequested(ModalPrompt),
-    DomEpochAdvanced { tab_id: TabId, new_epoch: DomEpoch },
-    FramePresented { tab_id: TabId, frame: ShmFrameDescriptor },
+    DomEpochAdvanced {
+        tab_id: TabId,
+        new_epoch: DomEpoch,
+    },
+    FramePresented {
+        tab_id: TabId,
+        frame: ShmFrameDescriptor,
+    },
     NavigationCommitted {
         tab_id: TabId,
         url: String,
@@ -168,41 +174,34 @@ impl GpuState {
             None,
             None,
         );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("tab_texture_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float {
-                                filterable: true,
-                            },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tab_texture_bind_group_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(
-                            wgpu::SamplerBindingType::Filtering,
-                        ),
-                        count: None,
-                    },
-                ],
-            });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("shell_pipeline_layout"),
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[],
-            });
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shell_pipeline_layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
         let viewport_pipeline = Self::make_pipeline(
             &device,
             "viewport_pipeline",
@@ -526,8 +525,7 @@ impl BrowserShellApp {
         };
         if let Some(gpu) = self.gpu.as_mut() {
             let platform_output = std::mem::take(&mut full_output.platform_output);
-            gpu.egui_state
-                .handle_platform_output(&win, platform_output);
+            gpu.egui_state.handle_platform_output(&win, platform_output);
         }
 
         self.last_viewport_rect = (
@@ -558,8 +556,7 @@ impl BrowserShellApp {
                 .filter(|n| n.interactive)
                 .map(|n| (n.id, n.bounds))
                 .collect();
-            som_instances =
-                build_som_instances(&boxes, snap.viewport.width, snap.viewport.height);
+            som_instances = build_som_instances(&boxes, snap.viewport.width, snap.viewport.height);
         }
         let som_count = som_instances.len().min(MAX_SOM_INSTANCES) as u32;
         if som_count > 0 {
@@ -574,10 +571,8 @@ impl BrowserShellApp {
         let (surf_w, surf_h) = (gpu.config.width, gpu.config.height);
         let sx = ((viewport_rect.min.x * scale).max(0.0) as u32).min(surf_w);
         let sy = ((viewport_rect.min.y * scale).max(0.0) as u32).min(surf_h);
-        let sw = ((viewport_rect.width() * scale).max(0.0) as u32)
-            .min(surf_w.saturating_sub(sx));
-        let sh = ((viewport_rect.height() * scale).max(0.0) as u32)
-            .min(surf_h.saturating_sub(sy));
+        let sw = ((viewport_rect.width() * scale).max(0.0) as u32).min(surf_w.saturating_sub(sx));
+        let sh = ((viewport_rect.height() * scale).max(0.0) as u32).min(surf_h.saturating_sub(sy));
 
         // --- Acquire the surface texture (reconfigure on Lost/Outdated). ---
         let surface_texture = match gpu.surface.get_current_texture() {
@@ -602,9 +597,7 @@ impl BrowserShellApp {
             pixels_per_point,
             ..
         } = full_output;
-        let paint_jobs = self
-            .egui_ctx
-            .tessellate(shapes, pixels_per_point);
+        let paint_jobs = self.egui_ctx.tessellate(shapes, pixels_per_point);
         for (id, delta) in &textures_delta.set {
             gpu.egui_renderer
                 .update_texture(&gpu.device, &gpu.queue, *id, delta);
@@ -621,11 +614,11 @@ impl BrowserShellApp {
             size_in_pixels: [surf_w, surf_h],
             pixels_per_point: scale,
         };
-        let mut encoder = gpu.device.create_command_encoder(
-            &wgpu::CommandEncoderDescriptor {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("shell_frame"),
-            },
-        );
+            });
         let egui_cmd_buffers = gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -762,9 +755,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 // Forward to egui_winit first; egui-consumed input must not
                 // reach the viewport mouse handling below.
                 let consumed = match (&self.window, self.gpu.as_mut()) {
-                    (Some(win), Some(gpu)) => {
-                        gpu.egui_state.on_window_event(win, &event).consumed
-                    }
+                    (Some(win), Some(gpu)) => gpu.egui_state.on_window_event(win, &event).consumed,
                     _ => false,
                 };
                 match &event {
@@ -775,8 +766,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                             .map(|w| w.scale_factor() as f32)
                             .unwrap_or(1.0)
                             .max(f32::EPSILON);
-                        self.cursor_pos =
-                            (position.x as f32 / scale, position.y as f32 / scale);
+                        self.cursor_pos = (position.x as f32 / scale, position.y as f32 / scale);
                     }
                     WindowEvent::ModifiersChanged(mods) => {
                         let state = mods.state();
@@ -791,9 +781,11 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     return;
                 }
                 match event {
-                    WindowEvent::MouseInput { state, button, .. }
-                        if state == winit::event::ElementState::Pressed =>
-                    {
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        button,
+                        ..
+                    } => {
                         // If human clicks inside the viewport while the subagent is running,
                         // immediately honor Take Over rather than racing synthetic actions.
                         // That click itself never reaches the page (issue #56 guard).
@@ -826,16 +818,14 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                             input,
                         );
                     }
-                    WindowEvent::KeyboardInput { event: key_event, .. }
-                        if key_event.state == winit::event::ElementState::Pressed =>
-                    {
+                    WindowEvent::KeyboardInput {
+                        event: key_event, ..
+                    } if key_event.state == winit::event::ElementState::Pressed => {
                         use winit::keyboard::{Key, NamedKey};
                         let key = match &key_event.logical_key {
                             Key::Named(NamedKey::Enter) => "Enter".to_string(),
                             Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
-                            Key::Character(text) if text.chars().count() == 1 => {
-                                text.to_string()
-                            }
+                            Key::Character(text) if text.chars().count() == 1 => text.to_string(),
                             _ => return,
                         };
                         let input = human_input::ViewportInput::Key {
@@ -960,10 +950,7 @@ fn router_from_env() -> Arc<ModelRouter> {
                 ModelTier::LocalPrivate,
                 ModelEndpoint {
                     provider: Arc::new(OpenAiCompatProvider::new(
-                        "ollama",
-                        base_url,
-                        None,
-                        local_caps,
+                        "ollama", base_url, None, local_caps,
                     )),
                     model_id: "llama3.1".to_string(),
                     max_output_tokens: 4096,
@@ -1044,6 +1031,7 @@ async fn run_subagent_dispatcher(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // shell wiring: each arg is a distinct channel/handle
 async fn run_ipc_bridge(
     proxy: EventLoopProxy<ShellWakeEvent>,
     client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
@@ -1151,16 +1139,14 @@ async fn run_ipc_bridge(
                         frame,
                     })
                 }
-                RendererToShell::NavigationCommitted {
-                    url,
-                    title,
-                    epoch,
-                } => Some(ShellWakeEvent::NavigationCommitted {
-                    tab_id: TabId(1),
-                    url,
-                    title,
-                    epoch,
-                }),
+                RendererToShell::NavigationCommitted { url, title, epoch } => {
+                    Some(ShellWakeEvent::NavigationCommitted {
+                        tab_id: TabId(1),
+                        url,
+                        title,
+                        epoch,
+                    })
+                }
                 _ => None,
             };
             if let Some(event) = event {

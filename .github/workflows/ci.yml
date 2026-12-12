@@ -46,6 +46,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies & build artifacts
         uses: Swatinem/rust-cache@v2
@@ -54,11 +55,37 @@ jobs:
           # correctly invalidates the cache
           shared-key: "ci"
 
+      # Format gate excludes the append-only, sha-pinned
+      # redteam file: rustfmt would rewrite its base bytes.
+      - name: Check formatting (gate)
+        run: |
+          cargo fmt --all
+          git diff --exit-code -- . ':!crates/ai_bridge/tests/redteam_security.rs'
+          # Restore the protected file to its checked-out
+          # bytes so later steps compile/test the exact
+          # committed file, not the reformatted copy.
+          git checkout -- crates/ai_bridge/tests/redteam_security.rs
+
+      - name: Clippy (gate, zero warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Check workspace (incl. tests)
         run: cargo check --workspace --tests --locked
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      # The Chromium differential oracle is a required gate
+      # in CI (locally it stays optional): a skipped oracle
+      # must not pass silently before layout work.
+      - name: Chromium oracle differential (gate)
+        env:
+          AI_BROWSER_REQUIRE_CHROMIUM_ORACLE: "1"
+        run: |
+          CHROMIUM_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          echo "chromium binary: ${CHROMIUM_BIN:-none}"
+          export CHROMIUM_BIN
+          scripts/agent_visual_verify.sh centered_card
 
       - name: Build workspace
         run: cargo build --workspace --locked

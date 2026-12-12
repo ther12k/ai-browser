@@ -122,11 +122,7 @@ impl CssDiagnostics {
     /// True when at least one diagnostic was dropped at the
     /// cap (or a `Truncated` diagnostic was recorded).
     pub fn is_truncated(&self) -> bool {
-        self.truncated
-            || self
-                .entries
-                .iter()
-                .any(|e| e.kind == DiagKind::Truncated)
+        self.truncated || self.entries.iter().any(|e| e.kind == DiagKind::Truncated)
     }
 
     pub fn is_empty(&self) -> bool {

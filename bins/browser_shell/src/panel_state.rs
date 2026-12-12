@@ -1,11 +1,9 @@
-use std::collections::VecDeque;
-use std::time::Instant;
 use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::policy::RiskReason;
-use ai_bridge::subagent::{
-    HandoffState, SubagentArtifact, SubagentProgressEvent, SubagentStatus,
-};
+use ai_bridge::subagent::{HandoffState, SubagentArtifact, SubagentProgressEvent, SubagentStatus};
 use ipc_proto::types::{DomEpoch, TabId};
+use std::collections::VecDeque;
+use std::time::Instant;
 use tokio::sync::watch;
 
 pub enum PanelPhase {
@@ -66,7 +64,10 @@ pub enum PanelUiAction {
     ApproveModal,
     RejectModal,
     DismissFinished,
-    StartTask { goal: String, start_url: Option<String> },
+    StartTask {
+        goal: String,
+        start_url: Option<String>,
+    },
 }
 
 pub struct TabSidePanelState {
@@ -133,9 +134,18 @@ impl TabSidePanelState {
                     vision_active: false,
                 };
             }
-            SubagentProgressEvent::StepStarted { step, tier, summary } => {
+            SubagentProgressEvent::StepStarted {
+                step,
+                tier,
+                summary,
+            } => {
                 self.push_card(CardBadge::Step, format!("Step {step} ({tier:?})"), summary);
-                if let PanelPhase::Running { current_step, vision_active, .. } = &mut self.phase {
+                if let PanelPhase::Running {
+                    current_step,
+                    vision_active,
+                    ..
+                } = &mut self.phase
+                {
                     *current_step = step;
                     *vision_active = matches!(tier, ai_bridge::provider::ModelTier::Vision);
                 }
@@ -150,7 +160,10 @@ impl TabSidePanelState {
                     *vision_active = true;
                 }
             }
-            SubagentProgressEvent::WaitingForUserApproval { step, action_summary } => {
+            SubagentProgressEvent::WaitingForUserApproval {
+                step,
+                action_summary,
+            } => {
                 self.push_card(
                     CardBadge::Approval,
                     format!("Awaiting confirmation • Step {step}"),
@@ -190,7 +203,10 @@ impl TabSidePanelState {
                     _ => CardBadge::Error,
                 };
                 self.push_card(badge, format!("Finished: {status:?}"), String::new());
-                self.phase = PanelPhase::Finished { status, artifact: None };
+                self.phase = PanelPhase::Finished {
+                    status,
+                    artifact: None,
+                };
                 self.handoff_tx = None;
             }
         }
@@ -220,9 +236,12 @@ impl TabSidePanelState {
     pub fn on_modal_prompt(&mut self, prompt: ModalPrompt) {
         let stale = prompt.request.approval_key.epoch != self.latest_epoch;
         let (task_id, goal, current_step) = match &self.phase {
-            PanelPhase::Running { task_id, goal, current_step, .. } => {
-                (task_id.clone(), goal.clone(), *current_step)
-            }
+            PanelPhase::Running {
+                task_id,
+                goal,
+                current_step,
+                ..
+            } => (task_id.clone(), goal.clone(), *current_step),
             _ => ("ad-hoc".into(), "Interactive action".into(), 0),
         };
 
@@ -295,8 +314,16 @@ impl TabSidePanelState {
                 let _ = pending_modal.prompt.responder.send(final_vote);
 
                 self.push_card(
-                    if final_vote { CardBadge::Done } else { CardBadge::Error },
-                    if final_vote { "Action approved" } else { "Action rejected" },
+                    if final_vote {
+                        CardBadge::Done
+                    } else {
+                        CardBadge::Error
+                    },
+                    if final_vote {
+                        "Action approved"
+                    } else {
+                        "Action rejected"
+                    },
                     pending_modal.prompt.request.summary,
                 );
                 self.phase = PanelPhase::Running {
@@ -310,12 +337,7 @@ impl TabSidePanelState {
         }
     }
 
-    fn push_card(
-        &mut self,
-        badge: CardBadge,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-    ) {
+    fn push_card(&mut self, badge: CardBadge, title: impl Into<String>, detail: impl Into<String>) {
         if self.cards.len() == 64 {
             self.cards.pop_front();
         }
@@ -333,7 +355,10 @@ pub fn format_risk_reason(reason: &RiskReason) -> String {
             format!("High-impact button label matches \"{kw}\"")
         }
         RiskReason::FormSubmission => "Submits form data via Enter key".into(),
-        RiskReason::CrossOriginNavigation { from_origin, to_origin } => {
+        RiskReason::CrossOriginNavigation {
+            from_origin,
+            to_origin,
+        } => {
             format!("Leaves origin {from_origin} -> {to_origin}")
         }
         RiskReason::SuspectedUrlExfiltration { query_len } => {
@@ -342,7 +367,9 @@ pub fn format_risk_reason(reason: &RiskReason) -> String {
         RiskReason::SensitiveTextPayload => {
             "Typed text resembles a payment card or API secret".into()
         }
-        RiskReason::OpaqueCanvasInteraction => "Click targets an opaque canvas/WebGL surface".into(),
+        RiskReason::OpaqueCanvasInteraction => {
+            "Click targets an opaque canvas/WebGL surface".into()
+        }
         RiskReason::PartiallyOccludedTarget => {
             "Target control is partially covered by another element".into()
         }
@@ -467,14 +494,20 @@ mod tests {
         panel.on_dom_epoch_advanced(DomEpoch(5));
         let (prompt, mut modal_rx) = modal_prompt(DomEpoch(5));
         panel.on_modal_prompt(prompt);
-        let PanelPhase::WaitingForApproval { ref pending_modal, .. } = panel.phase else {
+        let PanelPhase::WaitingForApproval {
+            ref pending_modal, ..
+        } = panel.phase
+        else {
             panic!("expected WaitingForApproval after modal prompt");
         };
         assert!(!pending_modal.epoch_invalidated);
         assert!(panel.shows_agent_control_ring());
 
         panel.on_dom_epoch_advanced(DomEpoch(6));
-        let PanelPhase::WaitingForApproval { ref pending_modal, .. } = panel.phase else {
+        let PanelPhase::WaitingForApproval {
+            ref pending_modal, ..
+        } = panel.phase
+        else {
             panic!("expected WaitingForApproval after epoch advance");
         };
         assert!(pending_modal.epoch_invalidated);
@@ -497,10 +530,7 @@ mod tests {
         panel.on_dom_epoch_advanced(DomEpoch(5));
         let (prompt, mut modal_rx) = modal_prompt(DomEpoch(5));
         panel.on_modal_prompt(prompt);
-        assert!(matches!(
-            panel.phase,
-            PanelPhase::WaitingForApproval { .. }
-        ));
+        assert!(matches!(panel.phase, PanelPhase::WaitingForApproval { .. }));
 
         panel.handle_ui_action(PanelUiAction::CancelTask);
         assert_eq!(

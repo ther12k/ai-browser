@@ -60,8 +60,7 @@ fn golden_fixtures_pass_all_three_gates() {
                 baseline_path.display()
             )
         });
-        let baseline: Baseline =
-            serde_json::from_str(&raw).expect("baseline JSON parses");
+        let baseline: Baseline = serde_json::from_str(&raw).expect("baseline JSON parses");
         let report = evaluate(&rendered, &baseline);
         assert!(
             report.passed(),
@@ -135,8 +134,16 @@ fn diff_within_tolerance_geometry_passes_complete_verdict() {
         .collect::<Vec<_>>()
         .join("\n");
     let report = evaluate(&rendered, &baseline);
-    assert!(report.snapshot_ok, "identity must match: {:?}", report.notes);
-    assert!(report.passed(), "within-tolerance must pass: {:?}", report.notes);
+    assert!(
+        report.snapshot_ok,
+        "identity must match: {:?}",
+        report.notes
+    );
+    assert!(
+        report.passed(),
+        "within-tolerance must pass: {:?}",
+        report.notes
+    );
 }
 
 #[test]
@@ -150,10 +157,7 @@ fn diff_unexpected_improvement_fails_until_baseline_promoted() {
     baseline.geometry_drift_px = 3.0;
     baseline.raster_exact = false;
     let report = evaluate(&rendered, &baseline);
-    assert_eq!(
-        report.geometry_verdict,
-        DiffVerdict::UnexpectedImprovement
-    );
+    assert_eq!(report.geometry_verdict, DiffVerdict::UnexpectedImprovement);
     assert_eq!(report.raster_verdict, DiffVerdict::UnexpectedImprovement);
     assert!(!report.passed());
 }

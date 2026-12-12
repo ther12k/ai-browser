@@ -21,19 +21,9 @@ use ipc_proto::messages::{MouseButton, ShellToRenderer};
 /// `WindowEvent`s in `window_event`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewportInput {
-    Click {
-        x: f32,
-        y: f32,
-        button: MouseButton,
-    },
-    Key {
-        key: String,
-        modifiers: u8,
-    },
-    Scroll {
-        delta_x: f32,
-        delta_y: f32,
-    },
+    Click { x: f32, y: f32, button: MouseButton },
+    Key { key: String, modifiers: u8 },
+    Scroll { delta_x: f32, delta_y: f32 },
 }
 
 /// Decide whether one human input event is forwarded to the

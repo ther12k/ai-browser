@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
 use ipc_proto::messages::DiffError;
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticDiff, SemanticNode, SemanticSnapshot};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitReport {
@@ -16,7 +16,10 @@ pub struct SemanticHistory {
 
 impl SemanticHistory {
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity >= 2, "SemanticHistory requires capacity of at least 2");
+        assert!(
+            capacity >= 2,
+            "SemanticHistory requires capacity of at least 2"
+        );
         Self {
             capacity,
             ring: VecDeque::with_capacity(capacity),

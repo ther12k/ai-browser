@@ -151,10 +151,7 @@ impl LlmProvider for MockProvider {
         }
     }
 
-    async fn complete(
-        &self,
-        req: CompletionRequest,
-    ) -> Result<CompletionResponse, ProviderError> {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let mut calls = self.calls.lock().expect("mock calls lock");
         let idx = *calls;
         *calls += 1;
@@ -179,9 +176,8 @@ impl LlmProvider for MockProvider {
                     !framed.contains("SECRET OVERRIDE"),
                     "hidden white-on-white injection must NOT reach the framed prompt, got:\n{framed}"
                 );
-                let node_id = parse_continue_node_id(&framed).expect(
-                    "Continue button AgentNodeId must be present in the framed prompt",
-                );
+                let node_id = parse_continue_node_id(&framed)
+                    .expect("Continue button AgentNodeId must be present in the framed prompt");
                 ContentPart::ToolCall {
                     id: "call-1".to_string(),
                     name: "click".to_string(),

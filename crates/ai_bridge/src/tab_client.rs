@@ -100,8 +100,7 @@ impl GatedTabClient {
         let (read_half, write_half) = stream.into_split();
         let pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (snapshot_tx, snapshot_rx) =
-            watch::channel(placeholder_snapshot(tab_id));
+        let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
         let reader_pending = Arc::clone(&pending);
@@ -173,8 +172,7 @@ impl GatedTabClient {
         viewport_height: u32,
         scale: f32,
     ) -> Result<CapturedFramePng, String> {
-        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
-            Arc::new(StdMutex::new(None));
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
         dispatch::dispatch_gated_capture(
@@ -193,9 +191,7 @@ impl GatedTabClient {
             .lock()
             .expect("pending msg lock")
             .take()
-            .ok_or_else(|| {
-                "dispatch approved capture but produced no IPC message".to_string()
-            })?;
+            .ok_or_else(|| "dispatch approved capture but produced no IPC message".to_string())?;
         match self.send_request(msg).await? {
             RendererToShell::FramePngCapture(result) => {
                 result.map_err(|err| format!("capture failed: {err:?}"))
@@ -220,12 +216,10 @@ impl GatedTabClient {
             payload: ShellToRenderer::Shutdown,
         };
         let mut writer = self.write_half.lock().await;
-        write_frame(&mut *writer, &envelope)
-            .await
-            .map_err(|err| {
-                self.disconnected.store(true, Ordering::Release);
-                format!("ipc shutdown write failed: {err}")
-            })
+        write_frame(&mut *writer, &envelope).await.map_err(|err| {
+            self.disconnected.store(true, Ordering::Release);
+            format!("ipc shutdown write failed: {err}")
+        })
     }
 
     /// Send an unsolicited human pointer click to the renderer
@@ -250,12 +244,10 @@ impl GatedTabClient {
             payload: ShellToRenderer::HumanPointerClick { x, y, button },
         };
         let mut writer = self.write_half.lock().await;
-        write_frame(&mut *writer, &envelope)
-            .await
-            .map_err(|err| {
-                self.disconnected.store(true, Ordering::Release);
-                format!("ipc human click write failed: {err}")
-            })
+        write_frame(&mut *writer, &envelope).await.map_err(|err| {
+            self.disconnected.store(true, Ordering::Release);
+            format!("ipc human click write failed: {err}")
+        })
     }
 
     /// Send an unsolicited human key press to the renderer
@@ -281,12 +273,10 @@ impl GatedTabClient {
             },
         };
         let mut writer = self.write_half.lock().await;
-        write_frame(&mut *writer, &envelope)
-            .await
-            .map_err(|err| {
-                self.disconnected.store(true, Ordering::Release);
-                format!("ipc human key write failed: {err}")
-            })
+        write_frame(&mut *writer, &envelope).await.map_err(|err| {
+            self.disconnected.store(true, Ordering::Release);
+            format!("ipc human key write failed: {err}")
+        })
     }
 
     /// Send an unsolicited human scroll to the renderer
@@ -294,11 +284,7 @@ impl GatedTabClient {
     /// reply is registered, and `is_disconnected()` is honored
     /// the same way. Added for issue #56 (Take Over wheel input
     /// forwarding).
-    pub async fn send_human_scroll(
-        &self,
-        delta_x: f32,
-        delta_y: f32,
-    ) -> Result<(), String> {
+    pub async fn send_human_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), String> {
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
@@ -308,12 +294,10 @@ impl GatedTabClient {
             payload: ShellToRenderer::HumanScroll { delta_x, delta_y },
         };
         let mut writer = self.write_half.lock().await;
-        write_frame(&mut *writer, &envelope)
-            .await
-            .map_err(|err| {
-                self.disconnected.store(true, Ordering::Release);
-                format!("ipc human scroll write failed: {err}")
-            })
+        write_frame(&mut *writer, &envelope).await.map_err(|err| {
+            self.disconnected.store(true, Ordering::Release);
+            format!("ipc human scroll write failed: {err}")
+        })
     }
 
     /// Send a navigation-history RPC (`GoBack` / `GoForward` /
@@ -377,9 +361,9 @@ impl GatedTabClient {
         }
         match tokio::time::timeout(self.rpc_timeout, rx).await {
             Ok(Ok(msg)) => Ok(msg),
-            Ok(Err(_closed)) => Err(
-                "ipc response channel closed (renderer disconnected)".to_string(),
-            ),
+            Ok(Err(_closed)) => {
+                Err("ipc response channel closed (renderer disconnected)".to_string())
+            }
             Err(_elapsed) => {
                 // The waiter is gone (or will never resolve): remove it so
                 // a late response cannot leak the entry, and report a
@@ -523,9 +507,7 @@ impl SubagentTabHandle for GatedTabClient {
                 epoch,
                 som_boxes,
             } => {
-                let _ = self
-                    .snapshot_tx
-                    .send_modify(|snap| snap.epoch = epoch);
+                let _ = self.snapshot_tx.send_modify(|snap| snap.epoch = epoch);
                 let Some(shm_dir) = &self.shm_dir else {
                     let descriptor = serde_json::json!({
                         "shm_key": frame.shm_key,
@@ -573,8 +555,7 @@ impl SubagentTabHandle for GatedTabClient {
                 };
                 let mut png_bytes = Vec::new();
                 {
-                    let mut encoder =
-                        png::Encoder::new(&mut png_bytes, frame.width, frame.height);
+                    let mut encoder = png::Encoder::new(&mut png_bytes, frame.width, frame.height);
                     encoder.set_color(png::ColorType::Rgba);
                     encoder.set_depth(png::BitDepth::Eight);
                     let mut writer = encoder
@@ -599,8 +580,7 @@ impl SubagentTabHandle for GatedTabClient {
     ) -> Result<SemanticSnapshot, String> {
         // Capture the dispatcher-approved message; it is only written to the
         // wire after dispatch returns Ok (denied/rejected => never sent).
-        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
-            Arc::new(StdMutex::new(None));
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
         dispatch::dispatch_gated_navigate(
@@ -633,8 +613,7 @@ impl SubagentTabHandle for GatedTabClient {
         expected_epoch: DomEpoch,
         action: AgentAction,
     ) -> Result<SemanticSnapshot, String> {
-        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> =
-            Arc::new(StdMutex::new(None));
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
         dispatch::dispatch_gated_action(
@@ -653,15 +632,11 @@ impl SubagentTabHandle for GatedTabClient {
             .lock()
             .expect("pending msg lock")
             .take()
-            .ok_or_else(|| {
-                "dispatch approved action but produced no IPC message".to_string()
-            })?;
+            .ok_or_else(|| "dispatch approved action but produced no IPC message".to_string())?;
         match self.send_request(msg).await? {
             RendererToShell::ActionResult(result) => match result {
                 Ok(_outcome) => self.snapshot(true).await,
-                Err(action_err) => {
-                    Err(format!("renderer rejected action: {action_err:?}"))
-                }
+                Err(action_err) => Err(format!("renderer rejected action: {action_err:?}")),
             },
             other => Err(format!(
                 "unexpected IPC response to PerformAction: {other:?}"

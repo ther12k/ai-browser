@@ -199,8 +199,18 @@ pub struct ResolvedStyle {
     pub text_color: Rgba,
 }
 
-pub const DEFAULT_TEXT_COLOR: Rgba = Rgba { r: 20, g: 20, b: 20, a: 1.0 };
-pub const DEFAULT_BG_COLOR: Rgba = Rgba { r: 255, g: 255, b: 255, a: 1.0 };
+pub const DEFAULT_TEXT_COLOR: Rgba = Rgba {
+    r: 20,
+    g: 20,
+    b: 20,
+    a: 1.0,
+};
+pub const DEFAULT_BG_COLOR: Rgba = Rgba {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 1.0,
+};
 pub const DEFAULT_FONT_SIZE_PX: f32 = 16.0;
 
 fn apply_spacing_side(spacing: &mut Spacing, side: usize, value: &str, allow_auto: bool) {
@@ -395,18 +405,16 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         // recognized no-op (see FINDINGS), not an error.
         "font-family" => {}
         "overflow" => {
-            style.overflow_hidden =
-                value == "hidden" || value == "clip" || value == "scroll";
+            style.overflow_hidden = value == "hidden" || value == "clip" || value == "scroll";
         }
-        "overflow-x" | "overflow-y" => {
-            if value == "hidden" || value == "clip" || value == "scroll" {
-                style.overflow_hidden = true;
-            }
+        "overflow-x" | "overflow-y"
+            if (value == "hidden" || value == "clip" || value == "scroll") =>
+        {
+            style.overflow_hidden = true;
         }
         _ => {}
     }
 }
-
 
 /// One `property: value` declaration, with `!important`
 /// already split off the value by the cssparser declaration
@@ -510,17 +518,25 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
     let valid = match property {
         "display" => matches!(
             value.as_str(),
-            "none" | "block" | "flex" | "inline" | "inline-block" | "inline-flex"
-                | "grid" | "inline-grid" | "contents" | "list-item" | "table"
-                | "table-row" | "table-cell"
+            "none"
+                | "block"
+                | "flex"
+                | "inline"
+                | "inline-block"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "contents"
+                | "list-item"
+                | "table"
+                | "table-row"
+                | "table-cell"
         ),
         "flex-direction" => matches!(
             value.as_str(),
             "row" | "row-reverse" | "column" | "column-reverse"
         ),
-        "width" | "height" | "min-width" => {
-            value == "auto" || parse_dimension(&value).is_some()
-        }
+        "width" | "height" | "min-width" => value == "auto" || parse_dimension(&value).is_some(),
         "max-width" => value == "none" || parse_dimension(&value).is_some(),
         "padding" => parse_spacing(&value, false).is_some(),
         "margin" => parse_spacing(&value, true).is_some(),
@@ -542,20 +558,31 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
         "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
         "opacity" => parse_opacity(&value).is_some(),
         "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
-        "font-size" => parse_length(&value).is_some()
-            || matches!(
-                value.as_str(),
-                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large"
-                    | "xx-large" | "smaller" | "larger"
-            ),
+        "font-size" => {
+            parse_length(&value).is_some()
+                || matches!(
+                    value.as_str(),
+                    "xx-small"
+                        | "x-small"
+                        | "small"
+                        | "medium"
+                        | "large"
+                        | "x-large"
+                        | "xx-large"
+                        | "smaller"
+                        | "larger"
+                )
+        }
         "color" | "background-color" => parse_color(&value).is_some(),
         "background" => parse_color(&value).is_some(),
         "text-align" => matches!(
             value.as_str(),
             "left" | "right" | "center" | "justify" | "start" | "end"
         ),
-        "font-weight" => matches!(value.as_str(), "normal" | "bold" | "bolder" | "lighter")
-            || value.parse::<u32>().is_ok(),
+        "font-weight" => {
+            matches!(value.as_str(), "normal" | "bold" | "bolder" | "lighter")
+                || value.parse::<u32>().is_ok()
+        }
         "text-decoration" | "text-decoration-line" => {
             value == "none"
                 || value
@@ -586,11 +613,13 @@ fn apply_declarations(style: &mut ParsedStyle, decls: &[CssDeclaration]) {
 /// Parse the `style` attribute (plus `aria-hidden` / `hidden`-related attrs)
 /// of one element into a `ParsedStyle`.
 pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
 
     if let Some(raw) = attrs.get("style") {
         apply_declarations(&mut style, &parse_declaration_list(raw));
@@ -606,11 +635,13 @@ pub fn parse_style_with_diagnostics(
     attrs: &HashMap<String, String>,
     diag: &mut CssDiagnostics,
 ) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
     if let Some(raw) = attrs.get("style") {
         apply_declarations(
             &mut style,
@@ -758,9 +789,7 @@ fn parse_media_query(prelude: &str) -> (MediaQuery, Option<String>) {
                         };
                         let px = match parse_length(raw.trim())? {
                             LengthSpec::Px(px) => px,
-                            LengthSpec::Em(em) | LengthSpec::Rem(em) => {
-                                em * DEFAULT_FONT_SIZE_PX
-                            }
+                            LengthSpec::Em(em) | LengthSpec::Rem(em) => em * DEFAULT_FONT_SIZE_PX,
                             _ => return None,
                         };
                         Some((is_max, px))
@@ -772,9 +801,7 @@ fn parse_media_query(prelude: &str) -> (MediaQuery, Option<String>) {
                             let head: String = term
                                 .trim_matches(|c| c == '(' || c == ')')
                                 .chars()
-                                .take_while(|c| {
-                                    c.is_ascii_alphanumeric() || *c == '-'
-                                })
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
                                 .collect();
                             unknown.get_or_insert(if head.is_empty() {
                                 "media".to_string()
@@ -826,16 +853,8 @@ impl Stylesheet {
 
     /// [`Stylesheet::parse`] recording into bounded `diag`
     /// (reset first when `epoch` is a new `DomEpoch`).
-    pub fn parse_with_diagnostics(
-        css: &str,
-        epoch: DomEpoch,
-        diag: &mut CssDiagnostics,
-    ) -> Self {
-        Self::parse_all_with_diagnostics(
-            std::slice::from_ref(&css.to_string()),
-            epoch,
-            diag,
-        )
+    pub fn parse_with_diagnostics(css: &str, epoch: DomEpoch, diag: &mut CssDiagnostics) -> Self {
+        Self::parse_all_with_diagnostics(std::slice::from_ref(&css.to_string()), epoch, diag)
     }
 
     /// [`Stylesheet::parse_all`] with bounded diagnostics and
@@ -917,11 +936,13 @@ pub fn cascaded_style(
     stylesheet: &Stylesheet,
     viewport_width: f32,
 ) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
 
     let classes: Vec<&str> = attrs
         .get("class")
@@ -929,9 +950,10 @@ pub fn cascaded_style(
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
-    // (tier, specificity, order, declaration); inline tiers use
-    // a dummy specificity and their position in the attribute.
-    let mut matched: Vec<(u8, (u32, u32, u32), usize, &CssDeclaration)> = Vec::new();
+    // Inline tiers use a dummy specificity and their position
+    // in the attribute as order.
+    type MatchedDecl<'a> = (u8, (u32, u32, u32), usize, &'a CssDeclaration);
+    let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
     for rule in &stylesheet.rules {
         if rule
             .media
@@ -958,7 +980,7 @@ pub fn cascaded_style(
         let tier = if decl.important { 3 } else { 1 };
         matched.push((tier, (0, 0, 0), idx, decl));
     }
-    matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    matched.sort_by_key(|a| (a.0, a.1, a.2));
     for (_, _, _, decl) in matched {
         apply_declaration(&mut style, &decl.property, &decl.value);
     }
@@ -983,10 +1005,7 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
     collect_value_depth(input, 0)
 }
 
-fn collect_value_depth(
-    input: &mut cssparser::Parser,
-    depth: usize,
-) -> Result<(String, bool), ()> {
+fn collect_value_depth(input: &mut cssparser::Parser, depth: usize) -> Result<(String, bool), ()> {
     if depth > MAX_VALUE_NESTING_DEPTH {
         return Err(());
     }
@@ -1007,8 +1026,8 @@ fn collect_value_depth(
                 // invalidates the declaration.
                 input.skip_whitespace();
                 match input.next_including_whitespace_and_comments() {
-                    Ok(cssparser::Token::Ident(name))
-                        if name.eq_ignore_ascii_case("important") => {}
+                    Ok(cssparser::Token::Ident(name)) if name.eq_ignore_ascii_case("important") => {
+                    }
                     _ => return Err(()),
                 }
                 input.skip_whitespace();
@@ -1022,9 +1041,8 @@ fn collect_value_depth(
                 out.push('(');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value_depth(inner, depth + 1).map_err(|_| {
-                            cssparser::ParseError::<()>::unexpected_token()
-                        })
+                        collect_value_depth(inner, depth + 1)
+                            .map_err(|_| cssparser::ParseError::<()>::unexpected_token())
                     })
                     .map_err(|_| ())?;
                 out.push_str(&inner.0);
@@ -1034,9 +1052,8 @@ fn collect_value_depth(
                 out.push('(');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value_depth(inner, depth + 1).map_err(|_| {
-                            cssparser::ParseError::<()>::unexpected_token()
-                        })
+                        collect_value_depth(inner, depth + 1)
+                            .map_err(|_| cssparser::ParseError::<()>::unexpected_token())
                     })
                     .map_err(|_| ())?;
                 out.push_str(&inner.0);
@@ -1046,9 +1063,8 @@ fn collect_value_depth(
                 out.push('[');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value_depth(inner, depth + 1).map_err(|_| {
-                            cssparser::ParseError::<()>::unexpected_token()
-                        })
+                        collect_value_depth(inner, depth + 1)
+                            .map_err(|_| cssparser::ParseError::<()>::unexpected_token())
                     })
                     .map_err(|_| ())?;
                 out.push_str(&inner.0);
@@ -1058,9 +1074,8 @@ fn collect_value_depth(
                 out.push('{');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value_depth(inner, depth + 1).map_err(|_| {
-                            cssparser::ParseError::<()>::unexpected_token()
-                        })
+                        collect_value_depth(inner, depth + 1)
+                            .map_err(|_| cssparser::ParseError::<()>::unexpected_token())
                     })
                     .map_err(|_| ())?;
                 out.push_str(&inner.0);
@@ -1208,15 +1223,11 @@ fn selector_from_tokens(tokens: &[cssparser::Token]) -> SelectorItem {
                 i += 1;
             }
             cssparser::Token::Colon => match toks.get(i + 1) {
-                Some(cssparser::Token::Ident(name))
-                    if name.eq_ignore_ascii_case("link") =>
-                {
+                Some(cssparser::Token::Ident(name)) if name.eq_ignore_ascii_case("link") => {
                     link = true;
                     i += 2;
                 }
-                Some(cssparser::Token::Ident(name))
-                    if name.eq_ignore_ascii_case("visited") =>
-                {
+                Some(cssparser::Token::Ident(name)) if name.eq_ignore_ascii_case("visited") => {
                     visited = true;
                     i += 2;
                 }
@@ -1254,7 +1265,9 @@ fn collect_selector_list(input: &mut cssparser::Parser) -> Vec<SelectorItem> {
 /// Collect an at-rule prelude as normalised text (for
 /// `@media` query parsing and diagnostic keys).
 fn collect_prelude_text(input: &mut cssparser::Parser) -> String {
-    collect_value(input).map(|(text, _)| text).unwrap_or_default()
+    collect_value(input)
+        .map(|(text, _)| text)
+        .unwrap_or_default()
 }
 
 enum AtPrelude {
@@ -1455,7 +1468,9 @@ impl<'i> cssparser::AtRuleParser<'i> for SheetParser<'_> {
 pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) -> ResolvedStyle {
     let parent_opacity = parent.map(|p| p.effective_opacity).unwrap_or(1.0);
     let effective_opacity = parent_opacity * parsed.opacity.unwrap_or(1.0);
-    let parent_font = parent.map(|p| p.font_size_px).unwrap_or(DEFAULT_FONT_SIZE_PX);
+    let parent_font = parent
+        .map(|p| p.font_size_px)
+        .unwrap_or(DEFAULT_FONT_SIZE_PX);
     // `font-size` in em/% is relative to the parent, rem to
     // the root default; every other em length below is
     // relative to this element's own resolved font size.
@@ -1474,9 +1489,7 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     let resolve_dim = |dim: Option<DimensionSpec>| {
         dim.map(|dim| match dim {
             DimensionSpec::Em(em) => DimensionSpec::Length(font_size_px * em),
-            DimensionSpec::Rem(rem) => {
-                DimensionSpec::Length(DEFAULT_FONT_SIZE_PX * rem)
-            }
+            DimensionSpec::Rem(rem) => DimensionSpec::Length(DEFAULT_FONT_SIZE_PX * rem),
             other => other,
         })
     };
@@ -1644,15 +1657,54 @@ pub fn parse_color(value: &str) -> Option<Rgba> {
         return None;
     }
     Some(match v {
-        "white" => Rgba { r: 255, g: 255, b: 255, a: 1.0 },
-        "black" => Rgba { r: 0, g: 0, b: 0, a: 1.0 },
-        "gray" | "grey" => Rgba { r: 128, g: 128, b: 128, a: 1.0 },
-        "red" => Rgba { r: 255, g: 0, b: 0, a: 1.0 },
-        "green" => Rgba { r: 0, g: 128, b: 0, a: 1.0 },
-        "blue" => Rgba { r: 0, g: 0, b: 255, a: 1.0 },
-        "yellow" => Rgba { r: 255, g: 255, b: 0, a: 1.0 },
-        "transparent" => Rgba { r: 0, g: 0, b: 0, a: 0.0 },
+        "white" => Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0,
+        },
+        "black" => Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 1.0,
+        },
+        "gray" | "grey" => Rgba {
+            r: 128,
+            g: 128,
+            b: 128,
+            a: 1.0,
+        },
+        "red" => Rgba {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 1.0,
+        },
+        "green" => Rgba {
+            r: 0,
+            g: 128,
+            b: 0,
+            a: 1.0,
+        },
+        "blue" => Rgba {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 1.0,
+        },
+        "yellow" => Rgba {
+            r: 255,
+            g: 255,
+            b: 0,
+            a: 1.0,
+        },
+        "transparent" => Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0.0,
+        },
         _ => return None,
     })
 }
-
