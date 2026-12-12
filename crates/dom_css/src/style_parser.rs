@@ -21,11 +21,11 @@
 //! aria-hidden. Anything unrecognised is a diagnostic, never
 //! silently approximated, and never fails the whole document.
 //!
-//! `overflow: hidden` maps to `clips_children` on the layout box, **not** to
-//! `ComputedVisualStyle::clipped_to_zero`: an overflow-hidden container is
-//! still genuinely readable, it just clips its descendants. `clipped_to_zero`
-//! stays false; zero-area boxes are already dropped by the bounds check in
-//! `check_visual_honesty`.
+//! `overflow` is per-axis (`overflow: [x, y]` on the layout box, PR5),
+//! **not** `ComputedVisualStyle::clipped_to_zero`: an overflow-hidden
+//! container is still genuinely readable, it just clips its descendants.
+//! `clipped_to_zero` stays false; zero-area boxes are already dropped by
+//! the bounds check in `check_visual_honesty`.
 
 use std::collections::HashMap;
 
@@ -183,6 +183,36 @@ pub enum PointerEventsValue {
     None,
 }
 
+/// CSS `overflow` for one axis (PR5). `Hidden`/`Clip` clip
+/// descendants to the padding box without a scroll mechanism
+/// the agent can drive; `Scroll`/`Auto` clip and form a
+/// scroll container whose offset the renderer owns. The
+/// computed-value adjustment (a `visible` axis beside a
+/// non-`visible`/`clip` axis becomes `auto`, a `clip` axis
+/// becomes `hidden`) runs in `resolve_style`, so consumers
+/// always see the effective pair, never the authored mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowValue {
+    Visible,
+    Hidden,
+    Clip,
+    Scroll,
+    Auto,
+}
+
+impl OverflowValue {
+    /// Descendants are clipped to the padding box on this axis.
+    pub fn clips(self) -> bool {
+        !matches!(self, OverflowValue::Visible)
+    }
+
+    /// This axis forms a scroll container (`ScrollContainer`
+    /// action / human wheel can move its offset).
+    pub fn is_scrollable(self) -> bool {
+        matches!(self, OverflowValue::Scroll | OverflowValue::Auto)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionValue {
     Static,
@@ -266,7 +296,10 @@ pub struct ParsedStyle {
     pub border_radius: Option<LengthSpec>,
     pub color: Option<Rgba>,
     pub background_color: Option<Rgba>,
-    pub overflow_hidden: bool,
+    /// Computed `overflow` per axis `[x, y]` (PR5);
+    /// authored values pass through the computed-value
+    /// adjustment in `resolve_style`.
+    pub overflow: [OverflowValue; 2],
     pub aria_hidden: bool,
     /// Inherited text properties (PR #73 paint): `None` means
     /// inherit from the parent in `resolve_style`.
@@ -324,7 +357,7 @@ impl Default for ParsedStyle {
             border_radius: None,
             color: None,
             background_color: None,
-            overflow_hidden: false,
+            overflow: [OverflowValue::Visible; 2],
             aria_hidden: false,
             text_align: None,
             font_weight_bold: None,
@@ -1057,12 +1090,21 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         // recognized no-op (see FINDINGS), not an error.
         "font-family" => {}
         "overflow" => {
-            style.overflow_hidden = value == "hidden" || value == "clip" || value == "scroll";
+            // Invalid values keep the cascade winner, like
+            // every other property here.
+            if let Some(pair) = parse_overflow_shorthand(&value) {
+                style.overflow = pair;
+            }
         }
-        "overflow-x" | "overflow-y"
-            if (value == "hidden" || value == "clip" || value == "scroll") =>
-        {
-            style.overflow_hidden = true;
+        "overflow-x" => {
+            if let Some(v) = parse_overflow_value(&value) {
+                style.overflow[0] = v;
+            }
+        }
+        "overflow-y" => {
+            if let Some(v) = parse_overflow_value(&value) {
+                style.overflow[1] = v;
+            }
         }
         _ => {}
     }
@@ -1287,10 +1329,8 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
         }
         "line-height" => parse_line_height(&value).is_some(),
         "font-family" => !value.is_empty(),
-        "overflow" | "overflow-x" | "overflow-y" => matches!(
-            value.as_str(),
-            "visible" | "hidden" | "clip" | "scroll" | "auto"
-        ),
+        "overflow" => parse_overflow_shorthand(&value).is_some(),
+        "overflow-x" | "overflow-y" => parse_overflow_value(&value).is_some(),
         _ => return DeclarationStatus::Unsupported,
     };
     if valid {
@@ -2225,6 +2265,29 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
         parsed.flex_basis =
             FlexBasisValue::Dimension(resolve_dim(Some(dim)).expect("dimension stays dimension"));
     }
+    // Overflow computed-value adjustment (CSS Overflow §3,
+    // PR5): when one axis is neither `visible` nor `clip`,
+    // a `visible` other axis computes to `auto` and a `clip`
+    // other axis computes to `hidden` — a box cannot spill
+    // on one axis while clipping/scrolling on the other.
+    // `visible` beside `clip` (and vice versa) is left alone.
+    {
+        let [x, y] = parsed.overflow;
+        let adjust = |axis: OverflowValue, other: OverflowValue| match (axis, other) {
+            (OverflowValue::Visible, o)
+                if !matches!(o, OverflowValue::Visible | OverflowValue::Clip) =>
+            {
+                OverflowValue::Auto
+            }
+            (OverflowValue::Clip, o)
+                if !matches!(o, OverflowValue::Visible | OverflowValue::Clip) =>
+            {
+                OverflowValue::Hidden
+            }
+            (axis, _) => axis,
+        };
+        parsed.overflow = [adjust(x, y), adjust(y, x)];
+    }
     // Visibility is inherited; only an explicit `visible`
     // re-shows a descendant of a hidden ancestor. Text
     // nodes carry no authored visibility, so text under
@@ -2336,6 +2399,32 @@ pub fn parse_length_signed(value: &str) -> Option<LengthSpec> {
     } else {
         let num = v.strip_suffix("px").unwrap_or(v);
         finite(num.parse().ok()?).map(LengthSpec::Px)
+    }
+}
+
+fn parse_overflow_value(value: &str) -> Option<OverflowValue> {
+    Some(match value {
+        "visible" => OverflowValue::Visible,
+        "hidden" => OverflowValue::Hidden,
+        "clip" => OverflowValue::Clip,
+        "scroll" => OverflowValue::Scroll,
+        "auto" => OverflowValue::Auto,
+        _ => return None,
+    })
+}
+
+/// `overflow` shorthand: one value sets both axes, two values
+/// set `[x, y]` independently (CSS Overflow §3). Anything
+/// else is invalid and keeps the cascade winner.
+fn parse_overflow_shorthand(value: &str) -> Option<[OverflowValue; 2]> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    match parts.len() {
+        1 => parse_overflow_value(parts[0]).map(|v| [v, v]),
+        2 => Some([
+            parse_overflow_value(parts[0])?,
+            parse_overflow_value(parts[1])?,
+        ]),
+        _ => None,
     }
 }
 
