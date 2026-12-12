@@ -540,6 +540,69 @@ impl RendererState {
         self.shm.write_rgba_frame(&key, w, h, &rgba).ok()
     }
 
+    /// Human Take Over wheel (PR5): scroll chaining from
+    /// the innermost scroll container under the pointer
+    /// outward. Consumption is per axis: a container takes
+    /// only the part of each delta it can still move (a
+    /// horizontal-only scroller takes no vertical delta; a
+    /// scroller reaching its edge mid-event takes only up
+    /// to the edge), and the unconsumed remainder of each
+    /// axis carries to the next eligible ancestor, then to
+    /// the document. Treating any movement by the first
+    /// container as consumption of both deltas dropped the
+    /// rest of a diagonal trackpad scroll (PR #84 review).
+    /// The caller relayouts and presents the new frame.
+    fn apply_human_scroll(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32) {
+        // A non-finite delta must not poison any offset.
+        let mut remaining = (
+            if delta_x.is_finite() { delta_x } else { 0.0 },
+            if delta_y.is_finite() { delta_y } else { 0.0 },
+        );
+        let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+        if let Some(hit) = hit_test_topmost(&paint_list, x, y) {
+            let mut cursor = Some(hit.box_id);
+            while let Some(box_id) = cursor {
+                if remaining == (0.0, 0.0) {
+                    break;
+                }
+                let b = self.layout_tree.get(box_id);
+                if b.is_scroll_container() {
+                    if let Some(agent_id) = b.agent_id {
+                        let current = b.clamped_scroll_offset();
+                        let max = b.max_scroll_offset;
+                        // One axis: move as far toward the
+                        // remaining delta as the clamp allows
+                        // and hand back what is left over. A
+                        // non-scrollable axis, or a poisoned
+                        // max, consumes nothing.
+                        let consume = |offset: f32, delta: f32, max: f32, scrollable: bool| {
+                            if !scrollable || delta == 0.0 {
+                                (offset, delta)
+                            } else {
+                                let bound = if max.is_finite() { max.max(0.0) } else { 0.0 };
+                                let next = (offset + delta).clamp(0.0, bound);
+                                (next, delta - (next - offset))
+                            }
+                        };
+                        let (next_x, rest_x) =
+                            consume(current.0, remaining.0, max.0, b.overflow[0].is_scrollable());
+                        let (next_y, rest_y) =
+                            consume(current.1, remaining.1, max.1, b.overflow[1].is_scrollable());
+                        if (next_x, next_y) != current {
+                            self.container_scroll.insert(agent_id, (next_x, next_y));
+                        }
+                        remaining = (rest_x, rest_y);
+                    }
+                }
+                cursor = b.parent;
+            }
+        }
+        // Whatever no container could take scrolls the
+        // document (clamped at the origin, as ScrollBy).
+        self.scroll_offset.0 = (self.scroll_offset.0 + remaining.0).max(0.0);
+        self.scroll_offset.1 = (self.scroll_offset.1 + remaining.1).max(0.0);
+    }
+
     async fn execute_action(
         &mut self,
         stream: &mut TcpStream,
@@ -1351,52 +1414,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 delta_x,
                 delta_y,
             } => {
-                // Take Over wheel (PR5): scroll the innermost
-                // scroll container under the pointer that can
-                // still move in the delta direction; the
-                // document scrolls only when no container
-                // consumes the wheel. Either way present the
-                // new frame, or the visible page never
+                // Take Over wheel (PR5): per-axis scroll
+                // chaining from the container under the
+                // pointer outward to the document (see
+                // `apply_human_scroll`). Either way present
+                // the new frame, or the visible page never
                 // updates (PR #65 review P2).
-                let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
-                let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
-                let paint_list =
-                    build_paint_list(&state.layout_tree, state.viewport, state.scroll_offset);
-                let mut consumed = false;
-                if let Some(hit) = hit_test_topmost(&paint_list, x, y) {
-                    let mut cursor = Some(hit.box_id);
-                    while let Some(box_id) = cursor {
-                        let b = state.layout_tree.get(box_id);
-                        if b.is_scroll_container() {
-                            if let Some(agent_id) = b.agent_id {
-                                let current = b.clamped_scroll_offset();
-                                let max = b.max_scroll_offset;
-                                let next = (
-                                    if b.overflow[0].is_scrollable() {
-                                        (current.0 + delta_x).clamp(0.0, max.0.max(0.0))
-                                    } else {
-                                        current.0
-                                    },
-                                    if b.overflow[1].is_scrollable() {
-                                        (current.1 + delta_y).clamp(0.0, max.1.max(0.0))
-                                    } else {
-                                        current.1
-                                    },
-                                );
-                                if next != current {
-                                    state.container_scroll.insert(agent_id, next);
-                                    consumed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        cursor = b.parent;
-                    }
-                }
-                if !consumed {
-                    state.scroll_offset.0 = (state.scroll_offset.0 + delta_x).max(0.0);
-                    state.scroll_offset.1 = (state.scroll_offset.1 + delta_y).max(0.0);
-                }
+                state.apply_human_scroll(x, y, delta_x, delta_y);
                 let (new_epoch, _) = state.relayout_and_commit();
                 state.push_epoch_advanced(&mut stream, new_epoch).await;
                 state.push_frame_presented(&mut stream, new_epoch).await;
@@ -1892,6 +1916,92 @@ mod tests {
             .find(|b| b.role == Some(SemanticRole::GenericInteractive))
             .and_then(|b| b.agent_id)
             .expect("scroll container synthetic id")
+    }
+
+    fn container_id_named(state: &RendererState, name: &str) -> AgentNodeId {
+        state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::GenericInteractive) && b.raw_name.contains(name))
+            .and_then(|b| b.agent_id)
+            .expect("named scroll container synthetic id")
+    }
+
+    #[tokio::test]
+    async fn human_wheel_diagonal_splits_axes_across_nested_scrollers() {
+        // PR #84 review P2: a horizontal-only inner scroller
+        // must not swallow the vertical half of a diagonal
+        // trackpad scroll. Inner takes delta_x, the
+        // vertical-only outer ancestor takes delta_y, and
+        // the document does not move.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "wheel_diagonal",
+            "<div aria-label=\"Outer\" style=\"width:200px;height:100px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div aria-label=\"Inner\" style=\"width:200px;height:50px;\
+             overflow-x:auto;overflow-y:hidden\">\
+             <div style=\"width:400px;height:50px\"></div></div>\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let inner = container_id_named(&state, "Inner");
+        let outer = container_id_named(&state, "Outer");
+        state.apply_human_scroll(10.0, 10.0, 30.0, 40.0);
+        assert_eq!(
+            state.container_scroll.get(&inner),
+            Some(&(30.0, 0.0)),
+            "inner scroller consumes only the horizontal delta"
+        );
+        assert_eq!(
+            state.container_scroll.get(&outer),
+            Some(&(0.0, 40.0)),
+            "vertical remainder chains to the outer scroller"
+        );
+        assert_eq!(state.scroll_offset, (0.0, 0.0), "document does not scroll");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn human_wheel_partial_consumption_at_edge_chains_remainder() {
+        // PR #84 review P2: an inner scroller reaching its
+        // edge mid-event consumes only up to the edge; the
+        // remainder chains to the ancestor scroller, and
+        // what that cannot take either scrolls the document.
+        // Inner max = 140 - 50 = 90, outer max =
+        // (50 + 200) - 100 = 150, so delta_y 400 splits
+        // 90 / 150 / 160.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "wheel_partial_edge",
+            "<div aria-label=\"Outer\" style=\"width:200px;height:100px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div aria-label=\"Inner\" style=\"width:200px;height:50px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div style=\"height:140px\"></div></div>\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let inner = container_id_named(&state, "Inner");
+        let outer = container_id_named(&state, "Outer");
+        state.apply_human_scroll(10.0, 10.0, 0.0, 400.0);
+        assert_eq!(
+            state.container_scroll.get(&inner),
+            Some(&(0.0, 90.0)),
+            "inner scroller stops at its edge"
+        );
+        assert_eq!(
+            state.container_scroll.get(&outer),
+            Some(&(0.0, 150.0)),
+            "ancestor takes the next slice, also to its edge"
+        );
+        assert_eq!(
+            state.scroll_offset,
+            (0.0, 160.0),
+            "the rest scrolls the document; nothing is dropped"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 
     #[tokio::test]

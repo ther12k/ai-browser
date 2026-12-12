@@ -28,8 +28,11 @@ move to a release section when merged via PR.
   tool `container_node_id`; policy like ScrollToNode,
   password/unknown/disabled/fully-occluded still
   hard-denied, epoch advances); `ScrollToNode` reveals
-  through containers, and human wheel scrolls the
-  container under the pointer first. Visual diff is a
+  through containers, and human wheel chains per axis
+  from the container under the pointer outward — a
+  horizontal-only scroller takes no vertical delta and
+  an edge reached mid-event passes the remainder to the
+  next ancestor, then the document. Visual diff is a
   thin hook over the gated capture path only:
   `VerifiedFrame` is constructible solely from a
   `CapturedFramePng` with re-verified SHA-256/caps/
@@ -37,8 +40,8 @@ move to a release section when merged via PR.
   tool, and `compositor`'s GPU surface moved behind a
   `gpu` feature so the bridge pulls no wgpu. Golden
   fixtures `overflow_clip`/`scroll_container` added;
-  existing baselines unchanged. 40 new tests;
-  workspace 409 -> 449 tests.
+  existing baselines unchanged. 42 new tests;
+  workspace 409 -> 451 tests.
 
 - Occlusion-aware hit-testing bound to DomEpoch (PR4,
   ADR-0068): `pointer-events` parses in `dom_css`

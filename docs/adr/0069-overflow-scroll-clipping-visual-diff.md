@@ -113,9 +113,16 @@ by eye (SPEC §4.3).
    its clip stack, adjusted innermost to outermost with
    the paint list rebuilt between steps — then scrolls
    the document. Human wheel events now carry pointer
-   coordinates; the renderer hit-tests and scrolls the
-   innermost container under the pointer that can still
-   move in the delta direction, else the document.
+   coordinates; the renderer hit-tests and chains the
+   scroll from the innermost container under the pointer
+   outward, consuming per axis: a container takes only
+   the part of each delta it can still move (a
+   horizontal-only scroller takes no vertical delta, one
+   reaching its edge mid-event takes only up to the
+   edge), the unconsumed remainder of each axis carries
+   to the next eligible ancestor, and whatever is left
+   scrolls the document — a diagonal trackpad scroll is
+   never partially dropped.
 
 6. **Verified visual diff (thin hook).** Exact per-pixel
    diff in `compositor::visual_diff`, re-exported by
