@@ -5106,4 +5106,30 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn detached_title_edit_does_not_change_document_title() {
+        // PR #33 follow-up review P2: editing a detached <title>
+        // element must not overwrite the active document's title
+        // state or suppress the parsed-title fallback.
+        let mut doc = doc_with(
+            "<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "if (document.title !== 'Parsed') { throw new Error('document.title must start as Parsed'); } \
+             const ghost = document.createElement('title'); \
+             ghost.textContent = 'Ghost'; \
+             if (document.title !== 'Parsed') { throw new Error('detached title edit must not change document.title, got: ' + document.title); } \
+             if (document.getTitle() !== 'Parsed') { throw new Error('detached title edit must not change getTitle, got: ' + document.getTitle()); } \
+             const ghost2 = document.createElement('title'); \
+             ghost2.textContent = ''; \
+             if (document.title !== 'Parsed') { throw new Error('clearing a detached title must not clear document.title, got: ' + document.title); }",
+        )
+        .expect("detached title script must run");
+    }
+
+
 }

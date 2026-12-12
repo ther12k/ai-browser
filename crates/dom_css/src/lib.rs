@@ -1250,10 +1250,12 @@ impl Document {
             self.append_text(id, text.clone());
         }
         // Keep the cached tab/snapshot title in sync when the
-        // edited element is a <title> (PR #33 review P2): clearing
-        // the title element's text must clear the cache too.
-        if matches!(&self.nodes[id.0].kind, NodeKind::Element { tag, .. } if tag.eq_ignore_ascii_case("title"))
-        {
+        // edited element is the document's current <title>
+        // (PR #33 review P2): clearing the title element's text
+        // must clear the cache too. A detached title element must
+        // not touch document-wide title state (PR #33 follow-up
+        // review P2).
+        if self.title_element() == Some(id) {
             self.title = text;
             self.title_materialized = true;
         }
