@@ -919,3 +919,115 @@ fn selector_list_one_invalid_keeps_valid_siblings() {
         Some(DimensionSpec::Length(33.0))
     );
 }
+
+#[test]
+fn diagnostics_unknown_property_recorded_not_fatal() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use ipc_proto::types::DomEpoch;
+    use std::collections::HashMap;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(
+        "div { frobnicate: yes; width: banana; width: 44px; } @import \"x.css\"; @font-face { font-family: x; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    // Parsing and cascade still work; nothing was fatal.
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet).width,
+        Some(DimensionSpec::Length(44.0))
+    );
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "frobnicate"), 1);
+    assert_eq!(diag.count_of(DiagKind::InvalidDeclaration, "width"), 1);
+    assert_eq!(diag.count_of(DiagKind::UnsupportedAtRule, "import"), 1);
+    assert_eq!(diag.count_of(DiagKind::UnsupportedAtRule, "font-face"), 1);
+    // @charset is silent.
+    let mut diag2 = CssDiagnostics::new(DomEpoch(1));
+    let _ = Stylesheet::parse_with_diagnostics(
+        "@charset \"utf-8\"; div { width: 1px; }",
+        DomEpoch(1),
+        &mut diag2,
+    );
+    diag2.assert_no_diagnostics();
+}
+
+#[test]
+fn diagnostics_cap_256_unique_keys_then_truncated_counter() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind, MAX_DIAGNOSTIC_ENTRIES};
+    use ipc_proto::types::DomEpoch;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    for i in 0..300 {
+        diag.record(DiagKind::UnsupportedProperty, &format!("prop-{i}"));
+    }
+    // Duplicates bump count, not entries.
+    diag.record(DiagKind::UnsupportedProperty, "prop-0");
+    assert_eq!(diag.entries().len(), MAX_DIAGNOSTIC_ENTRIES);
+    assert_eq!(diag.dropped(), 44);
+    assert!(diag.is_truncated());
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "prop-0"), 2);
+    // Keys are capped at 64 bytes.
+    let mut diag2 = CssDiagnostics::new(DomEpoch(1));
+    diag2.record(DiagKind::UnsupportedProperty, &"x".repeat(500));
+    assert!(diag2.entries()[0].key.len() <= 64);
+}
+
+#[test]
+fn diagnostics_reset_on_new_epoch() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::Stylesheet;
+    use ipc_proto::types::DomEpoch;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let _ = Stylesheet::parse_with_diagnostics(
+        "div { frobnicate: yes; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert!(!diag.is_empty());
+    // Same epoch accumulates.
+    let _ = Stylesheet::parse_with_diagnostics(
+        "p { frobnicate: yes; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "frobnicate"), 2);
+    // New epoch resets: diagnostics do not cross navigation.
+    let _ = Stylesheet::parse_with_diagnostics(
+        "div { width: 1px; }",
+        DomEpoch(2),
+        &mut diag,
+    );
+    diag.assert_no_diagnostics();
+    assert_eq!(diag.epoch(), DomEpoch(2));
+}
+
+#[test]
+fn stylesheet_oversized_input_rejected_whole_with_diagnostic() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{Stylesheet, MAX_CSS_RULES, MAX_STYLESHEET_BYTES};
+    use ipc_proto::types::DomEpoch;
+    // Hostile: one sheet past the byte cap (rejected whole,
+    // not prefix-parsed) plus 100k tiny rules in a second
+    // sheet (rule cap stops emission). Bounded throughout.
+    let oversized = format!("div {{ width: 1px; }} /* {} */", "x".repeat(MAX_STYLESHEET_BYTES));
+    let mut many_rules = String::new();
+    for i in 0..100_000 {
+        many_rules.push_str(&format!(".c{i} {{ width: 1px; }}"));
+    }
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_all_with_diagnostics(
+        &[oversized, many_rules],
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert!(
+        sheet.rules.len() <= MAX_CSS_RULES,
+        "rules capped, got {}",
+        sheet.rules.len()
+    );
+    assert!(
+        !sheet.rules.iter().any(|r| r.selector == crate::CssSelector::Tag("div".into())),
+        "oversized sheet rejected whole: its div rule must not appear"
+    );
+    assert!(diag.has_kind(DiagKind::Truncated));
+    assert!(diag.entries().len() <= 256);
+}

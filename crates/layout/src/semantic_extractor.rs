@@ -8,9 +8,10 @@ use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PositionKind,
 };
 use crate::style_parser::{
-    cascaded_style, parse_stylesheets, resolve_style, text_size_estimate, to_taffy_style,
-    DisplayValue, PositionValue, ResolvedStyle,
+    cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
+    to_taffy_style, DisplayValue, PositionValue, ResolvedStyle,
 };
+use dom_css::CssDiagnostics;
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
 };
@@ -62,6 +63,20 @@ impl SemanticExtractor {
     /// `LayoutBox` whose `ComputedVisualStyle` is resolved from real inline
     /// styles with inherited properties propagated down the tree.
     pub fn layout_document(doc: &Document, viewport: Rect) -> LayoutTree {
+        let mut diag = CssDiagnostics::default();
+        Self::layout_document_with_diagnostics(doc, viewport, DomEpoch(0), &mut diag)
+    }
+
+    /// [`SemanticExtractor::layout_document`] recording bounded
+    /// CSS diagnostics for `epoch` (reset on epoch change).
+    /// Diagnostics are local telemetry: they never enter the
+    /// semantic snapshot or IPC.
+    pub fn layout_document_with_diagnostics(
+        doc: &Document,
+        viewport: Rect,
+        epoch: DomEpoch,
+        diag: &mut CssDiagnostics,
+    ) -> LayoutTree {
         // 1. Resolve styles in connected-tree parent-first order.
         // Stylesheet rules are parsed once per document; each element's
         // merged style comes from the specificity cascade (tag < .class
@@ -75,7 +90,7 @@ impl SemanticExtractor {
         // (a parent is always resolved before its children), then resolve
         // any node unreachable from the root (detached/orphaned) in arena
         // order, reusing whatever parent resolution is available.
-        let stylesheet = parse_stylesheets(&doc.stylesheets);
+        let stylesheet = parse_stylesheets_with_diagnostics(&doc.stylesheets, epoch, diag);
         let mut resolved: Vec<Option<ResolvedStyle>> = vec![None; doc.nodes.len()];
         let mut display_none: Vec<bool> = vec![false; doc.nodes.len()];
         let mut stack = vec![doc.root];

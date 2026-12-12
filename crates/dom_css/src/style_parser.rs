@@ -27,6 +27,20 @@ use std::collections::HashMap;
 
 pub use crate::selector::CssSelector;
 
+use crate::diagnostics::{CssDiagnostics, DiagKind};
+use ipc_proto::types::DomEpoch;
+
+/// Hostile-input caps (PR #72, ADR-0064). A sheet past the
+/// per-sheet cap is rejected whole (parsing a prefix could
+/// silently change the cascade); past the aggregate cap,
+/// further sheets are rejected. Rule/declaration caps stop
+/// emission and record `Truncated` instead of allocating
+/// without bound.
+pub const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_STYLESHEETS_AGGREGATE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CSS_RULES: usize = 10_000;
+pub const MAX_DECLARATIONS_PER_RULE: usize = 512;
+
 /// An RGBA color as parsed from CSS (`color` /
 /// `background-color`). Owned by `dom_css` since PR #71;
 /// `layout::taint_filter` re-exports it, so the taint
@@ -239,15 +253,104 @@ pub struct CssDeclaration {
 /// declaration parser. Invalid declarations are skipped
 /// (CSS Syntax L3 error recovery); siblings still apply.
 pub fn parse_declaration_list(raw: &str) -> Vec<CssDeclaration> {
+    let mut diag = CssDiagnostics::default();
+    parse_declaration_list_with_diagnostics(raw, &mut diag)
+}
+
+/// [`parse_declaration_list`] recording unsupported/invalid
+/// declarations into bounded `diag` instead of dropping them
+/// silently.
+pub fn parse_declaration_list_with_diagnostics(
+    raw: &str,
+    diag: &mut CssDiagnostics,
+) -> Vec<CssDeclaration> {
     let mut input = cssparser::Parser::new(raw);
-    let mut parser = DeclarationListParser;
     let mut out = Vec::new();
-    for item in cssparser::RuleBodyParser::new(&mut input, &mut parser) {
-        if let Ok(decl) = item {
-            out.push(decl);
+    let mut error_heads = Vec::new();
+    {
+        let mut parser = DeclarationListParser { diag: Some(diag) };
+        for item in cssparser::RuleBodyParser::new(&mut input, &mut parser) {
+            match item {
+                Ok(decl) => out.push(decl),
+                Err((_, slice, _)) => error_heads.push(declaration_head(slice)),
+            }
         }
     }
+    for head in error_heads {
+        diag.record(DiagKind::InvalidDeclaration, &head);
+    }
     out
+}
+
+/// The property-name head of a failed declaration slice, for
+/// diagnostic keys: leading ident characters only, never raw
+/// page content beyond that (the diagnostics buffer also
+/// caps key length).
+fn declaration_head(slice: &str) -> String {
+    let head: String = slice
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if head.is_empty() {
+        "declaration".to_string()
+    } else {
+        head.to_ascii_lowercase()
+    }
+}
+
+/// Whether a declaration is understood, understood-but-invalid,
+/// or not supported at all. Drives diagnostics only; the
+/// cascade applies what it can either way.
+enum DeclarationStatus {
+    Supported,
+    InvalidValue,
+    Unsupported,
+}
+
+fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
+    let value = value.trim().to_ascii_lowercase();
+    let valid = match property {
+        "display" => matches!(
+            value.as_str(),
+            "none" | "block" | "flex" | "inline" | "inline-block" | "inline-flex"
+                | "grid" | "inline-grid" | "contents" | "list-item" | "table"
+                | "table-row" | "table-cell"
+        ),
+        "flex-direction" => matches!(
+            value.as_str(),
+            "row" | "row-reverse" | "column" | "column-reverse"
+        ),
+        "width" | "height" => value == "auto" || parse_dimension(&value).is_some(),
+        "padding" | "margin" => parse_spacing(&value).is_some(),
+        "gap" => parse_length(&value).is_some(),
+        "position" => matches!(
+            value.as_str(),
+            "static" | "relative" | "absolute" | "fixed" | "sticky"
+        ),
+        "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
+        "opacity" => value.parse::<f32>().is_ok()
+            || value.strip_suffix('%').is_some_and(|n| n.parse::<f32>().is_ok()),
+        "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
+        "font-size" => parse_px(&value).is_some()
+            || matches!(
+                value.as_str(),
+                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large"
+                    | "xx-large" | "smaller" | "larger"
+            ),
+        "color" | "background-color" => parse_color(&value).is_some(),
+        "background" => parse_color(&value).is_some(),
+        "overflow" | "overflow-x" | "overflow-y" => matches!(
+            value.as_str(),
+            "visible" | "hidden" | "clip" | "scroll" | "auto"
+        ),
+        _ => return DeclarationStatus::Unsupported,
+    };
+    if valid {
+        DeclarationStatus::Supported
+    } else {
+        DeclarationStatus::InvalidValue
+    }
 }
 
 fn apply_declarations(style: &mut ParsedStyle, decls: &[CssDeclaration]) {
@@ -267,6 +370,28 @@ pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
 
     if let Some(raw) = attrs.get("style") {
         apply_declarations(&mut style, &parse_declaration_list(raw));
+    }
+    style
+}
+
+/// [`parse_style`] recording inline-style diagnostics. The
+/// cascade path deliberately does not record per-element
+/// inline diagnostics (it re-parses per element and would
+/// flood the bounded buffer with duplicates).
+pub fn parse_style_with_diagnostics(
+    attrs: &HashMap<String, String>,
+    diag: &mut CssDiagnostics,
+) -> ParsedStyle {
+    let mut style = ParsedStyle::default();
+    style.aria_hidden = attrs
+        .get("aria-hidden")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if let Some(raw) = attrs.get("style") {
+        apply_declarations(
+            &mut style,
+            &parse_declaration_list_with_diagnostics(raw, diag),
+        );
     }
     style
 }
@@ -305,14 +430,68 @@ impl Stylesheet {
     /// sheets get later `order` values, so their rules win
     /// specificity ties.
     pub fn parse_all(sheets: &[String]) -> Self {
-        let mut parser = SheetParser { order: 0 };
+        let mut diag = CssDiagnostics::default();
+        Self::parse_all_with_diagnostics(sheets, DomEpoch(0), &mut diag)
+    }
+
+    /// [`Stylesheet::parse`] recording into bounded `diag`
+    /// (reset first when `epoch` is a new `DomEpoch`).
+    pub fn parse_with_diagnostics(
+        css: &str,
+        epoch: DomEpoch,
+        diag: &mut CssDiagnostics,
+    ) -> Self {
+        Self::parse_all_with_diagnostics(
+            std::slice::from_ref(&css.to_string()),
+            epoch,
+            diag,
+        )
+    }
+
+    /// [`Stylesheet::parse_all`] with bounded diagnostics and
+    /// hostile-input caps: a sheet over
+    /// [`MAX_STYLESHEET_BYTES`] is rejected whole, sheets past
+    /// [`MAX_STYLESHEETS_AGGREGATE_BYTES`] in total are
+    /// rejected, and rule emission stops at [`MAX_CSS_RULES`].
+    /// Every rejection records `Truncated`; parsing itself
+    /// never fails.
+    pub fn parse_all_with_diagnostics(
+        sheets: &[String],
+        epoch: DomEpoch,
+        diag: &mut CssDiagnostics,
+    ) -> Self {
+        diag.reset_for_epoch(epoch);
+        let mut parser = SheetParser {
+            order: 0,
+            rules_emitted: 0,
+            diag,
+        };
         let mut rules = Vec::new();
+        let mut aggregate = 0usize;
         for sheet in sheets {
+            if sheet.len() > MAX_STYLESHEET_BYTES {
+                parser.diag.record(DiagKind::Truncated, "stylesheet");
+                continue;
+            }
+            aggregate = aggregate.saturating_add(sheet.len());
+            if aggregate > MAX_STYLESHEETS_AGGREGATE_BYTES {
+                parser
+                    .diag
+                    .record(DiagKind::Truncated, "stylesheets-aggregate");
+                continue;
+            }
             let mut input = cssparser::Parser::new(sheet);
+            let mut error_heads = Vec::new();
             for item in cssparser::StyleSheetParser::new(&mut input, &mut parser) {
-                if let Ok(mut parsed) = item {
-                    rules.append(&mut parsed);
+                match item {
+                    Ok(mut parsed) => rules.append(&mut parsed),
+                    Err((_, slice, _)) => {
+                        error_heads.push(declaration_head(slice));
+                    }
                 }
+            }
+            for head in error_heads {
+                parser.diag.record(DiagKind::InvalidSelector, &head);
             }
         }
         Self { rules }
@@ -322,6 +501,15 @@ impl Stylesheet {
 /// Parse a document's collected `<style>` bodies into one stylesheet.
 pub fn parse_stylesheets(sheets: &[String]) -> Stylesheet {
     Stylesheet::parse_all(sheets)
+}
+
+/// [`parse_stylesheets`] with bounded per-epoch diagnostics.
+pub fn parse_stylesheets_with_diagnostics(
+    sheets: &[String],
+    epoch: DomEpoch,
+    diag: &mut CssDiagnostics,
+) -> Stylesheet {
+    Stylesheet::parse_all_with_diagnostics(sheets, epoch, diag)
 }
 
 /// Merge stylesheet rules with an element's inline
@@ -479,9 +667,11 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
 /// styles. At-rules and nested qualified rules inside a
 /// declaration list are rejected (default trait impls), which
 /// is the error-recovery behaviour we want.
-struct DeclarationListParser;
+struct DeclarationListParser<'d> {
+    diag: Option<&'d mut CssDiagnostics>,
+}
 
-impl<'i> cssparser::DeclarationParser<'i> for DeclarationListParser {
+impl<'i> cssparser::DeclarationParser<'i> for DeclarationListParser<'_> {
     type Declaration = CssDeclaration;
     type Error = ();
 
@@ -496,27 +686,39 @@ impl<'i> cssparser::DeclarationParser<'i> for DeclarationListParser {
         if value.is_empty() {
             return Err(cssparser::ParseError::unexpected_token());
         }
+        let property = name.to_ascii_lowercase();
+        if let Some(diag) = self.diag.as_deref_mut() {
+            match declaration_status(&property, &value) {
+                DeclarationStatus::Supported => {}
+                DeclarationStatus::InvalidValue => {
+                    diag.record(DiagKind::InvalidDeclaration, &property);
+                }
+                DeclarationStatus::Unsupported => {
+                    diag.record(DiagKind::UnsupportedProperty, &property);
+                }
+            }
+        }
         Ok(CssDeclaration {
-            property: name.to_ascii_lowercase(),
+            property,
             value,
             important,
         })
     }
 }
 
-impl<'i> cssparser::AtRuleParser<'i> for DeclarationListParser {
+impl<'i> cssparser::AtRuleParser<'i> for DeclarationListParser<'_> {
     type Prelude = ();
     type AtRule = CssDeclaration;
     type Error = ();
 }
 
-impl<'i> cssparser::QualifiedRuleParser<'i> for DeclarationListParser {
+impl<'i> cssparser::QualifiedRuleParser<'i> for DeclarationListParser<'_> {
     type Prelude = ();
     type QualifiedRule = CssDeclaration;
     type Error = ();
 }
 
-impl<'i> cssparser::RuleBodyItemParser<'i, CssDeclaration, ()> for DeclarationListParser {
+impl<'i> cssparser::RuleBodyItemParser<'i, CssDeclaration, ()> for DeclarationListParser<'_> {
     fn parse_declarations(&self) -> bool {
         true
     }
@@ -635,11 +837,13 @@ enum AtPrelude {
 /// Stylesheet rule parser: qualified rules become `CssRule`s
 /// (one per valid selector in the list); at-rules are skipped
 /// whole in this step.
-struct SheetParser {
+struct SheetParser<'d> {
     order: usize,
+    rules_emitted: usize,
+    diag: &'d mut CssDiagnostics,
 }
 
-impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser {
+impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser<'_> {
     type Prelude = Vec<SelectorItem>;
     type QualifiedRule = Vec<CssRule>;
     type Error = ();
@@ -657,21 +861,48 @@ impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser {
         _start: &cssparser::ParserState,
         input: &mut cssparser::Parser<'i>,
     ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
-        let mut decl_parser = DeclarationListParser;
         let mut declarations = Vec::new();
-        for item in cssparser::RuleBodyParser::new(input, &mut decl_parser) {
-            if let Ok(decl) = item {
-                declarations.push(decl);
+        let mut error_heads = Vec::new();
+        let mut declarations_truncated = 0u32;
+        {
+            let mut decl_parser = DeclarationListParser {
+                diag: Some(&mut *self.diag),
+            };
+            for item in cssparser::RuleBodyParser::new(input, &mut decl_parser) {
+                match item {
+                    Ok(decl) => {
+                        if declarations.len() >= MAX_DECLARATIONS_PER_RULE {
+                            declarations_truncated += 1;
+                        } else {
+                            declarations.push(decl);
+                        }
+                    }
+                    Err((_, slice, _)) => {
+                        error_heads.push(declaration_head(slice));
+                    }
+                }
             }
+        }
+        for head in error_heads {
+            self.diag.record(DiagKind::InvalidDeclaration, &head);
+        }
+        for _ in 0..declarations_truncated {
+            self.diag.record(DiagKind::Truncated, "declarations");
         }
         let mut rules = Vec::new();
         for item in prelude {
-            // Invalid selectors are skipped; valid siblings in
-            // the list still apply (diagnostics land next step).
-            if let SelectorItem::Invalid(_head) = &item {
+            // Invalid selectors are skipped and recorded; valid
+            // siblings in the list still apply.
+            if let SelectorItem::Invalid(head) = &item {
+                self.diag.record(DiagKind::InvalidSelector, head);
                 continue;
             }
             if let SelectorItem::Valid(selector) = item {
+                if self.rules_emitted >= MAX_CSS_RULES {
+                    self.diag.record(DiagKind::Truncated, "rules");
+                    continue;
+                }
+                self.rules_emitted += 1;
                 let specificity = selector.specificity();
                 rules.push(CssRule {
                     selector,
@@ -686,7 +917,7 @@ impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser {
     }
 }
 
-impl<'i> cssparser::AtRuleParser<'i> for SheetParser {
+impl<'i> cssparser::AtRuleParser<'i> for SheetParser<'_> {
     type Prelude = AtPrelude;
     type AtRule = Vec<CssRule>;
     type Error = ();
@@ -709,23 +940,27 @@ impl<'i> cssparser::AtRuleParser<'i> for SheetParser {
         prelude: AtPrelude,
         _start: &cssparser::ParserState,
     ) -> Result<Vec<CssRule>, ()> {
-        // `@charset` silent; other statement at-rules skipped
-        // (diagnostics land next step).
-        let _ = match prelude {
-            AtPrelude::Charset => None,
-            AtPrelude::Unsupported(name) => Some(name),
-        };
+        // `@charset` silent; other statement at-rules are
+        // skipped and recorded (no `@import` fetching: network
+        // stays in net + policy).
+        if let AtPrelude::Unsupported(name) = prelude {
+            self.diag.record(DiagKind::UnsupportedAtRule, &name);
+        }
         Ok(Vec::new())
     }
 
     fn parse_block(
         &mut self,
-        _prelude: AtPrelude,
+        prelude: AtPrelude,
         _start: &cssparser::ParserState,
         _input: &mut cssparser::Parser<'i>,
     ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
         // Unsupported at-rule block: skipped whole (the
-        // delimited parser discards the unconsumed remainder).
+        // delimited parser discards the unconsumed remainder)
+        // and recorded.
+        if let AtPrelude::Unsupported(name) = prelude {
+            self.diag.record(DiagKind::UnsupportedAtRule, &name);
+        }
         Ok(Vec::new())
     }
 }
