@@ -12,6 +12,7 @@ use boa_engine::{
 use dom_css::DomNodeId;
 
 use crate::bridge::HostBridge;
+use crate::MAX_LISTENERS;
 use crate::dataset::build_dataset_getter;
 
 /// Reads argument `index` as a string (coercing via Boa's `ToString`).
@@ -1645,6 +1646,13 @@ pub(crate) fn build_element_object(
             else {
                 return Ok(JsValue::undefined());
             };
+            // Registry cap: past MAX_LISTENERS live registrations
+            // the new one is dropped — the same safe no-op as a
+            // non-callable callback above, never a panic. Checked
+            // before consuming a registration ID.
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return Ok(JsValue::undefined());
+            }
             // Each registration gets a fresh, monotonically
             // increasing ID (Review 2/3 P2, PR #6): the ID — not
             // the callback — is what `invoke_listeners` checks
@@ -1659,6 +1667,7 @@ pub(crate) fn build_element_object(
                 .entry((id, event_type))
                 .or_default()
                 .push((registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
             Ok(JsValue::undefined())
         }),
         js_string!("addEventListener"),
@@ -1691,7 +1700,12 @@ pub(crate) fn build_element_object(
             // itself still means "this callback is gone".
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
+                let before = list.len();
                 list.retain(|(_, registered)| !JsObject::equals(registered, &callback));
+                let removed = before - list.len();
+                bridge
+                    .listener_count
+                    .set(bridge.listener_count.get().saturating_sub(removed));
             }
             Ok(JsValue::undefined())
         }),

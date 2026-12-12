@@ -37,6 +37,31 @@
 //! invariant documented at `form_query_string`; it can only ever
 //! *withhold* data from a reported URL, never authorize anything.)
 
+//! # Resource caps — what is and is not capped
+//!
+//! Boa 0.20's `RuntimeLimits` exposes exactly three limits — loop
+//! iterations, recursion, and VM stack size — and **no heap limit**
+//! (verified in the `boa_engine-0.20.0` registry source,
+//! `src/vm/runtime_limits.rs`). So there is no honest way to cap
+//! Boa's heap directly from here: a script can still allocate heap
+//! (e.g. repeated string concatenation) as long as it stays inside
+//! the loop/recursion fuel. The tab process sandbox, not this
+//! crate, is the mitigation for that residual risk.
+//!
+//! What this crate does cap, deterministically at its boundary, is
+//! every unbounded *input/registry* a page controls: script source
+//! size ([`MAX_SCRIPT_BYTES`]), the microtask queue
+//! ([`MAX_MICROTASK_QUEUE_LEN`] / [`MAX_MICROTASK_TOTAL_BYTES`]),
+//! and the `addEventListener` registry ([`MAX_LISTENERS`]). The
+//! loop-iteration fuel, the recursion limit of 64, and the pinned
+//! VM stack size ([`MAX_JS_STACK_SIZE`], Boa's own default, set
+//! explicitly so an engine upgrade cannot silently raise it) bound
+//! execution. All caps are generous relative to real pages and to
+//! the existing test suite; exceeding one is a typed
+//! [`JsError::ResourceLimitExceeded`] (or, for listener
+//! registration, a dropped registration — the same safe no-op as a
+//! non-callable callback), never a panic or a hang.
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -58,8 +83,31 @@ use bridge::{DocBindingGuard, HostBridge};
 use document::build_document_object;
 use element::build_element_object;
 
+/// Max bytes of one script source accepted by `eval_script` /
+/// inline handlers (1 MiB). Real inline scripts are far smaller;
+/// the cap only stops a page from making the renderer parse/copy
+/// unbounded source. Rejected before any evaluation.
+pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+/// Max queued microtasks. The queue is drained on every synthetic
+/// dispatch, so a legitimate queue is tiny; this bounds growth if
+/// a caller enqueues without draining.
+pub const MAX_MICROTASK_QUEUE_LEN: usize = 1024;
+/// Max total bytes of queued microtask scripts (1 MiB), so the
+/// queue-length cap cannot be bypassed with a few huge scripts.
+pub const MAX_MICROTASK_TOTAL_BYTES: usize = 1024 * 1024;
+/// Max live `addEventListener` registrations per document, across
+/// all nodes/event types. Registrations past the cap are dropped
+/// (safe no-op, like a non-callable callback); `removeEventListener`
+/// and navigation reset free capacity.
+pub const MAX_LISTENERS: usize = 8192;
+/// Boa VM stack-size limit, pinned to Boa 0.20's own default
+/// (10 * 1024) so it is explicit and cannot drift on upgrade.
+pub const MAX_JS_STACK_SIZE: usize = 1024 * 10;
+
 #[derive(Debug, thiserror::Error)]
 pub enum JsError {
+    #[error("script resource limit exceeded: {0}")]
+    ResourceLimitExceeded(String),
     #[error("script exceeded instruction fuel budget ({0})")]
     FuelExhausted(u64),
     #[error("synthetic event target node #{0} not found")]
@@ -104,8 +152,9 @@ pub trait JsEngine {
     ) -> Result<EventDispatchReport, JsError>;
     /// Drop all per-document JS state before a navigation.
     fn reset_for_navigation(&mut self);
-    /// Queue a microtask script for the next drain.
-    fn enqueue_microtask(&mut self, script: String);
+    /// Queue a microtask script for the next drain. Rejected with
+    /// [`JsError::ResourceLimitExceeded`] past the queue caps.
+    fn enqueue_microtask(&mut self, script: String) -> Result<(), JsError>;
     /// Drain queued microtasks; returns how many ran.
     fn drain_microtasks(&mut self) -> Result<usize, JsError>;
 }
@@ -127,8 +176,8 @@ impl JsEngine for JsRuntime {
         JsRuntime::reset_for_navigation(self);
     }
 
-    fn enqueue_microtask(&mut self, script: String) {
-        JsRuntime::enqueue_microtask(self, script);
+    fn enqueue_microtask(&mut self, script: String) -> Result<(), JsError> {
+        JsRuntime::enqueue_microtask(self, script)
     }
 
     fn drain_microtasks(&mut self) -> Result<usize, JsError> {
@@ -156,6 +205,7 @@ pub struct JsRuntime {
     context: Context,
     bridge: Rc<HostBridge>,
     microtasks: VecDeque<String>,
+    microtask_bytes: usize,
 }
 
 impl JsRuntime {
@@ -164,6 +214,7 @@ impl JsRuntime {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
+            listener_count: Cell::new(0),
             next_listener_id: Cell::new(0),
             default_prevented: Cell::new(false),
             propagation_stopped: Cell::new(false),
@@ -176,6 +227,7 @@ impl JsRuntime {
             context,
             bridge,
             microtasks: VecDeque::new(),
+            microtask_bytes: 0,
         }
     }
 
@@ -188,6 +240,9 @@ impl JsRuntime {
             .runtime_limits_mut()
             .set_loop_iteration_limit(fuel_limit);
         context.runtime_limits_mut().set_recursion_limit(64);
+        context
+            .runtime_limits_mut()
+            .set_stack_size_limit(MAX_JS_STACK_SIZE);
         // Capture the intrinsic `Proxy` constructor before any
         // page script can overwrite the global (Task 48); the
         // `dataset` getter builds its proxy through this handle.
@@ -215,23 +270,43 @@ impl JsRuntime {
     /// pointer survives the reset.
     pub fn reset_for_navigation(&mut self) {
         self.microtasks.clear();
+        self.microtask_bytes = 0;
         self.bridge.doc.set(std::ptr::null_mut());
         self.bridge.mutated.set(false);
         // Drop every registered listener with the old context: the
         // `JsObject` handles belong to the replaced `Context`, and no
         // callback may leak across navigations or origins.
         self.bridge.listeners.borrow_mut().clear();
+        self.bridge.listener_count.set(0);
         self.context = Self::build_context(self.fuel_limit, &self.bridge);
     }
 
-    pub fn enqueue_microtask(&mut self, script: String) {
+    /// Queues a microtask, enforcing [`MAX_MICROTASK_QUEUE_LEN`]
+    /// and [`MAX_MICROTASK_TOTAL_BYTES`]. A rejected script is not
+    /// queued; already-queued tasks are untouched.
+    pub fn enqueue_microtask(&mut self, script: String) -> Result<(), JsError> {
+        if self.microtasks.len() >= MAX_MICROTASK_QUEUE_LEN {
+            return Err(JsError::ResourceLimitExceeded(format!(
+                "microtask queue length {} would exceed {MAX_MICROTASK_QUEUE_LEN}",
+                self.microtasks.len() + 1
+            )));
+        }
+        let total = self.microtask_bytes.saturating_add(script.len());
+        if total > MAX_MICROTASK_TOTAL_BYTES {
+            return Err(JsError::ResourceLimitExceeded(format!(
+                "microtask queue bytes {total} would exceed {MAX_MICROTASK_TOTAL_BYTES}"
+            )));
+        }
+        self.microtask_bytes = total;
         self.microtasks.push_back(script);
+        Ok(())
     }
 
     pub fn drain_microtasks(&mut self) -> Result<usize, JsError> {
         let mut executed = 0usize;
         let mut fuel_used = 0u64;
         while let Some(task) = self.microtasks.pop_front() {
+            self.microtask_bytes = self.microtask_bytes.saturating_sub(task.len());
             fuel_used += task.len() as u64 + 1;
             if fuel_used > self.fuel_limit {
                 return Err(JsError::FuelExhausted(self.fuel_limit));
@@ -253,6 +328,7 @@ impl JsRuntime {
     /// after a fuel abort: the loop counter is per-frame, and the RAII
     /// guard below always clears the bound document pointer.
     pub fn eval_script(&mut self, doc: &mut Document, source: &str) -> Result<bool, JsError> {
+        Self::check_script_size(source)?;
         // Bind the active document for the duration of this synchronous
         // eval. The guard clears the pointer when it drops, even if the
         // script errors or panics, so the persistent Context never
@@ -269,6 +345,18 @@ impl JsRuntime {
                 err,
             )),
         }
+    }
+
+    /// Rejects oversized script source before Boa parses or runs
+    /// any of it, so an over-cap script has zero side effects.
+    fn check_script_size(source: &str) -> Result<(), JsError> {
+        if source.len() > MAX_SCRIPT_BYTES {
+            return Err(JsError::ResourceLimitExceeded(format!(
+                "script of {} bytes exceeds {MAX_SCRIPT_BYTES}",
+                source.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Classifies a Boa eval/call error exactly as `eval_script` does:
@@ -315,6 +403,7 @@ impl JsRuntime {
         target: DomNodeId,
         code: &str,
     ) -> Result<bool, JsError> {
+        Self::check_script_size(code)?;
         let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
         let target_handle =

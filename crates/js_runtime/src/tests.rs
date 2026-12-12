@@ -4631,3 +4631,118 @@ fn textcontent_same_text_with_nested_element_still_replaces_children() {
         .expect("same-text textContent script must run");
     assert!(mutated, "replacing nested children must mark dom_mutated");
 }
+
+#[test]
+fn eval_script_at_max_script_bytes_succeeds() {
+    let mut doc = doc_with("<html><body><div id=\"out\">Old</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    let head = "document.getElementById('out').setText('Ran'); //";
+    let script = format!("{head}{}", "a".repeat(MAX_SCRIPT_BYTES - head.len()));
+    assert_eq!(script.len(), MAX_SCRIPT_BYTES);
+    js.eval_script(&mut doc, &script)
+        .expect("script exactly at the byte cap must run");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    assert_eq!(doc.inner_text(out), "Ran");
+}
+
+#[test]
+fn eval_script_over_max_script_bytes_rejected_without_side_effects() {
+    let mut doc = doc_with("<html><body><div id=\"out\">Old</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    let head = "document.getElementById('out').setText('Ran'); //";
+    let script = format!("{head}{}", "a".repeat(MAX_SCRIPT_BYTES + 1 - head.len()));
+    assert_eq!(script.len(), MAX_SCRIPT_BYTES + 1);
+    let err = js
+        .eval_script(&mut doc, &script)
+        .expect_err("script one byte over the cap must be rejected");
+    assert!(
+        matches!(err, JsError::ResourceLimitExceeded(_)),
+        "expected ResourceLimitExceeded, got {err:?}"
+    );
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    assert_eq!(doc.inner_text(out), "Old", "rejected script must not run");
+    // The runtime stays usable after a cap rejection.
+    js.eval_script(&mut doc, "document.getElementById('out').setText('After');")
+        .expect("runtime must stay usable after cap rejection");
+    assert_eq!(doc.inner_text(out), "After");
+}
+
+#[test]
+fn enqueue_microtask_at_queue_cap_accepted_and_over_cap_rejected() {
+    let mut js = JsRuntime::new(100_000);
+    for _ in 0..MAX_MICROTASK_QUEUE_LEN {
+        js.enqueue_microtask("1;".to_string())
+            .expect("queueing up to the cap must succeed");
+    }
+    let err = js
+        .enqueue_microtask("1;".to_string())
+        .expect_err("one past the queue cap must be rejected");
+    assert!(
+        matches!(err, JsError::ResourceLimitExceeded(_)),
+        "expected ResourceLimitExceeded, got {err:?}"
+    );
+    assert_eq!(
+        js.drain_microtasks().expect("drain must succeed"),
+        MAX_MICROTASK_QUEUE_LEN,
+        "rejected microtask must not have been queued"
+    );
+    // Draining frees capacity again.
+    js.enqueue_microtask("1;".to_string())
+        .expect("queueing after drain must succeed");
+}
+
+#[test]
+fn enqueue_microtask_over_total_bytes_cap_rejected() {
+    let mut js = JsRuntime::new(10_000_000);
+    js.enqueue_microtask("a".repeat(MAX_MICROTASK_TOTAL_BYTES))
+        .expect("exactly the byte cap must be accepted");
+    let err = js
+        .enqueue_microtask("a".to_string())
+        .expect_err("one byte over the total cap must be rejected");
+    assert!(
+        matches!(err, JsError::ResourceLimitExceeded(_)),
+        "expected ResourceLimitExceeded, got {err:?}"
+    );
+    // A single oversized task is rejected even into an empty queue.
+    let mut js = JsRuntime::new(10_000_000);
+    assert!(matches!(
+        js.enqueue_microtask("a".repeat(MAX_MICROTASK_TOTAL_BYTES + 1)),
+        Err(JsError::ResourceLimitExceeded(_))
+    ));
+}
+
+#[test]
+fn add_event_listener_over_total_cap_registrations_dropped() {
+    let mut doc = doc_with(
+        "<html><body><button id=\"btn\">Go</button><div id=\"out\">0</div></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let over = MAX_LISTENERS + 100;
+    js.eval_script(
+        &mut doc,
+        &format!(
+            "var n = 0; var b = document.getElementById('btn'); \
+             for (var i = 0; i < {over}; i++) {{ \
+               b.addEventListener('click', function() {{ n++; }}); \
+             }}"
+        ),
+    )
+    .expect("registration script must run");
+    let target = doc
+        .get_element_by_id("btn")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch must succeed");
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('out').setText(String(n));",
+    )
+    .expect("readback script must run");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    assert_eq!(
+        doc.inner_text(out),
+        MAX_LISTENERS.to_string(),
+        "only cap-many listeners may be live"
+    );
+}

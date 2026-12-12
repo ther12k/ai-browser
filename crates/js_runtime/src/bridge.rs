@@ -51,6 +51,14 @@ pub(crate) struct HostBridge {
     /// dispatch snapshotted. `u64` overflow is not a practical
     /// concern.
     pub(crate) next_listener_id: Cell<u64>,
+    /// Live registration count across all (node, event type) keys,
+    /// maintained incrementally so the `MAX_LISTENERS` cap check in
+    /// `addEventListener` is O(1) instead of a registry scan a
+    /// hostile script could make quadratic. Incremented on
+    /// registration, decremented by however many entries
+    /// `removeEventListener` actually removed, reset to 0 with the
+    /// registry in `reset_for_navigation`.
+    pub(crate) listener_count: Cell<usize>,
     /// Set when any `addEventListener` callback in the current
     /// dispatch calls `event.preventDefault()`. Reset to `false` at
     /// the start of each `dispatch_synthetic_event` call; read by
