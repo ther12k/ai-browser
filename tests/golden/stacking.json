@@ -1,0 +1,66 @@
+{
+  "fixture": "stacking",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "2b0916497cf7ff5b31f8edc3b0c2615b9ff281865074cf6bdaaa3200aa2b1186",
+  "rgba_sha256": "1b71d55b6ac0237ed7fc1d34ea8d13f12ac6535bc936ac1f7a14a90716722d94",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Negative z",
+      "x": 79.0,
+      "y": 79.0,
+      "width": 220.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "In-flow block",
+      "x": 179.0,
+      "y": 129.0,
+      "width": 220.0,
+      "height": 19.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Positive z",
+      "x": 299.0,
+      "y": 99.0,
+      "width": 220.0,
+      "height": 19.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "Opacity trap",
+      "x": 36.0,
+      "y": 418.0,
+      "width": 240.0,
+      "height": 19.0
+    },
+    {
+      "id": 5,
+      "role": "Text",
+      "name": "Trapped z 999",
+      "x": 420.0,
+      "y": 420.0,
+      "width": 180.0,
+      "height": 19.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "Outside z 1",
+      "x": 500.0,
+      "y": 450.0,
+      "width": 180.0,
+      "height": 19.0
+    }
+  ],
+  "snapshot": "1 Text \"Negative z\" 79.0,79.0 220.0x19.0\n2 Text \"In-flow block\" 179.0,129.0 220.0x19.0\n3 Text \"Positive z\" 299.0,99.0 220.0x19.0\n4 Text \"Opacity trap\" 36.0,418.0 240.0x19.0\n5 Text \"Trapped z 999\" 420.0,420.0 180.0x19.0\n6 Text \"Outside z 1\" 500.0,450.0 180.0x19.0"
+}
