@@ -1597,7 +1597,18 @@ fn build_element_object(
                 return Ok(JsValue::undefined());
             }
             let connected = unsafe { (*doc).is_connected(id) };
-            let previous = unsafe { (*doc).inner_text(id) };
+            // For the current <title> element, compare against the
+            // effective title: an untouched parsed title has empty
+            // inner_text (its text lives in the parser cache), so
+            // comparing inner_text alone would make clearing it a
+            // no-op (PR #33 follow-up review 2 P2).
+            let previous = unsafe {
+                if (*doc).is_current_title_element(id) {
+                    (*doc).document_title()
+                } else {
+                    (*doc).inner_text(id)
+                }
+            };
             if previous == val {
                 return Ok(JsValue::undefined());
             }
@@ -5129,6 +5140,33 @@ mod tests {
              if (document.title !== 'Parsed') { throw new Error('clearing a detached title must not clear document.title, got: ' + document.title); }",
         )
         .expect("detached title script must run");
+    }
+
+
+
+
+    #[test]
+    fn parsed_title_cleared_directly_via_text_content() {
+        // PR #33 follow-up review 2 P2: clearing the untouched
+        // parsed <title> through its textContent setter must clear
+        // document.title — the setter's no-op check must compare
+        // against the effective title, not the (empty) inner_text
+        // of a not-yet-materialized parsed title.
+        let mut doc = doc_with(
+            "<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.title !== 'Parsed') { throw new Error('document.title must start as Parsed'); } \
+                 const titleEl = document.getElementsByTagName('title')[0]; \
+                 titleEl.textContent = ''; \
+                 if (document.title !== '') { throw new Error('document.title must be cleared, got: ' + document.title); } \
+                 if (document.getTitle() !== '') { throw new Error('getTitle must be cleared, got: ' + document.getTitle()); }",
+            )
+            .expect("parsed title clear script must run");
+        assert!(mutated, "clearing the parsed title must mark dom_mutated");
     }
 
 

@@ -564,6 +564,13 @@ impl Document {
         None
     }
 
+    /// Whether `id` is the document's current `<title>` element
+    /// (the one `document_title` reads). Detached or non-current
+    /// title elements return `false`.
+    pub fn is_current_title_element(&self, id: DomNodeId) -> bool {
+        self.title_element() == Some(id)
+    }
+
     /// Text of the first connected `<title>` element (Task 35), or
     /// an empty string when the document has no title element.
     /// The text is read from the element's text children
@@ -1255,7 +1262,7 @@ impl Document {
         // must clear the cache too. A detached title element must
         // not touch document-wide title state (PR #33 follow-up
         // review P2).
-        if self.title_element() == Some(id) {
+        if self.is_current_title_element(id) {
             self.title = text;
             self.title_materialized = true;
         }
