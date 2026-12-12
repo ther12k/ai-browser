@@ -588,12 +588,17 @@ impl JsRuntime {
                                         }
                                         None => (action.clone(), String::new()),
                                     };
-                                    let sep = if base.ends_with('?') || base.ends_with('&') {
-                                        ""
-                                    } else if base.contains('?') {
-                                        "&"
-                                    } else {
+                                    // Trailing `?`/`&` only counts as a
+                                    // separator inside an existing
+                                    // query (PR #68 review P2): a
+                                    // path ending in `&` still
+                                    // starts its query with `?`.
+                                    let sep = if !base.contains('?') {
                                         "?"
+                                    } else if base.ends_with('?') || base.ends_with('&') {
+                                        ""
+                                    } else {
+                                        "&"
                                     };
                                     format!("{base}{sep}{query}{fragment}")
                                 };
@@ -3901,6 +3906,7 @@ mod tests {
             ("/results?lang=en#summary", "/results?lang=en&q=rust#summary"),
             ("/results?lang=en", "/results?lang=en&q=rust"),
             ("/results?#summary", "/results?q=rust#summary"),
+            ("/forms/inbox&", "/forms/inbox&?q=rust"),
         ] {
             let mut doc = doc_with(&format!(
                 "<html><body><form action=\"{action}\">\
