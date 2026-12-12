@@ -3277,3 +3277,577 @@ async fn element_traversal_updates_sibling_status_in_real_renderer() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3: DOM mutation ergonomics in a real page — a "click"
+/// listener on #act must create a fresh <p> and insert it into
+/// #board before #tail via `insertBefore`, then remove #old via
+/// `remove()` (Task 28). The click is dispatched by element id
+/// through the gated action path (the same path the subagent uses),
+/// not by raw coordinates.
+#[tokio::test]
+async fn element_insert_before_and_remove_update_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #board holds #act, #old, #tail; the
+    // <script> registers the listener on #act. The listener creates
+    // #fresh, inserts it before #tail, and removes #old — two
+    // mutations in one dispatch, which the renderer commits as a
+    // single DomEpoch advance.
+    let page1 = "<!DOCTYPE html><html><head><title>Mutation Page</title></head><body>\
+        <div id=\"board\"><button id=\"act\" style=\"display:block; width:120px; height:40px\">Reorder</button><p id=\"old\">OldItem</p><p id=\"tail\">TailItem</p></div>\
+        <script>document.getElementById('act').addEventListener('click', function() { var fresh = document.createElement('p'); fresh.setAttribute('id', 'fresh'); fresh.setText('FreshItem'); document.getElementById('board').insertBefore(fresh, document.getElementById('tail')); document.getElementById('old').remove(); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("element_insert_before_remove_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "OldItem", "TailItem",
+    // and the Reorder button.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("OldItem")),
+        "initial snapshot must contain OldItem, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("TailItem")),
+        "initial snapshot must contain TailItem, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Reorder"))
+        .expect("Reorder button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #act by element id through the gated action path
+    // (the same path the subagent uses): await the epoch advance
+    // (channel sync, no fixed sleeps; 5s outer timeout is only a
+    // safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Reorder button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "insertBefore/remove click must advance DomEpoch by exactly one"
+    );
+
+    // 5. #fresh must read "FreshItem", #tail must still read
+    // "TailItem", and no "OldItem" may remain; /page2 must never
+    // have been fetched; no modal must have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Reorder click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("FreshItem")),
+        "snapshot must contain FreshItem after the click, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("TailItem")),
+        "snapshot must still contain TailItem after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("OldItem")),
+        "snapshot must no longer contain OldItem after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the insertBefore/remove click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// not by raw coordinates.
+#[tokio::test]
+async fn element_clone_and_replace_child_updates_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #slot holds #swap, #template, #target;
+    // the <script> registers the listener on #swap. The listener
+    // deep-clones #template, retitles the copy to "SwappedItem", and
+    // replaces #target with the copy — the original #template must
+    // keep its text, proving the clone is independent.
+    let page1 = "<!DOCTYPE html><html><head><title>Clone Page</title></head><body>\
+        <div id=\"slot\"><button id=\"swap\" style=\"display:block; width:120px; height:40px\">Swap</button><p id=\"template\">TemplateItem</p><p id=\"target\">TargetItem</p></div>\
+        <script>document.getElementById('swap').addEventListener('click', function() { var copy = document.getElementById('template').cloneNode(true); copy.setText('SwappedItem'); document.getElementById('slot').replaceChild(copy, document.getElementById('target')); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("element_clone_replace_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "TemplateItem",
+    // "TargetItem", and the Swap button.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("TemplateItem")),
+        "initial snapshot must contain TemplateItem, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("TargetItem")),
+        "initial snapshot must contain TargetItem, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Swap"))
+        .expect("Swap button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #swap by element id through the gated action path
+    // (the same path the subagent uses): await the epoch advance
+    // (channel sync, no fixed sleeps; 5s outer timeout is only a
+    // safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Swap button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "cloneNode/replaceChild click must advance DomEpoch by exactly one"
+    );
+
+    // 5. The copy must read "SwappedItem", the original #template
+    // must still read "TemplateItem", and no "TargetItem" may
+    // remain; /page2 must never have been fetched; no modal must
+    // have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Swap click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("SwappedItem")),
+        "snapshot must contain SwappedItem after the click, got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.contains("TemplateItem")),
+        "snapshot must still contain TemplateItem after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("TargetItem")),
+        "snapshot must no longer contain TargetItem after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the cloneNode/replaceChild click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3: `removeAttribute` in the real renderer (Task 30). The
+/// click listener on #btn checks `this.tagName` and
+/// `this.hasAttribute('data-state')`, removes the attribute,
+/// verifies it is gone, then retitles #status to "Cleared" — the
+/// snapshot must show the retitle and the epoch must advance by
+/// exactly one, proving the connected removal raised `DomEpoch`.
+#[tokio::test]
+async fn element_remove_attribute_updates_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #box holds #btn (with data-state)
+    // and #status; the <script> registers the listener on #btn.
+    let page1 = "<!DOCTYPE html><html><head><title>Attribute Page</title></head><body>\
+        <div id=\"box\"><button id=\"btn\" data-state=\"ready\" style=\"display:block; width:120px; height:40px\">Go</button><p id=\"status\">Pending</p></div>\
+        <script>document.getElementById('btn').addEventListener('click', function() { if (this.tagName !== 'BUTTON') { throw new Error('tagName must be BUTTON'); } if (!this.hasAttribute('data-state')) { throw new Error('btn must have data-state'); } this.removeAttribute('data-state'); if (this.hasAttribute('data-state')) { throw new Error('data-state must be gone'); } document.getElementById('status').setText('Cleared'); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("element_remove_attribute_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "Pending" and the Go
+    // button.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Pending")),
+        "initial snapshot must contain Pending, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Go"))
+        .expect("Go button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #btn by element id through the gated action path
+    // (the same path the subagent uses): await the epoch advance
+    // (channel sync, no fixed sleeps; 5s outer timeout is only a
+    // safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Go button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "removeAttribute click must advance DomEpoch by exactly one"
+    );
+
+    // 5. #status must read "Cleared" and "Pending" must be gone;
+    // /page2 must never have been fetched; no modal must have
+    // fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Go click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Cleared")),
+        "snapshot must contain Cleared after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("Pending")),
+        "snapshot must no longer contain Pending after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the removeAttribute click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+#[tokio::test]
+async fn element_contains_and_boundary_children_update_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #panel holds #go and #status with
+    // "intro"/"outro" text nodes around them; the <script>
+    // registers the listener on #panel.
+    let page1 = "<!DOCTYPE html><html><head><title>Contains Page</title></head><body>\
+        <div id=\"panel\">intro<button id=\"go\" style=\"display:block; width:120px; height:40px\">Go</button><p id=\"status\">Idle</p>outro</div>\
+        <script>document.getElementById('panel').addEventListener('click', function(e) { if (!this.contains(e.target)) { throw new Error('panel must contain e.target'); } if (this.firstElementChild.getAttribute('id') !== 'go') { throw new Error('panel.firstElementChild must be go'); } this.lastElementChild.setText('Contained'); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("element_contains_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "Idle" and the Go
+    // button.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Idle")),
+        "initial snapshot must contain Idle, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Go"))
+        .expect("Go button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #go by element id through the gated action path
+    // (the same path the subagent uses): the click bubbles to
+    // #panel, whose listener checks `contains` / boundary children
+    // and retitles #status. Await the epoch advance (channel sync,
+    // no fixed sleeps; 5s outer timeout is only a safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Go button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "contains click must advance DomEpoch by exactly one"
+    );
+
+    // 5. #status must read "Contained" and "Idle" must be gone;
+    // /page2 must never have been fetched; no modal must have
+    // fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Go click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Contained")),
+        "snapshot must contain Contained after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("Idle")),
+        "snapshot must no longer contain Idle after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the contains click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

@@ -298,6 +298,68 @@ impl Document {
         None
     }
 
+    /// Whether connected node `target` is `ancestor` itself or a
+    /// descendant of it (Task 31). `false` when either id is
+    /// out-of-range or disconnected, so a detached subtree never
+    /// leaks its tree relations (Task 27 contract). The parent-chain
+    /// walk is capped at the arena size and the parent index is
+    /// range-checked, so a corrupted parent cycle can never loop
+    /// forever or panic.
+    pub fn contains(&self, ancestor: DomNodeId, target: DomNodeId) -> bool {
+        if !self.is_connected(ancestor) || !self.is_connected(target) {
+            return false;
+        }
+        let mut cur = target;
+        for _ in 0..=self.nodes.len() {
+            if cur == ancestor {
+                return true;
+            }
+            let Some(parent) = self.nodes[cur.0].parent else {
+                return false;
+            };
+            if parent.0 >= self.nodes.len() {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// First direct child of `id` that is an element node, skipping
+    /// text nodes at the start (Task 31). `None` when `id` is
+    /// out-of-range, detached (`!is_connected`), or has no element
+    /// child. Child indices are range-checked, so a corrupted
+    /// children list can never panic.
+    pub fn first_element_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        self.nodes[id.0].children.iter().copied().find(|&child| {
+            child.0 < self.nodes.len()
+                && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+        })
+    }
+
+    /// Last direct child of `id` that is an element node, skipping
+    /// text nodes at the end (Task 31). `None` when `id` is
+    /// out-of-range, detached (`!is_connected`), or has no element
+    /// child. Child indices are range-checked, so a corrupted
+    /// children list can never panic.
+    pub fn last_element_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| {
+                child.0 < self.nodes.len()
+                    && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+            })
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have
@@ -474,6 +536,47 @@ impl Document {
         }
     }
 
+    /// Returns `true` if element `id` has attribute `name`. Uses the
+    /// same exact-key matching as `get_attribute`; `false` for
+    /// out-of-range ids, non-elements, or an empty name (Task 30).
+    pub fn has_attribute(&self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.contains_key(name),
+            _ => false,
+        }
+    }
+
+    /// Removes attribute `name` from element `id` (same exact-key
+    /// matching as `get_attribute` / `set_attribute`). Returns `true`
+    /// only if the attribute actually existed and was removed;
+    /// `false` for out-of-range ids, non-elements, an empty name, or
+    /// a missing attribute — never a panic (Task 30).
+    pub fn remove_attribute(&mut self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.remove(name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns the tag name of element `id` in ASCII uppercase (e.g.
+    /// "DIV", "BUTTON"), or `None` for out-of-range ids and
+    /// non-elements (Task 30).
+    pub fn tag_name(&self, id: DomNodeId) -> Option<String> {
+        if id.0 >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { tag, .. } => Some(tag.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
     /// Allocates a new element that is not attached to any parent: it
     /// lives only in the arena until `append_child` attaches it. The
     /// tag's semantic role is inferred as in `append_element`, and a
@@ -535,17 +638,253 @@ impl Document {
     }
 
     /// Detaches `id` from its parent (if any) and leaves it parentless
-    /// in the arena. Removing the root is a safe no-op. The node's
-    /// `AgentNodeId` is never reused: `agent_index` keeps pointing at
-    /// the detached node, so a later allocation is strictly greater.
-    pub fn remove_node(&mut self, id: DomNodeId) {
+    /// in the arena. Returns `true` only when `id` was valid and
+    /// previously had a parent; `false` for out-of-range ids, already
+    /// detached nodes, and the root (which has no parent) — all safe
+    /// no-ops, never a panic (Task 28). The node's `AgentNodeId` is
+    /// never reused: `agent_index` keeps pointing at the detached
+    /// node, so a later allocation is strictly greater.
+    pub fn remove_node(&mut self, id: DomNodeId) -> bool {
         if id == self.root || id.0 >= self.nodes.len() {
-            return;
+            return false;
         }
-        if let Some(parent) = self.nodes[id.0].parent {
+        let Some(parent) = self.nodes[id.0].parent else {
+            return false;
+        };
+        if parent.0 < self.nodes.len() {
             self.nodes[parent.0].children.retain(|c| *c != id);
         }
         self.nodes[id.0].parent = None;
+        true
+    }
+
+    /// Inserts `new_child` into `parent`'s children just before
+    /// `ref_child` (or at the end when `ref_child` is `None`).
+    /// Returns `false` without mutating when `parent` or `new_child`
+    /// is out of range, `parent` is a text node, `new_child` is the
+    /// root, `new_child == parent`, `new_child` is an ancestor of
+    /// `parent` (cycle guard — the parent chain is walked capped at
+    /// the arena size, so a corrupted parent cycle can never loop
+    /// forever), or `ref_child` is `Some` but not currently a direct
+    /// child of `parent`. Inserting a node before itself is a safe
+    /// no-op returning `true` without removing it. A child that
+    /// already has a parent (including the same parent at another
+    /// position) is detached first and then inserted — a move, not a
+    /// copy — and the reference index is computed after the detach,
+    /// so a move within the same parent cannot shift the target
+    /// (Task 28).
+    pub fn insert_before(
+        &mut self,
+        parent: DomNodeId,
+        new_child: DomNodeId,
+        ref_child: Option<DomNodeId>,
+    ) -> bool {
+        if parent.0 >= self.nodes.len()
+            || new_child.0 >= self.nodes.len()
+            || new_child == self.root
+        {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if new_child == parent {
+            return false;
+        }
+        let mut cur = parent;
+        for _ in 0..=self.nodes.len() {
+            if cur == new_child {
+                return false;
+            }
+            match self.nodes[cur.0].parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        if let Some(rc) = ref_child {
+            if !self.nodes[parent.0].children.contains(&rc) {
+                return false;
+            }
+            if new_child == rc {
+                return true;
+            }
+        }
+        if let Some(old_parent) = self.nodes[new_child.0].parent {
+            if old_parent.0 < self.nodes.len() {
+                self.nodes[old_parent.0]
+                    .children
+                    .retain(|c| *c != new_child);
+            }
+        }
+        let index = match ref_child {
+            Some(rc) => self.nodes[parent.0]
+                .children
+                .iter()
+                .position(|c| *c == rc)
+                .unwrap_or_else(|| self.nodes[parent.0].children.len()),
+            None => self.nodes[parent.0].children.len(),
+        };
+        self.nodes[parent.0].children.insert(index, new_child);
+        self.nodes[new_child.0].parent = Some(parent);
+        true
+    }
+
+    /// Copies one node (type + data, no children, no parent) into the
+    /// arena and returns its new id. Returns `None` for an out-of-range
+    /// id or the root. A source `AgentNodeId` is replaced by a fresh
+    /// one, registered in `agent_index` (never duplicates or reuses an
+    /// existing ID); a source without one stays without one. The clone
+    /// copies kind (tag, attributes, text), role, value, and checked,
+    /// but is never focused — a clone is not the focused element.
+    fn clone_single(&mut self, id: DomNodeId) -> Option<DomNodeId> {
+        if id == self.root || id.0 >= self.nodes.len() {
+            return None;
+        }
+        let (kind, has_agent_id, role, value, checked) = {
+            let src = &self.nodes[id.0];
+            (
+                src.kind.clone(),
+                src.agent_id.is_some(),
+                src.role,
+                src.value.clone(),
+                src.checked,
+            )
+        };
+        let agent_id = if has_agent_id {
+            let aid = AgentNodeId(self.next_agent_id);
+            self.next_agent_id += 1;
+            Some(aid)
+        } else {
+            None
+        };
+        let new_id = DomNodeId(self.nodes.len());
+        if let Some(aid) = agent_id {
+            self.agent_index.insert(aid, new_id);
+        }
+        self.nodes.push(DomNode {
+            id: new_id,
+            parent: None,
+            children: Vec::new(),
+            kind,
+            agent_id,
+            role,
+            value,
+            checked,
+            focused: false,
+        });
+        Some(new_id)
+    }
+
+    /// Creates a detached copy of `id` (parent: `None`). Returns
+    /// `None` when `id` is out of range or is the document root.
+    /// `deep == false`: the clone has no children. `deep == true`:
+    /// copies the entire subtree under `id` (both element and text
+    /// nodes) in order and attaches them to the clone. The copy walk
+    /// is bounded by the arena size captured before cloning, so a
+    /// corrupted children cycle terminates with a partial clone
+    /// instead of looping forever. May be called on connected or
+    /// detached nodes; the clone result is always detached.
+    /// Listeners are not copied (there are none at this layer).
+    /// (Task 29.)
+    pub fn clone_node(&mut self, id: DomNodeId, deep: bool) -> Option<DomNodeId> {
+        if id == self.root || id.0 >= self.nodes.len() {
+            return None;
+        }
+        let bound = self.nodes.len();
+        let clone_id = self.clone_single(id)?;
+        if !deep {
+            return Some(clone_id);
+        }
+        // Depth-first copy of the subtree: a stack of (source,
+        // clone) pairs. Source children are collected first and
+        // their clones are attached in document order; the pairs
+        // are then pushed reversed onto the stack separately, so
+        // siblings stay ordered and each subtree is copied before
+        // the next sibling starts (PR #8 review: attaching while
+        // iterating in reverse reversed the cloned siblings). The
+        // iteration count is capped at the pre-clone arena size: a
+        // valid tree has fewer descendant edges than that, so the
+        // cap only ever trips on a corrupted cycle.
+        let mut stack = vec![(id, clone_id)];
+        let mut iterations = 0usize;
+        while let Some((src, clone_parent)) = stack.pop() {
+            let children: Vec<DomNodeId> = self.nodes[src.0].children.clone();
+            let mut pairs: Vec<(DomNodeId, DomNodeId)> = Vec::new();
+            for &child in &children {
+                iterations += 1;
+                if iterations > bound {
+                    return Some(clone_id);
+                }
+                let Some(child_clone) = self.clone_single(child) else {
+                    continue;
+                };
+                self.nodes[child_clone.0].parent = Some(clone_parent);
+                self.nodes[clone_parent.0].children.push(child_clone);
+                pairs.push((child, child_clone));
+            }
+            stack.extend(pairs.into_iter().rev());
+        }
+        Some(clone_id)
+    }
+
+    /// Replaces `old_child` under `parent` with `new_child` at the
+    /// same position. Returns `false` without mutating when `parent`,
+    /// `new_child`, or `old_child` is out of range, `parent` is a
+    /// text node, `new_child` is the root, `old_child` is not
+    /// currently a direct child of `parent`, or the cycle guard
+    /// rejects (`new_child == parent` or `new_child` is an ancestor
+    /// of `parent` — the parent chain is walked capped at the arena
+    /// size, as in `insert_before`). Replacing a node with itself is
+    /// a safe no-op returning `true` (checked after the direct-child
+    /// guard, mirroring `insert_before`'s before-itself rule). On
+    /// success `new_child` is inserted just before `old_child`
+    /// (detaching it from any old parent first, via `insert_before`)
+    /// and `old_child` is detached from `parent`. (Task 29.)
+    pub fn replace_child(
+        &mut self,
+        parent: DomNodeId,
+        new_child: DomNodeId,
+        old_child: DomNodeId,
+    ) -> bool {
+        if parent.0 >= self.nodes.len()
+            || new_child.0 >= self.nodes.len()
+            || old_child.0 >= self.nodes.len()
+            || new_child == self.root
+        {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if !self.nodes[parent.0].children.contains(&old_child) {
+            return false;
+        }
+        if new_child == old_child {
+            return true;
+        }
+        if new_child == parent {
+            return false;
+        }
+        let mut cur = parent;
+        for _ in 0..=self.nodes.len() {
+            if cur == new_child {
+                return false;
+            }
+            match self.nodes[cur.0].parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        // `insert_before` detaches `new_child` from its old parent
+        // and inserts it just before `old_child`; its own cycle
+        // guard re-checks the same conditions defensively. The
+        // index is computed after the detach, so a move within the
+        // same parent cannot shift the target (Task 28).
+        if !self.insert_before(parent, new_child, Some(old_child)) {
+            return false;
+        }
+        self.remove_node(old_child);
+        true
     }
 
     /// Replaces the element's text content: detaches existing child text

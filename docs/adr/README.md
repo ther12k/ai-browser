@@ -28,14 +28,21 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0015 | document.querySelectorAll() + subtree-scoped element.querySelector()/querySelectorAll() | Accepted 2026-12-11 (Task 25, Gemini approved 10:54 WIB; workspace 100 tests, 0 warnings; shared SimpleSelector grammar, tag.class still rejected) |
 | 0016 | element.matches(selector) & element.closest(selector) for event delegation | Accepted 2026-12-11 (Task 26, Gemini approved 11:23 WIB; workspace 103 tests, 0 warnings; is_connected gate first) |
 | 0017 | DOM element traversal (parentElement, children, next/previousElementSibling) | Accepted 2026-12-11 (Task 27, Gemini approved 11:32 WIB; workspace 106 tests, 0 warnings; live read-only accessors, detached subtrees leak nothing) |
+| 0018 | element.insertBefore() & element.remove() dirty gating | Accepted 2026-12-11 (Task 28, Gemini approved 11:40 WIB; workspace 109 tests, 0 warnings; cycle guard, move-not-copy) |
+| 0019 | element.cloneNode(deep) & element.replaceChild() | Accepted 2026-12-11 (Task 29, Gemini approved 11:55 WIB; workspace 112 tests, 0 warnings; detached clones, Option (b) children-gate decision) |
+| 0020 | element.hasAttribute() / removeAttribute() / tagName | Accepted 2026-12-11 (Task 30, Gemini approved 12:02 WIB; workspace 115 tests, 0 warnings; strict args, connected-only dirty marking) |
+| 0021 | element.contains() & firstElementChild / lastElementChild | Accepted 2026-12-11 (Task 31, Gemini approved 12:11 WIB; workspace 118 tests, 0 warnings; is_connected gate, live read-only accessors) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
 | 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
 
+| 0041 | Deep-clone sibling order + structural no-ops do not mark the DOM dirty (PR #8 review) | Accepted 2026-12-12 (Dot review of PR #8, no score; P2 clone order, P3 no-op dirty) |
+
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
-in PR 4 (Tasks 25–27). ADRs 0018–0037 are reserved for Tasks 28–47
-(PRs 5–9); 0038 was taken by the PR #5 review fix and 0039 by the
-PR #6 review fix, so the next free number is 0041.
+in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31).
+ADRs 0022–0037 are reserved for Tasks 32–47 (PRs 6–9); 0038 was
+taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
+0041 by the PR #8 review fix, so the next free number is 0042.
 
 ## How it works going forward
 

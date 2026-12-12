@@ -1047,9 +1047,14 @@ fn build_event_object(
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
 /// `addClass`, `removeClass`, `toggleClass`, plus subtree-scoped
 /// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
-/// `closest` (Task 26), plus live read-only `parentElement` /
-/// `children` / `nextElementSibling` / `previousElementSibling`
-/// accessors (Task 27).
+/// `closest` (Task 26), plus `cloneNode` / `replaceChild`
+/// (Task 29), plus `hasAttribute` / `removeAttribute` and the
+/// live read-only `tagName` accessor (Task 30), plus `contains`
+/// and the live read-only `firstElementChild` /
+/// `lastElementChild` accessors (Task 31), plus live read-only
+/// `parentElement` / `children` / `nextElementSibling` /
+/// `previousElementSibling` accessors (Task 27), plus
+/// `insertBefore` / `remove` (Task 28).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1144,6 +1149,77 @@ fn build_element_object(
     .length(0)
     .constructor(false)
     .build();
+    // The `tagName` getter (Task 30) is built here with the
+    // traversal getters for the same reason: it needs
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. It reads the live DOM at access time and
+    // returns the ASCII-uppercase tag name, or `null` with no active
+    // document / for a non-element — never a panic.
+    let get_tag_name = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.tag_name(id) {
+                None => Ok(JsValue::null()),
+                Some(tag) => Ok(JsValue::from(JsString::from(tag))),
+            }
+        }),
+    )
+    .name(js_string!("get tagName"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `firstElementChild` / `lastElementChild` getters (Task
+    // 31) are built here with the traversal getters for the same
+    // reason: they need `context.realm()` before the
+    // `ObjectInitializer` borrows `context` mutably. Each reads the
+    // live DOM at access time and returns the boundary element
+    // child, or `null` with no active document / when there is no
+    // element child / when this element is detached — never a
+    // panic.
+    let get_first_element_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.first_element_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get firstElementChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_last_element_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.last_element_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get lastElementChild"))
+    .length(0)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("__dom_node_id"),
@@ -1233,6 +1309,62 @@ fn build_element_object(
         1,
     );
     init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.hasAttribute(name)` (Task 30): whether this
+            // element has the attribute. A non-string, missing, or
+            // empty argument is `false` without panic and without
+            // `ToString` coercion (`arg_string_strict`). Works on
+            // connected and detached elements, consistent with
+            // `getAttribute`; no active document is `false`.
+            let Some(name) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(false));
+            };
+            if name.is_empty() {
+                return Ok(JsValue::from(false));
+            }
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.has_attribute(id, &name)))
+        }),
+        js_string!("hasAttribute"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.removeAttribute(name)` (Task 30): removes the
+            // attribute and returns `undefined`. A non-string,
+            // missing, or empty argument is a safe no-op. The DOM is
+            // marked dirty only when a connected element actually
+            // lost an attribute (`is_connected(id) &&
+            // remove_attribute(id, name)`, the Task 28 `remove()`
+            // pattern), so removing a non-existent attribute or
+            // removing one on a detached element never raises
+            // `DomEpoch`.
+            let Some(name) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            if name.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            if let Some(doc) = bridge.active_doc() {
+                let connected = unsafe { (*doc).is_connected(id) };
+                let removed = unsafe { (*doc).remove_attribute(id, &name) };
+                if connected && removed {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("removeAttribute"),
+        1,
+    );
+    init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
@@ -1257,14 +1389,66 @@ fn build_element_object(
         1,
     );
     init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.insertBefore(newNode, referenceNode)` (Task
+            // 28): inserts `newNode` into this element's children
+            // just before `referenceNode` — or at the end when it
+            // is null / undefined / missing. A non-handle newNode,
+            // an invalid referenceNode, no active document, or an
+            // `insert_before` failure (cycle, or the reference is
+            // not a child of this element) returns `null` without
+            // mutating the DOM and without panicking. On success
+            // the DOM is marked dirty like `appendChild` and the
+            // handle for the inserted child is returned.
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let ref_id = match args.get(1) {
+                None => None,
+                Some(v) if v.is_null_or_undefined() => None,
+                Some(v) => match child_node_id(v, ctx) {
+                    Some(ref_id) => Some(ref_id),
+                    None => return Ok(JsValue::null()),
+                },
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            if child_id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::null());
+            }
+            let inserted = unsafe { (*doc).insert_before(id, child_id, ref_id) };
+            if !inserted {
+                return Ok(JsValue::null());
+            }
+            // Inserting a node before itself is a successful no-op
+            // in `insert_before`; it must not mark the DOM dirty or
+            // advance the DomEpoch (PR #8 review).
+            if ref_id != Some(child_id) {
+                bridge.mutated.set(true);
+            }
+            Ok(build_element_object(ctx, bridge, child_id).into())
+        }),
+        js_string!("insertBefore"),
+        2,
+    );
+    init.function(
         NativeFunction::from_copy_closure(move |_, _, _| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
-                unsafe {
-                    (*doc).remove_node(id);
+                // The DOM is marked dirty only when a connected node
+                // was actually detached, so `tab_renderer` raises
+                // `DomEpoch` for visible changes only — removing an
+                // already-detached element (or the root) is a safe
+                // no-op that leaves the epoch alone (Task 28).
+                let connected = unsafe { (*doc).is_connected(id) };
+                let detached = unsafe { (*doc).remove_node(id) };
+                if connected && detached {
+                    bridge.mutated.set(true);
                 }
-                bridge.mutated.set(true);
             }
             Ok(JsValue::undefined())
         }),
@@ -1492,6 +1676,97 @@ fn build_element_object(
         js_string!("closest"),
         1,
     );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.cloneNode(deep)` (Task 29): a detached copy
+            // of this element. `deep` is optional and defaults to
+            // false; when given it is evaluated with `to_boolean()`.
+            // The DOM is NOT marked dirty — the clone is detached,
+            // so the visible tree is unchanged and `tab_renderer`
+            // must not raise `DomEpoch`. Listeners are not copied.
+            // No active document or a failed clone is `null`, never
+            // a panic.
+            let deep = args.first().map(|v| v.to_boolean()).unwrap_or(false);
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            match unsafe { (*doc).clone_node(id, deep) } {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("cloneNode"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.replaceChild(newChild, oldChild)` (Task 29):
+            // replaces `oldChild` under this element with `newChild`
+            // at the same position and returns the replaced node
+            // (per the DOM standard). Invalid handles, no active
+            // document, or a `replace_child` failure (cycle, or
+            // `oldChild` is not a child of this element) returns
+            // `null` without mutating the DOM and without panicking.
+            // On success the DOM is marked dirty, following the
+            // `insertBefore` pattern, and the handle for `oldChild`
+            // is returned.
+            let Some(new_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let Some(old_id) = args.get(1).and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            if new_id.0 >= unsafe { (*doc).nodes.len() }
+                || old_id.0 >= unsafe { (*doc).nodes.len() }
+            {
+                return Ok(JsValue::null());
+            }
+            let replaced = unsafe { (*doc).replace_child(id, new_id, old_id) };
+            if !replaced {
+                return Ok(JsValue::null());
+            }
+            // Replacing a child with itself is a successful no-op
+            // in `replace_child`; it must not mark the DOM dirty or
+            // advance the DomEpoch (PR #8 review).
+            if new_id != old_id {
+                bridge.mutated.set(true);
+            }
+            Ok(build_element_object(ctx, bridge, old_id).into())
+        }),
+        js_string!("replaceChild"),
+        2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.contains(other)` (Task 31): whether `other`
+            // is this element or a descendant of it. A missing,
+            // null, undefined, or non-handle argument, or no active
+            // document, is `false` — never a panic
+            // (`child_node_id` returns `None` for all of those).
+            // The `is_connected` gate lives in `doc.contains`, so
+            // the Task 27 isolation contract holds: a detached
+            // subtree never reports containment.
+            let Some(other_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::from(false));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.contains(id, other_id)))
+        }),
+        js_string!("contains"),
+        1,
+    );
     // Live read-only traversal accessors (Task 27): the getters
     // above read the DOM at access time, so they track mutations.
     // `tagName` (Task 30), `firstElementChild` /
@@ -1522,6 +1797,24 @@ fn build_element_object(
     init.accessor(
         js_string!("previousElementSibling"),
         Some(get_previous_element_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("tagName"),
+        Some(get_tag_name),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("firstElementChild"),
+        Some(get_first_element_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("lastElementChild"),
+        Some(get_last_element_child),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -3158,6 +3451,560 @@ mod tests {
             result.is_ok(),
             "detached traversal must return null/empty without error, got {result:?}"
         );
+    }
+
+
+    #[test]
+    fn element_insert_before_and_remove_update_child_order() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"a\">A</span><span id=\"c\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `insertBefore` places a new child before its reference,
+        // appends at the end for a null reference, and moves an
+        // existing child (never duplicates it); `remove()` detaches
+        // it again, leaving `parentElement` null (Task 28).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let a = document.getElementById('a'); \
+                 let c = document.getElementById('c'); \
+                 let b = document.createElement('span'); \
+                 b.setAttribute('id', 'b'); b.setText('B'); \
+                 list.insertBefore(b, c); \
+                 if (list.children.length !== 3) { throw new Error('insertBefore(b, c) must give 3 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'a') { throw new Error('children[0] must be a'); } \
+                 if (list.children[1].getAttribute('id') !== 'b') { throw new Error('children[1] must be b'); } \
+                 if (list.children[2].getAttribute('id') !== 'c') { throw new Error('children[2] must be c'); } \
+                 let d = document.createElement('span'); \
+                 d.setAttribute('id', 'd'); d.setText('D'); \
+                 list.insertBefore(d, null); \
+                 if (list.children.length !== 4 || list.children[3].getAttribute('id') !== 'd') { throw new Error('insertBefore(d, null) must append d at the end'); } \
+                 list.insertBefore(d, a); \
+                 if (list.children.length !== 4) { throw new Error('moving d must not duplicate it'); } \
+                 if (list.children[0].getAttribute('id') !== 'd') { throw new Error('children[0] must be d after the move'); } \
+                 if (list.children[1].getAttribute('id') !== 'a') { throw new Error('children[1] must be a after the move'); } \
+                 if (list.children[2].getAttribute('id') !== 'b') { throw new Error('children[2] must be b after the move'); } \
+                 if (list.children[3].getAttribute('id') !== 'c') { throw new Error('children[3] must be c after the move'); } \
+                 b.remove(); \
+                 if (list.children.length !== 3) { throw new Error('remove() must leave 3 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'd') { throw new Error('children[0] must be d after remove'); } \
+                 if (list.children[1].getAttribute('id') !== 'a') { throw new Error('children[1] must be a after remove'); } \
+                 if (list.children[2].getAttribute('id') !== 'c') { throw new Error('children[2] must be c after remove'); } \
+                 if (b.parentElement !== null) { throw new Error('removed b.parentElement must be null'); }",
+            )
+            .expect("insertBefore/remove script must run");
+        assert!(mutated, "insertBefore/remove must report dom_mutated");
+        // Rust-side proof of the final order: d, a, c.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let a = doc.get_element_by_id("a").expect("a node exists");
+        let c = doc.get_element_by_id("c").expect("c node exists");
+        let d = doc.get_element_by_id("d").expect("d node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![d, a, c],
+            "final child order must be d, a, c"
+        );
+    }
+
+
+    #[test]
+    fn element_insert_before_and_remove_handle_invalid_and_cycle_guards() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"child\">C</span></div>\
+             <div id=\"other\"><span id=\"unrelated\">U</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Cycle and reference guards must return null without
+        // mutating; a non-handle argument must return null without
+        // error; `remove()` on a detached element is a safe no-op
+        // (Task 28).
+        let result = js.eval_script(
+            &mut doc,
+            "let list = document.getElementById('list'); \
+             let child = document.getElementById('child'); \
+             let other = document.getElementById('other'); \
+             let unrelated = document.getElementById('unrelated'); \
+             if (child.insertBefore(list, null) !== null) { throw new Error('inserting an ancestor must return null'); } \
+             if (list.insertBefore(list, null) !== null) { throw new Error('inserting self must return null'); } \
+             let fresh = document.createElement('span'); \
+             fresh.setAttribute('id', 'fresh'); \
+             if (list.insertBefore(fresh, unrelated) !== null) { throw new Error('inserting before a non-child must return null'); } \
+             if (list.insertBefore(123, null) !== null) { throw new Error('insertBefore(123) must return null'); } \
+             if (list.children.length !== 1 || list.children[0].getAttribute('id') !== 'child') { throw new Error('list children must stay intact'); } \
+             if (other.children.length !== 1 || other.children[0].getAttribute('id') !== 'unrelated') { throw new Error('other children must stay intact'); } \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached'); } \
+             fresh.remove(); \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached after remove()'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid insertBefore/remove guards must hold without error, got {result:?}"
+        );
+        // Rust-side proof the tree is intact.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let child = doc.get_element_by_id("child").expect("child node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![child],
+            "list must still have exactly one child after the failed inserts"
+        );
+    }
+
+
+    #[test]
+    fn element_clone_node_and_replace_child_update_dom_structure() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"first\">One</span><div id=\"orig\" class=\"card\"><span id=\"inner\">Hello</span></div><span id=\"last\">Three</span></div></body></html>",
+        );
+        // The original #orig id is captured before the script runs:
+        // after the replacement, `get_element_by_id("orig")` finds
+        // the connected deep copy instead (same id attribute), while
+        // the original is detached.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let orig = doc.get_element_by_id("orig").expect("orig node exists");
+        let first = doc.get_element_by_id("first").expect("first node exists");
+        let last = doc.get_element_by_id("last").expect("last node exists");
+        let mut js = JsRuntime::new(100_000);
+        // Script 1 — clone creation and detached checks (Task 29,
+        // Option (b), Gemini 2026-12-11 11:48 WIB): `cloneNode(false)`
+        // is a detached copy that keeps the class attribute;
+        // `cloneNode(true)` copies the subtree, proven here via
+        // `getText()` (no connectedness gate) instead of the gated
+        // `children` accessor. The deep clone is stashed on
+        // `globalThis` so the second script can reach it — detached
+        // nodes are unreachable from the document, and
+        // `eval_script` shares one persistent Boa context, so
+        // `globalThis` properties survive across calls. Cloning
+        // alone must not mark the DOM dirty.
+        let mutated1 = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let orig = document.getElementById('orig'); \
+                 let shallow = orig.cloneNode(false); \
+                 if (shallow === null) { throw new Error('shallow clone must not be null'); } \
+                 if (shallow.parentElement !== null) { throw new Error('shallow clone must be detached'); } \
+                 if (shallow.getAttribute('class') !== 'card') { throw new Error('shallow clone must keep class card'); } \
+                 let deepCopy = orig.cloneNode(true); \
+                 if (deepCopy === null) { throw new Error('deep clone must not be null'); } \
+                 if (deepCopy.parentElement !== null) { throw new Error('deep clone must be detached'); } \
+                 if (deepCopy.getAttribute('class') !== 'card') { throw new Error('deep clone must keep class card'); } \
+                 if (deepCopy.getText() !== 'Hello') { throw new Error('deep clone text must be Hello'); } \
+                 globalThis.__deepCopy = deepCopy;",
+            )
+            .expect("cloneNode script must run");
+        assert!(!mutated1, "cloneNode/getText must not report dom_mutated");
+        // Rust-side child counts on the arena, BEFORE any `setText`
+        // mutation (`set_text_content` appends a text child to the
+        // clone). The two clones are the only detached nodes
+        // carrying id "orig" — the original is still connected
+        // under #list at this point. `children` is deliberately NOT
+        // read through JS here: the Task 27 gate reports
+        // `children.length === 0` for any detached node, so a
+        // JS-side count would be vacuous for the shallow clone and
+        // wrong for the deep one. The clones are told apart by
+        // their text: only the deep clone carries "Hello".
+        let clones: Vec<DomNodeId> = (0..doc.nodes.len())
+            .map(DomNodeId)
+            .filter(|&id| {
+                doc.get(id).parent.is_none()
+                    && doc.get_attribute(id, "id").as_deref() == Some("orig")
+            })
+            .collect();
+        assert_eq!(
+            clones.len(),
+            2,
+            "exactly two detached clones of #orig must exist"
+        );
+        for &clone in &clones {
+            match doc.inner_text(clone).as_str() {
+                "Hello" => assert_eq!(
+                    doc.get(clone).children.len(),
+                    1,
+                    "deep clone must have exactly 1 child"
+                ),
+                "" => assert_eq!(
+                    doc.get(clone).children.len(),
+                    0,
+                    "shallow clone must have no children"
+                ),
+                other => panic!("unexpected detached clone text: {other:?}"),
+            }
+        }
+        // Script 2 — mutate the clone's text and swap it in:
+        // changing the deep copy via `setText` must leave #orig
+        // untouched (independence), and `replaceChild` returns the
+        // detached original with the deep copy exactly between
+        // #first and #last (Task 29). Bindings are renamed
+        // (`list2`, `orig2`, `deep2`): top-level `let` bindings
+        // persist in the shared Boa global lexical environment
+        // across `eval_script` calls, so redeclaring `list` /
+        // `orig` / `deepCopy` here is a SyntaxError.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let list2 = document.getElementById('list'); \
+                 let orig2 = document.getElementById('orig'); \
+                 let deep2 = globalThis.__deepCopy; \
+                 if (deep2 === undefined || deep2 === null) { throw new Error('deep clone must survive on globalThis'); } \
+                 deep2.setText('Changed'); \
+                 if (orig2.getText() !== 'Hello') { throw new Error('changing the clone must not change #orig'); } \
+                 const replaced = list2.replaceChild(deep2, orig2); \
+                 if (replaced === null) { throw new Error('replaceChild must return the replaced node'); } \
+                 if (replaced.getAttribute('id') !== 'orig') { throw new Error('replaced must be #orig'); } \
+                 if (replaced.parentElement !== null) { throw new Error('replaced #orig must be detached'); } \
+                 if (list2.children.length !== 3) { throw new Error('list must still have 3 children'); } \
+                 if (list2.children[0].getAttribute('id') !== 'first') { throw new Error('children[0] must be #first'); } \
+                 if (list2.children[1].getAttribute('id') !== 'orig') { throw new Error('children[1] must be the deep copy'); } \
+                 if (list2.children[2].getAttribute('id') !== 'last') { throw new Error('children[2] must be #last'); }",
+            )
+            .expect("cloneNode/replaceChild script must run");
+        assert!(mutated, "cloneNode/replaceChild must report dom_mutated");
+        // Rust-side proof of the final order: first, deep copy, last;
+        // the original #orig is detached. `get_element_by_id("orig")`
+        // now resolves to the connected deep copy (same id attribute).
+        let deep_copy = doc.get_element_by_id("orig").expect("deep copy exists");
+        assert_ne!(deep_copy, orig, "deep copy must be a different node than #orig");
+        assert_eq!(
+            doc.get(list).children,
+            vec![first, deep_copy, last],
+            "final child order must be first, deep copy, last"
+        );
+        assert_eq!(doc.get(orig).parent, None, "original #orig must be detached");
+    }
+
+
+    #[test]
+    fn element_replace_child_and_clone_node_enforce_guards() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"child\">C</span></div>\
+             <div id=\"outer\"><div id=\"mid\"><span id=\"leaf\">L</span></div></div>\
+             <div id=\"other\"><span id=\"unrelated\">U</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Cycle and reference guards must return null without
+        // mutating; a non-handle argument must return null without
+        // error; replacing a node with itself is a safe no-op that
+        // returns the node (Task 29).
+        let result = js.eval_script(
+            &mut doc,
+            "let list = document.getElementById('list'); \
+             let child = document.getElementById('child'); \
+             let outer = document.getElementById('outer'); \
+             let mid = document.getElementById('mid'); \
+             let leaf = document.getElementById('leaf'); \
+             let other = document.getElementById('other'); \
+             let unrelated = document.getElementById('unrelated'); \
+             if (child.replaceChild(list, child) !== null) { throw new Error('replacing with an ancestor must return null'); } \
+             if (list.replaceChild(list, child) !== null) { throw new Error('replacing with self must return null'); } \
+             if (mid.replaceChild(outer, leaf) !== null) { throw new Error('replacing with an ancestor of the parent must return null'); } \
+             let fresh = document.createElement('span'); \
+             fresh.setAttribute('id', 'fresh'); \
+             if (list.replaceChild(fresh, unrelated) !== null) { throw new Error('replacing a non-child must return null'); } \
+             if (list.replaceChild(123, child) !== null) { throw new Error('replaceChild(123, child) must return null'); } \
+             if (list.replaceChild(fresh, 123) !== null) { throw new Error('replaceChild(fresh, 123) must return null'); } \
+             let selfReplaced = list.replaceChild(child, child); \
+             if (selfReplaced === null || selfReplaced.getAttribute('id') !== 'child') { throw new Error('replacing a node with itself must return the node'); } \
+             if (list.children.length !== 1 || list.children[0].getAttribute('id') !== 'child') { throw new Error('list children must stay intact'); } \
+             if (mid.children.length !== 1 || mid.children[0].getAttribute('id') !== 'leaf') { throw new Error('mid children must stay intact'); } \
+             if (other.children.length !== 1 || other.children[0].getAttribute('id') !== 'unrelated') { throw new Error('other children must stay intact'); } \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid replaceChild guards must hold without error, got {result:?}"
+        );
+        // `orig.cloneNode()` with no argument is a safe shallow clone
+        // and does not mark the DOM dirty (Task 29).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let orig = document.getElementById('child'); \
+                 let copy = orig.cloneNode(); \
+                 if (copy === null) { throw new Error('cloneNode() must not be null'); } \
+                 if (copy.parentElement !== null) { throw new Error('cloneNode() must be detached'); } \
+                 if (copy.children.length !== 0) { throw new Error('cloneNode() with no argument must be shallow'); }",
+            )
+            .expect("cloneNode() script must run");
+        assert!(!mutated, "cloneNode() must not report dom_mutated");
+        // Rust-side proof the tree is intact.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let child = doc.get_element_by_id("child").expect("child node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![child],
+            "list must still have exactly one child after the failed replacements"
+        );
+    }
+
+
+    #[test]
+    fn element_has_remove_attribute_and_tag_name_work_accurately() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\"><button id=\"btn\" data-role=\"primary\">Click</button></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `tagName` is ASCII-uppercase; `hasAttribute` sees present
+        // and missing attributes; removing an existing attribute on
+        // a connected element marks the DOM dirty (Task 30).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let wrap = document.getElementById('wrap'); \
+                 let btn = document.getElementById('btn'); \
+                 if (wrap.tagName !== 'DIV') { throw new Error('wrap.tagName must be DIV'); } \
+                 if (btn.tagName !== 'BUTTON') { throw new Error('btn.tagName must be BUTTON'); } \
+                 if (btn.hasAttribute('data-role') !== true) { throw new Error('btn must have data-role'); } \
+                 if (btn.hasAttribute('data-missing') !== false) { throw new Error('btn must not have data-missing'); } \
+                 btn.removeAttribute('data-role'); \
+                 if (btn.hasAttribute('data-role') !== false) { throw new Error('data-role must be gone after removeAttribute'); } \
+                 if (btn.getAttribute('data-role') !== null) { throw new Error('getAttribute(data-role) must be null after removeAttribute'); }",
+            )
+            .expect("hasAttribute/removeAttribute/tagName script must run");
+        assert!(
+            mutated,
+            "removeAttribute on a connected element must report dom_mutated"
+        );
+        // Removing an attribute that does not exist is a safe no-op
+        // that must not mark the DOM dirty (separate eval: the flag
+        // resets per call, Task 29; binding renamed to `btn2`
+        // because top-level `let` bindings persist across
+        // `eval_script` calls).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let btn2 = document.getElementById('btn'); \
+                 btn2.removeAttribute('data-missing'); \
+                 if (btn2.hasAttribute('data-missing') !== false) { throw new Error('btn must still not have data-missing'); }",
+            )
+            .expect("removeAttribute of a missing attribute must run");
+        assert!(
+            !mutated,
+            "removing a non-existent attribute must not report dom_mutated"
+        );
+        // Rust-side proof the attribute is really gone.
+        let btn = doc.get_element_by_id("btn").expect("btn node exists");
+        assert_eq!(
+            doc.get_attribute(btn, "data-role"),
+            None,
+            "data-role must be removed from #btn"
+        );
+    }
+
+
+    #[test]
+    fn element_attribute_helpers_handle_invalid_args_and_detached_nodes() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\"><button id=\"btn\" data-role=\"primary\">Click</button></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments are safe no-ops: non-string and missing
+        // names read as `false` for `hasAttribute` and do nothing
+        // for `removeAttribute` (Task 30).
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             if (btn.hasAttribute(123) !== false) { throw new Error('hasAttribute(123) must be false'); } \
+             if (btn.hasAttribute() !== false) { throw new Error('hasAttribute() must be false'); } \
+             btn.removeAttribute(123); \
+             btn.removeAttribute(); \
+             if (btn.hasAttribute('data-role') !== true) { throw new Error('data-role must survive invalid removeAttribute calls'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid hasAttribute/removeAttribute args must not error, got {result:?}"
+        );
+        // A detached element still exposes `tagName` /
+        // `hasAttribute` (consistent with `getAttribute`). The
+        // ghost is created and given its attribute in this eval and
+        // stashed on `globalThis` so the removal can run in a
+        // separate eval: `setAttribute` marks the DOM dirty
+        // unconditionally (pre-existing binding behaviour), so the
+        // `dom_mutated == false` check for the detached removal
+        // below only reads cleanly in its own eval (the flag resets
+        // per call, Task 29).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('section'); \
+             ghost.setAttribute('data-temp', '1'); \
+             if (ghost.tagName !== 'SECTION') { throw new Error('ghost.tagName must be SECTION'); } \
+             if (ghost.hasAttribute('data-temp') !== true) { throw new Error('ghost must have data-temp'); } \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("detached element attribute script must run");
+        // Removing the attribute on the detached element must not
+        // mark the DOM dirty — it is not connected, so no `DomEpoch`
+        // may be raised (Task 30).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let ghost2 = globalThis.__ghost; \
+                 ghost2.removeAttribute('data-temp'); \
+                 if (ghost2.hasAttribute('data-temp') !== false) { throw new Error('data-temp must be gone after removeAttribute'); }",
+            )
+            .expect("detached removeAttribute script must run");
+        assert!(
+            !mutated,
+            "removing an attribute on a detached element must not report dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_contains_and_boundary_children_resolve_correctly() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\">lead<section id=\"mid\"><button id=\"btn\">Go</button></section><p id=\"tail\">End</p>trail</div><div id=\"sibling\">Other</div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Boundary children skip the "lead" and "trail" text nodes;
+        // `contains` is reflexive, reaches deep descendants, and
+        // is one-directional across subtrees (Task 31).
+        js.eval_script(
+            &mut doc,
+            "let outer = document.getElementById('outer'); \
+             let mid = document.getElementById('mid'); \
+             let btn = document.getElementById('btn'); \
+             let sibling = document.getElementById('sibling'); \
+             if (outer.firstElementChild.getAttribute('id') !== 'mid') { throw new Error('outer.firstElementChild must be mid'); } \
+             if (outer.lastElementChild.getAttribute('id') !== 'tail') { throw new Error('outer.lastElementChild must be tail'); } \
+             if (sibling.firstElementChild !== null) { throw new Error('sibling.firstElementChild must be null'); } \
+             if (sibling.lastElementChild !== null) { throw new Error('sibling.lastElementChild must be null'); } \
+             if (outer.contains(outer) !== true) { throw new Error('outer must contain itself'); } \
+             if (outer.contains(mid) !== true) { throw new Error('outer must contain mid'); } \
+             if (outer.contains(btn) !== true) { throw new Error('outer must contain btn'); } \
+             if (mid.contains(outer) !== false) { throw new Error('mid must not contain outer'); } \
+             if (outer.contains(sibling) !== false) { throw new Error('outer must not contain sibling'); }",
+        )
+        .expect("contains/boundary children script must run");
+    }
+
+
+    #[test]
+    fn element_contains_and_boundary_children_handle_invalid_and_detached() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\"><section id=\"mid\"></section></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments are safe `false` results, never an
+        // error (Task 31).
+        let result = js.eval_script(
+            &mut doc,
+            "let outer = document.getElementById('outer'); \
+             if (outer.contains(null) !== false) { throw new Error('contains(null) must be false'); } \
+             if (outer.contains(undefined) !== false) { throw new Error('contains(undefined) must be false'); } \
+             if (outer.contains(123) !== false) { throw new Error('contains(123) must be false'); } \
+             if (outer.contains() !== false) { throw new Error('contains() must be false'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid contains args must not error, got {result:?}"
+        );
+        // A detached subtree stays gated on connectedness: its
+        // boundary children read as `null` and it contains nothing
+        // — not even itself — and no connected element contains it
+        // (Task 27 `is_connected` contract, Task 31).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             let kid = document.createElement('span'); \
+             kid.setAttribute('id', 'kid'); \
+             ghost.appendChild(kid); \
+             if (ghost.firstElementChild !== null) { throw new Error('detached firstElementChild must be null'); } \
+             if (ghost.lastElementChild !== null) { throw new Error('detached lastElementChild must be null'); } \
+             if (ghost.contains(ghost) !== false) { throw new Error('detached ghost must not contain itself'); } \
+             if (ghost.contains(kid) !== false) { throw new Error('detached ghost must not contain kid'); } \
+             let outer2 = document.getElementById('outer'); \
+             if (outer2.contains(ghost) !== false) { throw new Error('outer must not contain detached ghost'); }",
+        )
+        .expect("detached contains script must run");
+    }
+
+
+    #[test]
+    fn deep_clone_preserves_sibling_order_with_nested_content() {
+        // PR #8 review (Dot, P2): the deep-clone walk pushed clones
+        // onto the destination children list while iterating the
+        // source children in reverse, reversing sibling order. The
+        // clone must keep source order for mixed text/element
+        // children and nested content.
+        let mut doc = doc_with(
+            "<html><body><div id=\"host\"></div><div id=\"orig\"><span id=\"a\">A</span>mid<div id=\"b\"><span id=\"b1\">B1</span><span id=\"b2\">B2</span></div><span id=\"c\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "let host = document.getElementById('host'); \
+             let orig = document.getElementById('orig'); \
+             let copy = orig.cloneNode(true); \
+             if (copy === null) { throw new Error('deep clone must not be null'); } \
+             host.appendChild(copy); \
+             if (copy.children.length !== 3) { throw new Error('clone must have 3 element children'); } \
+             if (copy.children[0].getAttribute('id') !== 'a') { throw new Error('clone children[0] must be a'); } \
+             if (copy.children[1].getAttribute('id') !== 'b') { throw new Error('clone children[1] must be b'); } \
+             if (copy.children[2].getAttribute('id') !== 'c') { throw new Error('clone children[2] must be c'); } \
+             if (copy.children[1].children.length !== 2) { throw new Error('cloned b must have 2 children'); } \
+             if (copy.children[1].children[0].getAttribute('id') !== 'b1') { throw new Error('cloned b children[0] must be b1'); } \
+             if (copy.children[1].children[1].getAttribute('id') !== 'b2') { throw new Error('cloned b children[1] must be b2'); } \
+             if (copy.getText() !== orig.getText()) { throw new Error('clone text order must match source'); }",
+        )
+        .expect("deep clone order script must run");
+    }
+
+    #[test]
+    fn structural_noop_insert_and_replace_do_not_mark_dom_dirty() {
+        // PR #8 review (Dot, P3): inserting a node before itself and
+        // replacing a child with itself are successful no-ops in the
+        // dom helpers; the JS bindings must not mark the DOM dirty
+        // for them, so the DomEpoch does not advance. Real mutations
+        // in the same shape still mark dirty.
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let noop_insert = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let a = document.getElementById('a'); \
+                 let returned = list.insertBefore(a, a); \
+                 if (returned === null) { throw new Error('insertBefore(a, a) must succeed'); } \
+                 if (list.children.length !== 2) { throw new Error('no-op insert must keep 2 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'a') { throw new Error('children[0] must stay a'); }",
+            )
+            .expect("no-op insertBefore script must run");
+        assert!(
+            !noop_insert,
+            "insertBefore(node, node) must not report dom_mutated"
+        );
+        let noop_replace = js
+            .eval_script(
+                &mut doc,
+                "let list2 = document.getElementById('list'); \
+                 let b2 = document.getElementById('b'); \
+                 let replaced = list2.replaceChild(b2, b2); \
+                 if (replaced === null) { throw new Error('replaceChild(b, b) must succeed'); } \
+                 if (list2.children.length !== 2) { throw new Error('no-op replace must keep 2 children'); } \
+                 if (list2.children[1].getAttribute('id') !== 'b') { throw new Error('children[1] must stay b'); }",
+            )
+            .expect("no-op replaceChild script must run");
+        assert!(
+            !noop_replace,
+            "replaceChild(node, node) must not report dom_mutated"
+        );
+        let real = js
+            .eval_script(
+                &mut doc,
+                "let list3 = document.getElementById('list'); \
+                 let a3 = document.getElementById('a'); \
+                 let b3 = document.getElementById('b'); \
+                 list3.insertBefore(b3, a3); \
+                 if (list3.children[0].getAttribute('id') !== 'b') { throw new Error('real move must put b first'); }",
+            )
+            .expect("real insertBefore script must run");
+        assert!(real, "a real insertBefore move must report dom_mutated");
     }
 
 }

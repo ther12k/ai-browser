@@ -6,6 +6,33 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Task 31: DOM containment & boundary traversal —
+  `element.contains(other)` plus live read-only
+  `firstElementChild` / `lastElementChild` accessors in js_runtime
+  over new dom_css helpers (`contains`, `first_element_child`,
+  `last_element_child`, all `is_connected`-gated, index
+  range-checked). Workspace 118 tests, 0 warnings.
+- Task 30: DOM attribute & identity ergonomics —
+  `element.hasAttribute(name)`, `element.removeAttribute(name)`,
+  and the live read-only `tagName` accessor (ASCII uppercase) in
+  js_runtime over new dom_css helpers (`has_attribute`,
+  `remove_attribute`, `tag_name`); strict string arguments,
+  dirty marking only when a connected element actually loses an
+  attribute. Workspace 115 tests, 0 warnings.
+- Task 29: DOM cloning & replacement —
+  `element.cloneNode(deep)` (detached copy, fresh AgentNodeIds,
+  listeners not copied, no dirty marking) and
+  `element.replaceChild(newChild, oldChild)` in js_runtime over
+  new dom_css helpers (`clone_single`, `clone_node`,
+  `replace_child`, cycle-guarded). Workspace 112 tests,
+  0 warnings.
+- Task 28: DOM mutation ergonomics —
+  `element.insertBefore(newNode, referenceNode)` (cycle guard,
+  reference must be a direct child, move-not-copy, reference index
+  computed after detach) and `element.remove()` dirty gating
+  (epoch advances only when a connected node is detached) in
+  js_runtime over dom_css `insert_before` and `remove_node` now
+  returning `bool`. Workspace 109 tests, 0 warnings.
 - Task 27: DOM element traversal — live read-only `parentElement`,
   `children`, `nextElementSibling`, `previousElementSibling` accessors
   in js_runtime (getters built before the `ObjectInitializer`, each
@@ -82,6 +109,14 @@ move to a release section when merged via PR.
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
 ### Fixed
+- PR #8 review (Dot, no score, merge held): deep clones now
+  preserve sibling order — `clone_node` attaches child clones in
+  document order and arranges the DFS stack separately, instead of
+  appending while iterating in reverse. Structural no-ops
+  (`insertBefore(node, node)`, `replaceChild(node, node)`) no
+  longer mark the DOM dirty, so they do not advance the DomEpoch.
+  Regression tests cover clone child order with nested content and
+  both no-ops. Workspace 120 tests, 0 warnings.
 - PR #6 review 2/3 (89/100, merge held): a callback removed and then
   re-registered during dispatch no longer runs in that dispatch — each
   `addEventListener` registration now carries a distinct ID and
