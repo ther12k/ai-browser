@@ -588,17 +588,18 @@ impl JsRuntime {
                                         }
                                         None => (action.clone(), String::new()),
                                     };
-                                    // Trailing `?`/`&` only counts as a
-                                    // separator inside an existing
-                                    // query (PR #68 review P2): a
-                                    // path ending in `&` still
-                                    // starts its query with `?`.
-                                    let sep = if !base.contains('?') {
-                                        "?"
-                                    } else if base.ends_with('?') || base.ends_with('&') {
-                                        ""
-                                    } else {
-                                        "&"
+                                    // Separator from the existing
+                                    // query component (PR #68
+                                    // reviews): no query -> `?`;
+                                    // empty query or trailing `&`
+                                    // -> none; otherwise `&`. A
+                                    // `?`/`&` in the path or inside
+                                    // a query value is not a
+                                    // separator.
+                                    let sep = match base.split_once('?') {
+                                        None => "?",
+                                        Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
+                                        Some(_) => "&",
                                     };
                                     format!("{base}{sep}{query}{fragment}")
                                 };
@@ -3907,6 +3908,7 @@ mod tests {
             ("/results?lang=en", "/results?lang=en&q=rust"),
             ("/results?#summary", "/results?q=rust#summary"),
             ("/forms/inbox&", "/forms/inbox&?q=rust"),
+            ("/results?text=Really?", "/results?text=Really?&q=rust"),
         ] {
             let mut doc = doc_with(&format!(
                 "<html><body><form action=\"{action}\">\
