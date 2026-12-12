@@ -21,6 +21,9 @@ use dom_css::{Document, DomNodeId};
 /// binds it on entry and an RAII guard clears it on exit, even on error
 /// or panic, so a stale or dangling pointer can never be dereferenced
 /// by a later script.
+/// (node, event type) -> [(registration id, callback)]
+pub(crate) type ListenerRegistry = HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>;
+
 pub(crate) struct HostBridge {
     pub(crate) doc: Cell<*mut Document>,
     pub(crate) mutated: Cell<bool>,
@@ -42,7 +45,7 @@ pub(crate) struct HostBridge {
     /// removes entries by JS object identity; otherwise listeners
     /// accumulate for the current document until
     /// `reset_for_navigation` clears them.
-    pub(crate) listeners: RefCell<HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>>,
+    pub(crate) listeners: RefCell<ListenerRegistry>,
     /// Monotonically increasing ID handed out to each
     /// `addEventListener` registration (Review 2/3 P2, PR #6).
     /// Never reset: IDs stay unique for the bridge's lifetime, so

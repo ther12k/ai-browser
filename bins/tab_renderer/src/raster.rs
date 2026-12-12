@@ -26,7 +26,7 @@ pub fn rasterize_layout(
     let width = viewport.width.max(1.0) as u32;
     let height = viewport.height.max(1.0) as u32;
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&CLEAR);
     }
 

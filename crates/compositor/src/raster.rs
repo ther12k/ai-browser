@@ -132,8 +132,10 @@ impl RgbaFrame {
 
     pub fn is_blank(&self) -> bool {
         self.pixels
-            .chunks_exact(4)
-            .all(|px| px == [255, 255, 255, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 255])
     }
 }
 
@@ -484,6 +486,7 @@ fn stroke_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, width: 
     }
 }
 
+#[allow(clippy::too_many_arguments)] // internal raster primitive; params are one text run
 fn draw_text_line(
     frame: &mut RgbaFrame,
     font: &fontdue::Font,
@@ -730,7 +733,9 @@ mod tests {
         // Wrapped text paints below the first line.
         let dark_below = frame
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .any(|(i, px)| (i as u32 / frame.width) > 25 && px[0] < 100);
         assert!(dark_below, "wrapped lines must paint below line one");

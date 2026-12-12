@@ -444,6 +444,7 @@ impl SemanticExtractor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // snapshot inputs are one extraction context
     pub fn extract(
         &self,
         tree: &LayoutTree,

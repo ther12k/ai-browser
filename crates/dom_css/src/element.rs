@@ -3,6 +3,11 @@
 
 use crate::arena::{Document, DomNodeId, NodeKind};
 
+/// `dataset[prop]` write with an invalid property name
+/// (e.g. `-` followed by a lowercase letter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDatasetName;
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -406,14 +411,20 @@ impl Document {
     }
 
     /// Writes `dataset[prop] = value` on element `id` (Task 48).
-    /// `Err(())` for an invalid property name (the JS binding
+    /// `Err(InvalidDatasetName)` for an invalid property name
+    /// (the JS binding
     /// throws `SyntaxError`); otherwise `Ok(changed)` where
     /// `changed` is `false` for a same-value write, an
     /// out-of-range id, or a non-element, so the binding marks
     /// the DOM dirty only on a real change. Detached elements
     /// write normally, like `set_attribute`.
-    pub fn dataset_set(&mut self, id: DomNodeId, prop: &str, value: &str) -> Result<bool, ()> {
-        let attr = Self::dataset_attr_name(prop).ok_or(())?;
+    pub fn dataset_set(
+        &mut self,
+        id: DomNodeId,
+        prop: &str,
+        value: &str,
+    ) -> Result<bool, InvalidDatasetName> {
+        let attr = Self::dataset_attr_name(prop).ok_or(InvalidDatasetName)?;
         if id.0 >= self.nodes.len() {
             return Ok(false);
         }

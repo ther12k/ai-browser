@@ -407,10 +407,10 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         "overflow" => {
             style.overflow_hidden = value == "hidden" || value == "clip" || value == "scroll";
         }
-        "overflow-x" | "overflow-y" => {
-            if value == "hidden" || value == "clip" || value == "scroll" {
-                style.overflow_hidden = true;
-            }
+        "overflow-x" | "overflow-y"
+            if (value == "hidden" || value == "clip" || value == "scroll") =>
+        {
+            style.overflow_hidden = true;
         }
         _ => {}
     }
@@ -613,11 +613,13 @@ fn apply_declarations(style: &mut ParsedStyle, decls: &[CssDeclaration]) {
 /// Parse the `style` attribute (plus `aria-hidden` / `hidden`-related attrs)
 /// of one element into a `ParsedStyle`.
 pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
 
     if let Some(raw) = attrs.get("style") {
         apply_declarations(&mut style, &parse_declaration_list(raw));
@@ -633,11 +635,13 @@ pub fn parse_style_with_diagnostics(
     attrs: &HashMap<String, String>,
     diag: &mut CssDiagnostics,
 ) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
     if let Some(raw) = attrs.get("style") {
         apply_declarations(
             &mut style,
@@ -932,11 +936,13 @@ pub fn cascaded_style(
     stylesheet: &Stylesheet,
     viewport_width: f32,
 ) -> ParsedStyle {
-    let mut style = ParsedStyle::default();
-    style.aria_hidden = attrs
-        .get("aria-hidden")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let mut style = ParsedStyle {
+        aria_hidden: attrs
+            .get("aria-hidden")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        ..ParsedStyle::default()
+    };
 
     let classes: Vec<&str> = attrs
         .get("class")
@@ -944,9 +950,10 @@ pub fn cascaded_style(
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
-    // (tier, specificity, order, declaration); inline tiers use
-    // a dummy specificity and their position in the attribute.
-    let mut matched: Vec<(u8, (u32, u32, u32), usize, &CssDeclaration)> = Vec::new();
+    // Inline tiers use a dummy specificity and their position
+    // in the attribute as order.
+    type MatchedDecl<'a> = (u8, (u32, u32, u32), usize, &'a CssDeclaration);
+    let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
     for rule in &stylesheet.rules {
         if rule
             .media
@@ -973,7 +980,7 @@ pub fn cascaded_style(
         let tier = if decl.important { 3 } else { 1 };
         matched.push((tier, (0, 0, 0), idx, decl));
     }
-    matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    matched.sort_by_key(|a| (a.0, a.1, a.2));
     for (_, _, _, decl) in matched {
         apply_declaration(&mut style, &decl.property, &decl.value);
     }

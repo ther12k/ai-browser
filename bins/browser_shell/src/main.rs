@@ -781,9 +781,11 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     return;
                 }
                 match event {
-                    WindowEvent::MouseInput { state, button, .. }
-                        if state == winit::event::ElementState::Pressed =>
-                    {
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        button,
+                        ..
+                    } => {
                         // If human clicks inside the viewport while the subagent is running,
                         // immediately honor Take Over rather than racing synthetic actions.
                         // That click itself never reaches the page (issue #56 guard).
@@ -1029,6 +1031,7 @@ async fn run_subagent_dispatcher(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // shell wiring: each arg is a distinct channel/handle
 async fn run_ipc_bridge(
     proxy: EventLoopProxy<ShellWakeEvent>,
     client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,

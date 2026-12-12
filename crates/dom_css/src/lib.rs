@@ -15,6 +15,7 @@ mod traversal;
 
 pub use arena::{Document, DomNode, DomNodeId, NodeKind};
 pub use diagnostics::{CssDiagnostics, Diag, DiagKind};
+pub use element::InvalidDatasetName;
 pub use selector::CssSelector;
 pub use style_parser::Rgba;
 

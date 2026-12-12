@@ -1641,11 +1641,7 @@ pub(crate) fn build_element_object(
             if event_type.is_empty() {
                 return Ok(JsValue::undefined());
             }
-            let Some(callback) = args
-                .get(1)
-                .and_then(|value| value.as_callable())
-                .map(|object| object.clone())
-            else {
+            let Some(callback) = args.get(1).and_then(|value| value.as_callable()).cloned() else {
                 return Ok(JsValue::undefined());
             };
             // Registry cap: past MAX_LISTENERS live registrations
@@ -1703,7 +1699,7 @@ pub(crate) fn build_element_object(
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
                 let before = list.len();
-                list.retain(|(_, registered)| !JsObject::equals(registered, &callback));
+                list.retain(|(_, registered)| !JsObject::equals(registered, callback));
                 let removed = before - list.len();
                 bridge
                     .listener_count

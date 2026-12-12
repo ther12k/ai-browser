@@ -596,9 +596,8 @@ fn void_elements_do_not_swallow_following_siblings() {
     );
     assert_eq!(doc.get_attribute(img, "src").as_deref(), Some("x.png"));
     let cb = doc.get_element_by_id("cb").expect("#cb");
-    assert_eq!(
+    assert!(
         doc.node_checked(cb),
-        true,
         "checked attribute must set checked state"
     );
     assert_eq!(doc.inner_text(d), "a b c tail");

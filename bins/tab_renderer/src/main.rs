@@ -641,7 +641,7 @@ impl RendererState {
                 dom_css::NodeKind::Element { tag, .. } if tag == "select"
             );
             let offered = is_select && {
-                let mut stack: Vec<_> = self.doc.get(dom_id).children.iter().copied().collect();
+                let mut stack: Vec<_> = self.doc.get(dom_id).children.to_vec();
                 let mut steps = 0usize;
                 let mut found = false;
                 while let Some(cur) = stack.pop() {
@@ -1141,7 +1141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .await;
                         }
                     }
-                    Some(target) if target == "about:blank" => {
+                    Some("about:blank") => {
                         let restore_scroll = state.nav_history.peek_back_scroll();
                         state
                             .restore_about_blank(&mut stream, req_id, restore_scroll)
@@ -1185,7 +1185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .await;
                         }
                     }
-                    Some(target) if target == "about:blank" => {
+                    Some("about:blank") => {
                         let restore_scroll = state.nav_history.peek_forward_scroll();
                         state
                             .restore_about_blank(&mut stream, req_id, restore_scroll)

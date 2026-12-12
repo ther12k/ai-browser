@@ -149,9 +149,7 @@ impl Document {
     /// empty/invalid (Task 26). The walk is capped at the arena
     /// size, so a corrupted parent cycle can never loop forever.
     pub fn closest(&self, id: DomNodeId, selector: &str) -> Option<DomNodeId> {
-        let Some(parsed) = CssSelector::parse(selector) else {
-            return None;
-        };
+        let parsed = CssSelector::parse(selector)?;
         if !self.is_connected(id) {
             return None;
         }
@@ -160,9 +158,9 @@ impl Document {
             if parsed.matches_node(&self.nodes[cur.0]) {
                 return Some(cur);
             }
-            match self.nodes[cur.0].parent {
-                Some(parent) => cur = parent,
-                None => return None,
+            {
+                let parent = self.nodes[cur.0].parent?;
+                cur = parent
             }
         }
         None

@@ -626,8 +626,8 @@ impl TreeSink for ArenaSink {
         } = &mut state.doc.nodes[target.0].kind
         {
             for (key, value) in attrs_to_map(attrs) {
-                if !existing.contains_key(&key) {
-                    existing.insert(key, value);
+                if let std::collections::hash_map::Entry::Vacant(e) = existing.entry(key) {
+                    e.insert(value);
                     changed = true;
                 }
             }
