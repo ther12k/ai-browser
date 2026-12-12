@@ -204,6 +204,100 @@ impl Document {
         None
     }
 
+    /// The parent of `id`, but only when that parent is an element
+    /// node — `None` when `id` is invalid or disconnected, has no
+    /// parent, or its parent is the document node (or a text node)
+    /// (Task 27). A top-level element whose parent is the document
+    /// node therefore returns `None`, never the document itself.
+    /// The parent index is range-checked, so a corrupted parent
+    /// link can never panic.
+    pub fn parent_element(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        match self.nodes[parent.0].kind {
+            NodeKind::Element { .. } => Some(parent),
+            _ => None,
+        }
+    }
+
+    /// Direct element children of `id`, in DOM order — text nodes
+    /// are skipped (Task 27). Empty vec when `id` is invalid or
+    /// disconnected, so a detached subtree never leaks its tree
+    /// relations. Child indices are range-checked, so a corrupted
+    /// children list can never panic.
+    pub fn element_children(&self, id: DomNodeId) -> Vec<DomNodeId> {
+        if !self.is_connected(id) {
+            return Vec::new();
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .filter(|&child| {
+                child.0 < self.nodes.len()
+                    && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+            })
+            .collect()
+    }
+
+    /// Next element sibling of `id`, skipping text nodes (Task 27).
+    /// `None` when `id` is invalid or disconnected, has no parent,
+    /// or is the last element child. The parent index is
+    /// range-checked, so a corrupted parent link can never panic.
+    pub fn next_element_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut seen_self = false;
+        for &child in &self.nodes[parent.0].children {
+            if seen_self
+                && child.0 < self.nodes.len()
+                && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+            {
+                return Some(child);
+            }
+            if child == id {
+                seen_self = true;
+            }
+        }
+        None
+    }
+
+    /// Previous element sibling of `id`, skipping text nodes (Task
+    /// 27). `None` when `id` is invalid or disconnected, has no
+    /// parent, or is the first element child. The parent index is
+    /// range-checked, so a corrupted parent link can never panic.
+    pub fn previous_element_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut prev = None;
+        for &child in &self.nodes[parent.0].children {
+            if child == id {
+                return prev;
+            }
+            if child.0 < self.nodes.len()
+                && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
+            {
+                prev = Some(child);
+            }
+        }
+        None
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have
