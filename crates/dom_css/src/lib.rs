@@ -198,7 +198,7 @@ impl Document {
 
     /// All descendant element nodes under `root` (not including
     /// `root` itself) in document order whose `"class"` attribute
-    /// contains every class token from whitespace-splitting
+    /// contains every class token from ASCII-whitespace-splitting
     /// `class_names` (exact, case-sensitive token matching — not
     /// substring, so `class="item2"` never matches `"item"`).
     /// Empty vec when `class_names` is empty or only whitespace,
@@ -211,7 +211,7 @@ impl Document {
         root: DomNodeId,
         class_names: &str,
     ) -> Vec<DomNodeId> {
-        let wanted: Vec<&str> = class_names.split_whitespace().collect();
+        let wanted: Vec<&str> = class_names.split_ascii_whitespace().collect();
         if wanted.is_empty() || !self.is_connected(root) {
             return Vec::new();
         }
@@ -220,7 +220,7 @@ impl Document {
                 let Some(class) = attrs.get("class") else {
                     return false;
                 };
-                let present: Vec<&str> = class.split_whitespace().collect();
+                let present: Vec<&str> = class.split_ascii_whitespace().collect();
                 wanted.iter().all(|w| present.iter().any(|p| p == w))
             }
             _ => false,
@@ -859,9 +859,9 @@ impl Document {
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
     /// whitespace-containing names; never duplicates a token).
     pub fn add_class(&mut self, id: DomNodeId, class_name: &str) {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return;
@@ -869,7 +869,7 @@ impl Document {
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
             let mut tokens: Vec<String> = attrs
                 .get("class")
-                .map(|v| v.split_whitespace().map(String::from).collect())
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
                 .unwrap_or_default();
             if !tokens.iter().any(|t| t == class_name) {
                 tokens.push(class_name.to_string());
@@ -882,9 +882,9 @@ impl Document {
     /// (no-op when absent; drops the attribute entirely when no
     /// tokens remain).
     pub fn remove_class(&mut self, id: DomNodeId, class_name: &str) {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return;
@@ -892,7 +892,7 @@ impl Document {
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
             if let Some(class) = attrs.get("class").cloned() {
                 let tokens: Vec<&str> = class
-                    .split_whitespace()
+                    .split_ascii_whitespace()
                     .filter(|t| *t != class_name)
                     .collect();
                 if tokens.is_empty() {
@@ -908,9 +908,9 @@ impl Document {
     /// class is now present, `false` if it was removed. Invalid
     /// names are a no-op returning `false`.
     pub fn toggle_class(&mut self, id: DomNodeId, class_name: &str) -> bool {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return false;
@@ -918,7 +918,7 @@ impl Document {
         let present = match &self.nodes[id.0].kind {
             NodeKind::Element { attrs, .. } => attrs
                 .get("class")
-                .map(|v| v.split_whitespace().any(|t| t == class_name))
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class_name))
                 .unwrap_or(false),
             _ => false,
         };
@@ -964,9 +964,8 @@ impl Document {
     /// whitespace only (PR #44 review P2), matching
     /// `valid_class_token`: a token containing a nonbreaking
     /// space is one token here, so it round-trips through
-    /// `class_list_contains` / `class_list_remove`. (The Task 18
-    /// `add_class` rejects Unicode-whitespace tokens, so this
-    /// does its own token manipulation instead of delegating.)
+    /// `class_list_contains` / `class_list_remove`. All class
+    /// readers/writers share this ASCII tokenizer (bug #51).
     pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
         if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
             return false;
@@ -2387,7 +2386,7 @@ fn parse_simple_selector(selector: &str) -> Option<SimpleSelector> {
     // pseudo-classes, or a second simple selector glued on.
     if selector
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
+        .any(|c| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
     {
         return None;
     }
@@ -2422,7 +2421,7 @@ fn matches_simple_selector(node: &DomNode, selector: &SimpleSelector) -> bool {
         }
         (NodeKind::Element { attrs, .. }, SimpleSelector::Class(class)) => attrs
             .get("class")
-            .map(|v| v.split_whitespace().any(|t| t == class))
+            .map(|v| v.split_ascii_whitespace().any(|t| t == class))
             .unwrap_or(false),
         (NodeKind::Element { tag, .. }, SimpleSelector::Tag(tag_name)) => tag == tag_name,
         _ => false,
@@ -2954,5 +2953,49 @@ mod tests {
             "style raw text must not decode, got {:?}",
             doc.stylesheets
         );
+    }
+
+    #[test]
+    fn nonbreaking_space_class_token_consistent_across_readers_and_writers() {
+        // Bug #51: classList tokenizes on ASCII whitespace only
+        // (PR #44), so "a\u{a0}b" is ONE token. Class-name
+        // queries, selector matching, and legacy class edits
+        // must agree instead of splitting on Unicode whitespace.
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"box\">Box</div></body></html>",
+        );
+        let box_id = doc.get_element_by_id("box").expect("#box must parse");
+        assert!(doc.class_list_add(box_id, "a\u{a0}b"));
+        assert!(doc.class_list_contains(box_id, "a\u{a0}b"));
+        assert!(
+            doc.get_elements_by_class_name(doc.root, "a").is_empty(),
+            "half of an NBSP token must not match a class-name query"
+        );
+        assert_eq!(
+            doc.get_elements_by_class_name(doc.root, "a\u{a0}b"),
+            vec![box_id],
+            "the whole NBSP token must match a class-name query"
+        );
+        assert_eq!(
+            doc.query_selector(".a"),
+            None,
+            "half of an NBSP token must not match a class selector"
+        );
+        // An unrelated legacy edit must not split the token.
+        doc.add_class(box_id, "other");
+        assert!(
+            doc.class_list_contains(box_id, "a\u{a0}b"),
+            "legacy add_class must preserve the NBSP token, class={:?}",
+            doc.get_attribute(box_id, "class")
+        );
+        assert!(doc.class_list_contains(box_id, "other"));
+        doc.remove_class(box_id, "other");
+        assert!(
+            doc.class_list_contains(box_id, "a\u{a0}b"),
+            "legacy remove_class must preserve the NBSP token, class={:?}",
+            doc.get_attribute(box_id, "class")
+        );
+        assert!(!doc.class_list_contains(box_id, "other"));
     }
 }
