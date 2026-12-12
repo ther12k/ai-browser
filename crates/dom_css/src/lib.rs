@@ -2241,7 +2241,7 @@ impl Document {
 
         while i < bytes.len() {
             if bytes[i] == b'<' {
-                if let Some(close_rel) = html[i..].find('>') {
+                if let Some(close_rel) = find_tag_end(&html[i..]) {
                     let raw_tag = html[i + 1..i + close_rel].trim();
                     i += close_rel + 1;
 
@@ -2336,6 +2336,38 @@ impl Document {
 
         doc
     }
+}
+
+/// Byte offset of the `>` closing the tag that starts at the
+/// beginning of `input` (which starts with `<`), or `None` when
+/// the tag is unterminated. A `>` inside a single- or
+/// double-quoted attribute value does not close the tag
+/// (bug #50), so `<div title="2 > 1" id="x">` scans to the
+/// final `>`. Comments, declarations, processing instructions,
+/// and closing tags carry no quoted attributes, so they keep
+/// the plain first-`>` scan (a quote inside a comment must not
+/// swallow the rest of the document).
+fn find_tag_end(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if matches!(bytes.get(1), Some(b'!') | Some(b'?') | Some(b'/')) {
+        return input.find('>');
+    }
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(idx),
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 enum SimpleSelector {
@@ -2746,5 +2778,37 @@ mod tests {
             None,
             "a missing tag must return None"
         );
+    }
+
+    #[test]
+    fn quoted_greater_than_in_attribute_does_not_truncate_tag() {
+        // Bug #50: the start-tag scanner must find the closing '>'
+        // outside quoted attribute values, for both quote styles,
+        // and keep attributes that follow the quoted value.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body>\
+             <div title=\"2 > 1\" id=\"result\">Pass</div>\
+             <p title='a > b' id='single'>Single</p>\
+             </body></html>",
+        );
+        let result = doc
+            .get_element_by_id("result")
+            .expect("id after a double-quoted '>' must survive parsing");
+        assert_eq!(
+            doc.get_attribute(result, "title").as_deref(),
+            Some("2 > 1"),
+            "double-quoted attribute value must keep its '>'"
+        );
+        assert_eq!(doc.inner_text(result), "Pass");
+        let single = doc
+            .get_element_by_id("single")
+            .expect("id after a single-quoted '>' must survive parsing");
+        assert_eq!(
+            doc.get_attribute(single, "title").as_deref(),
+            Some("a > b"),
+            "single-quoted attribute value must keep its '>'"
+        );
+        assert_eq!(doc.inner_text(single), "Single");
     }
 }
