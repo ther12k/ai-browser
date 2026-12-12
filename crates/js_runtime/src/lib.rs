@@ -751,9 +751,21 @@ impl JsRuntime {
     /// other named input.)
     fn form_query_string(&self, doc: &Document, form_id: DomNodeId) -> String {
         let mut pairs: Vec<(String, String)> = Vec::new();
-        // Breadth-first walk keeps document order for siblings.
-        let mut queue: VecDeque<DomNodeId> = doc.get(form_id).children.iter().copied().collect();
-        while let Some(id) = queue.pop_front() {
+        // Depth-first pre-order walk = document order (bug
+        // #52): a nested earlier field serializes before a
+        // later direct field. Steps bounded by arena size so
+        // a corrupted children cycle terminates.
+        let mut stack: Vec<DomNodeId> =
+            doc.get(form_id).children.iter().rev().copied().collect();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > doc.nodes.len() {
+                break;
+            }
+            if id.0 >= doc.nodes.len() {
+                continue;
+            }
             let children = doc.get(id).children.clone();
             if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
                 if tag == "input" || tag == "textarea" {
@@ -781,7 +793,8 @@ impl JsRuntime {
                     }
                 }
             }
-            queue.extend(children);
+            // Push children reversed so they pop in document order.
+            stack.extend(children.iter().rev().copied());
         }
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
         for (name, value) in &pairs {
@@ -3837,6 +3850,33 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn submit_serializes_nested_fields_in_document_order() {
+        // Bug #52: form serialization must be depth-first
+        // document order. A nested earlier field with the same
+        // name must precede a later direct field.
+        let mut doc = doc_with(
+            "<html><body>\
+             <form action=\"/results\">\
+             <div><span><input id=\"first\" name=\"tag\" value=\"nested-first\"></span></div>\
+             <input name=\"tag\" value=\"direct-second\">\
+             </form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("first")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("first input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(
+            report.requested_navigation.as_deref(),
+            Some("/results?tag=nested-first&tag=direct-second"),
+            "nested earlier field must serialize before the later direct field"
+        );
+    }
 
     #[test]
     fn submit_excludes_password_inputs_from_query() {
