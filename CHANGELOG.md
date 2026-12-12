@@ -109,6 +109,14 @@ move to a release section when merged via PR.
   inputs never in GET queries. Workspace 38 tests, 0 warnings.
 
 ### Fixed
+- PR #8 review (Dot, no score, merge held): deep clones now
+  preserve sibling order — `clone_node` attaches child clones in
+  document order and arranges the DFS stack separately, instead of
+  appending while iterating in reverse. Structural no-ops
+  (`insertBefore(node, node)`, `replaceChild(node, node)`) no
+  longer mark the DOM dirty, so they do not advance the DomEpoch.
+  Regression tests cover clone child order with nested content and
+  both no-ops. Workspace 120 tests, 0 warnings.
 - PR #6 review 2/3 (89/100, merge held): a callback removed and then
   re-registered during dispatch no longer runs in that dispatch — each
   `addEventListener` registration now carries a distinct ID and

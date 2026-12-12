@@ -36,11 +36,13 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
 | 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
 
+| 0041 | Deep-clone sibling order + structural no-ops do not mark the DOM dirty (PR #8 review) | Accepted 2026-12-12 (Dot review of PR #8, no score; P2 clone order, P3 no-op dirty) |
+
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
 in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31).
 ADRs 0022–0037 are reserved for Tasks 32–47 (PRs 6–9); 0038 was
 taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
-so the next free number is 0041.
+0041 by the PR #8 review fix, so the next free number is 0042.
 
 ## How it works going forward
 
