@@ -84,9 +84,9 @@ the PR #45 review fix, 0048 by Task 48 (element.dataset),
 fixes (#49/#47/#56), 0053-0054 by the round-2 high-bug
 fixes (#59/#58), 0055-0058 by the medium/low round A
 fixes (#50/#64/#51/#53), 0059-0062 by the medium
-round B fixes (#52/#55/#54/#48), 0063-0066 by the
-medium round C fixes (#60/#61/#62/#63), so the next free
-number is 0067.
+round B fixes (#52/#55/#54/#48), so the next free number
+is 0063. (Medium round C bugfixes carry CHANGELOG only,
+per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
 ## How it works going forward
 
