@@ -7,7 +7,8 @@ use compositor::shm::ShmFrameStore;
 use dom_css::Document;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    ActionError, ActionOutcome, AgentAction, IpcEnvelope, RendererToShell, ShellToRenderer,
+    ActionError, ActionOutcome, AgentAction, IpcEnvelope, MouseButton, RendererToShell,
+    ShellToRenderer,
 };
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
 use js_runtime::{JsRuntime, SyntheticEvent};
@@ -496,6 +497,15 @@ impl RendererState {
             return Err(ActionError::SensitiveFieldBlocked(target_id));
         }
 
+        // Non-primary buttons are not implemented: reject them
+        // instead of silently running the primary-click path
+        // (issue #61).
+        if let AgentAction::Click { button, .. } = &action {
+            if *button != MouseButton::Left {
+                return Err(ActionError::UnsupportedMouseButton(target_id));
+            }
+        }
+
         // Verify target is not occluded using paint-order hit testing before clicking.
         if let AgentAction::Click { .. } = &action {
             let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
@@ -824,7 +834,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::HumanPointerClick { x, y, button: _ } => {
+            ShellToRenderer::HumanPointerClick { x, y, button } => {
+                // Same rule as agent clicks (issue #61): a human
+                // right/middle click must not run primary handlers.
+                if button != MouseButton::Left {
+                    continue;
+                }
                 // Human Take Over click: hit-test the paint list at the
                 // pointer position and dispatch a real Click on whatever
                 // interactive box is on top — the same onclick path the
