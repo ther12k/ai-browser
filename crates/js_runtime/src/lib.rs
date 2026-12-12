@@ -2077,16 +2077,21 @@ fn build_element_object(
             // or non-handle argument, no active document, or a
             // helper failure (detached target, self, cycle) is a
             // safe no-op returning `undefined` without panicking.
-            // The DOM is marked dirty only when a connected node
-            // was actually inserted, so inserting into a detached
-            // element never raises `DomEpoch`.
+            // The DOM is marked dirty only when the move affects
+            // the live tree (connected target or connected
+            // incoming node), so detached-to-detached moves never
+            // raise `DomEpoch`.
             let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let connected = unsafe { (*doc).is_connected(id) };
+                // Dirty when either side affects the live tree:
+                // moving a connected node into a detached subtree
+                // still changes the live tree (PR #43 review).
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).insert_before_sibling(id, child_id) };
-                if connected && inserted {
+                if affects_live && inserted {
                     bridge.mutated.set(true);
                 }
             }
@@ -2107,9 +2112,10 @@ fn build_element_object(
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let connected = unsafe { (*doc).is_connected(id) };
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).insert_after_sibling(id, child_id) };
-                if connected && inserted {
+                if affects_live && inserted {
                     bridge.mutated.set(true);
                 }
             }
@@ -2128,15 +2134,18 @@ fn build_element_object(
             // helper failure (out-of-range parent, text parent,
             // cycle, or already-first no-op) is a safe no-op
             // returning `undefined` without panicking. The DOM
-            // is marked dirty only when a connected parent
-            // actually gained a child, so prepending inside a
-            // detached subtree never raises `DomEpoch`.
+            // is marked dirty only when the move affects the
+            // live tree (connected parent or connected incoming
+            // node), so detached-to-detached moves never raise
+            // `DomEpoch`.
             let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || unsafe { (*doc).is_connected(child_id) };
                 let inserted = unsafe { (*doc).prepend_child(id, child_id) };
-                if inserted && unsafe { (*doc).is_connected(id) } {
+                if affects_live && inserted {
                     bridge.mutated.set(true);
                 }
             }
@@ -2154,19 +2163,21 @@ fn build_element_object(
             // missing or non-handle argument, no active
             // document, or a helper failure (detached target,
             // self, cycle) is a safe no-op returning
-            // `undefined` without panicking. `was_connected`
-            // is captured BEFORE the replacement, because the
+            // `undefined` without panicking. Connectivity is
+            // captured BEFORE the replacement, because the
             // replaced element is detached afterwards and
             // checking then would always read false; the DOM
-            // is marked dirty only when a connected element
-            // was actually replaced.
+            // is marked dirty only when the move affects the
+            // live tree (connected target or connected incoming
+            // node).
             let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
-                let was_connected = unsafe { (*doc).is_connected(id) };
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || unsafe { (*doc).is_connected(child_id) };
                 let replaced = unsafe { (*doc).replace_with_node(id, child_id) };
-                if was_connected && replaced {
+                if affects_live && replaced {
                     bridge.mutated.set(true);
                 }
             }
@@ -2185,15 +2196,18 @@ fn build_element_object(
             // helper failure (out-of-range parent, text parent,
             // cycle, or already-last no-op) is a safe no-op
             // returning `undefined` without panicking. The DOM
-            // is marked dirty only when a connected parent
-            // actually gained a child, so appending inside a
-            // detached subtree never raises `DomEpoch`.
+            // is marked dirty only when the move affects the
+            // live tree (connected parent or connected incoming
+            // node), so detached-to-detached moves never raise
+            // `DomEpoch`.
             let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
                 return Ok(JsValue::undefined());
             };
             if let Some(doc) = bridge.active_doc() {
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || unsafe { (*doc).is_connected(child_id) };
                 let appended = unsafe { (*doc).append_child_node(id, child_id) };
-                if appended && unsafe { (*doc).is_connected(id) } {
+                if affects_live && appended {
                     bridge.mutated.set(true);
                 }
             }
@@ -2215,10 +2229,10 @@ fn build_element_object(
             // `undefined` without mutating the DOM. No active
             // document, or a helper failure (out-of-range
             // parent, text parent, cycle, or no-op), is likewise
-            // a safe no-op. The DOM is marked dirty only when a
-            // connected parent's children actually changed, so
-            // clearing a detached subtree never raises
-            // `DomEpoch`.
+            // a safe no-op. The DOM is marked dirty only when
+            // the change affects the live tree (connected parent
+            // or connected incoming node), so clearing a
+            // detached subtree never raises `DomEpoch`.
             let new_child = if args.get_or_undefined(0).is_undefined() {
                 None
             } else {
@@ -2228,8 +2242,11 @@ fn build_element_object(
                 }
             };
             if let Some(doc) = bridge.active_doc() {
+                let affects_live = unsafe { (*doc).is_connected(id) }
+                    || new_child
+                        .is_some_and(|nc| unsafe { (*doc).is_connected(nc) });
                 let mutated = unsafe { (*doc).replace_children(id, new_child) };
-                if mutated && unsafe { (*doc).is_connected(id) } {
+                if affects_live && mutated {
                     bridge.mutated.set(true);
                 }
             }
@@ -5945,6 +5962,100 @@ mod tests {
         assert!(
             mutated,
             "attaching the ghost to the connected list must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn moving_connected_node_into_detached_subtree_marks_dom_dirty() {
+        // PR #43 review P2: the modern mutation bindings checked
+        // only the destination's connectivity, so moving a
+        // connected node into a detached container changed the
+        // live tree without marking the DOM dirty. Each binding
+        // must mark dirty when either side affects the live tree,
+        // while detached-to-detached moves stay clean.
+        let cases: [(&str, &str); 6] = [
+            // (setup eval, move eval)
+            (
+                "const g = document.createElement('div'); globalThis.__g = g;",
+                "const g2 = globalThis.__g; \
+                 g2.append(document.getElementById('a'));",
+            ),
+            (
+                "const g = document.createElement('div'); globalThis.__g = g;",
+                "const g2 = globalThis.__g; \
+                 g2.prepend(document.getElementById('a'));",
+            ),
+            (
+                "const g = document.createElement('div'); \
+                 const anchor = document.createElement('span'); \
+                 g.appendChild(anchor); globalThis.__anchor = anchor;",
+                "const anchor2 = globalThis.__anchor; \
+                 anchor2.before(document.getElementById('a'));",
+            ),
+            (
+                "const g = document.createElement('div'); \
+                 const anchor = document.createElement('span'); \
+                 g.appendChild(anchor); globalThis.__anchor = anchor;",
+                "const anchor2 = globalThis.__anchor; \
+                 anchor2.after(document.getElementById('a'));",
+            ),
+            (
+                "const g = document.createElement('div'); \
+                 const anchor = document.createElement('span'); \
+                 g.appendChild(anchor); globalThis.__anchor = anchor;",
+                "const anchor2 = globalThis.__anchor; \
+                 anchor2.replaceWith(document.getElementById('a'));",
+            ),
+            (
+                "const g = document.createElement('div'); globalThis.__g = g;",
+                "const g2 = globalThis.__g; \
+                 g2.replaceChildren(document.getElementById('a'));",
+            ),
+        ];
+        for (setup, mv) in cases {
+            let mut doc = doc_with(
+                "<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>",
+            );
+            let mut js = JsRuntime::new(100_000);
+            js.eval_script(&mut doc, setup)
+                .expect("detached setup script must run");
+            let mutated = js
+                .eval_script(&mut doc, mv)
+                .expect("connected-to-detached move script must run");
+            assert!(
+                mutated,
+                "moving a connected node into a detached subtree must mark dom_mutated: {mv}"
+            );
+            // The live tree really lost #a.
+            let mutated = js
+                .eval_script(
+                    &mut doc,
+                    "if (document.getElementById('a') !== null) { throw new Error('moved node must leave the live tree'); }",
+                )
+                .expect("live tree check script must run");
+            assert!(!mutated, "read-only check must not mark dom_mutated");
+        }
+        // Detached-to-detached stays clean.
+        let mut doc = doc_with("<div id=\"list\"><span id=\"a\">A</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "const g = document.createElement('div'); \
+             const extra = document.createElement('span'); \
+             globalThis.__g = g; globalThis.__extra = extra;",
+        )
+        .expect("detached setup script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const g2 = globalThis.__g; \
+                 g2.append(globalThis.__extra);",
+            )
+            .expect("detached-to-detached move script must run");
+        assert!(
+            !mutated,
+            "detached-to-detached move must not mark dom_mutated"
         );
     }
 
