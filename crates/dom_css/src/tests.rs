@@ -2045,3 +2045,61 @@ fn inset_em_resolves_against_own_font_size_percent_stays() {
     );
     assert_eq!(resolved.parsed.inset[1], Some(LengthSpec::Px(16.0)));
 }
+
+#[test]
+fn pointer_events_none_parses_and_auto_resets() {
+    use crate::style_parser::{cascaded_style, PointerEventsValue, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { pointer-events: none; } p { pointer-events: none; pointer-events: auto; }",
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).pointer_events,
+        Some(PointerEventsValue::None)
+    );
+    assert_eq!(
+        cascaded_style("p", &HashMap::new(), &sheet, 1280.0).pointer_events,
+        Some(PointerEventsValue::Auto),
+        "pointer-events:auto resets an earlier none"
+    );
+    // Undeclared stays distinct from auto so inheritance can
+    // tell "not declared" apart from an explicit re-enable.
+    assert_eq!(
+        cascaded_style("span", &HashMap::new(), &sheet, 1280.0).pointer_events,
+        None
+    );
+}
+
+#[test]
+fn pointer_events_invalid_value_keeps_cascade_winner() {
+    use crate::style_parser::{cascaded_style, PointerEventsValue, Stylesheet};
+    use std::collections::HashMap;
+    // SVG-only values are invalid for HTML boxes here; the
+    // earlier winner survives (Dot PR #72 rule).
+    let sheet = Stylesheet::parse("div { pointer-events: none; pointer-events: visiblePainted; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).pointer_events,
+        Some(PointerEventsValue::None)
+    );
+}
+
+#[test]
+fn pointer_events_inherits_through_resolve_style_and_explicit_auto_wins() {
+    use crate::style_parser::{parse_style, resolve_style, PointerEventsValue};
+    use std::collections::HashMap;
+    let attrs = |css: &str| {
+        let mut m = HashMap::new();
+        m.insert("style".to_string(), css.to_string());
+        m
+    };
+    let parent = resolve_style(parse_style(&attrs("pointer-events: none")), None);
+    assert!(parent.pointer_events_none);
+    // Undeclared (the text-node shape) inherits none.
+    let child = resolve_style(parse_style(&HashMap::new()), Some(&parent));
+    assert_eq!(child.parsed.pointer_events, None);
+    assert!(child.pointer_events_none, "undeclared child inherits none");
+    // Explicit auto is real CSS semantics: it re-blocks.
+    let shown = resolve_style(parse_style(&attrs("pointer-events: auto")), Some(&parent));
+    assert_eq!(shown.parsed.pointer_events, Some(PointerEventsValue::Auto));
+    assert!(!shown.pointer_events_none);
+}

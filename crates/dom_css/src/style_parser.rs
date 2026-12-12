@@ -172,6 +172,17 @@ pub enum VisibilityValue {
     Collapse,
 }
 
+/// CSS `pointer-events` for HTML boxes (PR4). Inherited,
+/// but an explicit `auto` on a descendant re-enables hit
+/// testing under a `none` ancestor (real CSS semantics).
+/// SVG-only values (`visiblePainted`, ...) are invalid
+/// here: we lay out no SVG geometry to hit-test against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerEventsValue {
+    Auto,
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionValue {
     Static,
@@ -240,6 +251,13 @@ pub struct ParsedStyle {
     /// parent while undeclared descendants (including text
     /// nodes) stay hidden.
     pub visibility: Option<VisibilityValue>,
+    /// Authored `pointer-events`; `None` = not declared, so
+    /// `resolve_style` inherits the parent's value. Keeping
+    /// "not declared" distinct from `auto` is what lets an
+    /// explicit `auto` child block again under a `none`
+    /// parent while undeclared descendants stay transparent
+    /// to hit-testing.
+    pub pointer_events: Option<PointerEventsValue>,
     pub font_size_px: Option<f32>,
     /// Relative `font-size` (`em`/`rem`/`%`), resolved against
     /// the parent/root in `resolve_style`.
@@ -300,6 +318,7 @@ impl Default for ParsedStyle {
             isolation_isolate: false,
             opacity: None,
             visibility: None,
+            pointer_events: None,
             font_size_px: None,
             font_size_spec: None,
             border_radius: None,
@@ -341,6 +360,12 @@ pub struct ResolvedStyle {
     /// hidden parent. This (not the authored value) is
     /// what the taint filter and paint consume.
     pub visibility_hidden: bool,
+    /// Effective `pointer-events: none` after inheritance:
+    /// authored `none`, or inherited from the parent when
+    /// undeclared; an authored `auto` wins over a `none`
+    /// parent. Hit-testing (PR4) consumes this, never the
+    /// authored value alone.
+    pub pointer_events_none: bool,
     /// Product of this node's opacity and every ancestor's opacity.
     pub effective_opacity: f32,
     /// This node's background if opaque, else the nearest opaque ancestor's,
@@ -973,6 +998,12 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
                 _ => VisibilityValue::Visible,
             });
         }
+        "pointer-events" => {
+            style.pointer_events = Some(match value.as_str() {
+                "none" => PointerEventsValue::None,
+                _ => PointerEventsValue::Auto,
+            });
+        }
         "font-size" => {
             if let Some(spec) = parse_length(&value) {
                 match spec {
@@ -1222,6 +1253,7 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
         "inset" => parse_inset_shorthand(&value).is_some(),
         "isolation" => matches!(value.as_str(), "isolate" | "auto"),
         "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
+        "pointer-events" => matches!(value.as_str(), "auto" | "none"),
         "font-size" => {
             parse_length(&value).is_some()
                 || matches!(
@@ -2203,6 +2235,16 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
         Some(VisibilityValue::Hidden | VisibilityValue::Collapse) => true,
         None => parent.is_some_and(|p| p.visibility_hidden),
     };
+    // Pointer-events is inherited the same way: only an
+    // explicit `auto` re-enables a descendant of a `none`
+    // ancestor. Text nodes carry no authored value, so text
+    // under `pointer-events: none` resolves transparent to
+    // hit-testing here instead of blocking as its own box.
+    let pointer_events_none = match parsed.pointer_events {
+        Some(PointerEventsValue::Auto) => false,
+        Some(PointerEventsValue::None) => true,
+        None => parent.is_some_and(|p| p.pointer_events_none),
+    };
     // aria-hidden hides the whole subtree from assistive
     // tech and from the agent snapshot/capture alike.
     if parent.is_some_and(|p| p.parsed.aria_hidden) {
@@ -2233,6 +2275,7 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     ResolvedStyle {
         parsed,
         visibility_hidden,
+        pointer_events_none,
         effective_opacity,
         effective_bg_color,
         font_size_px,
