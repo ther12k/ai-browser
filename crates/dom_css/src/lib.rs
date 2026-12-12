@@ -360,6 +360,63 @@ impl Document {
             })
     }
 
+    /// First direct child of the document root that is an element
+    /// node (Task 34) — typically the `<html>` element. `None`
+    /// when the root has no element child or is invalid.
+    pub fn document_element(&self) -> Option<DomNodeId> {
+        self.first_element_child(self.root)
+    }
+
+    /// The connected `<body>` element of the document (Task 34):
+    /// first the direct element child tagged `"body"` (ASCII
+    /// case-insensitive) of the document element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no body is found. Every candidate is reachable
+    /// from the root, so a detached subtree can never be returned.
+    pub fn body_element(&self) -> Option<DomNodeId> {
+        if let Some(html) = self.document_element() {
+            for &child in &self.nodes[html.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("body") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("body") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Count of direct element children of `id`, skipping text
+    /// nodes (Task 34). `0` when `id` is out-of-range or detached
+    /// (`!is_connected`, Task 27 contract, consistent with
+    /// `element_children`).
+    pub fn child_element_count(&self, id: DomNodeId) -> usize {
+        self.element_children(id).len()
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have

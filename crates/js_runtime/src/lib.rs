@@ -808,7 +808,10 @@ fn build_js_array(
 }
 
 /// Minimal `document` host object backed by the bridge's active
-/// document: `getElementById`, `setTitle` / `getTitle`.
+/// document: `getElementById`, `createElement`, `querySelector`,
+/// `querySelectorAll` (Task 25), `setTitle` / `getTitle`, plus
+/// the live read-only `documentElement` / `body` accessors
+/// (Task 34).
 ///
 /// The closures capture only the bridge pointer (a `Copy` capture).
 /// The bridge is owned by `JsRuntime` and outlives the `Context` that
@@ -817,6 +820,52 @@ fn build_js_array(
 /// dereferencing it, so a host call outside an `eval_script` is a
 /// harmless no-op instead of a dangling-pointer dereference.
 fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
+    // The `documentElement` / `body` getters (Task 34) are
+    // built before the `ObjectInitializer` borrows `context`
+    // mutably: they need `context.realm()` to build a
+    // `JsFunction` from their native closure (same constraint
+    // as the Task 22 `defaultPrevented` getter in
+    // `build_event_object`). Each reads the live DOM at access
+    // time and returns the element handle, or `null` with no
+    // active document / when not found — never a panic.
+    let get_document_element = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.document_element() {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get documentElement"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_body = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.body_element() {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get body"))
+    .length(0)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
@@ -914,6 +963,21 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
         }),
         js_string!("getTitle"),
         0,
+    );
+    // Live read-only document root accessors (Task 34): the
+    // getters above read the DOM at access time, so they track
+    // navigation and mutations.
+    init.accessor(
+        js_string!("documentElement"),
+        Some(get_document_element),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("body"),
+        Some(get_body),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
 }
@@ -1057,7 +1121,8 @@ fn build_event_object(
 /// `insertBefore` / `remove` (Task 28), and the live
 /// read/write `id` / `className` / `textContent` accessors
 /// (Task 32), and the live read/write `value` / `checked`
-/// accessors (Task 33).
+/// accessors (Task 33), and the live read-only
+/// `childElementCount` accessor (Task 34).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1525,6 +1590,30 @@ fn build_element_object(
     )
     .name(js_string!("set checked"))
     .length(1)
+    .constructor(false)
+    .build();
+    // The `childElementCount` getter (Task 34) is built here with
+    // the traversal getters for the same reason: it needs
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. It reads the live DOM at access time and
+    // returns the count of direct element children as a JS number,
+    // or `0` with no active document / when this element is
+    // detached — never a panic. The `is_connected` guard lives in
+    // `child_element_count` (Task 27 contract).
+    let get_child_element_count = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let count = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).child_element_count(id) },
+                None => 0,
+            };
+            Ok(JsValue::from(count as u32))
+        }),
+    )
+    .name(js_string!("get childElementCount"))
+    .length(0)
     .constructor(false)
     .build();
     let mut init = ObjectInitializer::new(context);
@@ -2160,6 +2249,12 @@ fn build_element_object(
         Some(get_checked),
         Some(set_checked),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("childElementCount"),
+        Some(get_child_element_count),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
 }
@@ -4558,6 +4653,75 @@ mod tests {
             !mutated,
             "detached writes must not mark dom_mutated"
         );
+    }
+
+
+    #[test]
+    fn document_root_accessors_and_child_element_count_resolve_live() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\">lead<span id=\"a\">A</span> mid <span id=\"b\">B</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `documentElement` is the <html> element and `body` is
+        // the <body> element; `childElementCount` skips the "lead"
+        // and " mid " text nodes, and re-reads live after an
+        // append (Task 34). The brief's DOM snippet omits the
+        // <html><body> wrappers that `parse_simple_html` requires
+        // (it never synthesizes them), so they are included here.
+        js.eval_script(
+            &mut doc,
+            "let wrap = document.getElementById('wrap'); \
+             if (document.documentElement === null) { throw new Error('documentElement must not be null'); } \
+             if (document.documentElement.tagName !== 'HTML') { throw new Error('documentElement.tagName must be HTML'); } \
+             if (document.body === null) { throw new Error('document.body must not be null'); } \
+             if (document.body.tagName !== 'BODY') { throw new Error('document.body.tagName must be BODY'); } \
+             if (document.body.contains(wrap) !== true) { throw new Error('body must contain wrap'); } \
+             if (wrap.childElementCount !== 2) { throw new Error('wrap.childElementCount must be 2'); } \
+             let c = document.createElement('p'); \
+             c.setAttribute('id', 'c'); \
+             c.setText('C'); \
+             wrap.appendChild(c); \
+             if (wrap.childElementCount !== 3) { throw new Error('wrap.childElementCount must be 3 after append'); }",
+        )
+        .expect("document root accessors script must run");
+    }
+
+
+    #[test]
+    fn element_child_element_count_returns_zero_when_detached_or_empty() {
+        let mut doc = doc_with(
+            "<html><body><p id=\"empty\">Just text</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // A connected element with only a text node has no element
+        // children, and merely reading the document root accessors
+        // never marks the DOM dirty (Task 34).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let empty = document.getElementById('empty'); \
+                 if (empty.childElementCount !== 0) { throw new Error('empty.childElementCount must be 0'); } \
+                 if (document.documentElement === null) { throw new Error('documentElement must not be null'); } \
+                 if (document.body === null) { throw new Error('document.body must not be null'); }",
+            )
+            .expect("read-only root accessors script must run");
+        assert!(
+            !mutated,
+            "reading documentElement/body must not mark dom_mutated"
+        );
+        // A detached subtree stays gated on connectedness: a ghost
+        // with an appended kid still counts 0 element children
+        // (Task 27 `is_connected` contract, Task 34).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             let kid = document.createElement('span'); \
+             kid.setAttribute('id', 'kid'); \
+             ghost.appendChild(kid); \
+             if (ghost.childElementCount !== 0) { throw new Error('detached ghost.childElementCount must be 0'); }",
+        )
+        .expect("detached childElementCount script must run");
     }
 
 }
