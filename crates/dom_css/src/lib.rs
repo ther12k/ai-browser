@@ -767,7 +767,11 @@ impl Document {
 
     /// First descendant of `root` matching `pred`, in document order.
     /// The root itself is never matched. `None` for an out-of-range
-    /// root and when nothing matches.
+    /// root and when nothing matches. Depth-first stack that
+    /// returns on the first match without walking or allocating
+    /// the rest of the subtree (bug #53); steps are bounded by
+    /// the arena size so a corrupted children cycle terminates,
+    /// matching `collect_within_bounded`.
     fn find_within<F: Fn(&DomNode) -> bool>(
         &self,
         root: DomNodeId,
@@ -776,9 +780,26 @@ impl Document {
         if root.0 >= self.nodes.len() {
             return None;
         }
-        self.walk_from(&self.nodes[root.0].children)
-            .into_iter()
-            .find(|&id| pred(&self.nodes[id.0]))
+        let mut stack: Vec<DomNodeId> =
+            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if pred(&self.nodes[cur.0]) {
+                return Some(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
     }
 
     /// All descendants of `root` matching `pred`, in document order
@@ -2997,5 +3018,44 @@ mod tests {
             doc.get_attribute(box_id, "class")
         );
         assert!(!doc.class_list_contains(box_id, "other"));
+    }
+
+    #[test]
+    fn scoped_query_selector_stops_at_first_match_in_document_order() {
+        // Bug #53: find_within must stop at the first match
+        // instead of materializing the whole subtree first.
+        // Document order is preserved (nested earlier match wins
+        // over a later sibling), and a corrupted cycle after the
+        // match is never walked.
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"scope\">\
+             <section><span class=\"hit\" id=\"nested\">N</span></section>\
+             <span class=\"hit\" id=\"later\">L</span>\
+             <div id=\"loopy\"></div>\
+             </div></body></html>",
+        );
+        let scope = doc.get_element_by_id("scope").expect("#scope");
+        let nested = doc.get_element_by_id("nested").expect("#nested");
+        assert_eq!(
+            doc.query_selector_within(scope, ".hit"),
+            Some(nested),
+            "first match in document order must win"
+        );
+        // Corrupt the tree: #loopy becomes its own child. A
+        // whole-subtree walk would never terminate; an
+        // early-exit search returns before reaching it.
+        let loopy = doc.get_element_by_id("loopy").expect("#loopy");
+        doc.nodes[loopy.0].children.push(loopy);
+        assert_eq!(
+            doc.query_selector_within(scope, ".hit"),
+            Some(nested),
+            "search must return at the first match without walking the rest"
+        );
+        assert_eq!(
+            doc.query_selector_within(scope, ".missing"),
+            None,
+            "no-match search must terminate even on a corrupted cycle"
+        );
     }
 }
