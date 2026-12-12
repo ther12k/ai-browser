@@ -1260,7 +1260,9 @@ fn build_event_object(
 /// `before` / `after` (Task 38), plus
 /// `prepend` / `replaceWith` (Task 39), plus
 /// `append` / `replaceChildren` (Task 40),
-/// plus `insertAdjacentElement` / `hasAttributes` (Task 41).
+/// plus `insertAdjacentElement` / `hasAttributes` (Task 41),
+/// plus the live read-only `isConnected` / `nodeType` /
+/// `nodeName` accessors (Task 42).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1762,6 +1764,68 @@ fn build_element_object(
         }),
     )
     .name(js_string!("get childElementCount"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `isConnected` / `nodeType` / `nodeName` getters (Task
+    // 42) are built here with the traversal getters for the same
+    // reason: they need `context.realm()` before the
+    // `ObjectInitializer` borrows `context` mutably. Each reads
+    // the live DOM at access time and never marks it dirty, so
+    // they track connect/disconnect mutations without causing
+    // them. `isConnected` reuses `is_connected` (Task 27),
+    // `nodeType` the new `node_type` helper, and `nodeName`
+    // `tag_name` (Task 30), which already returns the tag in
+    // ASCII uppercase — no second conversion. With no active
+    // document they read as `false` / `0` / `""`, never a panic.
+    let get_is_connected = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let connected = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).is_connected(id) },
+                None => false,
+            };
+            Ok(JsValue::from(connected))
+        }),
+    )
+    .name(js_string!("get isConnected"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_node_type = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let code = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).node_type(id) },
+                None => 0,
+            };
+            Ok(JsValue::from(u32::from(code)))
+        }),
+    )
+    .name(js_string!("get nodeType"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_node_name = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsString::from("")));
+            };
+            let doc = unsafe { &*doc };
+            match doc.tag_name(id) {
+                None => Ok(JsValue::from(JsString::from(""))),
+                Some(tag) => Ok(JsValue::from(JsString::from(tag))),
+            }
+        }),
+    )
+    .name(js_string!("get nodeName"))
     .length(0)
     .constructor(false)
     .build();
@@ -2775,6 +2839,28 @@ fn build_element_object(
     init.accessor(
         js_string!("childElementCount"),
         Some(get_child_element_count),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read-only node identity accessors (Task 42):
+    // `isConnected`, `nodeType`, and `nodeName` read the live
+    // DOM at access time and never mark it dirty, like the
+    // Task 27/30/31/34 read-only accessors above.
+    init.accessor(
+        js_string!("isConnected"),
+        Some(get_is_connected),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("nodeType"),
+        Some(get_node_type),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("nodeName"),
+        Some(get_node_name),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -6274,6 +6360,102 @@ mod tests {
         assert!(
             mutated,
             "attaching the ghost to the connected wrap must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_is_connected_node_type_and_node_name_track_lifecycle() {
+        let mut doc = doc_with("<div id=\"wrap\"><button id=\"btn\">Go</button></div>");
+        let mut js = JsRuntime::new(100_000);
+        // Pure reads: the three accessors observe the live DOM
+        // without mutating it — both elements are connected, and
+        // `nodeName` reads the ASCII-uppercase tag (Task 42).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 const btn = document.getElementById('btn'); \
+                 if (wrap.isConnected !== true) { throw new Error('wrap must be connected'); } \
+                 if (btn.isConnected !== true) { throw new Error('btn must be connected'); } \
+                 if (btn.nodeType !== 1) { throw new Error('btn.nodeType must be 1 (ELEMENT_NODE)'); } \
+                 if (btn.nodeName !== 'BUTTON') { throw new Error('btn.nodeName must be BUTTON'); } \
+                 if (wrap.nodeName !== 'DIV') { throw new Error('wrap.nodeName must be DIV'); }",
+            )
+            .expect("identity accessor read script must run");
+        assert!(
+            !mutated,
+            "reading isConnected/nodeType/nodeName must not mark dom_mutated"
+        );
+        // Lifecycle: a created <span> starts detached, becomes
+        // connected when appended, and detached again when
+        // removed — `nodeType` / `nodeName` stay 1 / 'SPAN'
+        // throughout. `appendChild` is the pre-existing binding
+        // (Task 28), used here verbatim as the brief writes it;
+        // `createElement` marks the DOM dirty unconditionally
+        // (Tasks 29–37), so this eval is dirty by construction
+        // (Task 42).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap2 = document.getElementById('wrap'); \
+                 const dyn = document.createElement('span'); \
+                 dyn.setAttribute('id', 'dyn'); dyn.textContent = 'Hi'; \
+                 if (dyn.isConnected !== false) { throw new Error('created dyn must start detached'); } \
+                 if (dyn.nodeType !== 1) { throw new Error('dyn.nodeType must be 1 (ELEMENT_NODE)'); } \
+                 if (dyn.nodeName !== 'SPAN') { throw new Error('dyn.nodeName must be SPAN'); } \
+                 wrap2.appendChild(dyn); \
+                 if (dyn.isConnected !== true) { throw new Error('dyn must be connected after appendChild'); } \
+                 dyn.remove(); \
+                 if (dyn.isConnected !== false) { throw new Error('dyn must be detached after remove()'); } \
+                 if (dyn.nodeType !== 1) { throw new Error('dyn.nodeType must stay 1 after remove()'); } \
+                 if (dyn.nodeName !== 'SPAN') { throw new Error('dyn.nodeName must stay SPAN after remove()'); }",
+            )
+            .expect("identity accessor lifecycle script must run");
+        assert!(
+            mutated,
+            "createElement/appendChild/remove() must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_identity_accessors_are_read_only_and_work_on_detached() {
+        let mut doc = doc_with("<div id=\"wrap\"><button id=\"btn\">Go</button></div>");
+        let mut js = JsRuntime::new(100_000);
+        // A detached <section> is created in one eval and
+        // stashed on `globalThis` (Tasks 30/32 split-eval
+        // pattern).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('section'); \
+             ghost.setAttribute('id', 'ghost'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        // The accessors work on the detached ghost, and
+        // non-strict assignments to the read-only accessors are
+        // silently ignored by Boa (sloppy mode) without error:
+        // the values stay `false` / `1` / `'SECTION'` and the
+        // DOM stays clean (Task 42).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.isConnected !== false) { throw new Error('detached ghost must not be connected'); } \
+                 if (ghost2.nodeType !== 1) { throw new Error('ghost.nodeType must be 1 (ELEMENT_NODE)'); } \
+                 if (ghost2.nodeName !== 'SECTION') { throw new Error('ghost.nodeName must be SECTION'); } \
+                 ghost2.isConnected = true; \
+                 ghost2.nodeType = 9; \
+                 ghost2.nodeName = 'FAKE'; \
+                 if (ghost2.isConnected !== false) { throw new Error('isConnected assignment must be ignored (read-only)'); } \
+                 if (ghost2.nodeType !== 1) { throw new Error('nodeType assignment must be ignored (read-only)'); } \
+                 if (ghost2.nodeName !== 'SECTION') { throw new Error('nodeName assignment must be ignored (read-only)'); }",
+            )
+            .expect("detached identity accessor script must run");
+        assert!(
+            !mutated,
+            "reading/writing identity accessors on a detached element must not mark dom_mutated"
         );
     }
 

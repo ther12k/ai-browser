@@ -963,6 +963,23 @@ impl Document {
         }
     }
 
+    /// Returns the DOM `Node.nodeType` code for node `id`: 1
+    /// (ELEMENT_NODE) for elements, 3 (TEXT_NODE) for text nodes,
+    /// 9 (DOCUMENT_NODE) for the document root (whose kind is
+    /// `NodeKind::Document`), and 0 for out-of-range ids. Text
+    /// nodes are real arena nodes here (`NodeKind::Text`), so 3
+    /// is reachable. Never a panic (Task 42).
+    pub fn node_type(&self, id: DomNodeId) -> u8 {
+        if id.0 >= self.nodes.len() {
+            return 0;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Document => 9,
+            NodeKind::Element { .. } => 1,
+            NodeKind::Text(_) => 3,
+        }
+    }
+
     /// Returns the stored form-control `value` of node `id` as a
     /// string slice, or `None` if the id is out-of-range or the node
     /// has no value yet. `value` is `Option<String>` on `DomNode`
