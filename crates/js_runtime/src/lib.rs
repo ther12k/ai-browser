@@ -3912,4 +3912,35 @@ mod tests {
         .expect("detached contains script must run");
     }
 
+
+    #[test]
+    fn deep_clone_preserves_sibling_order_with_nested_content() {
+        // PR #8 review (Dot, P2): the deep-clone walk pushed clones
+        // onto the destination children list while iterating the
+        // source children in reverse, reversing sibling order. The
+        // clone must keep source order for mixed text/element
+        // children and nested content.
+        let mut doc = doc_with(
+            "<html><body><div id=\"host\"></div><div id=\"orig\"><span id=\"a\">A</span>mid<div id=\"b\"><span id=\"b1\">B1</span><span id=\"b2\">B2</span></div><span id=\"c\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "let host = document.getElementById('host'); \
+             let orig = document.getElementById('orig'); \
+             let copy = orig.cloneNode(true); \
+             if (copy === null) { throw new Error('deep clone must not be null'); } \
+             host.appendChild(copy); \
+             if (copy.children.length !== 3) { throw new Error('clone must have 3 element children'); } \
+             if (copy.children[0].getAttribute('id') !== 'a') { throw new Error('clone children[0] must be a'); } \
+             if (copy.children[1].getAttribute('id') !== 'b') { throw new Error('clone children[1] must be b'); } \
+             if (copy.children[2].getAttribute('id') !== 'c') { throw new Error('clone children[2] must be c'); } \
+             if (copy.children[1].children.length !== 2) { throw new Error('cloned b must have 2 children'); } \
+             if (copy.children[1].children[0].getAttribute('id') !== 'b1') { throw new Error('cloned b children[0] must be b1'); } \
+             if (copy.children[1].children[1].getAttribute('id') !== 'b2') { throw new Error('cloned b children[1] must be b2'); } \
+             if (copy.getText() !== orig.getText()) { throw new Error('clone text order must match source'); }",
+        )
+        .expect("deep clone order script must run");
+    }
+
 }

@@ -796,18 +796,21 @@ impl Document {
             return Some(clone_id);
         }
         // Depth-first copy of the subtree: a stack of (source,
-        // clone) pairs. Source children are collected first, then
-        // attached in document order while their clones are pushed
-        // reversed onto the stack, so siblings stay ordered and
-        // each subtree is copied before the next sibling starts.
-        // The iteration count is capped at the pre-clone arena
-        // size: a valid tree has fewer descendant edges than that,
-        // so the cap only ever trips on a corrupted cycle.
+        // clone) pairs. Source children are collected first and
+        // their clones are attached in document order; the pairs
+        // are then pushed reversed onto the stack separately, so
+        // siblings stay ordered and each subtree is copied before
+        // the next sibling starts (PR #8 review: attaching while
+        // iterating in reverse reversed the cloned siblings). The
+        // iteration count is capped at the pre-clone arena size: a
+        // valid tree has fewer descendant edges than that, so the
+        // cap only ever trips on a corrupted cycle.
         let mut stack = vec![(id, clone_id)];
         let mut iterations = 0usize;
         while let Some((src, clone_parent)) = stack.pop() {
             let children: Vec<DomNodeId> = self.nodes[src.0].children.clone();
-            for &child in children.iter().rev() {
+            let mut pairs: Vec<(DomNodeId, DomNodeId)> = Vec::new();
+            for &child in &children {
                 iterations += 1;
                 if iterations > bound {
                     return Some(clone_id);
@@ -817,8 +820,9 @@ impl Document {
                 };
                 self.nodes[child_clone.0].parent = Some(clone_parent);
                 self.nodes[clone_parent.0].children.push(child_clone);
-                stack.push((child, child_clone));
+                pairs.push((child, child_clone));
             }
+            stack.extend(pairs.into_iter().rev());
         }
         Some(clone_id)
     }
