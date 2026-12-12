@@ -6,6 +6,12 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #45 review P2: editing the active `<title>` element's
+  text node through `nodeValue` now refreshes the cached
+  document title, so `document.title` and
+  `document.getTitle()` agree after the edit; detached or
+  unrelated text nodes never touch the cache.
+  Workspace 174 tests, 0 warnings.
 - PR #44 review P2: classList tokens now split on ASCII
   whitespace only, matching token validation — a token
   containing a nonbreaking space round-trips through
