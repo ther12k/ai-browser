@@ -1301,3 +1301,31 @@ fn stylesheet_deeply_nested_value_rejected_siblings_apply() {
     let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
     assert_eq!(style.color.map(|c| c.r), Some(255));
 }
+
+#[test]
+fn z_index_auto_after_numeric_resets_to_none() {
+    // Issue #73: `z-index: auto` is the valid initial value and
+    // must reset an earlier numeric winner, not be dropped.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { z-index: 5; } div { z-index: auto; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        None,
+        "later z-index:auto resets the earlier numeric value"
+    );
+    // Keyword case is insignificant.
+    let sheet = Stylesheet::parse("div { z-index: 5; z-index: AUTO; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        None,
+        "z-index:AUTO also resets"
+    );
+    // An invalid value still keeps the earlier winner.
+    let sheet = Stylesheet::parse("div { z-index: 5; z-index: bogus; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        Some(5),
+        "invalid z-index keeps the fallback"
+    );
+}

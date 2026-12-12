@@ -288,7 +288,14 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             };
         }
         "z-index" => {
-            if let Ok(z) = value.parse::<i32>() {
+            // `auto` is the valid initial value: it resets an
+            // earlier numeric winner (issue #73), like
+            // `max-width: none` / `width: auto` above. Invalid
+            // values never reach here (dropped by the
+            // declaration_status guard), so the fallback holds.
+            if value == "auto" {
+                style.z_index = None;
+            } else if let Ok(z) = value.parse::<i32>() {
                 style.z_index = Some(z);
             }
         }
