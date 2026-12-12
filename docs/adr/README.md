@@ -81,7 +81,8 @@ taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
 the PR #43 review fix, 0046 by the PR #44 review fix, 0047 by
 the PR #45 review fix, 0048 by Task 48 (element.dataset),
 0049 by the PR #57 review fix, 0050-0052 by the high-bug
-fixes (#49/#47/#56), so the next free number is 0053.
+fixes (#49/#47/#56), 0053-0054 by the round-2 high-bug
+fixes (#59/#58), so the next free number is 0055.
 
 ## How it works going forward
 

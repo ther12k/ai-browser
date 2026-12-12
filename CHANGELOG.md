@@ -6,6 +6,16 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- Issue #58 (Dot audit): non-navigating agent actions
+  (scroll, type, click) now present a fresh frame to the
+  desktop shell after the epoch push, instead of leaving
+  stale pixels; navigating actions keep their single
+  navigation frame. Workspace 191 tests, 0 warnings.
+- Issue #59 (Dot audit): absolute layout origins are now
+  accumulated in connected-tree parent-first order, so an
+  older node reparented under a later-created container
+  renders inside its new parent instead of at the parent's
+  uncomputed zero origin. Workspace 190 tests, 0 warnings.
 - Issue #56 (Dot audit): Take Over now forwards unconsumed
   viewport clicks, typing, and wheel input to the renderer
   (`HumanPointerClick` / `HumanKeyInput` / `HumanScroll` via
