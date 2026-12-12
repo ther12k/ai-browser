@@ -1048,7 +1048,9 @@ fn build_event_object(
 /// `addClass`, `removeClass`, `toggleClass`, plus subtree-scoped
 /// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
 /// `closest` (Task 26), plus `cloneNode` / `replaceChild`
-/// (Task 29), plus live read-only `parentElement` / `children` /
+/// (Task 29), plus `hasAttribute` / `removeAttribute` and the
+/// live read-only `tagName` accessor (Task 30), plus live
+/// read-only `parentElement` / `children` /
 /// `nextElementSibling` / `previousElementSibling` accessors
 /// (Task 27), plus `insertBefore` / `remove` (Task 28).
 ///
@@ -1145,6 +1147,31 @@ fn build_element_object(
     .length(0)
     .constructor(false)
     .build();
+    // The `tagName` getter (Task 30) is built here with the
+    // traversal getters for the same reason: it needs
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. It reads the live DOM at access time and
+    // returns the ASCII-uppercase tag name, or `null` with no active
+    // document / for a non-element — never a panic.
+    let get_tag_name = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.tag_name(id) {
+                None => Ok(JsValue::null()),
+                Some(tag) => Ok(JsValue::from(JsString::from(tag))),
+            }
+        }),
+    )
+    .name(js_string!("get tagName"))
+    .length(0)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("__dom_node_id"),
@@ -1231,6 +1258,62 @@ fn build_element_object(
             }
         }),
         js_string!("getAttribute"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.hasAttribute(name)` (Task 30): whether this
+            // element has the attribute. A non-string, missing, or
+            // empty argument is `false` without panic and without
+            // `ToString` coercion (`arg_string_strict`). Works on
+            // connected and detached elements, consistent with
+            // `getAttribute`; no active document is `false`.
+            let Some(name) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(false));
+            };
+            if name.is_empty() {
+                return Ok(JsValue::from(false));
+            }
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.has_attribute(id, &name)))
+        }),
+        js_string!("hasAttribute"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.removeAttribute(name)` (Task 30): removes the
+            // attribute and returns `undefined`. A non-string,
+            // missing, or empty argument is a safe no-op. The DOM is
+            // marked dirty only when a connected element actually
+            // lost an attribute (`is_connected(id) &&
+            // remove_attribute(id, name)`, the Task 28 `remove()`
+            // pattern), so removing a non-existent attribute or
+            // removing one on a detached element never raises
+            // `DomEpoch`.
+            let Some(name) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            if name.is_empty() {
+                return Ok(JsValue::undefined());
+            }
+            if let Some(doc) = bridge.active_doc() {
+                let connected = unsafe { (*doc).is_connected(id) };
+                let removed = unsafe { (*doc).remove_attribute(id, &name) };
+                if connected && removed {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("removeAttribute"),
         1,
     );
     init.function(
@@ -1632,6 +1715,12 @@ fn build_element_object(
     init.accessor(
         js_string!("previousElementSibling"),
         Some(get_previous_element_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("tagName"),
+        Some(get_tag_name),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -3553,6 +3642,118 @@ mod tests {
             doc.get(list).children,
             vec![child],
             "list must still have exactly one child after the failed replacements"
+        );
+    }
+
+
+    #[test]
+    fn element_has_remove_attribute_and_tag_name_work_accurately() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\"><button id=\"btn\" data-role=\"primary\">Click</button></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `tagName` is ASCII-uppercase; `hasAttribute` sees present
+        // and missing attributes; removing an existing attribute on
+        // a connected element marks the DOM dirty (Task 30).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let wrap = document.getElementById('wrap'); \
+                 let btn = document.getElementById('btn'); \
+                 if (wrap.tagName !== 'DIV') { throw new Error('wrap.tagName must be DIV'); } \
+                 if (btn.tagName !== 'BUTTON') { throw new Error('btn.tagName must be BUTTON'); } \
+                 if (btn.hasAttribute('data-role') !== true) { throw new Error('btn must have data-role'); } \
+                 if (btn.hasAttribute('data-missing') !== false) { throw new Error('btn must not have data-missing'); } \
+                 btn.removeAttribute('data-role'); \
+                 if (btn.hasAttribute('data-role') !== false) { throw new Error('data-role must be gone after removeAttribute'); } \
+                 if (btn.getAttribute('data-role') !== null) { throw new Error('getAttribute(data-role) must be null after removeAttribute'); }",
+            )
+            .expect("hasAttribute/removeAttribute/tagName script must run");
+        assert!(
+            mutated,
+            "removeAttribute on a connected element must report dom_mutated"
+        );
+        // Removing an attribute that does not exist is a safe no-op
+        // that must not mark the DOM dirty (separate eval: the flag
+        // resets per call, Task 29; binding renamed to `btn2`
+        // because top-level `let` bindings persist across
+        // `eval_script` calls).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let btn2 = document.getElementById('btn'); \
+                 btn2.removeAttribute('data-missing'); \
+                 if (btn2.hasAttribute('data-missing') !== false) { throw new Error('btn must still not have data-missing'); }",
+            )
+            .expect("removeAttribute of a missing attribute must run");
+        assert!(
+            !mutated,
+            "removing a non-existent attribute must not report dom_mutated"
+        );
+        // Rust-side proof the attribute is really gone.
+        let btn = doc.get_element_by_id("btn").expect("btn node exists");
+        assert_eq!(
+            doc.get_attribute(btn, "data-role"),
+            None,
+            "data-role must be removed from #btn"
+        );
+    }
+
+
+    #[test]
+    fn element_attribute_helpers_handle_invalid_args_and_detached_nodes() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\"><button id=\"btn\" data-role=\"primary\">Click</button></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments are safe no-ops: non-string and missing
+        // names read as `false` for `hasAttribute` and do nothing
+        // for `removeAttribute` (Task 30).
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             if (btn.hasAttribute(123) !== false) { throw new Error('hasAttribute(123) must be false'); } \
+             if (btn.hasAttribute() !== false) { throw new Error('hasAttribute() must be false'); } \
+             btn.removeAttribute(123); \
+             btn.removeAttribute(); \
+             if (btn.hasAttribute('data-role') !== true) { throw new Error('data-role must survive invalid removeAttribute calls'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid hasAttribute/removeAttribute args must not error, got {result:?}"
+        );
+        // A detached element still exposes `tagName` /
+        // `hasAttribute` (consistent with `getAttribute`). The
+        // ghost is created and given its attribute in this eval and
+        // stashed on `globalThis` so the removal can run in a
+        // separate eval: `setAttribute` marks the DOM dirty
+        // unconditionally (pre-existing binding behaviour), so the
+        // `dom_mutated == false` check for the detached removal
+        // below only reads cleanly in its own eval (the flag resets
+        // per call, Task 29).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('section'); \
+             ghost.setAttribute('data-temp', '1'); \
+             if (ghost.tagName !== 'SECTION') { throw new Error('ghost.tagName must be SECTION'); } \
+             if (ghost.hasAttribute('data-temp') !== true) { throw new Error('ghost must have data-temp'); } \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("detached element attribute script must run");
+        // Removing the attribute on the detached element must not
+        // mark the DOM dirty — it is not connected, so no `DomEpoch`
+        // may be raised (Task 30).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let ghost2 = globalThis.__ghost; \
+                 ghost2.removeAttribute('data-temp'); \
+                 if (ghost2.hasAttribute('data-temp') !== false) { throw new Error('data-temp must be gone after removeAttribute'); }",
+            )
+            .expect("detached removeAttribute script must run");
+        assert!(
+            !mutated,
+            "removing an attribute on a detached element must not report dom_mutated"
         );
     }
 

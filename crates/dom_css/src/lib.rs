@@ -474,6 +474,47 @@ impl Document {
         }
     }
 
+    /// Returns `true` if element `id` has attribute `name`. Uses the
+    /// same exact-key matching as `get_attribute`; `false` for
+    /// out-of-range ids, non-elements, or an empty name (Task 30).
+    pub fn has_attribute(&self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.contains_key(name),
+            _ => false,
+        }
+    }
+
+    /// Removes attribute `name` from element `id` (same exact-key
+    /// matching as `get_attribute` / `set_attribute`). Returns `true`
+    /// only if the attribute actually existed and was removed;
+    /// `false` for out-of-range ids, non-elements, an empty name, or
+    /// a missing attribute — never a panic (Task 30).
+    pub fn remove_attribute(&mut self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.remove(name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns the tag name of element `id` in ASCII uppercase (e.g.
+    /// "DIV", "BUTTON"), or `None` for out-of-range ids and
+    /// non-elements (Task 30).
+    pub fn tag_name(&self, id: DomNodeId) -> Option<String> {
+        if id.0 >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { tag, .. } => Some(tag.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
     /// Allocates a new element that is not attached to any parent: it
     /// lives only in the arena until `append_child` attaches it. The
     /// tag's semantic role is inferred as in `append_element`, and a
