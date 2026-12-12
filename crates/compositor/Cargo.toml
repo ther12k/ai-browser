@@ -9,3 +9,6 @@ ipc_proto.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
+fontdue.workspace = true
+png.workspace = true
+sha2.workspace = true
