@@ -12,6 +12,10 @@ use boa_engine::{
 use dom_css::{Document, DomNodeId};
 use ipc_proto::types::AgentNodeId;
 
+mod bridge;
+
+use bridge::{DocBindingGuard, HostBridge};
+
 #[derive(Debug, thiserror::Error)]
 pub enum JsError {
     #[error("script exceeded instruction fuel budget ({0})")]
@@ -56,107 +60,6 @@ pub struct JsRuntime {
     context: Context,
     bridge: Rc<HostBridge>,
     microtasks: VecDeque<String>,
-}
-
-/// Shared slot between the persistent Boa `Context` and the Rust host.
-///
-/// The `Context` outlives a single `eval_script` call, so the host
-/// closures registered on it cannot capture a per-call `&mut Document`.
-/// Instead they capture a raw pointer to this bridge (a `Copy` capture,
-/// so `NativeFunction::from_copy_closure` still applies) and read the
-/// active document pointer out of the `Cell` on every call. The pointer
-/// is only non-null while an `eval_script` is running: `eval_script`
-/// binds it on entry and an RAII guard clears it on exit, even on error
-/// or panic, so a stale or dangling pointer can never be dereferenced
-/// by a later script.
-struct HostBridge {
-    doc: Cell<*mut Document>,
-    mutated: Cell<bool>,
-    /// Registered `addEventListener` callbacks, keyed by
-    /// (`DomNodeId`, event type) in registration order. Each entry
-    /// carries its registration ID (see `next_listener_id`): the ID
-    /// distinguishes one registration from another of the SAME
-    /// callback, so `invoke_listeners` can tell a re-registered
-    /// copy apart from the registration it snapshotted (Review 2/3
-    /// P2, PR #6). Lives on the bridge (not inside the Boa
-    /// `Context`) so the `addEventListener` host closure — which
-    /// captures only the bridge pointer — can register callbacks,
-    /// and so `JsRuntime` can clear it in
-    /// `reset_for_navigation`. `RefCell` is enough: the runtime is
-    /// single-threaded (`Rc` bridge, `Cell` slots already), and the
-    /// `JsObject` handles keep callbacks rooted in Rust memory so
-    /// Boa's GC cannot collect them between `eval_script` and a later
-    /// `dispatch_synthetic_event`. `removeEventListener` (Task 21)
-    /// removes entries by JS object identity; otherwise listeners
-    /// accumulate for the current document until
-    /// `reset_for_navigation` clears them.
-    listeners: RefCell<HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>>,
-    /// Monotonically increasing ID handed out to each
-    /// `addEventListener` registration (Review 2/3 P2, PR #6).
-    /// Never reset: IDs stay unique for the bridge's lifetime, so
-    /// a callback removed and re-registered during a dispatch (a
-    /// new ID) is never mistaken for the registration that
-    /// dispatch snapshotted. `u64` overflow is not a practical
-    /// concern.
-    next_listener_id: Cell<u64>,
-    /// Set when any `addEventListener` callback in the current
-    /// dispatch calls `event.preventDefault()`. Reset to `false` at
-    /// the start of each `dispatch_synthetic_event` call; read by
-    /// the Click/Submit arms to suppress the default navigation or
-    /// GET submission. Task 21.
-    default_prevented: Cell<bool>,
-    /// Set when any `addEventListener` callback in the current
-    /// dispatch calls `event.stopPropagation()`. Reset to `false`
-    /// at the start of each `dispatch_synthetic_event` call. The
-    /// remaining listeners on the same target still run; only
-    /// subsequent targets are skipped — in the current
-    /// single-target dispatch model that is the enclosing
-    /// `<form>`'s "submit" listeners, which the Submit arm skips
-    /// when this flag is set. Task 22.
-    propagation_stopped: Cell<bool>,
-    /// Set when any callback calls
-    /// `event.stopImmediatePropagation()`; also sets
-    /// `propagation_stopped`. Reset to `false` at the start of
-    /// each `dispatch_synthetic_event` call; read by
-    /// `invoke_listeners` to skip the remaining listeners on the
-    /// same target immediately. Task 22.
-    immediate_propagation_stopped: Cell<bool>,
-    /// The realm's intrinsic `Proxy` constructor, captured in
-    /// `build_context` before any page script runs (Task 48).
-    /// The `dataset` getter constructs its proxy through this
-    /// handle instead of reading `globalThis.Proxy` at access
-    /// time, so a page that overwrites or deletes the global
-    /// cannot break or hijack `element.dataset`. Refreshed on
-    /// every `build_context` (the handle belongs to that
-    /// context, like the listener callbacks); `None` only
-    /// before the first context is built.
-    proxy_ctor: RefCell<Option<JsObject>>,
-}
-
-impl HostBridge {
-    /// Returns the active document, or `None` when no `eval_script` is
-    /// currently running (host called outside an eval).
-    fn active_doc(&self) -> Option<*mut Document> {
-        let ptr = self.doc.get();
-        if ptr.is_null() {
-            None
-        } else {
-            Some(ptr)
-        }
-    }
-}
-
-/// RAII guard: clears the bridge's document pointer when it drops, so
-/// the pointer is unconditionally cleared when `eval_script` exits — on
-/// success, on error, or on panic unwinding.
-struct DocBindingGuard<'a> {
-    bridge: &'a HostBridge,
-}
-
-impl Drop for DocBindingGuard<'_> {
-    fn drop(&mut self) {
-        self.bridge.doc.set(std::ptr::null_mut());
-    }
 }
 
 impl JsRuntime {
@@ -259,11 +162,8 @@ impl JsRuntime {
         // script errors or panics, so the persistent Context never
         // retains a pointer to a `Document` that may have moved or been
         // dropped.
-        self.bridge.doc.set(doc as *mut Document);
+        let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
-        let _guard = DocBindingGuard {
-            bridge: &self.bridge,
-        };
 
         match self.context.eval(Source::from_bytes(source)) {
             Ok(_) => Ok(self.bridge.mutated.get()),
@@ -319,11 +219,8 @@ impl JsRuntime {
         target: DomNodeId,
         code: &str,
     ) -> Result<bool, JsError> {
-        self.bridge.doc.set(doc as *mut Document);
+        let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
-        let _guard = DocBindingGuard {
-            bridge: &self.bridge,
-        };
         let target_handle =
             build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
         let wrapped = format!("(function() {{ {code} }})");
@@ -789,11 +686,8 @@ impl JsRuntime {
             // Bind the active document for the duration of this
             // synchronous call; the guard clears the pointer when it
             // drops, even if the callback errors or panics.
-            self.bridge.doc.set(doc as *mut Document);
+            let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
             self.bridge.mutated.set(false);
-            let _guard = DocBindingGuard {
-                bridge: &self.bridge,
-            };
             // A fresh event object per callback: `preventDefault()`
             // on any of them sets the shared bridge flag read by
             // the dispatch arms. `target` is the originally
