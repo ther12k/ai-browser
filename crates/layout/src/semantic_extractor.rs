@@ -139,24 +139,219 @@ impl SemanticExtractor {
             font_size_px: f32,
             line_height_mult: f32,
         }
+        /// How a text leaf participates in a line container:
+        /// whitespace-only text between inline-level siblings
+        /// collapses to one space; at the edges of a run (or
+        /// alone between blocks) it generates no box. The HTML
+        /// parser already drops whitespace-only chunks, so this
+        /// covers JS-created text nodes.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum TextRole {
+            Normal,
+            CollapsedSpace,
+            ZeroSize,
+        }
+        fn is_inline_level(
+            doc: &Document,
+            resolved: &[ResolvedStyle],
+            display_none: &[bool],
+            id: DomNodeId,
+        ) -> bool {
+            if display_none[id.0] {
+                return false;
+            }
+            match &doc.get(id).kind {
+                NodeKind::Text(_) => true,
+                NodeKind::Element { .. } => {
+                    let parsed = &resolved[id.0].parsed;
+                    // Absolutely positioned boxes are blockified
+                    // and out of flow: they break the run.
+                    parsed.display.is_inline_level()
+                        && !matches!(
+                            parsed.position,
+                            PositionValue::Absolute | PositionValue::Fixed
+                        )
+                }
+                NodeKind::Document => false,
+            }
+        }
+        fn is_whitespace_text(doc: &Document, id: DomNodeId) -> bool {
+            matches!(&doc.get(id).kind, NodeKind::Text(t) if t.trim().is_empty())
+        }
         let mut taffy: taffy::TaffyTree<TextMeasure> = taffy::TaffyTree::new();
         let mut dom_to_taffy: HashMap<DomNodeId, taffy::NodeId> = HashMap::new();
+        #[allow(clippy::too_many_arguments)]
         fn build_node(
             doc: &Document,
             resolved: &[ResolvedStyle],
+            display_none: &[bool],
             taffy: &mut taffy::TaffyTree<TextMeasure>,
             dom_to_taffy: &mut HashMap<DomNodeId, taffy::NodeId>,
             viewport: Rect,
             dom_id: DomNodeId,
+            text_role: TextRole,
+            in_line_container: bool,
         ) -> taffy::NodeId {
             let node = doc.get(dom_id);
-            let children: Vec<taffy::NodeId> = node
-                .children
-                .iter()
-                .map(|&c| build_node(doc, resolved, taffy, dom_to_taffy, viewport, c))
-                .collect();
             let res = &resolved[dom_id.0];
+            // Children of a flex container are flex items
+            // (blockified by taffy, per CSS) and are never
+            // grouped. Everywhere else, runs of inline-level
+            // children are wrapped in an anonymous line
+            // container: taffy has no inline formatting
+            // context, so a wrapping row flex box stands in
+            // for line breaking (ADR-0066).
+            let parent_is_flex = matches!(
+                res.parsed.display,
+                DisplayValue::Flex | DisplayValue::InlineFlex
+            ) && !display_none[dom_id.0];
+            let mut children: Vec<taffy::NodeId> = Vec::new();
+            if parent_is_flex {
+                for &child in &node.children {
+                    children.push(build_node(
+                        doc,
+                        resolved,
+                        display_none,
+                        taffy,
+                        dom_to_taffy,
+                        viewport,
+                        child,
+                        TextRole::Normal,
+                        false,
+                    ));
+                }
+            } else {
+                // Segment children into inline runs and singles.
+                // display:none children generate no box and do
+                // not break a run.
+                enum Segment {
+                    Run(Vec<DomNodeId>),
+                    Single(DomNodeId),
+                }
+                let mut segments: Vec<Segment> = Vec::new();
+                for &child in &node.children {
+                    if display_none[child.0] {
+                        match segments.last_mut() {
+                            Some(Segment::Run(run)) => run.push(child),
+                            _ => segments.push(Segment::Single(child)),
+                        }
+                    } else if is_inline_level(doc, resolved, display_none, child) {
+                        match segments.last_mut() {
+                            Some(Segment::Run(run)) => run.push(child),
+                            _ => segments.push(Segment::Run(vec![child])),
+                        }
+                    } else {
+                        segments.push(Segment::Single(child));
+                    }
+                }
+                for segment in segments {
+                    match segment {
+                        Segment::Single(child) => children.push(build_node(
+                            doc,
+                            resolved,
+                            display_none,
+                            taffy,
+                            dom_to_taffy,
+                            viewport,
+                            child,
+                            TextRole::Normal,
+                            false,
+                        )),
+                        Segment::Run(run) => {
+                            let first_content =
+                                run.iter().position(|&id| !is_whitespace_text(doc, id));
+                            let last_content =
+                                run.iter().rposition(|&id| !is_whitespace_text(doc, id));
+                            let mut line_children = Vec::with_capacity(run.len());
+                            for (idx, &child) in run.iter().enumerate() {
+                                let role = if is_whitespace_text(doc, child) {
+                                    match (first_content, last_content) {
+                                        (Some(first), Some(last)) if idx > first && idx < last => {
+                                            TextRole::CollapsedSpace
+                                        }
+                                        _ => TextRole::ZeroSize,
+                                    }
+                                } else {
+                                    TextRole::Normal
+                                };
+                                line_children.push(build_node(
+                                    doc,
+                                    resolved,
+                                    display_none,
+                                    taffy,
+                                    dom_to_taffy,
+                                    viewport,
+                                    child,
+                                    role,
+                                    true,
+                                ));
+                            }
+                            // Anonymous line container. Baseline
+                            // alignment is not promised (flex-start);
+                            // text-align on the block container
+                            // shifts the whole line.
+                            let mut wrapper = taffy::Style::DEFAULT;
+                            wrapper.display = taffy::Display::Flex;
+                            wrapper.flex_direction = taffy::FlexDirection::Row;
+                            wrapper.flex_wrap = taffy::FlexWrap::Wrap;
+                            wrapper.align_items = Some(taffy::AlignItems::FlexStart);
+                            wrapper.justify_content = Some(match res.parsed.text_align {
+                                Some(crate::style_parser::TextAlignValue::Center) => {
+                                    taffy::JustifyContent::Center
+                                }
+                                Some(crate::style_parser::TextAlignValue::Right) => {
+                                    taffy::JustifyContent::FlexEnd
+                                }
+                                _ => taffy::JustifyContent::FlexStart,
+                            });
+                            wrapper.box_sizing = taffy::BoxSizing::BorderBox;
+                            let wrapper_id = taffy
+                                .new_with_children(wrapper, &line_children)
+                                .expect("taffy line container creation");
+                            children.push(wrapper_id);
+                        }
+                    }
+                }
+            }
             let mut style = to_taffy_style(&res.parsed);
+            if in_line_container
+                && matches!(node.kind, NodeKind::Element { .. })
+                && res.parsed.display.is_inline_level()
+            {
+                // Inline-level boxes wrap to the next line
+                // instead of shrinking below their width.
+                style.flex_shrink = 0.0;
+            }
+            if res.parsed.display == DisplayValue::Inline
+                && !matches!(
+                    res.parsed.position,
+                    PositionValue::Absolute | PositionValue::Fixed
+                )
+            {
+                // Non-replaced inline: width/height and
+                // vertical margins do not apply (CSS 2.1
+                // §10.3.1/§10.6.1); content sizes the box.
+                style.size = taffy::Size {
+                    width: taffy::Dimension::Auto,
+                    height: taffy::Dimension::Auto,
+                };
+                style.min_size = taffy::Size {
+                    width: taffy::Dimension::Auto,
+                    height: taffy::Dimension::Auto,
+                };
+                style.max_size = taffy::Size {
+                    width: taffy::Dimension::Auto,
+                    height: taffy::Dimension::Auto,
+                };
+                style.margin.top = taffy::LengthPercentageAuto::Length(0.0);
+                style.margin.bottom = taffy::LengthPercentageAuto::Length(0.0);
+            }
+            if text_role == TextRole::ZeroSize {
+                style.size = taffy::Size {
+                    width: taffy::Dimension::Length(0.0),
+                    height: taffy::Dimension::Length(0.0),
+                };
+            }
             if dom_id == doc.root {
                 style.size = taffy::Size {
                     width: taffy::Dimension::Length(viewport.width),
@@ -202,7 +397,11 @@ impl SemanticExtractor {
                 taffy.new_leaf_with_context(
                     style,
                     TextMeasure {
-                        text: text.clone(),
+                        text: if text_role == TextRole::CollapsedSpace {
+                            " ".to_string()
+                        } else {
+                            text.clone()
+                        },
                         font_size_px: res.font_size_px,
                         line_height_mult: res.parsed.line_height.unwrap_or(1.25),
                     },
@@ -219,10 +418,13 @@ impl SemanticExtractor {
         let root_taffy = build_node(
             doc,
             &resolved,
+            &display_none,
             &mut taffy,
             &mut dom_to_taffy,
             viewport,
             doc.root,
+            TextRole::Normal,
+            false,
         );
 
         // 3. Compute layout against the viewport.
@@ -273,34 +475,53 @@ impl SemanticExtractor {
         );
 
         // 4. Convert taffy layouts (parent-relative) to document-space boxes.
-        // Absolute origins must accumulate parent-first: arena order is
-        // NOT parent-first (an older node reparented under a
-        // later-created container precedes its parent in the arena and
-        // would read the parent's still-zero origin, rendering at the
-        // wrong coordinates). Walk the connected tree from the root
-        // first, like style resolution above; orphaned arena nodes keep
-        // the zero origin. Boxes are still emitted in arena order below
-        // so `LayoutBoxId == arena index` is preserved.
+        // Absolute origins accumulate through the *taffy*
+        // parent chain, not the DOM chain: anonymous line
+        // containers exist only in the taffy tree, so walking
+        // DOM parents would lose their offset. The taffy tree
+        // is built from the connected tree, so this stays
+        // correct for reparented nodes (#59) regardless of
+        // arena order. Orphaned arena nodes were never
+        // mirrored and keep the zero origin. Boxes are still
+        // emitted in arena order below so
+        // `LayoutBoxId == arena index` is preserved.
+        fn taffy_abs_origin(
+            taffy: &taffy::TaffyTree<TextMeasure>,
+            id: taffy::NodeId,
+            memo: &mut HashMap<taffy::NodeId, (f32, f32)>,
+        ) -> (f32, f32) {
+            if let Some(&origin) = memo.get(&id) {
+                return origin;
+            }
+            let layout = taffy.layout(id).copied().unwrap_or_default();
+            let (px, py) = match taffy.parent(id) {
+                Some(parent) => taffy_abs_origin(taffy, parent, memo),
+                None => (0.0, 0.0),
+            };
+            let origin = (px + layout.location.x, py + layout.location.y);
+            memo.insert(id, origin);
+            origin
+        }
+        let mut origin_memo: HashMap<taffy::NodeId, (f32, f32)> = HashMap::new();
         let mut abs_origin: Vec<(f32, f32)> = vec![(0.0, 0.0); doc.nodes.len()];
-        let mut origin_done: Vec<bool> = vec![false; doc.nodes.len()];
+        for node in &doc.nodes {
+            if let Some(&tid) = dom_to_taffy.get(&node.id) {
+                abs_origin[node.id.0] = taffy_abs_origin(&taffy, tid, &mut origin_memo);
+            }
+        }
+        // Document order: preorder walk of the connected tree.
         let mut doc_order: Vec<usize> = vec![usize::MAX; doc.nodes.len()];
         let mut next_doc_order = 0usize;
+        let mut seen: Vec<bool> = vec![false; doc.nodes.len()];
         let mut stack = vec![doc.root];
         while let Some(id) = stack.pop() {
-            if origin_done[id.0] {
+            if seen[id.0] {
                 continue;
             }
-            origin_done[id.0] = true;
+            seen[id.0] = true;
             doc_order[id.0] = next_doc_order;
             next_doc_order += 1;
-            let node = doc.get(id);
-            let layout = dom_to_taffy
-                .get(&id)
-                .and_then(|tid| taffy.layout(*tid).ok().copied())
-                .unwrap_or_default();
-            let (px, py) = node.parent.map(|p| abs_origin[p.0]).unwrap_or((0.0, 0.0));
-            abs_origin[id.0] = (px + layout.location.x, py + layout.location.y);
-            for &child in node.children.iter().rev() {
+            for &child in doc.get(id).children.iter().rev() {
                 stack.push(child);
             }
         }

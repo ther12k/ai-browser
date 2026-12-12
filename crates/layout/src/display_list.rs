@@ -335,16 +335,31 @@ pub fn build_display_list(
         if is_placeholder {
             color = PLACEHOLDER_COLOR;
         }
-        // Wrap width: the parent content box when the text
-        // leaf's own estimate overflows it, else the leaf.
-        let parent_width = b
-            .parent
-            .map(|pid| tree.get(pid).border_box.width)
-            .unwrap_or(rect.width);
+        // Wrap width: the laid-out text leaf. Since PR2 a
+        // short text leaf is shrink-wrapped and positioned by
+        // the line container (text-align already applied to
+        // its x), so paint left-aligned from its origin with
+        // room to the parent content edge for glyph-estimate
+        // slack. A leaf that fills the parent content width
+        // wrapped during layout; there text-align still
+        // centres/right-aligns each painted line.
+        let parent_content = b.parent.map(|pid| tree.get(pid).content_box);
+        let parent_width = parent_content.map(|c| c.width).unwrap_or(rect.width);
+        let leaf_fills_parent = rect.width >= parent_width - 1.0;
         let max_width = if let Some(btn) = button_rect {
             btn.width
         } else if b.is_text {
-            parent_width.max(rect.width.min(parent_width))
+            if leaf_fills_parent {
+                rect.width.max(1.0)
+            } else {
+                // Viewport-space parent content right edge,
+                // via this box's document->viewport offset.
+                let offset_x = rect.x - b.border_box.x;
+                let parent_right = parent_content
+                    .map(|c| c.x + c.width + offset_x)
+                    .unwrap_or(rect.x + rect.width);
+                (parent_right - rect.x).max(rect.width).max(1.0)
+            }
         } else {
             (rect.width - 12.0).max(1.0)
         };
@@ -371,6 +386,9 @@ pub fn build_display_list(
             color: to_rgba8(color, opacity),
             align: if button_rect.is_some() {
                 TextAlign::Center
+            } else if b.is_text && !leaf_fills_parent {
+                // Position already encodes text-align (above).
+                TextAlign::Left
             } else {
                 match b.paint.text_align {
                     TextAlignValue::Left => TextAlign::Left,

@@ -695,4 +695,122 @@ mod tests {
         );
         assert_eq!(box_by_id(&doc, &tree, "a").border_box.width, 100.0);
     }
+
+    #[test]
+    fn inline_block_siblings_share_one_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.y, b.y, "same line: {a:?} {b:?}");
+        assert_eq!(b.x, a.x + 100.0, "adjacent, no gap: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn inline_block_overflow_wraps_below_first_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:250px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"c\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        assert_eq!(c.y, a.y + 40.0, "third wraps to line two: {c:?}");
+        assert_eq!(c.x, a.x, "wrapped item at line start: {c:?}");
+        assert_eq!(c.width, 100.0, "wraps instead of shrinking: {c:?}");
+    }
+
+    #[test]
+    fn inline_text_and_link_flow_on_same_line() {
+        // <a> is inline by UA default; it flows after the
+        // preceding text instead of stacking below it.
+        let (doc, tree) = layout_html(
+            "<p id=\"p\" style=\"width:500px;margin:0\">Hello              <a id=\"link\" href=\"https://example.test\">link</a> world</p>",
+        );
+        let p = box_by_id(&doc, &tree, "p").border_box;
+        let link = box_by_id(&doc, &tree, "link").border_box;
+        assert_eq!(link.y, p.y, "link on the text line: {link:?} vs {p:?}");
+        assert!(link.x > p.x, "link after Hello: {link:?}");
+        assert!(
+            link.width < 100.0,
+            "link shrink-wraps its text, not the column: {link:?}"
+        );
+    }
+
+    #[test]
+    fn inline_width_height_are_ignored() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\"><span id=\"s\"              style=\"width:300px;height:100px\">Hi</span></div>",
+        );
+        let span = box_by_id(&doc, &tree, "s").border_box;
+        assert!(
+            span.width < 100.0,
+            "inline width ignored, content sizes it: {span:?}"
+        );
+        assert!(span.height < 40.0, "inline height ignored: {span:?}");
+    }
+
+    #[test]
+    fn inline_run_between_blocks_keeps_document_order() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"top\" style=\"height:30px\"></div>             <span id=\"mid\" style=\"display:inline-block;width:80px;height:20px\"></span>             <div id=\"bottom\" style=\"height:30px\"></div></div>",
+        );
+        let top = box_by_id(&doc, &tree, "top").border_box;
+        let mid = box_by_id(&doc, &tree, "mid").border_box;
+        let bottom = box_by_id(&doc, &tree, "bottom").border_box;
+        assert_eq!(mid.y, top.y + 30.0, "run below first block: {mid:?}");
+        assert_eq!(bottom.y, mid.y + 20.0, "block below run: {bottom:?}");
+        assert!(
+            box_by_id(&doc, &tree, "top").doc_order < box_by_id(&doc, &tree, "mid").doc_order
+                && box_by_id(&doc, &tree, "mid").doc_order
+                    < box_by_id(&doc, &tree, "bottom").doc_order,
+            "doc_order follows the document"
+        );
+    }
+
+    #[test]
+    fn reparented_inline_child_uses_wrapper_origin() {
+        // #59 variant: an older inline-block moved under a
+        // later-created container must include the anonymous
+        // line container's offset (taffy-chain origin), not
+        // just its DOM parent's.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<span id=\"kid\" style=\"display:inline-block;width:60px;height:20px\"></span>             <div style=\"height:200px\"></div>             <div id=\"late\" style=\"height:60px\"></div>",
+        );
+        let kid = doc.get_element_by_id("kid").expect("kid node");
+        let late = doc.get_element_by_id("late").expect("late node");
+        assert!(kid.0 < late.0, "test setup: kid predates container");
+        doc.append_child(late, kid);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let late_box = &tree.boxes[late.0];
+        let kid_box = &tree.boxes[kid.0];
+        assert!(late_box.border_box.y >= 190.0, "setup: {late_box:?}");
+        assert!(
+            kid_box.border_box.y >= late_box.border_box.y,
+            "moved inline child inside its container: kid {:?} container {:?}",
+            kid_box.border_box,
+            late_box.border_box
+        );
+    }
+
+    #[test]
+    fn display_none_inline_child_leaves_no_gap() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <span style=\"display:none\">hidden</span>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.x, a.x + 100.0, "no gap from display:none: {a:?} {b:?}");
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn text_align_center_shifts_inline_run_to_center() {
+        let (doc, tree) = layout_html(
+            "<div id=\"box\" style=\"width:400px;text-align:center\">             <span id=\"s\" style=\"display:inline-block;width:100px;height:20px\"></span></div>",
+        );
+        let container = box_by_id(&doc, &tree, "box").border_box;
+        let span = box_by_id(&doc, &tree, "s").border_box;
+        assert_eq!(span.x, container.x + 150.0, "centred run: {span:?}");
+    }
 }
