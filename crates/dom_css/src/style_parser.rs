@@ -558,14 +558,13 @@ fn parse_border_shorthand(value: &str) -> Option<(LengthSpec, Option<Rgba>)> {
             }
             saw_color = true;
             color = None;
-        } else if let Some(c) = parse_color(token) {
+        } else {
+            let c = parse_color(token)?;
             if saw_color {
                 return None;
             }
             saw_color = true;
             color = Some(c);
-        } else {
-            return None;
         }
     }
     if width.is_none() && style.is_none() && !saw_color {
