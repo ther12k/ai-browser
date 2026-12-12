@@ -45,6 +45,8 @@ fn make_node(id: u32, role: SemanticRole, name: &str) -> SemanticNode {
         disabled: false,
         focused: false,
         checked: None,
+        actionable: true,
+        occluded_by: None,
     }
 }
 

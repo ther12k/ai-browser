@@ -668,6 +668,8 @@ mod tests {
             disabled: false,
             focused: false,
             checked: None,
+            actionable: true,
+            occluded_by: None,
         }
     }
 

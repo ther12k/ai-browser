@@ -100,6 +100,21 @@ pub struct SemanticNode {
     pub disabled: bool,
     pub focused: bool,
     pub checked: Option<bool>,
+    /// Occlusion-aware actionability at the snapshot epoch
+    /// (PR4): true only when a deterministic click point
+    /// exists whose topmost hit is this node or a
+    /// descendant. Non-interactive nodes are always false.
+    /// Policy hard-denies Click/TypeText/SelectOption/
+    /// Focus on a non-actionable node; the renderer
+    /// re-checks at dispatch regardless.
+    pub actionable: bool,
+    /// The box blocking this node's centre point, as an
+    /// id only — never a name or any page text, which
+    /// would bypass `TaintedText`/`NonceFramer`. `None`
+    /// when actionable, when the blocker is a plain
+    /// element with no agent id (an overlay div), or when
+    /// the node is refused for a non-occlusion reason.
+    pub occluded_by: Option<AgentNodeId>,
 }
 
 /// Full pruned tree emitted by `layout` alongside the GPU display list.

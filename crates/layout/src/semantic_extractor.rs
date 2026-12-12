@@ -1,3 +1,4 @@
+use crate::actionability::{check_actionability_with_paint_list, Actionability};
 use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
     PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
@@ -1251,6 +1252,36 @@ impl SemanticExtractor {
                 .filter(|h| !h.trim().is_empty())
                 .map(|h| TaintedText::from_untrusted(h.chars().take(512).collect()));
 
+            // Actionability at the snapshot epoch (PR4),
+            // reusing the paint list built above: O(paint)
+            // per interactive node, bounded by max_nodes.
+            // A snapshot epoch that does not match the
+            // layout epoch fails closed (not actionable) —
+            // the snapshot must never claim a click point
+            // from a different page state. `occluded_by`
+            // carries an id only, never page text.
+            let (actionable, occluded_by) = if b.interactive {
+                match check_actionability_with_paint_list(
+                    tree,
+                    &paint_list,
+                    epoch,
+                    agent_id,
+                    viewport,
+                ) {
+                    Actionability::Actionable { .. } => {
+                        // Partially covered but clickable:
+                        // still name the opaque blocker, by
+                        // id, so policy/framing can show why
+                        // confirmation is required.
+                        (true, occlusion.occluded_by)
+                    }
+                    Actionability::Occluded { by } => (false, by),
+                    _ => (false, None),
+                }
+            } else {
+                (false, None)
+            };
+
             let semantic_parent = nearest_kept_ancestor(tree, b.parent, &kept_agent_by_box);
             kept_agent_by_box.insert(box_id, agent_id);
 
@@ -1267,6 +1298,8 @@ impl SemanticExtractor {
                 disabled: b.disabled,
                 focused: b.focused,
                 checked: b.checked,
+                actionable,
+                occluded_by,
             });
         }
 
@@ -1305,11 +1338,16 @@ fn truncate_preserving_interactive(nodes: &mut Vec<SemanticNode>, max_nodes: usi
         .iter()
         .enumerate()
         .map(|(idx, n)| {
-            let tier = match (n.interactive, n.visibility) {
-                (true, VisibilityState::Visible) => 0,
-                (true, VisibilityState::PartiallyOccluded) => 1,
-                (false, VisibilityState::Visible) => 2,
-                (true, _) => 3,
+            // Actionable interactive nodes survive
+            // truncation first (PR4): a visible but
+            // non-actionable target (transparent overlay)
+            // is worth less snapshot budget than readable
+            // text, because the agent cannot act on it.
+            let tier = match (n.interactive, n.actionable, n.visibility) {
+                (true, true, VisibilityState::Visible) => 0,
+                (true, true, VisibilityState::PartiallyOccluded) => 1,
+                (false, _, VisibilityState::Visible) => 2,
+                (true, _, _) => 3,
                 _ => 4,
             };
             (tier, idx)

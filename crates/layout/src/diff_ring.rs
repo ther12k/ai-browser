@@ -132,6 +132,12 @@ fn semantically_equal(a: &SemanticNode, b: &SemanticNode) -> bool {
         && a.disabled == b.disabled
         && a.focused == b.focused
         && a.checked == b.checked
+        // Actionability is part of the node's contract
+        // (PR4): an overlay appearing over a button must
+        // surface as an updated node in the diff, or the
+        // agent would keep acting on the stale claim.
+        && a.actionable == b.actionable
+        && a.occluded_by == b.occluded_by
         && rects_close(a.bounds, b.bounds, 1.0)
 }
 
