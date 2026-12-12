@@ -23,7 +23,7 @@ move to a release section when merged via PR.
   instead of being dropped. `LayoutTree` carries its
   layout epoch for PR4 actionability. Golden fixtures
   `positioning` and `stacking` added; existing baselines
-  unchanged. 33 new tests; workspace 338 -> 371 tests.
+  unchanged. 35 new tests; workspace 338 -> 373 tests.
 
 ### Fixed
 - `visibility: hidden` is now inherited: text under a

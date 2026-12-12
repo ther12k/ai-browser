@@ -75,7 +75,11 @@ the CSS static position (including flex alignment).
    own `opacity < 1`, `isolation: isolate`. Ancestor
    opacity does not contextualize ordinary descendants;
    the ancestor-multiplied effective opacity remains a
-   visibility input only.
+   visibility input only. Stack level resolves
+   independently of context creation: the layout box
+   stores z-index only where it applies (positioned
+   boxes and static flex items), so a static non-flex
+   opacity/isolation context sorts at level 0.
    Transform/filter/will-change are not parsed and create
    no context; adding those properties must add rules.
 5. **Layered deterministic paint order.** Inside each

@@ -1433,6 +1433,62 @@ mod tests {
     }
 
     #[test]
+    fn stacking_static_non_flex_z_index_does_not_set_stack_level() {
+        // Regression (Dot PR #82 P2-2): z-index does not apply
+        // to a static non-flex box, even when opacity or
+        // isolation makes it a stacking context. Its stack
+        // level stays 0, resolved independently of context
+        // creation; the static flex-item exception keeps its
+        // authored level.
+        let (doc, tree) = layout_html(
+            "<div id=\"panel\" style=\"opacity:0.5;z-index:5;width:200px;height:200px\"></div>\
+             <div id=\"sibling\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        let panel = box_by_id(&doc, &tree, "panel");
+        assert!(panel.creates_stacking_context, "opacity creates a context");
+        assert_eq!(
+            panel.z_index, None,
+            "inapplicable z-index resolves to auto, not stack level 5"
+        );
+        let panel_idx = paint_index(&tree, panel.id);
+        let sibling = paint_index(&tree, box_by_id(&doc, &tree, "sibling").id);
+        assert!(
+            panel_idx < sibling,
+            "static opacity context at level 0 paints below positioned z-index 1"
+        );
+
+        let (doc, tree) = layout_html(
+            "<div id=\"flow\" style=\"width:100px;height:100px\"></div>\
+             <div id=\"iso\" style=\"isolation:isolate;z-index:-5;width:100px;height:100px\"></div>",
+        );
+        let iso = box_by_id(&doc, &tree, "iso");
+        assert!(iso.creates_stacking_context, "isolation creates a context");
+        assert_eq!(iso.z_index, None);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        let iso_idx = paint_index(&tree, iso.id);
+        assert!(
+            flow < iso_idx,
+            "static isolation context at level 0 paints above in-flow blocks, \
+             not in the negative-z layer"
+        );
+
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">\
+             <div id=\"item\" style=\"z-index:2;width:100px;height:40px\"></div>\
+             <div id=\"other\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let item = box_by_id(&doc, &tree, "item");
+        assert_eq!(
+            item.z_index,
+            Some(2),
+            "static flex item keeps its applicable z-index"
+        );
+        let item_idx = paint_index(&tree, item.id);
+        let other = paint_index(&tree, box_by_id(&doc, &tree, "other").id);
+        assert!(other < item_idx, "flex item z-index 2 still paints above");
+    }
+
+    #[test]
     fn stacking_fixed_always_creates_context() {
         let (doc, tree) = layout_html(
             "<div id=\"flow\" style=\"width:100px;height:100px\"></div>\

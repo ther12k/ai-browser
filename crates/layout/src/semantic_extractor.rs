@@ -966,11 +966,23 @@ impl SemanticExtractor {
             // context. Transform/filter are not parsed, so
             // they create no context here; adding those
             // properties must add rules here too.
+            // Stack level resolves independently of context
+            // creation: `z-index` applies only to positioned
+            // boxes and static flex items. A static non-flex
+            // box that creates a context via opacity or
+            // isolation keeps stack level 0 (auto), so its
+            // inapplicable authored z-index cannot sort it
+            // above/below positioned siblings. The layout box
+            // stores this resolved level, never the raw value.
+            let stack_level = if position != PositionKind::Static || parent_is_flex_box[node.id.0] {
+                res.parsed.z_index
+            } else {
+                None
+            };
             let creates_stacking_context = node.id == doc.root
                 || in_top_layer
                 || matches!(position, PositionKind::Fixed | PositionKind::Sticky)
-                || (res.parsed.z_index.is_some()
-                    && (position != PositionKind::Static || parent_is_flex_box[node.id.0]))
+                || stack_level.is_some()
                 || res.parsed.opacity.unwrap_or(1.0) < 1.0
                 || res.parsed.isolation_isolate;
 
@@ -1054,7 +1066,7 @@ impl SemanticExtractor {
                 in_fixed_subtree: in_fixed_subtree[node.id.0],
                 is_inline_level: is_inline_level_box[node.id.0],
                 sticky_top: None,
-                z_index: res.parsed.z_index,
+                z_index: stack_level,
                 creates_stacking_context,
                 in_top_layer,
                 paints_opaque_surface: interactive || in_top_layer,

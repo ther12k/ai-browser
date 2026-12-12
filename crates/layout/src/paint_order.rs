@@ -102,6 +102,13 @@ pub struct LayoutBox {
     /// in px (percentages resolved against the parent
     /// height); `None` = no sticky clamp.
     pub sticky_top: Option<f32>,
+    /// Resolved stack level, not the raw authored
+    /// `z-index`: `Some` only where z-index applies
+    /// (positioned boxes and static flex items); `None`
+    /// is auto, including a static non-flex box whose
+    /// authored z-index is inapplicable even when opacity
+    /// or isolation makes it a stacking context (it then
+    /// sorts at level 0). Paint sorting reads this field.
     pub z_index: Option<i32>,
     pub creates_stacking_context: bool,
     /// True for `<dialog>::showModal()`, popovers, or fullscreen top-layer elements.
