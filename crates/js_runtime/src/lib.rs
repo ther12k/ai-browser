@@ -811,7 +811,8 @@ fn build_js_array(
 /// document: `getElementById`, `createElement`, `querySelector`,
 /// `querySelectorAll` (Task 25), `setTitle` / `getTitle`, plus
 /// the live read-only `documentElement` / `body` accessors
-/// (Task 34).
+/// (Task 34), the live read-only `head` accessor and the live
+/// read/write `title` accessor (Task 35).
 ///
 /// The closures capture only the bridge pointer (a `Copy` capture).
 /// The bridge is owned by `JsRuntime` and outlives the `Context` that
@@ -864,6 +865,65 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
     )
     .name(js_string!("get body"))
     .length(0)
+    .constructor(false)
+    .build();
+    let get_head = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.head_element() {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get head"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_title = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let title = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).document_title() },
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(title)))
+        }),
+    )
+    .name(js_string!("get title"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_title = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // A non-string argument is a safe no-op (Task 33
+            // `arg_string_strict` pattern): no coercion, no panic,
+            // and the DOM is not marked dirty.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            if let Some(doc) = bridge.active_doc() {
+                let changed = unsafe { (*doc).set_document_title(val) };
+                if changed {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set title"))
+    .length(1)
     .constructor(false)
     .build();
     let mut init = ObjectInitializer::new(context);
@@ -978,6 +1038,22 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
         Some(get_body),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live document metadata accessors (Task 35): `head` is
+    // read-only like `documentElement` / `body`; `title` is
+    // read/write (Task 32 pattern) and only marks the DOM dirty
+    // when `set_document_title` reports a real change.
+    init.accessor(
+        js_string!("head"),
+        Some(get_head),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("title"),
+        Some(get_title),
+        Some(set_title),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
 }
@@ -4722,6 +4798,82 @@ mod tests {
              if (ghost.childElementCount !== 0) { throw new Error('detached ghost.childElementCount must be 0'); }",
         )
         .expect("detached childElementCount script must run");
+    }
+
+
+    #[test]
+    fn document_head_and_title_read_and_write_live() {
+        let mut doc = doc_with(
+            "<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `head` is the <head> element and `title` reads the
+        // <title> text; writing `title` updates it live and marks
+        // the DOM dirty (Task 35). The parsed title text lives in
+        // the `Document::title` field, not a text node, so the
+        // initial read exercises the `document_title` fallback.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.head === null) { throw new Error('document.head must not be null'); } \
+                 if (document.head.tagName !== 'HEAD') { throw new Error('document.head.tagName must be HEAD'); } \
+                 if (document.title !== 'Initial') { throw new Error('document.title must be Initial'); } \
+                 document.title = 'Updated'; \
+                 if (document.title !== 'Updated') { throw new Error('document.title must be Updated after write'); }",
+            )
+            .expect("document head/title script must run");
+        assert!(mutated, "title write must report dom_mutated");
+        // A same-value write in a separate eval is a no-op: the
+        // change-detection in `set_document_title` returns false.
+        let mutated = js
+            .eval_script(&mut doc, "document.title = 'Updated';")
+            .expect("same-value title write must run");
+        assert!(
+            !mutated,
+            "same-value title write must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn document_title_creates_missing_title_and_ignores_invalid_args() {
+        let mut doc = doc_with(
+            "<html><head></head><body><p>Body</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // No <title> yet: the title reads empty, the head has no
+        // element children, and non-string writes are safe no-ops
+        // (Task 35).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.title !== '') { throw new Error('document.title must be empty without a title element'); } \
+                 if (document.head.childElementCount !== 0) { throw new Error('document.head.childElementCount must be 0'); } \
+                 document.title = 123; \
+                 document.title = null; \
+                 if (document.title !== '') { throw new Error('invalid title writes must be no-ops'); } \
+                 if (document.head.childElementCount !== 0) { throw new Error('invalid title writes must not create a title element'); }",
+            )
+            .expect("invalid title writes script must run");
+        assert!(
+            !mutated,
+            "invalid title writes must not mark dom_mutated"
+        );
+        // In the next eval, a valid write creates a <title> under
+        // <head>: the title reads back and the head gains one
+        // element child (Task 35).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "document.title = 'Created'; \
+                 if (document.title !== 'Created') { throw new Error('document.title must be Created'); } \
+                 if (document.head.childElementCount !== 1) { throw new Error('document.head.childElementCount must be 1 after creating the title'); }",
+            )
+            .expect("title creation script must run");
+        assert!(
+            mutated,
+            "creating the missing title must report dom_mutated"
+        );
     }
 
 }

@@ -417,6 +417,143 @@ impl Document {
         self.element_children(id).len()
     }
 
+    /// The connected `<head>` element of the document (Task 35):
+    /// first the direct element child tagged `"head"` (ASCII
+    /// case-insensitive) of the document element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no head is found. Every candidate is reachable
+    /// from the root, so a detached subtree can never be returned.
+    pub fn head_element(&self) -> Option<DomNodeId> {
+        if let Some(html) = self.document_element() {
+            for &child in &self.nodes[html.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("head") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("head") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// First connected `<title>` element of the document (Task 35),
+    /// preferring a direct child of the head element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no title element exists. Every candidate is
+    /// reachable from the root, so a detached subtree can never be
+    /// returned.
+    fn title_element(&self) -> Option<DomNodeId> {
+        if let Some(head) = self.head_element() {
+            for &child in &self.nodes[head.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("title") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("title") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Text of the first connected `<title>` element (Task 35), or
+    /// an empty string when the document has no title element.
+    /// The text is read from the element's text children
+    /// (`inner_text`); when the element holds no text —
+    /// `parse_simple_html` stores a parsed title's text in the
+    /// `Document::title` field instead of a text node — the field
+    /// is used as the fallback, so a parsed title still reads back.
+    /// `set_document_title` keeps the field in sync on every
+    /// change, so the fallback can never go stale through this
+    /// accessor's own writes.
+    pub fn document_title(&self) -> String {
+        let Some(id) = self.title_element() else {
+            return String::new();
+        };
+        let text = self.inner_text(id);
+        if !text.is_empty() {
+            return text;
+        }
+        self.title.clone()
+    }
+
+    /// Updates the document title (Task 35). When a connected
+    /// `<title>` element already exists, its text is replaced via
+    /// `set_text_content` only when it differs from the current
+    /// title (a same-value write is a no-op returning `false`).
+    /// When there is no title yet, a new `<title>` element is
+    /// created via `create_detached_element` — so it gets the same
+    /// inferred role / `AgentNodeId` treatment as any created
+    /// element — and attached under the head element, or the
+    /// document element when there is no head. Returns `false`
+    /// without panicking when neither a head nor a document
+    /// element exists. The `Document::title` field is kept in sync
+    /// on every successful change, so the tab/snapshot title
+    /// (read from the field) tracks `document.title`.
+    pub fn set_document_title(&mut self, title: String) -> bool {
+        if let Some(title_id) = self.title_element() {
+            if self.document_title() == title {
+                return false;
+            }
+            self.set_text_content(title_id, title.clone());
+            self.title = title;
+            return true;
+        }
+        let Some(parent) = self.head_element().or_else(|| self.document_element()) else {
+            return false;
+        };
+        let title_id = self.create_detached_element("title");
+        self.append_child(parent, title_id);
+        self.set_text_content(title_id, title.clone());
+        self.title = title;
+        true
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have

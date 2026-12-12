@@ -4262,3 +4262,138 @@ async fn document_body_and_child_element_count_update_dom_in_real_renderer() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+#[tokio::test]
+async fn document_head_and_title_update_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #box holds #btn and #status; the
+    // <script> registers the listener on #btn.
+    let page1 = "<!DOCTYPE html><html><head><title>OldTitle</title></head><body>\
+        <div id=\"box\"><button id=\"btn\" style=\"display:block; width:120px; height:40px\">Rename</button><p id=\"status\">OldTitle</p></div>\
+        <script>document.getElementById('btn').addEventListener('click', function(e) { var status = document.getElementById('status'); if (document.head === null) { throw new Error('document.head must not be null'); } if (document.head.tagName !== 'HEAD') { throw new Error('document.head.tagName must be HEAD'); } if (document.title !== 'OldTitle') { throw new Error('document.title must be OldTitle'); } document.title = 'NewTitle'; status.textContent = 'Title:' + document.title; });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("document_head_and_title_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "OldTitle" on #status.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("OldTitle")),
+        "initial snapshot must contain OldTitle, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Rename"))
+        .expect("Rename button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #btn by element id through the gated action path
+    // (the same path the subagent uses): the listener checks
+    // `document.head` / `document.title`, retitles the document,
+    // and rewrites #status from the new title. Await the epoch
+    // advance (channel sync, no fixed sleeps; 5s outer timeout is
+    // only a safety net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Rename button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "document head/title click must advance DomEpoch by exactly one"
+    );
+
+    // 5. #status must read "Title:NewTitle" and "OldTitle" must be
+    // gone; /page2 must never have been fetched; no modal must
+    // have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Rename click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Title:NewTitle")),
+        "snapshot must contain Title:NewTitle after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("OldTitle")),
+        "snapshot must no longer contain OldTitle after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the document head/title click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
