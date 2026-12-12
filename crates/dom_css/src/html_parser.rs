@@ -258,21 +258,41 @@ impl SinkState {
         self.pending_text.push((target, text.to_string()));
     }
 
-    /// Materialize buffered text as trimmed text nodes,
-    /// dropping whitespace-only chunks (the old parser's
-    /// behavior). Called before every structural operation so
-    /// text keeps its document position and `AgentNodeId`
-    /// allocation order relative to following elements.
+    /// Materialize buffered text as text nodes, dropping
+    /// whitespace-only chunks. Interior whitespace is kept;
+    /// boundary whitespace collapses to a single leading /
+    /// trailing space so inline layout keeps the separation
+    /// between text and adjacent inline elements
+    /// (`Hello <a>link</a> world`); snapshot/inner-text
+    /// normalization trims it back off. Called before every
+    /// structural operation so text keeps its document
+    /// position and `AgentNodeId` allocation order relative
+    /// to following elements.
     fn flush_text(&mut self) {
         if self.pending_text.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending_text);
         for (target, raw) in pending {
-            let text = raw.trim();
-            if text.is_empty() || self.arena_full() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || self.arena_full() {
                 continue;
             }
+            let text = format!(
+                "{}{}{}",
+                if raw.starts_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                },
+                trimmed,
+                if raw.ends_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                }
+            );
+            let text = text.as_str();
             let (parent, before) = match target {
                 TextTarget::ChildOf(parent) => (parent, None),
                 TextTarget::BeforeSibling(sibling) => match self.doc.nodes[sibling.0].parent {

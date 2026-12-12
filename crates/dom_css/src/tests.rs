@@ -1812,3 +1812,26 @@ fn gap_axes_and_min_max_height_parse_and_apply() {
         "max-height: none resets like max-width"
     );
 }
+
+#[test]
+fn inline_boundary_whitespace_preserved_as_single_space() {
+    // Inline layout needs the separation between text and an
+    // adjacent inline element; snapshot normalization trims
+    // it back off, inner_text stays clean.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p>Hello <a href=\"/x\">link</a> world</p>",
+    );
+    let p = doc.query_selector("p").expect("p");
+    assert_eq!(doc.inner_text(p), "Hello link world");
+    let texts: Vec<String> = doc
+        .get(p)
+        .children
+        .iter()
+        .filter_map(|&c| match &doc.get(c).kind {
+            NodeKind::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["Hello ".to_string(), " world".to_string()]);
+}

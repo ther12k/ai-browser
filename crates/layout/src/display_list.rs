@@ -416,7 +416,7 @@ pub fn build_display_list(
         } else {
             (rect.width - 12.0).max(1.0)
         };
-        let (tx, ty) = if let Some(btn) = button_rect {
+        let (mut tx, ty) = if let Some(btn) = button_rect {
             (
                 btn.x,
                 btn.y + (btn.height - b.style.font_size_px * b.paint.line_height_mult) / 2.0,
@@ -428,6 +428,38 @@ pub fn build_display_list(
                 rect.x + 6.0,
                 rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0,
             )
+        };
+        if b.is_text && raw_text.starts_with(char::is_whitespace) {
+            // Boundary space preserved by the parser for
+            // inline separation; the normalized paint text
+            // has it stripped, so offset by one space.
+            tx += b.style.font_size_px * 0.55;
+        }
+        // A single-line text leaf must not re-wrap at paint
+        // time just because real glyphs are wider than the
+        // 0.55em layout estimate (label text wrapping inside
+        // its shrink-wrapped box overlapped the next line).
+        // Left-aligned single-line text paints on one line;
+        // multi-line leaves keep their wrap width.
+        let single_line = rect.height <= b.style.font_size_px * b.paint.line_height_mult * 1.5;
+        let max_width = if b.is_text && single_line && button_rect.is_none() {
+            if !leaf_fills_parent || matches!(b.paint.text_align, TextAlignValue::Left) {
+                max_width.max(2048.0)
+            } else {
+                // Centred/right single line in a shrink-wrapped
+                // or filling leaf: widen the paint box around
+                // the leaf so wider real glyphs do not re-wrap,
+                // keeping the alignment centre/right edge.
+                let widened = rect.width * 1.25;
+                tx -= match b.paint.text_align {
+                    TextAlignValue::Center => (widened - rect.width) / 2.0,
+                    TextAlignValue::Right => widened - rect.width,
+                    TextAlignValue::Left => 0.0,
+                };
+                widened
+            }
+        } else {
+            max_width
         };
         ops.push(DisplayOp::Text {
             x: tx,

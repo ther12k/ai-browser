@@ -775,7 +775,10 @@ impl Document {
     fn collect_text(&self, id: DomNodeId, out: &mut String) {
         match &self.nodes[id.0].kind {
             NodeKind::Text(t) => {
-                if !out.is_empty() && !t.starts_with(char::is_whitespace) {
+                // One space between text chunks; boundary
+                // spaces preserved for layout are trimmed
+                // here, so always separate non-empty output.
+                if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
                 out.push_str(t.trim());
