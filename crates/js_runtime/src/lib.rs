@@ -1256,7 +1256,8 @@ fn build_event_object(
 /// `childElementCount` accessor (Task 34), and the
 /// subtree-scoped `getElementsByTagName` /
 /// `getElementsByClassName` (Task 36), plus
-/// `toggleAttribute` / `getAttributeNames` (Task 37).
+/// `toggleAttribute` / `getAttributeNames` (Task 37), plus
+/// `before` / `after` (Task 38).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -2064,6 +2065,56 @@ fn build_element_object(
         }),
         js_string!("remove"),
         0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.before(node)` (Task 38): inserts `node`
+            // just before this element under its parent. A missing
+            // or non-handle argument, no active document, or a
+            // helper failure (detached target, self, cycle) is a
+            // safe no-op returning `undefined` without panicking.
+            // The DOM is marked dirty only when a connected node
+            // was actually inserted, so inserting into a detached
+            // element never raises `DomEpoch`.
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::undefined());
+            };
+            if let Some(doc) = bridge.active_doc() {
+                let connected = unsafe { (*doc).is_connected(id) };
+                let inserted = unsafe { (*doc).insert_before_sibling(id, child_id) };
+                if connected && inserted {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("before"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.after(node)` (Task 38): the exact same
+            // pattern as `before`, inserting `node` just after
+            // this element under its parent. Same no-op and
+            // dirty rules; returns `undefined`.
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::undefined());
+            };
+            if let Some(doc) = bridge.active_doc() {
+                let connected = unsafe { (*doc).is_connected(id) };
+                let inserted = unsafe { (*doc).insert_after_sibling(id, child_id) };
+                if connected && inserted {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("after"),
+        1,
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
@@ -5357,6 +5408,114 @@ mod tests {
         assert!(
             !mutated,
             "toggles on a detached element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_before_and_after_insert_and_move_siblings() {
+        let mut doc = doc_with("<div id=\"list\"><span id=\"mid\">Mid</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // `before` inserts just before the target and `after`
+        // just after it: [mid] -> [first, mid] -> [first, mid,
+        // last]. Each insertion marks the DOM dirty (Task 38).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list = document.getElementById('list'); \
+                 const mid = document.getElementById('mid'); \
+                 const first = document.createElement('span'); \
+                 first.setAttribute('id', 'first'); first.textContent = 'First'; \
+                 mid.before(first); \
+                 const kids1 = list.children; \
+                 if (kids1.length !== 2 || kids1[0].getAttribute('id') !== 'first' || kids1[1].getAttribute('id') !== 'mid') { throw new Error('mid.before(first) must give [first, mid]'); } \
+                 const last = document.createElement('span'); \
+                 last.setAttribute('id', 'last'); last.textContent = 'Last'; \
+                 mid.after(last); \
+                 const kids2 = list.children; \
+                 if (kids2.length !== 3 || kids2[0].getAttribute('id') !== 'first' || kids2[1].getAttribute('id') !== 'mid' || kids2[2].getAttribute('id') !== 'last') { throw new Error('mid.after(last) must give [first, mid, last]'); }",
+            )
+            .expect("before/after insert script must run");
+        assert!(
+            mutated,
+            "before/after inserts on connected elements must mark dom_mutated"
+        );
+        // Moving `last` before `first` is a move, not a copy:
+        // [first, mid, last] -> [last, first, mid] with the
+        // child count still 3. The handles are re-fetched under
+        // distinct names (top-level bindings persist across
+        // evals).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list2 = document.getElementById('list'); \
+                 const first2 = document.getElementById('first'); \
+                 const last2 = document.getElementById('last'); \
+                 first2.before(last2); \
+                 const kids3 = list2.children; \
+                 if (kids3.length !== 3 || kids3[0].getAttribute('id') !== 'last' || kids3[1].getAttribute('id') !== 'first' || kids3[2].getAttribute('id') !== 'mid') { throw new Error('first.before(last) must move last to [last, first, mid]'); }",
+            )
+            .expect("before move script must run");
+        assert!(
+            mutated,
+            "moving a sibling must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_before_and_after_enforce_guards_and_detached_noop() {
+        let mut doc = doc_with("<div id=\"list\"><span id=\"mid\">Mid</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments, self-insertion, and inserting an
+        // ancestor are all safe no-ops: the tree stays [mid]
+        // and the DOM stays clean (Task 38).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list = document.getElementById('list'); \
+                 const mid = document.getElementById('mid'); \
+                 mid.before(123); \
+                 mid.after(null); \
+                 mid.before(mid); \
+                 mid.after(mid); \
+                 mid.before(list); \
+                 const kids = list.children; \
+                 if (kids.length !== 1 || kids[0].getAttribute('id') !== 'mid') { throw new Error('guard no-ops must leave [mid] intact'); }",
+            )
+            .expect("before/after guard script must run");
+        assert!(
+            !mutated,
+            "before/after guard no-ops must not mark dom_mutated"
+        );
+        // Detached elements: a ghost div and an extra span are
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern); the before/after
+        // calls run in the next eval under distinct names.
+        // `ghost2` has no parent, so both calls are safe no-ops
+        // and never mark the DOM dirty.
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const extra = document.createElement('span'); \
+             extra.setAttribute('id', 'extra'); \
+             globalThis.__ghost = ghost; \
+             globalThis.__extra = extra;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 const extra2 = globalThis.__extra; \
+                 ghost2.before(extra2); \
+                 ghost2.after(extra2);",
+            )
+            .expect("detached ghost before/after script must run");
+        assert!(
+            !mutated,
+            "before/after on a detached element must not mark dom_mutated"
         );
     }
 

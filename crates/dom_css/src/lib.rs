@@ -1150,6 +1150,58 @@ impl Document {
         true
     }
 
+    /// Inserts `new_node` just before `target` under `target`'s
+    /// parent. Returns `false` without mutating when `target` is
+    /// out of range, `target` has no parent (detached or root),
+    /// or `new_node == target` (a safe self no-op — unlike
+    /// `insert_before`, whose before-itself path returns `true`).
+    /// Otherwise delegates to `insert_before`, so the valid-index,
+    /// non-root, cycle, and move guards all apply. (Task 38.)
+    pub fn insert_before_sibling(
+        &mut self,
+        target: DomNodeId,
+        new_node: DomNodeId,
+    ) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        self.insert_before(parent, new_node, Some(target))
+    }
+
+    /// Inserts `new_node` just after `target` under `target`'s
+    /// parent. Returns `false` without mutating when `target` is
+    /// out of range, `target` has no parent (detached or root),
+    /// or `new_node == target` (a safe self no-op). The parent's
+    /// range is checked first; the child directly after `target`
+    /// is then looked up (`None` when `target` is the last child,
+    /// which makes `insert_before` append at the end), and the
+    /// call delegates to `insert_before`, so all its guards and
+    /// move semantics apply. (Task 38.)
+    pub fn insert_after_sibling(
+        &mut self,
+        target: DomNodeId,
+        new_node: DomNodeId,
+    ) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        let next_child = self.nodes[parent.0]
+            .children
+            .iter()
+            .position(|c| *c == target)
+            .and_then(|i| self.nodes[parent.0].children.get(i + 1).copied());
+        self.insert_before(parent, new_node, next_child)
+    }
+
     /// Copies one node (type + data, no children, no parent) into the
     /// arena and returns its new id. Returns `None` for an out-of-range
     /// id or the root. A source `AgentNodeId` is replaced by a fresh
