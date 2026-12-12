@@ -18,8 +18,8 @@
 //! slips through (SPEC G13).
 
 use crate::paint_order::{
-    build_paint_list, hit_test_topmost, intersect_rect, rect_contains, LayoutBoxId, LayoutTree,
-    PaintItem,
+    build_paint_list, hit_test_topmost, intersect_rect, paint_item_contains_point, LayoutBoxId,
+    LayoutTree, PaintItem,
 };
 use crate::taint_filter::TaintFilterConfig;
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect};
@@ -277,7 +277,7 @@ impl<'a> HitTestIndex<'a> {
                 if !budget.try_spend() {
                     return Err(BudgetExhausted);
                 }
-                if item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y) {
+                if item.blocks_pointer_events && paint_item_contains_point(item, x, y) {
                     return Ok(Some(item.clone()));
                 }
             }
@@ -314,9 +314,9 @@ impl<'a> HitTestIndex<'a> {
             if !budget.try_spend() {
                 return Err(BudgetExhausted);
             }
-            let item = self.paint_list[paint_idx].clone();
-            if rect_contains(item.clipped_viewport_rect, x, y) {
-                return Ok(Some(item));
+            let item = &self.paint_list[paint_idx];
+            if paint_item_contains_point(item, x, y) {
+                return Ok(Some(item.clone()));
             }
         }
         Ok(None)
@@ -1025,6 +1025,61 @@ mod tests {
             Some(id),
             "clicking the span/text inside a button activates the button"
         );
+    }
+
+    #[test]
+    fn hit_test_rounded_clip_corner_misses_clipped_button() {
+        // PR #84 review P3: the rasterizer clips the button
+        // to the container's rounded shape (100x100,
+        // radius 50 — a circle), so the pointer must miss
+        // the corner cutouts the rectangular intersection
+        // used to claim. (15, 15) is just inside the arc
+        // (distance ~49.5 from the centre), (14, 14) just
+        // outside it (~50.9).
+        let (tree, id) = tree_with_button(
+            "<div style=\"width:100px;height:100px;overflow:hidden;\
+             border-radius:50px\">\
+             <button style=\"width:100px;height:100px\">Pay</button></div>",
+            "Pay",
+        );
+        let paint_list = build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let resolved_at = |x: f32, y: f32| {
+            hit_test_topmost(&paint_list, x, y)
+                .and_then(|hit| interactive_ancestor(&tree, hit.box_id))
+                .and_then(|b| b.agent_id)
+        };
+        assert_eq!(
+            resolved_at(15.0, 15.0),
+            Some(id),
+            "point inside the rounded clip hits the button"
+        );
+        assert_eq!(
+            resolved_at(50.0, 50.0),
+            Some(id),
+            "centre still hits the button"
+        );
+        assert_ne!(
+            resolved_at(14.0, 14.0),
+            Some(id),
+            "point in the clipped-away corner must not hit the button"
+        );
+        assert_ne!(
+            resolved_at(2.0, 2.0),
+            Some(id),
+            "deep corner cutout must not hit the button"
+        );
+        // The snapshot spatial index shares the predicate,
+        // so it agrees with the linear scan at the edge.
+        let index = HitTestIndex::build(&paint_list, viewport());
+        let mut budget = ActionabilityWorkBudget::with_limit(usize::MAX);
+        for (x, y) in [(15.0, 15.0), (14.0, 14.0), (2.0, 2.0), (98.0, 98.0)] {
+            let indexed = index
+                .query(x, y, &mut budget)
+                .expect("unbounded test budget")
+                .map(|hit| hit.box_id);
+            let scanned = hit_test_topmost(&paint_list, x, y).map(|hit| hit.box_id);
+            assert_eq!(indexed, scanned, "index/scan mismatch at ({x}, {y})");
+        }
     }
 
     #[test]

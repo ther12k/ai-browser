@@ -21,7 +21,10 @@ move to a release section when merged via PR.
   paint order) and the rasterizer clips fill, stroke,
   and text per pixel with balance/depth validation, so
   clipped text no longer paints outside its container
-  (SPEC G15/G16). Scroll containers own clamped offsets
+  (SPEC G15/G16); pointer hit-testing, the actionability
+  index, and occlusion sampling check every clip's
+  rounded shape, so a clipped-away corner takes no
+  click. Scroll containers own clamped offsets
   in the renderer, surface in the snapshot as
   `GenericInteractive` (aria-label name only), and are
   driven by the new `ScrollContainer` action (scroll
@@ -40,8 +43,8 @@ move to a release section when merged via PR.
   tool, and `compositor`'s GPU surface moved behind a
   `gpu` feature so the bridge pulls no wgpu. Golden
   fixtures `overflow_clip`/`scroll_container` added;
-  existing baselines unchanged. 42 new tests;
-  workspace 409 -> 451 tests.
+  existing baselines unchanged. 43 new tests;
+  workspace 409 -> 452 tests.
 
 - Occlusion-aware hit-testing bound to DomEpoch (PR4,
   ADR-0068): `pointer-events` parses in `dom_css`

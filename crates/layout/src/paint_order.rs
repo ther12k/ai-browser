@@ -204,7 +204,9 @@ impl LayoutBox {
 /// stays plain rect math), with the owner's corner radius
 /// when both axes clip. The display-list builder turns a
 /// paint item's clip stack into `PushClip`/`PopClip` ops;
-/// hit-testing uses the intersected `clip_rect`.
+/// hit-testing checks the point against every entry's
+/// rounded shape, so pointer geometry matches the raster
+/// clip instead of only its rectangular intersection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipEntry {
     pub owner: LayoutBoxId,
@@ -973,7 +975,9 @@ pub fn classify_visibility(
 /// actual paint order. This is the one hit-test semantics
 /// for agent actionability and human clicks alike; the
 /// old centre-only, interactive-only test let clicks pass
-/// through plain overlay divs (SPEC G12/G13).
+/// through plain overlay divs (SPEC G12/G13). A point in
+/// the rounded corner a clip cut away does not hit the
+/// clipped box, matching what the rasterizer painted.
 ///
 /// `is_visible_paint` is deliberately not required: an
 /// `opacity: 0` overlay still swallows clicks in a real
@@ -988,7 +992,7 @@ pub fn hit_test_topmost(paint_list: &[PaintItem], x: f32, y: f32) -> Option<Pain
     paint_list
         .iter()
         .rev()
-        .find(|item| item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y))
+        .find(|item| item.blocks_pointer_events && paint_item_contains_point(item, x, y))
         .cloned()
 }
 
@@ -1027,7 +1031,10 @@ fn find_occluder_at_point(
         if !item.paints_opaque_surface {
             continue;
         }
-        if !rect_contains(item.clipped_viewport_rect, x, y) {
+        // Same rounded-clip geometry as the pointer: a
+        // corner the clip cut away paints nothing there,
+        // so it occludes nothing there either.
+        if !paint_item_contains_point(item, x, y) {
             continue;
         }
         if tree.is_ancestor_or_self(target_box, item.box_id) {
@@ -1081,4 +1088,53 @@ pub(crate) fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
         && x <= r.x + r.width
         && y >= r.y
         && y <= r.y + r.height
+}
+
+/// Point-in-rounded-rect test with the rasterizer's exact
+/// semantics (`compositor::raster::inside_rounded`, which
+/// tests pixel centres): far edges exclusive, radius
+/// capped at half the smaller side. Pointer hit-testing
+/// must agree with the painted clip shape, corner cutouts
+/// included (PR #84 review P3).
+fn rounded_rect_contains(r: Rect, radius: f32, x: f32, y: f32) -> bool {
+    if x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height {
+        return false;
+    }
+    let radius = radius.min(r.width / 2.0).min(r.height / 2.0).max(0.0);
+    if radius <= 0.0 {
+        return true;
+    }
+    let cx = if x < r.x + radius {
+        r.x + radius
+    } else if x >= r.x + r.width - radius {
+        r.x + r.width - radius
+    } else {
+        return true;
+    };
+    let cy = if y < r.y + radius {
+        r.y + radius
+    } else if y >= r.y + r.height - radius {
+        r.y + r.height - radius
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Whether `(x, y)` lands on the area `item` actually
+/// paints: inside its clipped rect and inside every
+/// ancestor clip's rounded shape. The one point predicate
+/// for `hit_test_topmost`, occlusion sampling, and the
+/// actionability spatial index, so all three agree with
+/// the rasterizer (PR #84 review P3). An item's own
+/// border radius is not part of this test — only the
+/// ancestor clip shape.
+pub(crate) fn paint_item_contains_point(item: &PaintItem, x: f32, y: f32) -> bool {
+    rect_contains(item.clipped_viewport_rect, x, y)
+        && item
+            .clip_stack
+            .iter()
+            .all(|entry| rounded_rect_contains(entry.rect, entry.radius, x, y))
 }

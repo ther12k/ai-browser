@@ -50,10 +50,16 @@ by eye (SPEC §4.3).
    the border radius reduced by the widest border width,
    applied only when both axes clip. `PaintItem` carries
    the unclipped `viewport_rect`, the clip intersection,
-   and the full `clip_stack` (outermost first), so
-   hit-testing, actionability, visibility
-   classification, and the taint honesty check all keep
-   working on clipped geometry unchanged.
+   and the full `clip_stack` (outermost first).
+   Hit-testing, the actionability spatial index, and
+   occlusion sampling share one point predicate over
+   that stack: a point must lie inside every clip's
+   rounded shape (the rasterizer's exact
+   point-in-rounded-rect semantics), not merely inside
+   the rectangular clip intersection — a corner the clip
+   cut away neither paints, occludes, nor takes the
+   pointer. The taint honesty check keeps working on
+   the rectangular clipped geometry.
 
 3. **Display-list clip ops.** `DisplayOp::PushClip` /
    `PopClip` in `compositor`. Paint order is layered, so
