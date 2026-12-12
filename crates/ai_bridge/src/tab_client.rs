@@ -243,6 +243,33 @@ impl GatedTabClient {
             })
     }
 
+    /// Send an unsolicited human scroll to the renderer
+    /// (fire-and-forget), mirroring `send_human_click`: no RPC
+    /// reply is registered, and `is_disconnected()` is honored
+    /// the same way. Added for issue #56 (Take Over wheel input
+    /// forwarding).
+    pub async fn send_human_scroll(
+        &self,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::HumanScroll { delta_x, delta_y },
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope)
+            .await
+            .map_err(|err| {
+                self.disconnected.store(true, Ordering::Release);
+                format!("ipc human scroll write failed: {err}")
+            })
+    }
+
     /// Send a navigation-history RPC (`GoBack` / `GoForward` /
     /// `Reload`) and return the fresh snapshot afterwards. The
     /// renderer always answers with `NavigationCommitted` — directly

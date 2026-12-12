@@ -1,4 +1,5 @@
 mod compositor_pass;
+mod human_input;
 mod panel_state;
 mod ui_layout;
 
@@ -26,7 +27,7 @@ use compositor::shm::ShmFrameStore;
 use compositor::som_overlay::{build_som_instances, SomBoxInstance};
 use compositor::{SOM_OVERLAY_WGSL, VIEWPORT_WGSL};
 use compositor_pass::ViewportRenderArgs;
-use ipc_proto::messages::RendererToShell;
+use ipc_proto::messages::{MouseButton, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, ShmFrameDescriptor, TabId, TaintedText};
 use panel_state::{PanelUiAction, TabSidePanelState};
 use tokio::net::TcpListener;
@@ -38,6 +39,15 @@ use winit::window::{Window, WindowId};
 
 /// Max Set-of-Mark badge instances uploaded per frame.
 const MAX_SOM_INSTANCES: usize = 256;
+
+/// Renderer viewport size in logical pixels (tab_renderer lays
+/// out at 920x760; the shell stretches that frame over the egui
+/// viewport rect, so human clicks are scaled back into this
+/// space before forwarding — issue #56).
+const RENDERER_VIEWPORT: (f32, f32) = (920.0, 760.0);
+
+/// Pixels per wheel line for `MouseWheel` line deltas.
+const WHEEL_LINE_PX: f32 = 40.0;
 
 /// Async events pushed from Tokio IPC/subagent tasks into the non-blocking `winit` loop.
 pub enum ShellWakeEvent {
@@ -390,6 +400,16 @@ struct BrowserShellApp {
     egui_ctx: egui::Context,
     tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
     subagent_req_tx: mpsc::Sender<SubagentRequest>,
+    /// Forwarded Take Over viewport input for the Tokio bridge
+    /// (issue #56); the bridge sends it via `GatedTabClient`.
+    human_input_tx: mpsc::Sender<ShellToRenderer>,
+    /// Last cursor position in egui points.
+    cursor_pos: (f32, f32),
+    /// Last egui viewport rect (min_x, min_y, width, height).
+    last_viewport_rect: (f32, f32, f32, f32),
+    /// Modifier bits for forwarded keys: shift=1, ctrl=2,
+    /// alt=4, meta=8.
+    modifiers: u8,
     exiting: Arc<AtomicBool>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     shm_dir: PathBuf,
@@ -400,6 +420,7 @@ impl BrowserShellApp {
     fn new(
         tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
         subagent_req_tx: mpsc::Sender<SubagentRequest>,
+        human_input_tx: mpsc::Sender<ShellToRenderer>,
         exiting: Arc<AtomicBool>,
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
         shm_dir: PathBuf,
@@ -411,6 +432,10 @@ impl BrowserShellApp {
             egui_ctx: egui::Context::default(),
             tab_client,
             subagent_req_tx,
+            human_input_tx,
+            cursor_pos: (0.0, 0.0),
+            last_viewport_rect: (0.0, 0.0, 0.0, 0.0),
+            modifiers: 0,
             exiting,
             shutdown_tx,
             shm_dir,
@@ -462,6 +487,29 @@ impl BrowserShellApp {
         }
     }
 
+    /// Forward one unconsumed viewport input event to the
+    /// renderer during Take Over (issue #56). The pure decision
+    /// (panel isolation, agent-control guard, viewport bounds,
+    /// coordinate mapping) lives in `human_input`; the Tokio
+    /// bridge performs the actual IPC send.
+    fn forward_human_input(
+        &self,
+        viewport_rect: (f32, f32, f32, f32),
+        input: human_input::ViewportInput,
+    ) {
+        let Some(msg) = human_input::forward_viewport_input(
+            self.panel_state.allows_human_viewport_input(),
+            false,
+            viewport_rect,
+            input,
+        ) else {
+            return;
+        };
+        if self.human_input_tx.try_send(msg).is_err() {
+            tracing::warn!("human input channel closed/full; dropping viewport input");
+        }
+    }
+
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(win) = self.window.clone() else {
             return;
@@ -480,6 +528,13 @@ impl BrowserShellApp {
             gpu.egui_state
                 .handle_platform_output(&win, platform_output);
         }
+
+        self.last_viewport_rect = (
+            viewport_rect.min.x,
+            viewport_rect.min.y,
+            viewport_rect.width(),
+            viewport_rect.height(),
+        );
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -711,17 +766,100 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     }
                     _ => false,
                 };
+                match &event {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.scale_factor() as f32)
+                            .unwrap_or(1.0)
+                            .max(f32::EPSILON);
+                        self.cursor_pos =
+                            (position.x as f32 / scale, position.y as f32 / scale);
+                    }
+                    WindowEvent::ModifiersChanged(mods) => {
+                        let state = mods.state();
+                        self.modifiers = (state.shift_key() as u8)
+                            | ((state.control_key() as u8) << 1)
+                            | ((state.alt_key() as u8) << 2)
+                            | ((state.super_key() as u8) << 3);
+                    }
+                    _ => {}
+                }
                 if consumed {
                     return;
                 }
-                if let WindowEvent::MouseInput { .. } = event {
-                    // If human clicks inside the viewport while the subagent is running,
-                    // immediately honor Take Over rather than racing synthetic actions.
-                    if !self.panel_state.allows_human_viewport_input()
-                        && self.panel_state.shows_agent_control_ring()
+                match event {
+                    WindowEvent::MouseInput { state, button, .. }
+                        if state == winit::event::ElementState::Pressed =>
                     {
-                        self.panel_state.handle_ui_action(PanelUiAction::TakeOver);
+                        // If human clicks inside the viewport while the subagent is running,
+                        // immediately honor Take Over rather than racing synthetic actions.
+                        // That click itself never reaches the page (issue #56 guard).
+                        if !self.panel_state.allows_human_viewport_input()
+                            && self.panel_state.shows_agent_control_ring()
+                        {
+                            self.panel_state.handle_ui_action(PanelUiAction::TakeOver);
+                            return;
+                        }
+                        let button = match button {
+                            winit::event::MouseButton::Left => MouseButton::Left,
+                            winit::event::MouseButton::Right => MouseButton::Right,
+                            winit::event::MouseButton::Middle => MouseButton::Middle,
+                            _ => return,
+                        };
+                        // Scale the click from the stretched egui
+                        // viewport rect back into renderer space.
+                        let (min_x, min_y, w, h) = self.last_viewport_rect;
+                        if w <= 0.0 || h <= 0.0 {
+                            return;
+                        }
+                        let (cx, cy) = self.cursor_pos;
+                        let input = human_input::ViewportInput::Click {
+                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
+                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
+                            button,
+                        };
+                        self.forward_human_input(
+                            (min_x, min_y, RENDERER_VIEWPORT.0, RENDERER_VIEWPORT.1),
+                            input,
+                        );
                     }
+                    WindowEvent::KeyboardInput { event: key_event, .. }
+                        if key_event.state == winit::event::ElementState::Pressed =>
+                    {
+                        use winit::keyboard::{Key, NamedKey};
+                        let key = match &key_event.logical_key {
+                            Key::Named(NamedKey::Enter) => "Enter".to_string(),
+                            Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
+                            Key::Character(text) if text.chars().count() == 1 => {
+                                text.to_string()
+                            }
+                            _ => return,
+                        };
+                        let input = human_input::ViewportInput::Key {
+                            key,
+                            modifiers: self.modifiers,
+                        };
+                        self.forward_human_input(self.last_viewport_rect, input);
+                    }
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        // winit wheel deltas are positive when
+                        // scrolling up; the renderer adds deltas
+                        // to its scroll offset (positive = down),
+                        // so negate.
+                        let (delta_x, delta_y) = match delta {
+                            winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                                (-x * WHEEL_LINE_PX, -y * WHEEL_LINE_PX)
+                            }
+                            winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                                (-pos.x as f32, -pos.y as f32)
+                            }
+                        };
+                        let input = human_input::ViewportInput::Scroll { delta_x, delta_y };
+                        self.forward_human_input(self.last_viewport_rect, input);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -910,6 +1048,7 @@ async fn run_ipc_bridge(
     client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
     router: Arc<ModelRouter>,
     subagent_rx: mpsc::Receiver<SubagentRequest>,
+    mut human_input_rx: mpsc::Receiver<ShellToRenderer>,
     exiting: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     done_tx: std::sync::mpsc::Sender<()>,
@@ -1039,6 +1178,31 @@ async fn run_ipc_bridge(
     );
     let _ = client_slot.set(Arc::clone(&client));
 
+    // Take Over viewport input (issue #56): forward each
+    // message the winit thread approved to the renderer.
+    {
+        let human_client = Arc::clone(&client);
+        tokio::spawn(async move {
+            while let Some(msg) = human_input_rx.recv().await {
+                let result = match msg {
+                    ShellToRenderer::HumanPointerClick { x, y, button } => {
+                        human_client.send_human_click(x, y, button).await
+                    }
+                    ShellToRenderer::HumanKeyInput { key, modifiers } => {
+                        human_client.send_human_key(key, modifiers).await
+                    }
+                    ShellToRenderer::HumanScroll { delta_x, delta_y } => {
+                        human_client.send_human_scroll(delta_x, delta_y).await
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(err) = result {
+                    tracing::warn!("human input forward failed: {err}");
+                }
+            }
+        });
+    }
+
     // Live side-panel tasks run on this same Tokio runtime.
     tokio::spawn(run_subagent_dispatcher(
         Arc::clone(&client_slot),
@@ -1087,6 +1251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // anywhere else); the router lives on the Tokio bridge thread.
     let router = router_from_env();
     let (subagent_req_tx, subagent_req_rx) = mpsc::channel::<SubagentRequest>(8);
+    let (human_input_tx, human_input_rx) = mpsc::channel::<ShellToRenderer>(64);
 
     {
         let bridge_proxy = proxy.clone();
@@ -1104,6 +1269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bridge_client,
                 bridge_router,
                 subagent_req_rx,
+                human_input_rx,
                 bridge_exiting,
                 shutdown_rx,
                 done_tx,
@@ -1111,7 +1277,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         });
     }
-    let mut app = BrowserShellApp::new(tab_client, subagent_req_tx, exiting, Some(shutdown_tx), shm_dir);
+    let mut app = BrowserShellApp::new(
+        tab_client,
+        subagent_req_tx,
+        human_input_tx,
+        exiting,
+        Some(shutdown_tx),
+        shm_dir,
+    );
     event_loop.run_app(&mut app)?;
     // Best-effort bounded wait for the tab_renderer child to exit cleanly
     // before the process ends, so it is never orphaned on the normal path.

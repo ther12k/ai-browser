@@ -32,7 +32,7 @@ use ai_bridge::subagent::{
 use ai_bridge::tab_client::GatedTabClient;
 use async_trait::async_trait;
 use ipc_proto::messages::{AgentAction, MouseButton, RendererToShell};
-use ipc_proto::types::{SemanticRole, TabId};
+use ipc_proto::types::{SemanticRole, TabId, VisibilityState};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -6252,6 +6252,201 @@ async fn dataset_updates_data_attributes_in_real_renderer() {
     );
 
     // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+#[tokio::test]
+async fn scroll_to_node_below_viewport_brings_target_into_view_without_focus() {
+    // Regression test for issue #47 (Dot static audit of main
+    // 1c16052): `AgentAction::ScrollToNode` must scroll the target
+    // into view using its layout bounds, without changing focus.
+    // Currently the renderer maps ScrollToNode to a synthetic
+    // Focus event and never adjusts `scroll_offset`, so the
+    // target stays offscreen and gains focus instead.
+    // Page: a 2000px spacer pushes the Deep button far below the
+    // 920x760 renderer viewport.
+    let page1 = "<!DOCTYPE html><html><head><title>Scroll Page</title></head><body>\
+        <div id=\"spacer\" style=\"display:block; width:200px; height:2000px\"></div><button id=\"deep\" style=\"display:block; width:120px; height:40px\">Deep</button>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("scroll_to_node").await;
+
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 0.0),
+        "page must start unscrolled, got {:?}",
+        snap.scroll_offset
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Deep"))
+        .expect("Deep button must be in the snapshot");
+    assert_eq!(
+        button.visibility,
+        VisibilityState::Offscreen,
+        "Deep button below the viewport must start Offscreen, got {:?} bounds {:?}",
+        button.visibility,
+        button.bounds
+    );
+    assert!(!button.focused, "Deep button must start unfocused");
+    let button_id = button.id;
+    let epoch_before = snap.epoch;
+
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::ScrollToNode { node_id: button_id },
+        )
+        .await
+        .expect("ScrollToNode action");
+
+    // The scroll must bring the target into view: positive
+    // vertical offset, button no longer Offscreen, bounds inside
+    // the viewport height — and focus must NOT have moved.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after ScrollToNode");
+    assert!(
+        snap.scroll_offset.1 > 0.0,
+        "ScrollToNode must advance scroll_offset.y, got {:?} (epoch {} -> {})",
+        snap.scroll_offset,
+        epoch_before.0,
+        snap.epoch.0
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == button_id)
+        .expect("Deep button must still be in the snapshot");
+    assert_ne!(
+        button.visibility,
+        VisibilityState::Offscreen,
+        "Deep button must be in view after ScrollToNode, bounds {:?}",
+        button.bounds
+    );
+    assert!(
+        button.bounds.y >= 0.0 && button.bounds.y + button.bounds.height <= snap.viewport.height,
+        "Deep button bounds {:?} must lie inside viewport height {}",
+        button.bounds,
+        snap.viewport.height
+    );
+    assert!(
+        !button.focused,
+        "ScrollToNode must not change focus"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for ScrollToNode"
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+#[tokio::test]
+async fn human_scroll_presents_new_frame_to_shell() {
+    // Regression test for PR #65 review P2 (issue #56 path):
+    // a Take Over wheel event must not only move the renderer's
+    // scroll offset, it must present a new frame to the shell,
+    // or the visible page never updates.
+    let page1 = "<!DOCTYPE html><html><head><title>Wheel Page</title></head><body>\
+        <div id=\"spacer\" style=\"display:block; width:200px; height:2000px\"></div><button id=\"deep\" style=\"display:block; width:120px; height:40px\">Deep</button>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("human_scroll_frame").await;
+
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert_eq!(snap.scroll_offset, (0.0, 0.0), "page must start unscrolled");
+    let epoch_before = snap.epoch;
+
+    while push_rx.try_recv().is_ok() {}
+    client
+        .send_human_scroll(0.0, 300.0)
+        .await
+        .expect("send human scroll");
+    let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::FramePresented { epoch, .. })
+                    if epoch.0 > epoch_before.0 =>
+                {
+                    break epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before FramePresented"),
+            }
+        }
+    })
+    .await
+    .expect("human scroll must present a new frame to the shell");
+
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after human scroll");
+    assert_eq!(snap.epoch, frame_epoch, "snapshot epoch must match frame");
+    assert!(
+        snap.scroll_offset.1 > 0.0,
+        "human scroll must advance scroll_offset.y, got {:?}",
+        snap.scroll_offset
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for human scroll"
+    );
+
     shutdown_renderer(&client, &mut child).await;
     drop(client);
     http_server.abort();
