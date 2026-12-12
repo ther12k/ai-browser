@@ -6,6 +6,14 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #43 review P2: moving a connected node into a detached
+  subtree through `before` / `after` / `prepend` /
+  `replaceWith` / `append` / `replaceChildren` now marks the
+  DOM dirty — the bindings capture connectivity of both the
+  destination and the incoming node before the move and dirty
+  on a real change when either side affects the live tree.
+  Detached-to-detached moves stay clean. Workspace 151 tests,
+  0 warnings.
 - PR #33 follow-up review 2 P2: the parsed `<title>` can now be
   cleared directly through its `textContent` setter — the
   setter's no-op check compares against the effective title
@@ -25,6 +33,32 @@ move to a release section when merged via PR.
   Workspace 136 tests, 0 warnings.
 
 ### Added
+- Task 40: container mutation ergonomics —
+  `element.append(node)` / `element.replaceChildren(node?)` in
+  js_runtime over new dom_css helpers (`append_child_node`,
+  `replace_children`, private `detach_all_children`); last-child
+  and only-child writes are safe no-ops, `replaceChildren`
+  validates before mutating, dirty marking only on real change
+  to a connected element. Workspace 150 tests, 0 warnings.
+- Task 39: modern parent/child mutation ergonomics —
+  `element.prepend(node)` / `element.replaceWith(node)` in
+  js_runtime over new dom_css helpers (`prepend_child`,
+  `replace_with_node`) delegating to `insert_before` /
+  `replace_child` guards; first-child prepend and self
+  replacement are safe no-ops. Workspace 147 tests, 0 warnings.
+- Task 38: sibling insertion ergonomics — `element.before(node)`
+  / `element.after(node)` in js_runtime over new dom_css helpers
+  (`insert_before_sibling`, `insert_after_sibling`) delegating
+  to `insert_before` guards and move semantics; detached target
+  and self insertion are safe no-ops. Workspace 144 tests,
+  0 warnings.
+- Task 37: attribute toggle & inspection —
+  `element.toggleAttribute(name, force?)` /
+  `element.getAttributeNames()` in js_runtime over new dom_css
+  helpers (`toggle_attribute`, `attribute_names`); attribute
+  names returned lexicographically sorted, dirty marking only
+  when a connected element actually gains or loses the
+  attribute. Workspace 141 tests, 0 warnings.
 - Task 36: tag & class collection queries —
   `document.getElementsByTagName(name)` /
   `document.getElementsByClassName(names)` plus subtree-scoped

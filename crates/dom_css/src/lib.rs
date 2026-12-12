@@ -871,6 +871,72 @@ impl Document {
         }
     }
 
+    /// Toggles attribute `name` on element `id` (same exact-key
+    /// matching as `has_attribute` / `remove_attribute`). Returns
+    /// `(present_after, mutated)`: `force == Some(true)` adds the
+    /// attribute (empty value) unless already present; `force ==
+    /// Some(false)` removes it unless already absent; `force ==
+    /// None` flips presence. A no-op reports `mutated == false`.
+    /// Returns `(false, false)` without mutation for out-of-range
+    /// ids, non-elements, or an empty name — never a panic
+    /// (Task 37).
+    pub fn toggle_attribute(
+        &mut self,
+        id: DomNodeId,
+        name: &str,
+        force: Option<bool>,
+    ) -> (bool, bool) {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind else {
+            return (false, false);
+        };
+        match force {
+            Some(true) => {
+                if attrs.contains_key(name) {
+                    (true, false)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+            Some(false) => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+            None => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+        }
+    }
+
+    /// Returns the lexicographically sorted list of attribute
+    /// names owned by element `id`, so the order is deterministic
+    /// even though `attrs` is a `HashMap`. Returns an empty list
+    /// for out-of-range ids and non-elements (Task 37).
+    pub fn attribute_names(&self, id: DomNodeId) -> Vec<String> {
+        if id.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                let mut names: Vec<String> = attrs.keys().cloned().collect();
+                names.sort();
+                names
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Returns the tag name of element `id` in ASCII uppercase (e.g.
     /// "DIV", "BUTTON"), or `None` for out-of-range ids and
     /// non-elements (Task 30).
@@ -1084,6 +1150,104 @@ impl Document {
         true
     }
 
+    /// Inserts `new_node` just before `target` under `target`'s
+    /// parent. Returns `false` without mutating when `target` is
+    /// out of range, `target` has no parent (detached or root),
+    /// or `new_node == target` (a safe self no-op — unlike
+    /// `insert_before`, whose before-itself path returns `true`).
+    /// Otherwise delegates to `insert_before`, so the valid-index,
+    /// non-root, cycle, and move guards all apply. (Task 38.)
+    pub fn insert_before_sibling(
+        &mut self,
+        target: DomNodeId,
+        new_node: DomNodeId,
+    ) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        self.insert_before(parent, new_node, Some(target))
+    }
+
+    /// Inserts `new_node` just after `target` under `target`'s
+    /// parent. Returns `false` without mutating when `target` is
+    /// out of range, `target` has no parent (detached or root),
+    /// or `new_node == target` (a safe self no-op). The parent's
+    /// range is checked first; the child directly after `target`
+    /// is then looked up (`None` when `target` is the last child,
+    /// which makes `insert_before` append at the end), and the
+    /// call delegates to `insert_before`, so all its guards and
+    /// move semantics apply. (Task 38.)
+    pub fn insert_after_sibling(
+        &mut self,
+        target: DomNodeId,
+        new_node: DomNodeId,
+    ) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        let next_child = self.nodes[parent.0]
+            .children
+            .iter()
+            .position(|c| *c == target)
+            .and_then(|i| self.nodes[parent.0].children.get(i + 1).copied());
+        self.insert_before(parent, new_node, next_child)
+    }
+
+    /// Inserts `new_child` as the first child of `parent`.
+    /// Returns `false` without mutating when `parent` is out of
+    /// range or a text node. When `new_child` is already the
+    /// first child, it is a safe no-op returning `false` (no order
+    /// change) — this check runs before delegating, because
+    /// `insert_before`'s before-itself path would return `true`
+    /// after detaching and reinserting it. Otherwise delegates
+    /// to `insert_before`, so the valid-index, non-root, cycle,
+    /// and move guards all apply. (Task 39.)
+    pub fn prepend_child(&mut self, parent: DomNodeId, new_child: DomNodeId) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        let first_child = self.nodes[parent.0].children.first().copied();
+        if first_child == Some(new_child) {
+            return false;
+        }
+        self.insert_before(parent, new_child, first_child)
+    }
+
+    /// Inserts `new_child` as the last child of `parent`.
+    /// Returns `false` without mutating when `parent` is out of
+    /// range or a text node. When `new_child` is already the
+    /// last child, it is a safe no-op returning `false` (no order
+    /// change) — this check runs before delegating, because
+    /// `insert_before`'s before-itself path would return `true`
+    /// after detaching and reinserting it. Otherwise delegates
+    /// to `insert_before` with a `None` reference (append at the
+    /// end), so the valid-index, non-root, cycle, and move
+    /// guards all apply. (Task 40.)
+    pub fn append_child_node(&mut self, parent: DomNodeId, new_child: DomNodeId) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if self.nodes[parent.0].children.last().copied() == Some(new_child) {
+            return false;
+        }
+        self.insert_before(parent, new_child, None)
+    }
+
     /// Copies one node (type + data, no children, no parent) into the
     /// arena and returns its new id. Returns `None` for an out-of-range
     /// id or the root. A source `AgentNodeId` is replaced by a fresh
@@ -1240,6 +1404,97 @@ impl Document {
         }
         self.remove_node(old_child);
         true
+    }
+
+    /// Replaces `target` under its parent with `new_node`, so the
+    /// caller needs no parent reference. Returns `false` without
+    /// mutating when `target` is out of range, `target` has no
+    /// parent (detached or root), or `new_node == target` (a safe
+    /// self no-op). Otherwise delegates to `replace_child`, so
+    /// the valid-index, non-root, cycle, and move guards all
+    /// apply. (Task 39.)
+    pub fn replace_with_node(&mut self, target: DomNodeId, new_node: DomNodeId) -> bool {
+        if target.0 >= self.nodes.len() || new_node == target {
+            return false;
+        }
+        let Some(parent) = self.nodes[target.0].parent else {
+            return false;
+        };
+        self.replace_child(parent, new_node, target)
+    }
+
+    /// Detaches every child of `parent` (each child's `parent`
+    /// set to `None`) and clears the child list. Callers must
+    /// have range-checked `parent` first; each child is itself
+    /// range-checked before its `parent` is cleared, so a stale
+    /// id in the list can never panic. (Task 40.)
+    fn detach_all_children(&mut self, parent: DomNodeId) {
+        let children: Vec<DomNodeId> = std::mem::take(&mut self.nodes[parent.0].children);
+        for child in children {
+            if child.0 < self.nodes.len() {
+                self.nodes[child.0].parent = None;
+            }
+        }
+    }
+
+    /// Replaces all children of `parent` with `new_child`, or
+    /// empties `parent` when `new_child` is `None`. Returns
+    /// `false` without mutating when `parent` is out of range
+    /// or a text node. With `None`: emptying an already-empty
+    /// parent is a safe no-op returning `false`; otherwise every
+    /// current child is detached and the child list is cleared,
+    /// returning `true`. With `Some(nc)`: everything is
+    /// validated before anything is mutated — `nc` must be in
+    /// arena range, not the root, and not `parent` or an ancestor
+    /// of `parent` (cycle guard, the parent chain walked capped
+    /// at the arena size, as in `insert_before`); a failed check
+    /// returns `false` without mutation. When `nc` is already
+    /// the only child it is a safe no-op returning `false`.
+    /// Otherwise `nc` is detached from its old parent first (via
+    /// `remove_node`), the parent's remaining children are
+    /// detached, and `nc` is attached as the parent's only
+    /// child. The `[nc]` no-op check runs before the detach
+    /// steps, so detaching the parent's children cannot remove
+    /// `nc` itself. (Task 40.)
+    pub fn replace_children(&mut self, parent: DomNodeId, new_child: Option<DomNodeId>) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        match new_child {
+            None => {
+                if self.nodes[parent.0].children.is_empty() {
+                    return false;
+                }
+                self.detach_all_children(parent);
+                true
+            }
+            Some(nc) => {
+                if nc.0 >= self.nodes.len() || nc == self.root || nc == parent {
+                    return false;
+                }
+                let mut cur = parent;
+                for _ in 0..=self.nodes.len() {
+                    if cur == nc {
+                        return false;
+                    }
+                    match self.nodes[cur.0].parent {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                if self.nodes[parent.0].children.as_slice() == [nc] {
+                    return false;
+                }
+                self.remove_node(nc);
+                self.detach_all_children(parent);
+                self.nodes[parent.0].children.push(nc);
+                self.nodes[nc.0].parent = Some(parent);
+                true
+            }
+        }
     }
 
     /// Replaces the element's text content: detaches existing child text

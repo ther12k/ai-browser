@@ -37,6 +37,10 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0024 | document.documentElement / body & element.childElementCount | Accepted 2026-12-11 (Task 34, Gemini approved 12:58 WIB; workspace 129 tests, 0 warnings; live read-only accessors) |
 | 0025 | document.head / document.title live accessors | Accepted 2026-12-11 (Task 35, Gemini approved 13:06 WIB; workspace 132 tests, 0 warnings; title creates missing element) |
 | 0026 | getElementsByTagName / getElementsByClassName collection queries | Accepted 2026-12-11 (Task 36, Gemini approved 13:14 WIB; workspace 135 tests, 0 warnings; document + subtree-scoped snapshots) |
+| 0027 | element.toggleAttribute / getAttributeNames | Accepted 2026-12-11 (Task 37, Gemini approved ~14:06 WIB; workspace 141 tests, 0 warnings; sorted attribute names, dirty only on real change) |
+| 0028 | element.before / after sibling insertion | Accepted 2026-12-11 (Task 38, Gemini approved ~14:12 WIB; workspace 144 tests, 0 warnings; delegates to insert_before guards) |
+| 0029 | element.prepend / replaceWith | Accepted 2026-12-11 (Task 39, Gemini approved ~14:25 WIB; workspace 147 tests, 0 warnings; first-child no-op guard) |
+| 0030 | element.append / replaceChildren | Accepted 2026-12-11 (Task 40, Gemini approved ~14:35 WIB; workspace 150 tests, 0 warnings; validate-before-mutate) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
 | 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
@@ -49,13 +53,16 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 
 | 0044 | Parsed title can be cleared directly via textContent (PR #33 follow-up review 2) | Accepted 2026-12-12 (Dot follow-up review 2 of PR #33, no score; P2 parsed title clear) |
 
+| 0045 | Connected-to-detached move marks the DOM dirty (PR #43 review) | Accepted 2026-12-12 (Dot review of PR #43, 84/100; P2 source connectivity) |
+
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
 in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31). ADRs 0022–0026
-landed in PR 6 (Tasks 32–36). ADRs 0027–0037 are reserved for
-Tasks 37–47 (PRs 7–9); 0038 was
+landed in PR 6 (Tasks 32–36). ADRs 0027–0030 landed in PR 7
+(Tasks 37–40). ADRs 0031–0037 are reserved for
+Tasks 41–47 (PRs 8–9); 0038 was
 taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
-0041 by the PR #8 review fix, 0042–0044 by the PR #33 review fixes, so the next free
-number is 0045.
+0041 by the PR #8 review fix, 0042–0044 by the PR #33 review fixes, 0045 by
+the PR #43 review fix, so the next free number is 0046.
 
 ## How it works going forward
 
