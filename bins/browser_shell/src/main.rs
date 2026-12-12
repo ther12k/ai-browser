@@ -847,8 +847,25 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                                 (-pos.x as f32, -pos.y as f32)
                             }
                         };
-                        let input = human_input::ViewportInput::Scroll { delta_x, delta_y };
-                        self.forward_human_input(self.last_viewport_rect, input);
+                        // Pointer in renderer space, scaled
+                        // like clicks, so the renderer can
+                        // hit-test the scroll container under
+                        // the wheel (PR5).
+                        let (min_x, min_y, w, h) = self.last_viewport_rect;
+                        if w <= 0.0 || h <= 0.0 {
+                            return;
+                        }
+                        let (cx, cy) = self.cursor_pos;
+                        let input = human_input::ViewportInput::Scroll {
+                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
+                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
+                            delta_x,
+                            delta_y,
+                        };
+                        self.forward_human_input(
+                            (min_x, min_y, RENDERER_VIEWPORT.0, RENDERER_VIEWPORT.1),
+                            input,
+                        );
                     }
                     _ => {}
                 }
@@ -1178,9 +1195,12 @@ async fn run_ipc_bridge(
                     ShellToRenderer::HumanKeyInput { key, modifiers } => {
                         human_client.send_human_key(key, modifiers).await
                     }
-                    ShellToRenderer::HumanScroll { delta_x, delta_y } => {
-                        human_client.send_human_scroll(delta_x, delta_y).await
-                    }
+                    ShellToRenderer::HumanScroll {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                    } => human_client.send_human_scroll(x, y, delta_x, delta_y).await,
                     _ => Ok(()),
                 };
                 if let Err(err) = result {

@@ -235,6 +235,7 @@ impl PolicyEngine {
             AgentAction::TypeText { node_id, .. } => (*node_id, "type_text"),
             AgentAction::SelectOption { node_id, .. } => (*node_id, "select_option"),
             AgentAction::ScrollToNode { node_id } => (*node_id, "scroll_to_node"),
+            AgentAction::ScrollContainer { node_id, .. } => (*node_id, "scroll_container"),
             AgentAction::Focus { node_id } => (*node_id, "focus"),
             AgentAction::ScrollBy { .. } => unreachable!(),
         };
@@ -248,7 +249,11 @@ impl PolicyEngine {
         }
         if node.disabled
             || matches!(node.visibility, VisibilityState::FullyOccluded)
-            || (!node.interactive && !matches!(action, AgentAction::ScrollToNode { .. }))
+            || (!node.interactive
+                && !matches!(
+                    action,
+                    AgentAction::ScrollToNode { .. } | AgentAction::ScrollContainer { .. }
+                ))
         {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
         }
@@ -258,18 +263,27 @@ impl PolicyEngine {
         // clipped, offscreen, hidden — is hard-denied for
         // every action that acts on it, Focus included.
         // ScrollToNode is exempt: its purpose is to make
-        // the node visible (password/unknown/disabled/
+        // the node visible, and ScrollContainer likewise
+        // (its target is often a non-interactive plain
+        // container; password/unknown/disabled/
         // fully-occluded denials above still apply). A
         // partially occluded but actionable target keeps
         // the confirmation path below; nothing here
         // loosens an existing denial.
-        if !node.actionable && !matches!(action, AgentAction::ScrollToNode { .. }) {
+        if !node.actionable
+            && !matches!(
+                action,
+                AgentAction::ScrollToNode { .. } | AgentAction::ScrollContainer { .. }
+            )
+        {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
         }
 
         if matches!(
             action,
-            AgentAction::ScrollToNode { .. } | AgentAction::Focus { .. }
+            AgentAction::ScrollToNode { .. }
+                | AgentAction::ScrollContainer { .. }
+                | AgentAction::Focus { .. }
         ) {
             self.actions_this_turn += 1;
             return PolicyDecision::AutoAllow;
@@ -586,5 +600,76 @@ mod tests {
             ),
             PolicyDecision::AutoAllow
         );
+    }
+
+    #[test]
+    fn policy_scroll_container_non_actionable_container_allowed() {
+        // A plain scroll container is non-interactive and
+        // non-actionable in the snapshot; scrolling it is
+        // still allowed (like ScrollToNode).
+        let mut container = node(false, VisibilityState::Visible);
+        container.role = SemanticRole::GenericInteractive;
+        container.interactive = false;
+        let snap = snapshot(container);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::ScrollContainer {
+                    node_id: AgentNodeId(1),
+                    delta_x: 0.0,
+                    delta_y: 200.0,
+                },
+                &snap,
+            ),
+            PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_scroll_container_password_node_hard_denied() {
+        let mut password = node(false, VisibilityState::Visible);
+        password.role = SemanticRole::TextInput { is_password: true };
+        let snap = snapshot(password);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::ScrollContainer {
+                    node_id: AgentNodeId(1),
+                    delta_x: 0.0,
+                    delta_y: 200.0,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(1))
+        );
+        // Unknown container and stale epoch also deny.
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::ScrollContainer {
+                    node_id: AgentNodeId(99),
+                    delta_x: 0.0,
+                    delta_y: 200.0,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::UnknownNode(99))
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert!(matches!(
+            engine.evaluate_action(
+                DomEpoch(2),
+                &AgentAction::ScrollContainer {
+                    node_id: AgentNodeId(1),
+                    delta_x: 0.0,
+                    delta_y: 200.0,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch { .. })
+        ));
     }
 }

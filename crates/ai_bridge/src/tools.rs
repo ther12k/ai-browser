@@ -66,11 +66,12 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
         },
         CanonicalToolDef {
             name: "scroll".into(),
-            description: "Scroll either to a specific AgentNodeId or by pixel deltas.".into(),
+            description: "Scroll to a specific AgentNodeId (node_id), scroll an overflow container by pixel deltas (container_node_id, e.g. a GenericInteractive scroll container from the snapshot, with delta_x/delta_y), or scroll the document by pixel deltas.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "container_node_id": { "type": "integer", "minimum": 1 },
                     "delta_x": { "type": "number", "default": 0.0 },
                     "delta_y": { "type": "number", "default": 480.0 }
                 }
@@ -142,14 +143,41 @@ pub fn parse_agent_action(tool_name: &str, args: &Value) -> Result<AgentAction, 
             })
         }
         "scroll" => {
-            if let Some(raw_id) = args.get("node_id").and_then(|v| v.as_u64()) {
+            let node_id = args.get("node_id").and_then(|v| v.as_u64());
+            let container_id = args.get("container_node_id").and_then(|v| v.as_u64());
+            if node_id.is_some() && container_id.is_some() {
+                return Err(
+                    "scroll takes either node_id or container_node_id, not both".to_string()
+                );
+            }
+            let delta = |key: &str, default: f64| -> Result<f32, String> {
+                let value = args[key].as_f64().unwrap_or(default) as f32;
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err(format!("scroll {key} must be finite"))
+                }
+            };
+            if let Some(raw_id) = container_id {
+                Ok(AgentAction::ScrollContainer {
+                    node_id: AgentNodeId(
+                        u32::try_from(raw_id)
+                            .map_err(|_| "container_node_id out of u32 range".to_string())?,
+                    ),
+                    delta_x: delta("delta_x", 0.0)?,
+                    delta_y: delta("delta_y", 480.0)?,
+                })
+            } else if let Some(raw_id) = node_id {
                 Ok(AgentAction::ScrollToNode {
-                    node_id: AgentNodeId(raw_id as u32),
+                    node_id: AgentNodeId(
+                        u32::try_from(raw_id)
+                            .map_err(|_| "node_id out of u32 range".to_string())?,
+                    ),
                 })
             } else {
                 Ok(AgentAction::ScrollBy {
-                    delta_x: args["delta_x"].as_f64().unwrap_or(0.0) as f32,
-                    delta_y: args["delta_y"].as_f64().unwrap_or(480.0) as f32,
+                    delta_x: delta("delta_x", 0.0)?,
+                    delta_y: delta("delta_y", 480.0)?,
                 })
             }
         }
@@ -164,4 +192,33 @@ fn required_node_id(args: &Value) -> Result<AgentNodeId, String> {
     u32::try_from(raw)
         .map(AgentNodeId)
         .map_err(|_| "node_id out of u32 range".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_tool_container_node_id_maps_to_scroll_container() {
+        let action = parse_agent_action(
+            "scroll",
+            &json!({"container_node_id": 42, "delta_x": 0.0, "delta_y": 300.0}),
+        )
+        .expect("scroll container action");
+        assert!(matches!(
+            action,
+            AgentAction::ScrollContainer {
+                node_id: AgentNodeId(42),
+                delta_x,
+                delta_y,
+            } if delta_x == 0.0 && delta_y == 300.0
+        ));
+    }
+
+    #[test]
+    fn scroll_tool_both_node_ids_is_rejected() {
+        assert!(
+            parse_agent_action("scroll", &json!({"node_id": 1, "container_node_id": 2}),).is_err()
+        );
+    }
 }

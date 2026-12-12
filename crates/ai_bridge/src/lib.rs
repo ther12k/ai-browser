@@ -7,3 +7,4 @@ pub mod router;
 pub mod subagent;
 pub mod tab_client;
 pub mod tools;
+pub mod visual_verify;

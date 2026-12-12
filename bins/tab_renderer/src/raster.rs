@@ -80,8 +80,12 @@ pub fn rasterize_layout(
         if !item.is_visible_paint {
             continue;
         }
-        let rect = item.clipped_viewport_rect;
-        if rect.width <= 0.0 || rect.height <= 0.0 {
+        // Border on the unclipped rect (PR5): a partially
+        // clipped control shows its real border where it
+        // survives the clip, not a fake border along the
+        // clip edge. Pixels outside the clip are skipped.
+        let rect = item.viewport_rect;
+        if item.clipped_viewport_rect.width <= 0.0 || item.clipped_viewport_rect.height <= 0.0 {
             continue;
         }
         let b = tree.get(item.box_id);
@@ -93,7 +97,7 @@ pub fn rasterize_layout(
             continue;
         }
         // Crisp 2px border for interactive controls and top-layer dialogs.
-        draw_border(&mut rgba, width, height, x0, y0, x1, y1);
+        draw_border(&mut rgba, width, x0, y0, x1, y1, item.clip_rect);
     }
 
     (width, height, rgba)
@@ -109,8 +113,23 @@ fn clamp_rect(rect: Rect, width: u32, height: u32) -> (i32, i32, i32, i32) {
 }
 
 /// Draw a 2px outline on the perimeter of `[x0, x1) x [y0, y1)`.
-fn draw_border(rgba: &mut [u8], width: u32, _height: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+fn draw_border(
+    rgba: &mut [u8],
+    width: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    clip: Option<Rect>,
+) {
     let set = |rgba: &mut [u8], x: i32, y: i32| {
+        if let Some(clip) = clip {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            if px < clip.x || py < clip.y || px >= clip.x + clip.width || py >= clip.y + clip.height
+            {
+                return;
+            }
+        }
         let px = &mut rgba[((y as usize) * (width as usize) + (x as usize)) * 4..][..4];
         px.copy_from_slice(&INTERACTIVE_BORDER);
     };

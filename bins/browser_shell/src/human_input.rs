@@ -21,9 +21,21 @@ use ipc_proto::messages::{MouseButton, ShellToRenderer};
 /// `WindowEvent`s in `window_event`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewportInput {
-    Click { x: f32, y: f32, button: MouseButton },
-    Key { key: String, modifiers: u8 },
-    Scroll { delta_x: f32, delta_y: f32 },
+    Click {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    Key {
+        key: String,
+        modifiers: u8,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+    },
 }
 
 /// Decide whether one human input event is forwarded to the
@@ -39,9 +51,12 @@ pub enum ViewportInput {
 ///   in window points): never forward.
 /// - Clicks inside: `HumanPointerClick` with coordinates mapped
 ///   to viewport space (`x - min_x`, `y - min_y`).
-/// - Keys and scroll during Take Over: forwarded as
-///   `HumanKeyInput` / `HumanScroll` unchanged (the renderer
-///   applies keys to its focused node and scroll to its offset).
+/// - Keys during Take Over: forwarded as `HumanKeyInput`
+///   unchanged (the renderer applies keys to its focused
+///   node). Scroll inside the viewport forwards as
+///   `HumanScroll` with the pointer mapped to viewport
+///   space (PR5: the renderer scrolls the container under
+///   the pointer first); scroll outside never forwards.
 pub fn forward_viewport_input(
     allows_human_input: bool,
     egui_consumed: bool,
@@ -66,8 +81,21 @@ pub fn forward_viewport_input(
         ViewportInput::Key { key, modifiers } => {
             Some(ShellToRenderer::HumanKeyInput { key, modifiers })
         }
-        ViewportInput::Scroll { delta_x, delta_y } => {
-            Some(ShellToRenderer::HumanScroll { delta_x, delta_y })
+        ViewportInput::Scroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            if x < min_x || y < min_y || x >= min_x + width || y >= min_y + height {
+                return None;
+            }
+            Some(ShellToRenderer::HumanScroll {
+                x: x - min_x,
+                y: y - min_y,
+                delta_x,
+                delta_y,
+            })
         }
     }
 }
@@ -130,13 +158,20 @@ mod tests {
             false,
             VIEWPORT,
             ViewportInput::Scroll {
+                x: 120.0,
+                y: 140.0,
                 delta_x: 0.0,
                 delta_y: 120.0,
             },
         );
         match msg {
-            Some(ShellToRenderer::HumanScroll { delta_x, delta_y }) => {
-                assert_eq!((delta_x, delta_y), (0.0, 120.0));
+            Some(ShellToRenderer::HumanScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            }) => {
+                assert_eq!((x, y, delta_x, delta_y), (120.0, 100.0, 0.0, 120.0));
             }
             other => panic!("Take Over wheel must forward as HumanScroll, got {other:?}"),
         }
@@ -158,6 +193,8 @@ mod tests {
                 modifiers: 0,
             },
             ViewportInput::Scroll {
+                x: 120.0,
+                y: 140.0,
                 delta_x: 0.0,
                 delta_y: 120.0,
             },
