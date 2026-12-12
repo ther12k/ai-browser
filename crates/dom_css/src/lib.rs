@@ -164,6 +164,60 @@ impl Document {
         self.collect_within(root, |n| matches_simple_selector(n, &parsed))
     }
 
+    /// All descendant element nodes under `root` (not including
+    /// `root` itself, per the DOM standard) in document order
+    /// (depth-first pre-order) whose tag name matches `tag` (ASCII
+    /// case-insensitive; `"*"` matches all element nodes, never
+    /// text nodes). Empty vec when `tag` is empty, `root` is
+    /// out-of-range, or `root` is detached (`!is_connected`,
+    /// Task 27 contract). The walk is bounded by the arena size,
+    /// so a corrupted children cycle can never loop forever
+    /// (Task 36). Tags are stored lowercase by the parser, so the
+    /// comparison is case-insensitive against the caller's tag.
+    pub fn get_elements_by_tag_name(&self, root: DomNodeId, tag: &str) -> Vec<DomNodeId> {
+        if tag.is_empty() || !self.is_connected(root) {
+            return Vec::new();
+        }
+        let wildcard = tag == "*";
+        self.collect_within_bounded(root, |n| match &n.kind {
+            NodeKind::Element { tag: node_tag, .. } => {
+                wildcard || node_tag.eq_ignore_ascii_case(tag)
+            }
+            _ => false,
+        })
+    }
+
+    /// All descendant element nodes under `root` (not including
+    /// `root` itself) in document order whose `"class"` attribute
+    /// contains every class token from whitespace-splitting
+    /// `class_names` (exact, case-sensitive token matching — not
+    /// substring, so `class="item2"` never matches `"item"`).
+    /// Empty vec when `class_names` is empty or only whitespace,
+    /// `root` is out-of-range, or `root` is detached
+    /// (`!is_connected`, Task 27 contract). The walk is bounded
+    /// by the arena size, so a corrupted children cycle can never
+    /// loop forever (Task 36).
+    pub fn get_elements_by_class_name(
+        &self,
+        root: DomNodeId,
+        class_names: &str,
+    ) -> Vec<DomNodeId> {
+        let wanted: Vec<&str> = class_names.split_whitespace().collect();
+        if wanted.is_empty() || !self.is_connected(root) {
+            return Vec::new();
+        }
+        self.collect_within_bounded(root, |n| match &n.kind {
+            NodeKind::Element { attrs, .. } => {
+                let Some(class) = attrs.get("class") else {
+                    return false;
+                };
+                let present: Vec<&str> = class.split_whitespace().collect();
+                wanted.iter().all(|w| present.iter().any(|p| p == w))
+            }
+            _ => false,
+        })
+    }
+
     /// Whether connected node `id` matches `selector` in the existing
     /// `SimpleSelector` grammar (`#id`, `.class`, tag). Returns
     /// `false` for invalid/empty selectors, out-of-range ids, and
@@ -618,6 +672,44 @@ impl Document {
             .into_iter()
             .filter(|&id| pred(&self.nodes[id.0]))
             .collect()
+    }
+
+    /// Same as `collect_within`, but the walk is bounded by the
+    /// arena size (Task 36): `walk_from` has no step cap, so a
+    /// corrupted children cycle would loop it forever. A valid
+    /// tree visits each node at most once, so the cap never
+    /// truncates a well-formed walk — it only terminates a
+    /// corrupted one. Out-of-range node ids are skipped, never
+    /// indexed.
+    fn collect_within_bounded<F: Fn(&DomNode) -> bool>(
+        &self,
+        root: DomNodeId,
+        pred: F,
+    ) -> Vec<DomNodeId> {
+        if root.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<DomNodeId> =
+            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if pred(&self.nodes[cur.0]) {
+                out.push(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
     }
 
     /// Every node reachable from `starts`, in pre-order (document

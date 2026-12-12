@@ -809,8 +809,9 @@ fn build_js_array(
 
 /// Minimal `document` host object backed by the bridge's active
 /// document: `getElementById`, `createElement`, `querySelector`,
-/// `querySelectorAll` (Task 25), `setTitle` / `getTitle`, plus
-/// the live read-only `documentElement` / `body` accessors
+/// `querySelectorAll` (Task 25), `getElementsByTagName` /
+/// `getElementsByClassName` (Task 36), `setTitle` / `getTitle`,
+/// plus the live read-only `documentElement` / `body` accessors
 /// (Task 34), the live read-only `head` accessor and the live
 /// read/write `title` accessor (Task 35).
 ///
@@ -993,6 +994,53 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             Ok(build_js_array(ctx, bridge, &ids))
         }),
         js_string!("querySelectorAll"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `document.getElementsByTagName` (Task 36): all
+            // descendant elements matching the tag, in document
+            // order, as a static `JsArray` snapshot. A non-string,
+            // missing, or empty tag, or no active document, is an
+            // empty array — never a panic, and never `ToString`
+            // coercion (`arg_string_strict`). Read-only: never
+            // marks the DOM dirty.
+            let Some(tag) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let ids = unsafe { (*doc).get_elements_by_tag_name((*doc).root, &tag) };
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("getElementsByTagName"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `document.getElementsByClassName` (Task 36): all
+            // descendant elements whose `class` attribute contains
+            // every whitespace-split token, in document order, as a
+            // static `JsArray` snapshot. A non-string, missing, or
+            // empty/whitespace-only argument, or no active document,
+            // is an empty array — never a panic, and never `ToString`
+            // coercion (`arg_string_strict`). Read-only: never
+            // marks the DOM dirty.
+            let Some(class_names) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let ids = unsafe { (*doc).get_elements_by_class_name((*doc).root, &class_names) };
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("getElementsByClassName"),
         1,
     );
     init.function(
@@ -1198,7 +1246,9 @@ fn build_event_object(
 /// read/write `id` / `className` / `textContent` accessors
 /// (Task 32), and the live read/write `value` / `checked`
 /// accessors (Task 33), and the live read-only
-/// `childElementCount` accessor (Task 34).
+/// `childElementCount` accessor (Task 34), and the
+/// subtree-scoped `getElementsByTagName` /
+/// `getElementsByClassName` (Task 36).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -2100,6 +2150,60 @@ fn build_element_object(
             Ok(build_js_array(ctx, bridge, &ids))
         }),
         js_string!("querySelectorAll"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.getElementsByTagName`
+            // (Task 36): all descendant elements matching the tag,
+            // in document order — the element itself is never
+            // included. A non-string, missing, or empty tag, no
+            // active document, or a detached element is an empty
+            // array. Read-only: never marks the DOM dirty.
+            let Some(tag) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            }
+            let ids = doc.get_elements_by_tag_name(id, &tag);
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("getElementsByTagName"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.getElementsByClassName`
+            // (Task 36): all descendant elements whose `class`
+            // attribute contains every whitespace-split token, in
+            // document order — the element itself is never included.
+            // A non-string, missing, or empty/whitespace-only
+            // argument, no active document, or a detached element
+            // is an empty array. Read-only: never marks the DOM
+            // dirty.
+            let Some(class_names) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            }
+            let ids = doc.get_elements_by_class_name(id, &class_names);
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("getElementsByClassName"),
         1,
     );
     init.function(
@@ -4873,6 +4977,97 @@ mod tests {
         assert!(
             mutated,
             "creating the missing title must report dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn get_elements_by_tag_and_class_resolve_document_and_subtree() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"a\" class=\"box primary\"><span id=\"s1\" class=\"item active\">1</span><span id=\"s2\" class=\"item\">2</span></div><div id=\"b\" class=\"box\"><p id=\"p1\" class=\"item active\">3</p></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Tag queries resolve in document order, case-insensitively
+        // ('SPAN' matches the lowercase-stored tag), '*' counts
+        // every element node, and subtree queries never include
+        // the element itself; class queries match all tokens
+        // (Task 36). All reads: the DOM must stay clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const a = document.getElementById('a'); \
+                 const b = document.getElementById('b'); \
+                 const spans = document.getElementsByTagName('span'); \
+                 if (spans.length !== 2) { throw new Error('getElementsByTagName(span) must find 2, got ' + spans.length); } \
+                 if (spans[0].id !== 's1' || spans[1].id !== 's2') { throw new Error('getElementsByTagName(span) must be s1, s2 in order'); } \
+                 const spansUpper = document.getElementsByTagName('SPAN'); \
+                 if (spansUpper.length !== 2 || spansUpper[0].id !== 's1' || spansUpper[1].id !== 's2') { throw new Error('getElementsByTagName(SPAN) must match case-insensitively in order s1, s2'); } \
+                 if (document.getElementsByTagName('*').length !== 7) { throw new Error('getElementsByTagName(*) must find 7 element nodes'); } \
+                 if (a.getElementsByTagName('span').length !== 2) { throw new Error('a.getElementsByTagName(span) must find 2'); } \
+                 if (b.getElementsByTagName('span').length !== 0) { throw new Error('b.getElementsByTagName(span) must find 0'); } \
+                 if (a.getElementsByTagName('div').length !== 0) { throw new Error('a.getElementsByTagName(div) must not include a itself'); } \
+                 const active = document.getElementsByClassName('item active'); \
+                 if (active.length !== 2 || active[0].id !== 's1' || active[1].id !== 'p1') { throw new Error('getElementsByClassName(item active) must be s1, p1 in order'); } \
+                 const aActive = a.getElementsByClassName('item active'); \
+                 if (aActive.length !== 1 || aActive[0].id !== 's1') { throw new Error('a.getElementsByClassName(item active) must be s1 only'); } \
+                 const boxes = document.getElementsByClassName('box'); \
+                 if (boxes.length !== 2 || boxes[0].id !== 'a' || boxes[1].id !== 'b') { throw new Error('getElementsByClassName(box) must be a, b in order'); }",
+            )
+            .expect("tag/class query script must run");
+        assert!(
+            !mutated,
+            "tag/class queries must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn get_elements_by_tag_and_class_handle_invalid_and_detached() {
+        let mut doc = doc_with("<html><body><p>Hi</p></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Invalid/empty arguments are empty arrays, never an
+        // error or a coercion (Task 36).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.getElementsByTagName(123).length !== 0) { throw new Error('non-string tag must be an empty array'); } \
+                 if (document.getElementsByTagName('').length !== 0) { throw new Error('empty tag must be an empty array'); } \
+                 if (document.getElementsByClassName(null).length !== 0) { throw new Error('null classNames must be an empty array'); } \
+                 if (document.getElementsByClassName('   ').length !== 0) { throw new Error('whitespace-only classNames must be an empty array'); }",
+            )
+            .expect("invalid tag/class script must run");
+        assert!(
+            !mutated,
+            "invalid tag/class queries must not mark dom_mutated"
+        );
+        // Detached subtree: a ghost div with a span child is
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern); the queries run in
+        // the next eval, so the ghost handle is re-fetched under
+        // a distinct name (top-level `let`/`const` bindings
+        // persist across evals).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const kid = document.createElement('span'); \
+             kid.setAttribute('class', 'item'); \
+             kid.setText('x'); \
+             ghost.appendChild(kid); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.getElementsByTagName('span').length !== 0) { throw new Error('detached ghost.getElementsByTagName(span) must be empty'); } \
+                 if (ghost2.getElementsByClassName('item').length !== 0) { throw new Error('detached ghost.getElementsByClassName(item) must be empty'); }",
+            )
+            .expect("detached ghost query script must run");
+        assert!(
+            !mutated,
+            "detached ghost queries must not mark dom_mutated"
         );
     }
 
