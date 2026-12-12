@@ -6,8 +6,8 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
-    js_string, Context, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue, NativeFunction,
-    Source,
+    js_string, Context, JsArgs, JsNativeErrorKind, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Source,
 };
 use dom_css::{Document, DomNodeId};
 use ipc_proto::types::AgentNodeId;
@@ -1056,7 +1056,8 @@ fn build_event_object(
 /// `previousElementSibling` accessors (Task 27), plus
 /// `insertBefore` / `remove` (Task 28), and the live
 /// read/write `id` / `className` / `textContent` accessors
-/// (Task 32).
+/// (Task 32), and the live read/write `value` / `checked`
+/// accessors (Task 33).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1412,6 +1413,117 @@ fn build_element_object(
         }),
     )
     .name(js_string!("set textContent"))
+    .length(1)
+    .constructor(false)
+    .build();
+    // The `value` / `checked` accessors (Task 33) are built here
+    // with the Task 32 accessors for the same reason: they need
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. Each is a live read/write accessor: the
+    // getter reads the live DOM at access time, and the setter
+    // writes through the matching `dom_css` helper, which returns
+    // `true` only when the value actually changes, so a
+    // same-value write never marks the DOM dirty. All of them
+    // work on detached elements — only the dirty marking is gated
+    // on connectedness. The `dom_css` helpers range-check the
+    // arena index themselves (`node_value` / `set_node_value` /
+    // `node_checked` / `set_node_checked`, plus `is_connected`),
+    // so a stale handle can never panic — unlike the Task 32
+    // accessors, no explicit range-check is needed here.
+    let get_value = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let value = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    doc.node_value(id).unwrap_or("")
+                }
+                None => "",
+            };
+            Ok(JsValue::from(JsString::from(value)))
+        }),
+    )
+    .name(js_string!("get value"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_value = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.value = val` (Task 33): a non-string value is
+            // a safe no-op (`arg_string_strict`, no `ToString`
+            // coercion). The `dom_css` helper reports whether the
+            // value actually changed, so the DOM is marked dirty
+            // only for a real change on a connected element.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            let connected = unsafe { (*doc).is_connected(id) };
+            let changed = unsafe { (*doc).set_node_value(id, val) };
+            if changed && connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set value"))
+    .length(1)
+    .constructor(false)
+    .build();
+    let get_checked = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let checked = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    doc.node_checked(id)
+                }
+                None => false,
+            };
+            Ok(JsValue::from(checked))
+        }),
+    )
+    .name(js_string!("get checked"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_checked = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.checked = val` (Task 33): only a real
+            // boolean is accepted (`as_boolean()` on the first
+            // argument); numbers, strings, `null`, and other
+            // non-boolean values are safe no-ops without coercion
+            // and without panic. The `dom_css` helper reports
+            // whether the status actually changed, so the DOM is
+            // marked dirty only for a real change on a connected
+            // element.
+            let Some(checked) = args.get_or_undefined(0).as_boolean() else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            let connected = unsafe { (*doc).is_connected(id) };
+            let changed = unsafe { (*doc).set_node_checked(id, checked) };
+            if changed && connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set checked"))
     .length(1)
     .constructor(false)
     .build();
@@ -2032,6 +2144,21 @@ fn build_element_object(
         js_string!("textContent"),
         Some(get_text_content),
         Some(set_text_content),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read/write property accessors (Task 33): `value` and
+    // `checked` are writable (no READONLY), like the Task 32
+    // accessors above.
+    init.accessor(
+        js_string!("value"),
+        Some(get_value),
+        Some(set_value),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("checked"),
+        Some(get_checked),
+        Some(set_checked),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
@@ -4326,6 +4453,105 @@ mod tests {
                  if (ghost2.id !== 'ghost') { throw new Error('ghost.id must be ghost'); } \
                  if (ghost2.className !== 'hidden') { throw new Error('ghost.className must be hidden'); } \
                  if (ghost2.textContent !== 'Shadow') { throw new Error('ghost.textContent must be Shadow'); }",
+            )
+            .expect("detached accessor script must run");
+        assert!(
+            !mutated,
+            "detached writes must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_value_and_checked_read_and_write_live() {
+        let mut doc = doc_with(
+            "<html><body><input id=\"name\" type=\"text\" value=\"Alice\"><input id=\"agree\" type=\"checkbox\"></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Initial reads come from the `value` attribute and the
+        // checkbox state parsed by `dom_css` (Task 33); writes go
+        // through the properties and re-read live.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let name = document.getElementById('name'); \
+                 let agree = document.getElementById('agree'); \
+                 if (name.value !== 'Alice') { throw new Error('name.value must be Alice'); } \
+                 if (agree.checked !== false) { throw new Error('agree.checked must be false'); } \
+                 name.value = 'Bob'; \
+                 agree.checked = true; \
+                 if (name.value !== 'Bob') { throw new Error('name.value must re-read as Bob'); } \
+                 if (agree.checked !== true) { throw new Error('agree.checked must re-read as true'); }",
+            )
+            .expect("value/checked script must run");
+        assert!(mutated, "accessor writes must report dom_mutated");
+        // Same-value writes in a separate eval are no-ops and must
+        // not mark the DOM dirty (Task 33). `name2` / `agree2` are
+        // re-fetches with renamed bindings because top-level `let`
+        // persists across `eval_script` calls (Tasks 29-32).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let name2 = document.getElementById('name'); \
+                 let agree2 = document.getElementById('agree'); \
+                 name2.value = 'Bob'; \
+                 agree2.checked = true;",
+            )
+            .expect("same-value accessor script must run");
+        assert!(!mutated, "same-value writes must not mark dom_mutated");
+    }
+
+
+    #[test]
+    fn element_value_and_checked_handle_invalid_and_detached_mutations() {
+        let mut doc = doc_with(
+            "<html><body><input id=\"name\" type=\"text\" value=\"Alice\"><input id=\"agree\" type=\"checkbox\"></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Non-string `value` and non-boolean `checked`
+        // assignments are safe no-ops: old values stay intact and
+        // the DOM is not marked dirty (Task 33).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let name = document.getElementById('name'); \
+                 let agree = document.getElementById('agree'); \
+                 name.value = 123; \
+                 name.value = null; \
+                 agree.checked = 'yes'; \
+                 agree.checked = 1; \
+                 if (name.value !== 'Alice') { throw new Error('name.value must stay Alice'); } \
+                 if (agree.checked !== false) { throw new Error('agree.checked must stay false'); }",
+            )
+            .expect("invalid accessor script must run");
+        assert!(
+            !mutated,
+            "invalid writes must not mark dom_mutated"
+        );
+        // Accessors work on detached elements too, but mutations
+        // there never mark the DOM dirty (Task 33). The creation
+        // and the writes run in separate evals: `createElement`
+        // marks the DOM dirty unconditionally (pre-existing binding
+        // behaviour, Tasks 30/32), so creating the ghost in the
+        // same eval would read `true` from the creation alone. The
+        // ghost is stashed on `globalThis.__ghost` (Task 29
+        // pattern) and written in the next eval (`ghost2`,
+        // renamed because top-level `let` bindings persist across
+        // `eval_script` calls).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('input'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("create detached ghost script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let ghost2 = globalThis.__ghost; \
+                 ghost2.value = 'Hidden'; \
+                 ghost2.checked = true; \
+                 if (ghost2.value !== 'Hidden') { throw new Error('ghost.value must be Hidden'); } \
+                 if (ghost2.checked !== true) { throw new Error('ghost.checked must be true'); }",
             )
             .expect("detached accessor script must run");
         assert!(

@@ -577,6 +577,54 @@ impl Document {
         }
     }
 
+    /// Returns the stored form-control `value` of node `id` as a
+    /// string slice, or `None` if the id is out-of-range or the node
+    /// has no value yet. `value` is `Option<String>` on `DomNode`
+    /// (populated from the `value` attribute by `append_element`),
+    /// so an absent value is `None`, not `""` — the JS side maps
+    /// it to `""` (Task 33).
+    pub fn node_value(&self, id: DomNodeId) -> Option<&str> {
+        self.nodes.get(id.0)?.value.as_deref()
+    }
+
+    /// Sets the form-control `value` of node `id`. Returns `true`
+    /// only if the value actually changed; `false` for
+    /// out-of-range ids or a same-value write (an absent value
+    /// counts as `""`, so writing `""` to a valueless node is a
+    /// no-op). Never a panic (Task 33).
+    pub fn set_node_value(&mut self, id: DomNodeId, value: String) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.value.as_deref().unwrap_or("") == value {
+            return false;
+        }
+        node.value = Some(value);
+        true
+    }
+
+    /// Returns the `checked` status of node `id`, or `false` if the
+    /// id is out-of-range or the node has no checked state
+    /// (Task 33).
+    pub fn node_checked(&self, id: DomNodeId) -> bool {
+        self.nodes.get(id.0).and_then(|node| node.checked).unwrap_or(false)
+    }
+
+    /// Sets the `checked` status of node `id`. Returns `true` only
+    /// if the status actually changed; `false` for out-of-range
+    /// ids or a same-value write (an absent state counts as
+    /// `false`). Never a panic (Task 33).
+    pub fn set_node_checked(&mut self, id: DomNodeId, checked: bool) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.checked.unwrap_or(false) == checked {
+            return false;
+        }
+        node.checked = Some(checked);
+        true
+    }
+
     /// Allocates a new element that is not attached to any parent: it
     /// lives only in the arena until `append_child` attaches it. The
     /// tag's semantic role is inferred as in `append_element`, and a
