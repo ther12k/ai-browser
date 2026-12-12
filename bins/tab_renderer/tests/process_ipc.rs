@@ -6481,7 +6481,7 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
         compositor::raster::sha256_hex(&first.png),
         "sha256 covers the PNG bytes"
     );
-    let chunks = compositor::raster::png_chunk_types(&first.png).expect("chunk list");
+    let chunks = compositor::raster::png_chunk_types(&first.png);
     for forbidden in ["tIME", "tEXt", "zTXt", "iTXt"] {
         assert!(
             !chunks.iter().any(|c| c == forbidden),
