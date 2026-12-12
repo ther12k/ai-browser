@@ -1,0 +1,83 @@
+//! Render one golden fixture and print the 3-gate report.
+//! Usage: agent_visual_verify [fixture] [--out png]
+//! Exit 0 = all gates pass, 1 = gate failure, 2 = usage/io.
+
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut fixture = "centered_card".to_string();
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out = args.get(i).map(PathBuf::from);
+            }
+            other if !other.starts_with("--") => fixture = other.to_string(),
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html_path = root.join(format!("tests/golden/fixtures/{fixture}.html"));
+    let baseline_path = root.join(format!("tests/golden/{fixture}.json"));
+    let html = match std::fs::read_to_string(&html_path) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("cannot read {}: {err}", html_path.display());
+            std::process::exit(2);
+        }
+    };
+    let baseline: diff_harness::Baseline = match std::fs::read_to_string(&baseline_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+        Some(b) => b,
+        None => {
+            eprintln!(
+                "no readable baseline at {} (generate with UPDATE_GOLDEN=1 cargo test -p diff_harness)",
+                baseline_path.display()
+            );
+            std::process::exit(2);
+        }
+    };
+    let rendered = diff_harness::render_fixture(
+        &html,
+        baseline.viewport_width,
+        baseline.viewport_height,
+    );
+    if let Some(out_path) = &out {
+        if let Err(err) = std::fs::write(out_path, &rendered.png) {
+            eprintln!("cannot write {}: {err}", out_path.display());
+            std::process::exit(2);
+        }
+        println!("png: {}", out_path.display());
+    }
+    let report = diff_harness::evaluate(&rendered, &baseline);
+    println!("fixture: {fixture}");
+    println!("profile gate: {}", if report.profile_ok { "PASS" } else { "FAIL" });
+    println!(
+        "geometry gate: {:?} (worst drift {:.2}px, tolerance {}px)",
+        report.geometry_verdict,
+        report.worst_geometry_drift_px,
+        diff_harness::GEOMETRY_TOLERANCE_PX
+    );
+    println!("raster gate: {:?}", report.raster_verdict);
+    println!("snapshot gate: {}", if report.snapshot_ok { "PASS" } else { "FAIL" });
+    println!("blank frame: {}", report.blank);
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+    match diff_harness::chromium_oracle(&html_path) {
+        None => println!("chromium oracle: skipped (no chromium binary; non-blocking)"),
+        Some(Ok(bytes)) => println!("chromium oracle: screenshot {bytes} bytes (non-blocking)"),
+        Some(Err(err)) => println!("chromium oracle: {err} (non-blocking)"),
+    }
+    println!("verdict: {}", if report.passed() { "PASS" } else { "FAIL" });
+    std::process::exit(if report.passed() { 0 } else { 1 });
+}

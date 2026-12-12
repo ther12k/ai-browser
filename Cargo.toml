@@ -8,6 +8,7 @@ members = [
     "crates/js_runtime",
     "crates/compositor",
     "crates/ai_bridge",
+    "crates/diff_harness",
     "bins/browser_shell",
     "bins/tab_renderer",
 ]

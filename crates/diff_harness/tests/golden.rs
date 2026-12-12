@@ -1,0 +1,140 @@
+//! Golden fixtures + 3-gate differential (PR #73).
+//! Baselines live in `tests/golden/<fixture>.json` at the
+//! workspace root. Regenerate deliberately with
+//! `UPDATE_GOLDEN=1 cargo test -p diff_harness` and review
+//! the diff (geometry, snapshot, digests) before commit;
+//! CI never auto-updates.
+
+use std::path::PathBuf;
+
+use diff_harness::{evaluate, render_fixture, Baseline, DiffVerdict};
+
+const FIXTURES: &[(&str, &str, u32, u32)] = &[
+    ("centered_card", "centered_card", 1280, 720),
+    ("box_model", "box_model", 1280, 720),
+    ("text_wrap", "text_wrap", 1280, 720),
+    ("flex_row", "flex_row", 1280, 720),
+    ("hidden_tainted", "hidden_tainted", 1280, 720),
+    ("form_controls", "form_controls", 1280, 720),
+    ("media_query", "media_query", 1280, 720),
+    ("media_query_narrow", "media_query", 480, 720),
+    ("example_equivalent", "example_equivalent", 1280, 720),
+];
+
+fn golden_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden")
+}
+
+fn load_fixture(name: &str) -> String {
+    let path = golden_root().join(format!("fixtures/{name}.html"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read fixture {}: {err}", path.display()))
+}
+
+#[test]
+fn golden_fixtures_pass_all_three_gates() {
+    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
+    for (baseline_name, fixture_name, width, height) in FIXTURES {
+        let html = load_fixture(fixture_name);
+        let rendered = render_fixture(&html, *width, *height);
+        assert!(
+            rendered.diagnostics.is_empty(),
+            "{baseline_name}: fixture must parse with zero CSS diagnostics, got {:?}",
+            rendered.diagnostics
+        );
+        assert!(
+            !rendered.frame.is_blank(),
+            "{baseline_name}: golden frame must not be blank"
+        );
+        let baseline_path = golden_root().join(format!("{baseline_name}.json"));
+        if update {
+            let baseline = rendered.baseline(baseline_name, *width, *height);
+            let json = serde_json::to_string_pretty(&baseline).expect("serialize baseline");
+            std::fs::write(&baseline_path, format!("{json}\n"))
+                .unwrap_or_else(|err| panic!("write {}: {err}", baseline_path.display()));
+            continue;
+        }
+        let raw = std::fs::read_to_string(&baseline_path).unwrap_or_else(|err| {
+            panic!(
+                "missing baseline {} ({err}); generate with UPDATE_GOLDEN=1 and review",
+                baseline_path.display()
+            )
+        });
+        let baseline: Baseline =
+            serde_json::from_str(&raw).expect("baseline JSON parses");
+        let report = evaluate(&rendered, &baseline);
+        assert!(
+            report.passed(),
+            "{baseline_name}: gates failed: {:?}\nsnapshot actual:\n{}",
+            report.notes,
+            rendered.snapshot_text
+        );
+    }
+}
+
+#[test]
+fn golden_hidden_tainted_secret_absent_from_snapshot_and_display_list() {
+    let html = load_fixture("hidden_tainted");
+    let rendered = render_fixture(&html, 1280, 720);
+    assert!(rendered.snapshot_text.contains("Visible Summary"));
+    let debug = format!("{:?}", rendered.display_list);
+    for secret in [
+        "SECRET display none injection",
+        "SECRET camouflage injection",
+        "SECRET aria injection",
+    ] {
+        assert!(
+            !rendered.snapshot_text.contains(secret),
+            "{secret} leaked into semantic snapshot"
+        );
+        assert!(
+            !debug.contains(secret),
+            "{secret} leaked into capture display list"
+        );
+    }
+}
+
+#[test]
+fn diff_forced_drift_eight_px_fails_geometry_gate() {
+    // Negative test: shifting the baseline 8px must fail.
+    let html = load_fixture("centered_card");
+    let rendered = render_fixture(&html, 1280, 720);
+    let mut baseline = rendered.baseline("centered_card", 1280, 720);
+    for entry in &mut baseline.geometry {
+        entry.x += 8.0;
+    }
+    baseline.snapshot = rendered.snapshot_text.clone();
+    let report = evaluate(&rendered, &baseline);
+    assert_eq!(report.geometry_verdict, DiffVerdict::Regression);
+    assert!(!report.passed(), "forced 8px drift must fail the harness");
+}
+
+#[test]
+fn diff_unexpected_improvement_fails_until_baseline_promoted() {
+    // Baseline records an accepted 3px drift + inexact
+    // raster; a run that suddenly matches exactly must fail
+    // as UnexpectedImprovement, not silently pass.
+    let html = load_fixture("centered_card");
+    let rendered = render_fixture(&html, 1280, 720);
+    let mut baseline = rendered.baseline("centered_card", 1280, 720);
+    baseline.geometry_drift_px = 3.0;
+    baseline.raster_exact = false;
+    let report = evaluate(&rendered, &baseline);
+    assert_eq!(
+        report.geometry_verdict,
+        DiffVerdict::UnexpectedImprovement
+    );
+    assert_eq!(report.raster_verdict, DiffVerdict::UnexpectedImprovement);
+    assert!(!report.passed());
+}
+
+#[test]
+fn diff_raster_regression_fails_raster_gate() {
+    let html = load_fixture("centered_card");
+    let rendered = render_fixture(&html, 1280, 720);
+    let mut baseline = rendered.baseline("centered_card", 1280, 720);
+    baseline.png_sha256 = "0".repeat(64);
+    let report = evaluate(&rendered, &baseline);
+    assert_eq!(report.raster_verdict, DiffVerdict::Regression);
+    assert!(!report.passed());
+}

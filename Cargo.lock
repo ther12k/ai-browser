@@ -53,6 +53,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "dom_css",
  "ipc_proto",
  "layout",
  "png",
@@ -737,6 +738,18 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "diff_harness"
+version = "0.1.0"
+dependencies = [
+ "compositor",
+ "dom_css",
+ "ipc_proto",
+ "layout",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "digest"
@@ -1802,6 +1815,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "layout"
 version = "0.1.0"
 dependencies = [
+ "compositor",
  "dom_css",
  "ipc_proto",
  "taffy",
