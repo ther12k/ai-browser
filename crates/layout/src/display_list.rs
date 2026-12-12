@@ -628,6 +628,59 @@ mod tests {
     }
 
     #[test]
+    fn css_border_width_alone_paints_and_lays_out_no_border() {
+        // Dot PR #79 P2: initial border-style is none, so
+        // width + color alone must not paint or take space
+        // (content-box 200px stays 200px, not 208px).
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div id=\"a\" style=\"width:200px;height:80px;\
+             border-width:4px;border-color:#ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let a = &tree.boxes[doc.get_element_by_id("a").expect("a").0];
+        assert_eq!(a.border_widths, [0.0; 4], "effective widths: {a:?}");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        assert_eq!(a.border_box.height, 80.0, "{:?}", a.border_box);
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "border-width alone paints nothing: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_none_then_width_override_paints_no_border() {
+        // `border: none` followed by a width override stays
+        // borderless until a style enables it.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div id=\"a\" style=\"width:200px;height:80px;border:none;\
+             border-width:4px;border-color:#ff0000\"></div>\
+             <div id=\"b\" style=\"width:200px;height:80px;border:none;\
+             border-width:4px;border-style:solid;border-color:#ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let a = &tree.boxes[doc.get_element_by_id("a").expect("a").0];
+        assert_eq!(a.border_widths, [0.0; 4], "none + width: {a:?}");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        let b = &tree.boxes[doc.get_element_by_id("b").expect("b").0];
+        assert_eq!(b.border_widths, [4.0; 4], "style re-enables: {b:?}");
+        assert_eq!(b.border_box.width, 208.0, "{:?}", b.border_box);
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let strokes = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::StrokeRect { width, .. } if *width == 4.0))
+            .count();
+        assert_eq!(strokes, 1, "only the styled border paints: {:?}", list.ops);
+    }
+
+    #[test]
     fn css_border_none_style_paints_no_border() {
         let doc = dom_css::Document::parse_simple_html(
             "https://example.test",

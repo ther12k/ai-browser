@@ -97,7 +97,10 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         }
     };
     s.padding = rect_lp(parsed.padding);
-    s.border = rect_lp(parsed.border_width);
+    // Effective widths only: a `none`/`hidden` (or initial)
+    // border style lays out and paints as zero even when a
+    // width was authored (Dot PR #79 P2).
+    s.border = rect_lp(parsed.effective_border_width());
     let [mt, mr, mb, ml] = parsed.margin;
     s.margin = Rect {
         top: lpa(mt),

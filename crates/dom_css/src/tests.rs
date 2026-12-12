@@ -1663,13 +1663,14 @@ fn border_shorthand_none_style_zeroes_width() {
     let style = inline_style("border: 4px solid #ff0000");
     assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
     assert_eq!(style.border_color.map(|c| c.r), Some(255));
-    // Style none/hidden (or omitted) => effective width 0.
+    // Style none/hidden (or omitted) => effective width 0,
+    // while the authored width is preserved for a later
+    // style change.
+    let style = inline_style("border: 4px none red");
+    assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
     assert_eq!(
-        inline_style("border: 4px none red").border_width,
-        [LengthSpec::Px(0.0); 4]
-    );
-    assert_eq!(
-        inline_style("border: 4px").border_width,
+        inline_style("border: 4px").effective_border_width(),
         [LengthSpec::Px(0.0); 4]
     );
     // Omitted width with a style resets to medium (3px).
@@ -1681,6 +1682,80 @@ fn border_shorthand_none_style_zeroes_width() {
     let style = inline_style("border: 1px solid black; border-top: 6px solid red");
     assert_eq!(style.border_width[0], LengthSpec::Px(6.0));
     assert_eq!(style.border_width[1], LengthSpec::Px(1.0));
+}
+
+#[test]
+fn border_width_alone_initial_style_none_effective_zero() {
+    use crate::style_parser::LengthSpec;
+    // Dot PR #79 P2: the initial border-style is none, so a
+    // width (and color) without a style is inert.
+    let style = inline_style("border-width: 4px; border-color: #ff0000");
+    assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
+    assert_eq!(style.border_style_enabled, [false; 4]);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border-top-width: 4px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+}
+
+#[test]
+fn border_none_then_width_override_stays_zero() {
+    use crate::style_parser::LengthSpec;
+    // A later width override must not resurrect a border
+    // whose style is none; only a style change can.
+    let style = inline_style("border: none; border-width: 4px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border: 2px solid red; border-style: none; border-width: 6px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border: none; border-width: 4px; border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(4.0); 4]);
+}
+
+#[test]
+fn border_width_then_style_solid_applies_authored_width() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("border-width: 4px; border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(4.0); 4]);
+    // Style alone uses the initial medium width.
+    let style = inline_style("border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(3.0); 4]);
+    // Per-side style state: only the top side is disabled.
+    let style = inline_style("border: 4px solid red; border-top-style: none");
+    assert_eq!(
+        style.effective_border_width(),
+        [
+            LengthSpec::Px(0.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(4.0)
+        ]
+    );
+    // 1-4 value border-style expansion matches spacing.
+    let style = inline_style("border-width: 4px; border-style: solid none");
+    assert_eq!(
+        style.effective_border_width(),
+        [
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(0.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(0.0)
+        ]
+    );
+}
+
+#[test]
+fn border_style_state_survives_stylesheet_cascade() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    // The style-enabled state is part of the cascaded style:
+    // a width from a later rule cannot resurrect `none`,
+    // and a width override keeps an enabled border enabled.
+    let sheet = Stylesheet::parse(".a { border: none; } .a { border-width: 4px; }");
+    let mut attrs = std::collections::HashMap::new();
+    attrs.insert("class".to_string(), "a".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let sheet = Stylesheet::parse(".a { border: 2px solid red; } .a { border-width: 6px; }");
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(6.0); 4]);
 }
 
 #[test]

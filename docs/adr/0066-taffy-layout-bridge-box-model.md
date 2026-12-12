@@ -76,11 +76,13 @@ vertically as block leaves.
 
 ## Deviations (known, recorded)
 
-- Border style is not stored: `border: 4px none red`
-  zeroes the effective width at parse time, a later
-  `border-width` resurrects it, and non-solid styles
-  paint solid. `border-color` stores one color (first of
-  a 1–4 list) for all sides.
+- Border style is stored per side as an enabled flag
+  (Dot PR #79 P2): the initial style is `none`, so
+  `border-width` alone lays out and paints as zero, and a
+  width override after `border: none` stays borderless
+  until `border-style` enables it. Non-solid styles paint
+  solid. `border-color` stores one color (first of a 1–4
+  list) for all sides.
 - `flex-basis: content` maps to taffy `Dimension::Auto`
   (taffy 0.7 has no pure content basis); identical when
   width/height are auto, the common case.

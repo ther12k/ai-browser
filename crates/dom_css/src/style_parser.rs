@@ -185,10 +185,18 @@ pub struct ParsedStyle {
     pub box_sizing: BoxSizingValue,
     pub padding: Spacing,
     pub margin: Spacing,
-    /// Effective border widths `[top, right, bottom, left]`;
-    /// a `none`/`hidden` border style zeroes the width at
-    /// parse time (simplified model, see ADR-0066).
+    /// Authored border widths `[top, right, bottom, left]`
+    /// (initial `medium`). The width only takes effect on
+    /// sides whose border style is enabled; see
+    /// [`ParsedStyle::effective_border_width`].
     pub border_width: Spacing,
+    /// Per-side border-style state: `true` when the winning
+    /// `border-style`/`border` declaration set a style other
+    /// than `none`/`hidden`. The initial style is `none`, so
+    /// `border-width` alone paints and lays out as zero
+    /// (CSS Backgrounds §4.3). Kept through the cascade so a
+    /// later width override cannot resurrect a `none` border.
+    pub border_style_enabled: [bool; 4],
     pub border_color: Option<Rgba>,
     pub flex_wrap: FlexWrapValue,
     /// `None` = `normal` (taffy default for the context).
@@ -247,7 +255,8 @@ impl Default for ParsedStyle {
             box_sizing: BoxSizingValue::ContentBox,
             padding: [LengthSpec::Px(0.0); 4],
             margin: [LengthSpec::Px(0.0); 4],
-            border_width: [LengthSpec::Px(0.0); 4],
+            border_width: [LengthSpec::Px(3.0); 4],
+            border_style_enabled: [false; 4],
             border_color: None,
             flex_wrap: FlexWrapValue::NoWrap,
             justify_content: None,
@@ -275,6 +284,22 @@ impl Default for ParsedStyle {
             text_underline: None,
             line_height: None,
         }
+    }
+}
+
+impl ParsedStyle {
+    /// Border widths that actually lay out and paint: the
+    /// authored width on style-enabled sides, zero where the
+    /// border style is `none`/`hidden` (including the
+    /// initial state, so `border-width` alone is inert).
+    pub fn effective_border_width(&self) -> Spacing {
+        let mut effective = self.border_width;
+        for (width, enabled) in effective.iter_mut().zip(self.border_style_enabled) {
+            if !enabled {
+                *width = LengthSpec::Px(0.0);
+            }
+        }
+        effective
     }
 }
 
@@ -336,8 +361,9 @@ fn apply_border_side(spacing: &mut Spacing, side: usize, value: &str) {
 }
 
 fn apply_border_shorthand_side(style: &mut ParsedStyle, side: usize, value: &str) {
-    if let Some((width, color)) = parse_border_shorthand(value) {
+    if let Some((width, enabled, color)) = parse_border_shorthand(value) {
         style.border_width[side] = width;
+        style.border_style_enabled[side] = enabled;
         if color.is_some() {
             style.border_color = color;
         }
@@ -530,13 +556,36 @@ const BORDER_STYLES: &[&str] = &[
     "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
 ];
 
+/// Whether a border-style keyword enables the border
+/// (`none`/`hidden` keep the effective width at zero).
+fn border_style_enabled(style: &str) -> bool {
+    !matches!(style, "none" | "hidden")
+}
+
+/// `border-style` 1–4 value shorthand, expanded to per-side
+/// enabled flags `[top, right, bottom, left]`.
+fn parse_border_styles(value: &str) -> Option<[bool; 4]> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 4 || !parts.iter().all(|p| BORDER_STYLES.contains(p)) {
+        return None;
+    }
+    let vals: Vec<bool> = parts.iter().map(|p| border_style_enabled(p)).collect();
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        _ => [vals[0], vals[1], vals[2], vals[3]],
+    })
+}
+
 /// `border` / `border-top` shorthand: width, style, and
 /// color tokens in any order, each at most once. Omitted
 /// components reset to their initial values (width `medium`,
-/// style `none`, color `currentColor`); a `none`/`hidden`
-/// style makes the effective width zero. Returns
-/// `(width, color)`; non-solid styles paint solid (ADR-0066).
-fn parse_border_shorthand(value: &str) -> Option<(LengthSpec, Option<Rgba>)> {
+/// style `none`, color `currentColor`). Returns the authored
+/// `(width, style_enabled, color)`; the effective width is
+/// zero unless the style is enabled. Non-solid styles paint
+/// solid (ADR-0066).
+fn parse_border_shorthand(value: &str) -> Option<(LengthSpec, bool, Option<Rgba>)> {
     let mut width: Option<LengthSpec> = None;
     let mut style: Option<&str> = None;
     let mut color: Option<Rgba> = None;
@@ -570,11 +619,8 @@ fn parse_border_shorthand(value: &str) -> Option<(LengthSpec, Option<Rgba>)> {
     if width.is_none() && style.is_none() && !saw_color {
         return None;
     }
-    let effective = match style {
-        None | Some("none") | Some("hidden") => LengthSpec::Px(0.0),
-        _ => width.unwrap_or(LengthSpec::Px(3.0)),
-    };
-    Some((effective, color))
+    let enabled = style.is_some_and(border_style_enabled);
+    Some((width.unwrap_or(LengthSpec::Px(3.0)), enabled, color))
 }
 
 /// `gap: <row> [<column>]`; `normal` resets both axes.
@@ -812,9 +858,19 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
             style.border_color = parse_color(&value);
         }
+        "border-style" => {
+            if let Some(enabled) = parse_border_styles(&value) {
+                style.border_style_enabled = enabled;
+            }
+        }
+        "border-top-style" => style.border_style_enabled[0] = border_style_enabled(&value),
+        "border-right-style" => style.border_style_enabled[1] = border_style_enabled(&value),
+        "border-bottom-style" => style.border_style_enabled[2] = border_style_enabled(&value),
+        "border-left-style" => style.border_style_enabled[3] = border_style_enabled(&value),
         "border" => {
-            if let Some((width, color)) = parse_border_shorthand(&value) {
+            if let Some((width, enabled, color)) = parse_border_shorthand(&value) {
                 style.border_width = [width; 4];
+                style.border_style_enabled = [enabled; 4];
                 style.border_color = color;
             }
         }
@@ -1067,6 +1123,10 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
         }
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             parse_border_shorthand(&value).is_some()
+        }
+        "border-style" => parse_border_styles(&value).is_some(),
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            BORDER_STYLES.contains(&value.as_str())
         }
         "flex-wrap" => matches!(value.as_str(), "nowrap" | "wrap" | "wrap-reverse"),
         "flex-flow" => parse_flex_flow(&value).is_some(),
