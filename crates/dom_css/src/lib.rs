@@ -1285,6 +1285,44 @@ impl Document {
         true
     }
 
+    /// Returns the text of text node `id`, or `None` if the id is
+    /// out-of-range or the node is not a text node (element,
+    /// document, or anything else). This is the DOM `nodeValue`
+    /// read — it is NOT the form-control `value` of `node_value`
+    /// (Task 33), which lives in the separate `DomNode.value`
+    /// field; the two must never be confused. Read-only, never
+    /// a panic (Task 47).
+    pub fn text_node_value(&self, id: DomNodeId) -> Option<String> {
+        match self.nodes.get(id.0)?.kind {
+            NodeKind::Text(ref text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Sets the text of text node `id`. Returns `true` only if
+    /// the node is a text node AND its text actually changed;
+    /// `false` without mutation for out-of-range ids, non-text
+    /// nodes, or a same-value write. No `is_connected` gate is
+    /// required here (consistent with the Task 37/44 mutation
+    /// helpers): the mutation works on detached nodes too, and
+    /// the JS binding decides separately whether that dirties
+    /// the DOM. Never a panic (Task 47).
+    pub fn set_text_node_value(&mut self, id: DomNodeId, text: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        match &mut node.kind {
+            NodeKind::Text(current) => {
+                if current == text {
+                    return false;
+                }
+                *current = text.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the `checked` status of node `id`, or `false` if the
     /// id is out-of-range or the node has no checked state
     /// (Task 33).
