@@ -18,6 +18,10 @@ inside the quoted value and lost the following `id`.
   processing instructions, and closing tags keep the plain
   first-`>` scan (a quote inside a comment must not swallow
   the document).
+- PR #67 review P2: a quote only opens quote mode at the
+  start of an attribute value (previous non-whitespace byte
+  is `=`); an apostrophe inside an unquoted value
+  (`title=O'Reilly`) stays part of the value.
 
 ## Tests
 
