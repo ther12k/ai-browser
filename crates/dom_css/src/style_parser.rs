@@ -15,8 +15,9 @@
 //! `ComputedVisualStyle`: display (with UA per-tag defaults) /
 //! flexbox longhands + shorthands / box model (box-sizing, border
 //! widths) / width / height / min-max both axes / padding / margin
-//! (signed) / gap axes / position / z-index, plus opacity /
-//! visibility / font-size / color / background-color / overflow /
+//! (signed) / gap axes / position / inset / z-index / isolation,
+//! plus opacity / visibility (inherited) / font-size / color /
+//! background-color / overflow /
 //! aria-hidden. Anything unrecognised is a diagnostic, never
 //! silently approximated, and never fails the whole document.
 //!
@@ -160,6 +161,17 @@ pub enum FlexDirectionValue {
     ColumnReverse,
 }
 
+/// CSS `visibility`. Inherited, but an explicit `visible`
+/// on a descendant overrides a `hidden` ancestor (real CSS
+/// semantics). `collapse` behaves as `hidden` outside table
+/// internals, which we do not lay out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityValue {
+    Visible,
+    Hidden,
+    Collapse,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionValue {
     Static,
@@ -211,9 +223,23 @@ pub struct ParsedStyle {
     pub row_gap: Option<LengthSpec>,
     pub column_gap: Option<LengthSpec>,
     pub position: PositionValue,
+    /// Inset offsets `[top, right, bottom, left]`;
+    /// `None` = `auto` (the CSS initial value). Signed
+    /// lengths and percentages are valid; percentages stay
+    /// unresolved here and resolve against the containing
+    /// block in layout (PR3).
+    pub inset: [Option<LengthSpec>; 4],
     pub z_index: Option<i32>,
+    /// `isolation: isolate` forces a stacking context.
+    pub isolation_isolate: bool,
     pub opacity: Option<f32>,
-    pub visibility_hidden: bool,
+    /// Authored `visibility`; `None` = not declared, so
+    /// `resolve_style` inherits the parent's value. Keeping
+    /// "not declared" distinct from `visible` is what lets
+    /// an explicit `visible` child override a `hidden`
+    /// parent while undeclared descendants (including text
+    /// nodes) stay hidden.
+    pub visibility: Option<VisibilityValue>,
     pub font_size_px: Option<f32>,
     /// Relative `font-size` (`em`/`rem`/`%`), resolved against
     /// the parent/root in `resolve_style`.
@@ -269,9 +295,11 @@ impl Default for ParsedStyle {
             row_gap: None,
             column_gap: None,
             position: PositionValue::Static,
+            inset: [None; 4],
             z_index: None,
+            isolation_isolate: false,
             opacity: None,
-            visibility_hidden: false,
+            visibility: None,
             font_size_px: None,
             font_size_spec: None,
             border_radius: None,
@@ -307,6 +335,12 @@ impl ParsedStyle {
 #[derive(Debug, Clone)]
 pub struct ResolvedStyle {
     pub parsed: ParsedStyle,
+    /// Effective visibility after inheritance: authored
+    /// `hidden`/`collapse`, or inherited from the parent
+    /// when undeclared; an authored `visible` wins over a
+    /// hidden parent. This (not the authored value) is
+    /// what the taint filter and paint consume.
+    pub visibility_hidden: bool,
     /// Product of this node's opacity and every ancestor's opacity.
     pub effective_opacity: f32,
     /// This node's background if opaque, else the nearest opaque ancestor's,
@@ -904,8 +938,40 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
                 style.opacity = Some(o);
             }
         }
+        "top" => {
+            if let Some(v) = parse_inset_value(&value) {
+                style.inset[0] = v;
+            }
+        }
+        "right" => {
+            if let Some(v) = parse_inset_value(&value) {
+                style.inset[1] = v;
+            }
+        }
+        "bottom" => {
+            if let Some(v) = parse_inset_value(&value) {
+                style.inset[2] = v;
+            }
+        }
+        "left" => {
+            if let Some(v) = parse_inset_value(&value) {
+                style.inset[3] = v;
+            }
+        }
+        "inset" => {
+            if let Some(inset) = parse_inset_shorthand(&value) {
+                style.inset = inset;
+            }
+        }
+        "isolation" => {
+            style.isolation_isolate = value == "isolate";
+        }
         "visibility" => {
-            style.visibility_hidden = value == "hidden";
+            style.visibility = Some(match value.as_str() {
+                "hidden" => VisibilityValue::Hidden,
+                "collapse" => VisibilityValue::Collapse,
+                _ => VisibilityValue::Visible,
+            });
         }
         "font-size" => {
             if let Some(spec) = parse_length(&value) {
@@ -1152,6 +1218,9 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
         ),
         "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
         "opacity" => parse_opacity(&value).is_some(),
+        "top" | "right" | "bottom" | "left" => parse_inset_value(&value).is_some(),
+        "inset" => parse_inset_shorthand(&value).is_some(),
+        "isolation" => matches!(value.as_str(), "isolate" | "auto"),
         "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
         "font-size" => {
             parse_length(&value).is_some()
@@ -2107,6 +2176,7 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
             other => other,
         })
     };
+    parsed.inset = parsed.inset.map(|side| side.map(resolve_len));
     parsed.padding = parsed.padding.map(resolve_len);
     parsed.margin = parsed.margin.map(resolve_len);
     parsed.border_width = parsed.border_width.map(resolve_len);
@@ -2123,6 +2193,16 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
         parsed.flex_basis =
             FlexBasisValue::Dimension(resolve_dim(Some(dim)).expect("dimension stays dimension"));
     }
+    // Visibility is inherited; only an explicit `visible`
+    // re-shows a descendant of a hidden ancestor. Text
+    // nodes carry no authored visibility, so text under
+    // `visibility: hidden` resolves hidden here instead of
+    // leaking as its own visible box (SPEC G14).
+    let visibility_hidden = match parsed.visibility {
+        Some(VisibilityValue::Visible) => false,
+        Some(VisibilityValue::Hidden | VisibilityValue::Collapse) => true,
+        None => parent.is_some_and(|p| p.visibility_hidden),
+    };
     // aria-hidden hides the whole subtree from assistive
     // tech and from the agent snapshot/capture alike.
     if parent.is_some_and(|p| p.parsed.aria_hidden) {
@@ -2152,6 +2232,7 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     };
     ResolvedStyle {
         parsed,
+        visibility_hidden,
         effective_opacity,
         effective_bg_color,
         font_size_px,
@@ -2213,6 +2294,34 @@ pub fn parse_length_signed(value: &str) -> Option<LengthSpec> {
         let num = v.strip_suffix("px").unwrap_or(v);
         finite(num.parse().ok()?).map(LengthSpec::Px)
     }
+}
+
+/// One inset component: `auto` (outer `Some`, inner
+/// `None`) or a signed length/percentage. Negative values
+/// are valid CSS here, unlike padding/width.
+fn parse_inset_value(value: &str) -> Option<Option<LengthSpec>> {
+    if value == "auto" {
+        Some(None)
+    } else {
+        parse_length_signed(value).map(Some)
+    }
+}
+
+/// `inset` shorthand: 1–4 components expanding like margin
+/// (`a` | `a b` | `a b c` | `a b c d` over
+/// `[top, right, bottom, left]`), `auto` allowed per side.
+fn parse_inset_shorthand(value: &str) -> Option<[Option<LengthSpec>; 4]> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let vals: Option<Vec<Option<LengthSpec>>> =
+        parts.iter().map(|p| parse_inset_value(p)).collect();
+    let vals = vals?;
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        4 => [vals[0], vals[1], vals[2], vals[3]],
+        _ => return None,
+    })
 }
 
 /// Margin shorthand: 1–4 signed lengths or `auto`.

@@ -684,7 +684,7 @@ impl SemanticExtractor {
 
             let style = ComputedVisualStyle {
                 display_none: display_none[node.id.0],
-                visibility_hidden: res.parsed.visibility_hidden,
+                visibility_hidden: res.visibility_hidden,
                 effective_opacity: res.effective_opacity,
                 font_size_px: res.font_size_px,
                 text_color: res.text_color,
