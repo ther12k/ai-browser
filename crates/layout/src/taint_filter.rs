@@ -13,13 +13,10 @@ pub struct ComputedVisualStyle {
     pub aria_hidden: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Rgba {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: f32,
-}
+/// Defined in `dom_css` since PR #71 (CSS ownership);
+/// re-exported here so `layout::taint_filter::Rgba`
+/// paths (including the redteam suite) are unchanged.
+pub use dom_css::Rgba;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TaintFilterConfig {

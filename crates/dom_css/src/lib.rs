@@ -8,10 +8,13 @@ mod arena;
 mod element;
 mod html_parser;
 mod semantic;
-mod selector;
+pub mod selector;
+pub mod style_parser;
 mod traversal;
 
 pub use arena::{Document, DomNode, DomNodeId, NodeKind};
+pub use selector::CssSelector;
+pub use style_parser::Rgba;
 
 #[cfg(test)]
 mod tests;

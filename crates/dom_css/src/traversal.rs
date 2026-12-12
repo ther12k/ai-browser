@@ -3,7 +3,7 @@
 //! `title`, and visible-text collection.
 
 use crate::arena::{Document, DomNode, DomNodeId, NodeKind};
-use crate::selector::{matches_simple_selector, parse_simple_selector};
+use crate::selector::CssSelector;
 
 impl Document {
     /// Finds the first element whose `id` attribute equals `id`,
@@ -45,8 +45,8 @@ impl Document {
     /// the grammar is exactly what this parser accepts, and
     /// `query_selector_all` shares it (Task 25).
     pub fn query_selector(&self, selector: &str) -> Option<DomNodeId> {
-        let parsed = parse_simple_selector(selector)?;
-        self.find_connected(|n| matches_simple_selector(n, &parsed))
+        let parsed = CssSelector::parse(selector)?;
+        self.find_connected(|n| parsed.matches_node(n))
     }
 
     /// All connected nodes matching `selector`, in document tree order
@@ -55,10 +55,10 @@ impl Document {
     /// error. Detached nodes are never returned: the walk starts at
     /// the root, so only connected nodes are visited (Task 25).
     pub fn query_selector_all(&self, selector: &str) -> Vec<DomNodeId> {
-        let Some(parsed) = parse_simple_selector(selector) else {
+        let Some(parsed) = CssSelector::parse(selector) else {
             return Vec::new();
         };
-        self.collect_connected(|n| matches_simple_selector(n, &parsed))
+        self.collect_connected(|n| parsed.matches_node(n))
     }
 
     /// First descendant of `root` matching `selector`, in document
@@ -70,8 +70,8 @@ impl Document {
         root: DomNodeId,
         selector: &str,
     ) -> Option<DomNodeId> {
-        let parsed = parse_simple_selector(selector)?;
-        self.find_within(root, |n| matches_simple_selector(n, &parsed))
+        let parsed = CssSelector::parse(selector)?;
+        self.find_within(root, |n| parsed.matches_node(n))
     }
 
     /// All descendants of `root` matching `selector`, in document
@@ -82,10 +82,10 @@ impl Document {
         root: DomNodeId,
         selector: &str,
     ) -> Vec<DomNodeId> {
-        let Some(parsed) = parse_simple_selector(selector) else {
+        let Some(parsed) = CssSelector::parse(selector) else {
             return Vec::new();
         };
-        self.collect_within(root, |n| matches_simple_selector(n, &parsed))
+        self.collect_within(root, |n| parsed.matches_node(n))
     }
 
     /// All descendant element nodes under `root` (not including
@@ -143,18 +143,18 @@ impl Document {
     }
 
     /// Whether connected node `id` matches `selector` in the existing
-    /// `SimpleSelector` grammar (`#id`, `.class`, tag). Returns
+    /// `CssSelector` grammar (`#id`, `.class`, tag). Returns
     /// `false` for invalid/empty selectors, out-of-range ids, and
-    /// disconnected nodes (Task 26). Reuses `parse_simple_selector`
-    /// / `matches_simple_selector`; the grammar is not expanded.
+    /// disconnected nodes (Task 26). Reuses `CssSelector::parse` /
+    /// `CssSelector::matches_node`; the grammar is not expanded.
     pub fn matches_selector(&self, id: DomNodeId, selector: &str) -> bool {
-        let Some(parsed) = parse_simple_selector(selector) else {
+        let Some(parsed) = CssSelector::parse(selector) else {
             return false;
         };
         if !self.is_connected(id) {
             return false;
         }
-        matches_simple_selector(&self.nodes[id.0], &parsed)
+        parsed.matches_node(&self.nodes[id.0])
     }
 
     /// First node on `id`'s own ancestor chain (starting at `id`
@@ -163,7 +163,7 @@ impl Document {
     /// empty/invalid (Task 26). The walk is capped at the arena
     /// size, so a corrupted parent cycle can never loop forever.
     pub fn closest(&self, id: DomNodeId, selector: &str) -> Option<DomNodeId> {
-        let Some(parsed) = parse_simple_selector(selector) else {
+        let Some(parsed) = CssSelector::parse(selector) else {
             return None;
         };
         if !self.is_connected(id) {
@@ -171,7 +171,7 @@ impl Document {
         }
         let mut cur = id;
         for _ in 0..=self.nodes.len() {
-            if matches_simple_selector(&self.nodes[cur.0], &parsed) {
+            if parsed.matches_node(&self.nodes[cur.0]) {
                 return Some(cur);
             }
             match self.nodes[cur.0].parent {

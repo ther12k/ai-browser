@@ -53,7 +53,7 @@ pub struct Document {
     pub scripts: Vec<String>,
     /// `<style>` bodies collected during parsing, in document order.
     /// Style text is never added as visible DOM text nodes; the layout
-    /// cascade (`layout::style_parser::Stylesheet`) parses them instead.
+    /// cascade (`crate::style_parser::Stylesheet`) parses them instead.
     pub stylesheets: Vec<String>,
     pub(crate) next_agent_id: u32,
     pub(crate) agent_index: HashMap<AgentNodeId, DomNodeId>,
