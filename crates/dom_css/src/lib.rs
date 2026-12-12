@@ -361,6 +361,66 @@ impl Document {
         None
     }
 
+    /// Next sibling of `id` in the parent's RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `next_element_sibling` (Task 27), which skips text nodes.
+    /// `None` when `id` is out-of-range, not an element,
+    /// disconnected, has no parent, or is already the last child.
+    /// The parent index is range-checked, so a corrupted parent
+    /// link can never panic.
+    pub fn next_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut seen_self = false;
+        for &child in &self.nodes[parent.0].children {
+            if seen_self && child.0 < self.nodes.len() {
+                return Some(child);
+            }
+            if child == id {
+                seen_self = true;
+            }
+        }
+        None
+    }
+
+    /// Previous sibling of `id` in the parent's RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `previous_element_sibling` (Task 27), which skips text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// disconnected, has no parent, or is already the first child.
+    /// The parent index is range-checked, so a corrupted parent
+    /// link can never panic.
+    pub fn previous_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut prev = None;
+        for &child in &self.nodes[parent.0].children {
+            if child == id {
+                return prev;
+            }
+            if child.0 < self.nodes.len() {
+                prev = Some(child);
+            }
+        }
+        None
+    }
+
     /// Whether connected node `target` is `ancestor` itself or a
     /// descendant of it (Task 31). `false` when either id is
     /// out-of-range or disconnected, so a detached subtree never
@@ -421,6 +481,49 @@ impl Document {
                 child.0 < self.nodes.len()
                     && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
             })
+    }
+
+    /// First direct child of `id` in the RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `first_element_child` (Task 31), which skips leading text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// detached (`!is_connected`), or has no child. Child indices
+    /// are range-checked, so a corrupted children list can never
+    /// panic.
+    pub fn first_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| child.0 < self.nodes.len())
+    }
+
+    /// Last direct child of `id` in the RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `last_element_child` (Task 31), which skips trailing text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// detached, or has no child. Child indices are
+    /// range-checked, so a corrupted children list can never
+    /// panic.
+    pub fn last_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| child.0 < self.nodes.len())
     }
 
     /// First direct child of the document root that is an element

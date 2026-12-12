@@ -1300,7 +1300,10 @@ fn build_event_object(
 /// `nodeName` accessors (Task 42),
 /// plus `focus` / `blur` (Task 43),
 /// plus the live read-only `classList` accessor with
-/// `add` / `remove` / `toggle` / `contains` (Task 44).
+/// `add` / `remove` / `toggle` / `contains` (Task 44),
+/// plus the live read-only `firstChild` / `lastChild` /
+/// `nextSibling` / `previousSibling` accessors, including text
+/// nodes (Task 45).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1998,6 +2001,97 @@ fn build_element_object(
         }),
     )
     .name(js_string!("get classList"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `firstChild` / `lastChild` / `nextSibling` /
+    // `previousSibling` getters (Task 45) are built here with the
+    // traversal getters for the same reason: they need
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. Unlike `firstElementChild` /
+    // `lastElementChild` (Task 31) and `nextElementSibling` /
+    // `previousElementSibling` (Task 27), they read the RAW
+    // children list and so return text nodes as well as elements
+    // — a text node reads as a handle built by
+    // `build_element_object`, which is safe for text ids (every
+    // getter range-checks, the dom helpers no-op for
+    // non-elements, `nodeType` is 3, `nodeName` is `""`). Each
+    // reads the live DOM at access time and returns the node, or
+    // `null` with no active document / when there is no such node
+    // / when this element is detached — never a panic.
+    let get_first_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.first_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get firstChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_last_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.last_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get lastChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_next_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.next_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get nextSibling"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_previous_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.previous_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get previousSibling"))
     .length(0)
     .constructor(false)
     .build();
@@ -3018,6 +3112,35 @@ fn build_element_object(
     init.accessor(
         js_string!("lastElementChild"),
         Some(get_last_element_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read-only child/sibling accessors (Task 45):
+    // `firstChild` / `lastChild` / `nextSibling` /
+    // `previousSibling` read the RAW children list at access
+    // time, so they return text nodes as well as elements —
+    // unlike the Task 27/31 element-only accessors above.
+    init.accessor(
+        js_string!("firstChild"),
+        Some(get_first_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("lastChild"),
+        Some(get_last_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("nextSibling"),
+        Some(get_next_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("previousSibling"),
+        Some(get_previous_sibling),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -6971,5 +7094,100 @@ mod tests {
         assert!(mutated, "classList NBSP mutations must mark dom_mutated");
     }
 
+
+
+    #[test]
+    fn element_first_child_last_child_next_sibling_previous_sibling_include_text_nodes() {
+        let mut doc = doc_with("<div id=\"wrap\">Hello<span id=\"a\">A</span>World<b id=\"b\">B</b>!</div><div id=\"box\"><span id=\"s1\">x</span><span id=\"s2\">y</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // The accessors read the RAW children list, so text
+        // nodes appear as siblings and boundary children
+        // (Task 45) — unlike the Task 27/31 element-only
+        // traversal. The DOM is written with no whitespace
+        // between tags, and `parse_simple_html` drops
+        // whitespace-only text chunks anyway, so no stray
+        // whitespace text nodes can appear. Only `nodeType`
+        // is asserted on text nodes (`nodeName` is `""` for
+        // them, not `"#text"`); `nodeName` is asserted only on
+        // element children. Pure reads, so the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 if (wrap.firstChild.nodeType !== 3) { throw new Error('wrap.firstChild must be a text node (Hello)'); } \
+                 if (wrap.lastChild.nodeType !== 3) { throw new Error('wrap.lastChild must be a text node (!)'); } \
+                 const a = document.getElementById('a'); \
+                 if (a.previousSibling.nodeType !== 3) { throw new Error('a.previousSibling must be a text node (Hello)'); } \
+                 if (a.nextSibling.nodeType !== 3) { throw new Error('a.nextSibling must be a text node (World)'); } \
+                 const b = document.getElementById('b'); \
+                 if (b.previousSibling.nodeType !== 3) { throw new Error('b.previousSibling must be a text node (World)'); } \
+                 if (b.nextSibling.nodeType !== 3) { throw new Error('b.nextSibling must be a text node (!)'); } \
+                 if (a.firstChild.nodeType !== 3) { throw new Error('a.firstChild must be a text node (A)'); } \
+                 const box = document.getElementById('box'); \
+                 if (box.firstChild.nodeType !== 1) { throw new Error('box.firstChild must be an element'); } \
+                 if (box.firstChild.nodeName !== 'SPAN') { throw new Error('box.firstChild must be SPAN'); } \
+                 const s1 = document.getElementById('s1'); \
+                 if (s1.nextSibling.nodeType !== 1) { throw new Error('s1.nextSibling must be an element'); } \
+                 if (s1.nextSibling.nodeName !== 'SPAN') { throw new Error('s1.nextSibling must be SPAN'); } \
+                 const s2 = document.getElementById('s2'); \
+                 if (s1.previousSibling !== null) { throw new Error('s1.previousSibling must be null (first child)'); } \
+                 if (s2.nextSibling !== null) { throw new Error('s2.nextSibling must be null (last child)'); }",
+            )
+            .expect("firstChild/lastChild/nextSibling/previousSibling script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild/nextSibling/previousSibling must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_sibling_and_child_accessors_ignore_detached_nodes() {
+        let mut doc = doc_with("<div id=\"wrap\"><div id=\"empty\"></div></div>");
+        let mut js = JsRuntime::new(100_000);
+        // A detached ghost div with a real child span is
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern). Its accessors
+        // must all read `null`: the Task 27 contract says a
+        // detached subtree never leaks its tree relations,
+        // even though the child really exists in the arena.
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const inner = document.createElement('span'); \
+             ghost.appendChild(inner); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.firstChild !== null) { throw new Error('detached ghost.firstChild must be null'); } \
+                 if (ghost2.lastChild !== null) { throw new Error('detached ghost.lastChild must be null'); } \
+                 if (ghost2.nextSibling !== null) { throw new Error('detached ghost.nextSibling must be null'); } \
+                 if (ghost2.previousSibling !== null) { throw new Error('detached ghost.previousSibling must be null'); }",
+            )
+            .expect("detached ghost child/sibling script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild/nextSibling/previousSibling on a detached element must not mark dom_mutated"
+        );
+        // An empty connected element has no children at all:
+        // both boundary accessors read `null`, cleanly.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const empty = document.getElementById('empty'); \
+                 if (empty.firstChild !== null) { throw new Error('empty.firstChild must be null'); } \
+                 if (empty.lastChild !== null) { throw new Error('empty.lastChild must be null'); }",
+            )
+            .expect("empty element child script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild on an empty element must not mark dom_mutated"
+        );
+    }
 
 }
