@@ -1,0 +1,48 @@
+{
+  "fixture": "centered_card",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "66c2634a7de1eab0d93368fb706392769441a0ed8cfce5914c1047e850ae8568",
+  "rgba_sha256": "02d56be23b3d26ee9bcbf7ffb84b45b888e69bdf4c77348103758852623d5aac",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Heading { level: 1 }",
+      "name": "Standup Notes",
+      "x": 400.0,
+      "y": 80.0,
+      "width": 480.0,
+      "height": 40.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Today we review the headless capture pipeline and the golden fixture gates that keep the meeting companion honest.",
+      "x": 400.0,
+      "y": 136.0,
+      "width": 480.0,
+      "height": 72.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Open the agenda",
+      "x": 400.0,
+      "y": 224.0,
+      "width": 480.0,
+      "height": 24.0
+    },
+    {
+      "id": 4,
+      "role": "Link",
+      "name": "Open the agenda",
+      "x": 400.0,
+      "y": 224.0,
+      "width": 480.0,
+      "height": 24.0
+    }
+  ],
+  "snapshot": "1 Heading { level: 1 } \"Standup Notes\" 400.0,80.0 480.0x40.0\n2 Text \"Today we review the headless capture pipeline and the golden fixture gates that keep the meeting companion honest.\" 400.0,136.0 480.0x72.0\n3 Text \"Open the agenda\" 400.0,224.0 480.0x24.0\n4 Link \"Open the agenda\" 400.0,224.0 480.0x24.0"
+}

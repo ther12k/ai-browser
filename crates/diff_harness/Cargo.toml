@@ -1,0 +1,14 @@
+[package]
+name = "diff_harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+compositor.workspace = true
+dom_css.workspace = true
+ipc_proto.workspace = true
+layout.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -54,6 +54,8 @@ pub enum PolicyViolation {
     StaleSnapshotEpoch { action: u64, latest: u64 },
     #[error("per-turn agent action limit ({0}) exceeded")]
     ActionBudgetExceeded(u32),
+    #[error("capture viewport {0}x{1} exceeds the raster caps")]
+    CaptureViewportTooLarge(u32, u32),
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +302,51 @@ impl PolicyEngine {
             summary,
             reasons,
         )
+    }
+
+    /// Evaluate a headless PNG capture request (PR #73).
+    /// Capture is an agent observation action: it consumes
+    /// action budget, must name the current snapshot epoch
+    /// (stale captures are hard-denied, never silently taken
+    /// of a mutated page), and the viewport must fit the
+    /// raster caps. Tainted/hidden content is kept out of
+    /// the frame by the renderer's display-list taint gate,
+    /// the same honesty rules as the semantic snapshot.
+    pub fn evaluate_capture(
+        &mut self,
+        expected_epoch: DomEpoch,
+        snapshot: &SemanticSnapshot,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> PolicyDecision {
+        if self.actions_this_turn >= self.policy.max_actions_per_turn {
+            return PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(
+                self.policy.max_actions_per_turn,
+            ));
+        }
+        if expected_epoch != snapshot.epoch {
+            return PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch {
+                action: expected_epoch.0,
+                latest: snapshot.epoch.0,
+            });
+        }
+        if viewport_width == 0
+            || viewport_height == 0
+            || viewport_width > 4096
+            || viewport_height > 4096
+            || !scale.is_finite()
+            || !(0.25..=4.0).contains(&scale)
+            || (viewport_width as f32 * scale).round() > 4096.0
+            || (viewport_height as f32 * scale).round() > 4096.0
+        {
+            return PolicyDecision::HardDeny(PolicyViolation::CaptureViewportTooLarge(
+                viewport_width,
+                viewport_height,
+            ));
+        }
+        self.actions_this_turn += 1;
+        PolicyDecision::AutoAllow
     }
 
     fn finalize_decision(

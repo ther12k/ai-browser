@@ -1,0 +1,432 @@
+//! Display-list builder (PR #73): `LayoutTree` + paint order
+//! → compositor [`DisplayList`] for deterministic headless
+//! capture. This is the same paint order the headed/SOM
+//! paths use, so a capture shows what the snapshot claims.
+//!
+//! Taint rule: text is emitted only for boxes that pass the
+//! same visual-honesty checks as the semantic snapshot
+//! (`check_visual_honesty` with the default
+//! `TaintFilterConfig`). Hidden, camouflaged, micro-font,
+//! near-transparent, or `aria-hidden` text therefore cannot
+//! leak into a capture beyond what the snapshot already
+//! exposes. Background fills still paint (shape without
+//! text), and occluded text is covered by later paint ops
+//! in paint order.
+
+use compositor::raster::{DisplayList, DisplayOp, RectF, Rgba8, TextAlign};
+use ipc_proto::types::{Rect, SemanticRole};
+
+use crate::paint_order::{build_paint_list, LayoutTree};
+use crate::style_parser::{Rgba, TextAlignValue};
+use crate::taint_filter::{check_visual_honesty, TaintFilterConfig};
+
+fn to_rgba8(color: Rgba, opacity: f32) -> Rgba8 {
+    Rgba8 {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: (color.a.clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+    }
+}
+
+fn rect_f(rect: Rect) -> RectF {
+    RectF {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+const CONTROL_BORDER: Rgba8 = Rgba8 { r: 118, g: 118, b: 118, a: 255 };
+const CONTROL_FILL: Rgba8 = Rgba8 { r: 240, g: 240, b: 240, a: 255 };
+const INPUT_FILL: Rgba8 = Rgba8 { r: 255, g: 255, b: 255, a: 255 };
+const CHECKED_FILL: Rgba8 = Rgba8 { r: 37, g: 99, b: 235, a: 255 };
+const LINK_COLOR: Rgba = Rgba { r: 0x38, g: 0x48, b: 0x8f, a: 1.0 };
+const PLACEHOLDER_COLOR: Rgba = Rgba { r: 117, g: 117, b: 117, a: 1.0 };
+
+/// Build the display list for `tree` at `viewport` with
+/// `scroll_offset`, in back-to-front paint order.
+pub fn build_display_list(
+    tree: &LayoutTree,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+) -> DisplayList {
+    let taint_cfg = TaintFilterConfig::default();
+    let paint_list = build_paint_list(tree, viewport, scroll_offset);
+    let mut ops: Vec<DisplayOp> = Vec::new();
+    // Page background: the root/body background propagates
+    // to the whole canvas (CSS Backgrounds: the canvas
+    // takes the root element's background, else body's),
+    // so a short body does not leave a white band.
+    // Preorder search limited to html/body depth: the
+    // document root's children are html/head/body level,
+    // never page content divs.
+    fn canvas_bg(
+        tree: &LayoutTree,
+        id: crate::paint_order::LayoutBoxId,
+        depth: usize,
+    ) -> Option<Rgba> {
+        let b = tree.get(id);
+        if let Some(bg) = b.paint.background_color.filter(|bg| bg.a > 0.0) {
+            return Some(bg);
+        }
+        if depth >= 2 {
+            return None;
+        }
+        b.children
+            .iter()
+            .find_map(|child| canvas_bg(tree, *child, depth + 1))
+    }
+    let page_bg = canvas_bg(tree, tree.root, 0)
+        .map(|bg| to_rgba8(bg, 1.0))
+        .unwrap_or(Rgba8::WHITE);
+    ops.push(DisplayOp::FillRect {
+        rect: RectF {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.width,
+            height: viewport.height,
+        },
+        color: page_bg,
+        radius: 0.0,
+    });
+
+    for item in &paint_list {
+        if !item.is_visible_paint {
+            continue;
+        }
+        let rect = item.clipped_viewport_rect;
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let b = tree.get(item.box_id);
+        let opacity = b.style.effective_opacity;
+        let radius = b.paint.border_radius_px;
+
+        // Background fill: own background if set, else the
+        // default control appearance for interactive boxes.
+        let fill = match b.paint.background_color {
+            Some(bg) if bg.a > 0.0 => Some(to_rgba8(bg, opacity)),
+            _ => match b.role {
+                Some(SemanticRole::Button) => Some(CONTROL_FILL),
+                Some(
+                    SemanticRole::TextInput { .. }
+                    | SemanticRole::TextArea
+                    | SemanticRole::Select
+                    | SemanticRole::Checkbox
+                    | SemanticRole::Radio,
+                ) => Some(INPUT_FILL),
+                _ => None,
+            },
+        };
+        if let Some(color) = fill {
+            let fill_radius = if matches!(
+                b.role,
+                Some(SemanticRole::Radio)
+            ) {
+                rect.width.min(rect.height) / 2.0
+            } else if radius > 0.0 {
+                radius
+            } else if matches!(b.role, Some(SemanticRole::Button)) {
+                4.0
+            } else {
+                0.0
+            };
+            ops.push(DisplayOp::FillRect {
+                rect: rect_f(rect),
+                color,
+                radius: fill_radius,
+            });
+        }
+
+        // Checked checkbox/radio marker.
+        if matches!(
+            b.role,
+            Some(SemanticRole::Checkbox | SemanticRole::Radio)
+        ) && b.checked == Some(true)
+        {
+            let inset = (rect.width.min(rect.height) * 0.22).max(2.0);
+            ops.push(DisplayOp::FillRect {
+                rect: RectF {
+                    x: rect.x + inset,
+                    y: rect.y + inset,
+                    width: (rect.width - 2.0 * inset).max(0.0),
+                    height: (rect.height - 2.0 * inset).max(0.0),
+                },
+                color: CHECKED_FILL,
+                radius: if matches!(b.role, Some(SemanticRole::Radio)) {
+                    rect.width.min(rect.height) / 2.0
+                } else {
+                    1.0
+                },
+            });
+        }
+
+        // Control border (links are text, not boxed
+        // controls; top-layer boxes keep their outline).
+        let is_control = matches!(
+            b.role,
+            Some(
+                SemanticRole::Button
+                | SemanticRole::TextInput { .. }
+                | SemanticRole::TextArea
+                | SemanticRole::Select
+                | SemanticRole::Checkbox
+                | SemanticRole::Radio
+            )
+        );
+        if is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))) {
+            let border_radius = if matches!(b.role, Some(SemanticRole::Radio)) {
+                rect.width.min(rect.height) / 2.0
+            } else if radius > 0.0 {
+                radius
+            } else if matches!(b.role, Some(SemanticRole::Button)) {
+                4.0
+            } else {
+                2.0
+            };
+            ops.push(DisplayOp::StrokeRect {
+                rect: rect_f(rect),
+                color: if b.focused {
+                    CHECKED_FILL
+                } else {
+                    CONTROL_BORDER
+                },
+                width: if b.focused { 2.0 } else { 1.0 },
+                radius: border_radius,
+            });
+        }
+
+        // Select dropdown arrow (two stacked bars forming a
+        // simple chevron substitute at small sizes).
+        if matches!(b.role, Some(SemanticRole::Select)) && rect.width > 24.0 {
+            let ax = rect.x + rect.width - 16.0;
+            let ay = rect.y + rect.height / 2.0 - 2.0;
+            ops.push(DisplayOp::FillRect {
+                rect: RectF { x: ax, y: ay, width: 8.0, height: 2.0 },
+                color: CONTROL_BORDER,
+                radius: 0.0,
+            });
+            ops.push(DisplayOp::FillRect {
+                rect: RectF { x: ax + 2.0, y: ay + 2.0, width: 4.0, height: 2.0 },
+                color: CONTROL_BORDER,
+                radius: 0.0,
+            });
+        }
+
+        // Text: text-role boxes carry the literal text;
+        // form controls carry their value. Everything else's
+        // raw_name duplicates descendant text and is skipped.
+        let (raw_text, is_placeholder) = if b.is_text {
+            (b.raw_name.clone(), false)
+        } else {
+            match b.role {
+            Some(SemanticRole::TextInput { is_password }) => {
+                if is_password {
+                    // Never paint password values, even masked
+                    // length is information; paint fixed dots
+                    // only when a value exists.
+                    let dots = if b.raw_value.as_deref().is_some_and(|v| !v.is_empty()) {
+                        "••••••••".to_string()
+                    } else {
+                        String::new()
+                    };
+                    (dots, false)
+                } else {
+                    match b.raw_value.clone().filter(|v| !v.is_empty()) {
+                        Some(v) => (v, false),
+                        None => (b.raw_name.clone(), true),
+                    }
+                }
+            }
+            Some(SemanticRole::TextArea | SemanticRole::Select) => {
+                (b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()), false)
+            }
+                _ => (String::new(), false),
+            }
+        };
+        let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        // Taint gate: identical honesty rules to the snapshot.
+        if check_visual_honesty(
+            &b.style,
+            rect,
+            ipc_proto::types::VisibilityState::Visible,
+            &taint_cfg,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let (is_link_text, link_underline, in_heading, button_rect) = {
+            // Text inside a link paints link-coloured when the
+            // cascade left it at the default text colour, and
+            // underlined unless CSS said otherwise on the
+            // link itself (text-decoration: none); text
+            // inside a heading paints bold (UA default).
+            let mut parent = b.parent;
+            let mut link = false;
+            let mut link_underline = false;
+            let mut heading = false;
+            let mut button = None;
+            while let Some(pid) = parent {
+                let p = tree.get(pid);
+                if matches!(p.role, Some(SemanticRole::Link)) {
+                    link = true;
+                    link_underline = p.paint.underline;
+                }
+                if matches!(p.role, Some(SemanticRole::Heading { .. })) {
+                    heading = true;
+                }
+                if matches!(p.role, Some(SemanticRole::Button)) {
+                    button = Some(p.border_box);
+                }
+                parent = p.parent;
+            }
+            (link, link_underline, heading, button)
+        };
+        let mut color = b.style.text_color;
+        let mut underline = b.paint.underline;
+        if is_link_text {
+            underline = link_underline;
+            if color.r == 20 && color.g == 20 && color.b == 20 {
+                color = LINK_COLOR;
+            }
+        }
+        if is_placeholder {
+            color = PLACEHOLDER_COLOR;
+        }
+        // Wrap width: the parent content box when the text
+        // leaf's own estimate overflows it, else the leaf.
+        let parent_width = b
+            .parent
+            .map(|pid| tree.get(pid).border_box.width)
+            .unwrap_or(rect.width);
+        let max_width = if let Some(btn) = button_rect {
+            btn.width
+        } else if b.is_text {
+            parent_width.max(rect.width.min(parent_width))
+        } else {
+            (rect.width - 12.0).max(1.0)
+        };
+        let (tx, ty) = if let Some(btn) = button_rect {
+            (
+                btn.x,
+                btn.y
+                    + (btn.height
+                        - b.style.font_size_px * b.paint.line_height_mult)
+                        / 2.0,
+            )
+        } else if b.is_text {
+            (rect.x, rect.y)
+        } else {
+            (rect.x + 6.0, rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0)
+        };
+        ops.push(DisplayOp::Text {
+            x: tx,
+            y: ty,
+            max_width,
+            text: text.chars().take(4096).collect(),
+            font_size: b.style.font_size_px,
+            line_height: b.style.font_size_px * b.paint.line_height_mult,
+            color: to_rgba8(color, opacity),
+            align: if button_rect.is_some() {
+                TextAlign::Center
+            } else {
+                match b.paint.text_align {
+                    TextAlignValue::Left => TextAlign::Left,
+                    TextAlignValue::Center => TextAlign::Center,
+                    TextAlignValue::Right => TextAlign::Right,
+                }
+            },
+            bold: b.paint.bold || in_heading,
+            underline,
+        });
+    }
+
+    DisplayList { ops }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic_extractor::SemanticExtractor;
+    use compositor::raster::{CpuRasterBackend, RasterBackend, RasterTarget};
+
+    fn viewport() -> Rect {
+        Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    }
+
+    fn text_ops(list: &DisplayList) -> Vec<String> {
+        list.ops
+            .iter()
+            .filter_map(|op| match op {
+                DisplayOp::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn display_list_hidden_tainted_text_never_paints() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<p>Visible hello</p>\
+             <p style=\"display:none\">Secret display none</p>\
+             <p style=\"color:#ffffff;background-color:#ffffff\">Secret camouflage</p>\
+             <p style=\"opacity:0.01\">Secret transparent</p>\
+             <p style=\"font-size:1px\">Secret micro</p>\
+             <p aria-hidden=\"true\">Secret aria</p>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let texts = text_ops(&list).join(" | ");
+        assert!(texts.contains("Visible hello"), "visible text paints: {texts}");
+        for secret in [
+            "Secret display none",
+            "Secret camouflage",
+            "Secret transparent",
+            "Secret micro",
+            "Secret aria",
+        ] {
+            assert!(!texts.contains(secret), "{secret} must not paint: {texts}");
+        }
+        // And the rasterized frame is not blank.
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let frame = backend
+            .rasterize(
+                &list,
+                RasterTarget { width: 800, height: 600, scale: 1.0 },
+            )
+            .expect("raster");
+        assert!(!frame.is_blank());
+    }
+
+    #[test]
+    fn display_list_centered_card_paints_fill_radius_and_text() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>div{background-color:#eeeeee;border-radius:8px;\
+             max-width:400px;margin:20px auto;padding:20px;text-align:center}</style></head>\
+             <body><div><h1 style=\"font-size:28px\">Example Domain</h1>\
+             <p>Card body text</p></div></body></html>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::FillRect { radius, color, .. }
+                    if *radius == 8.0 && color.r == 238
+            )),
+            "card fill with radius paints: {:?}",
+            list.ops
+        );
+        let texts = text_ops(&list).join(" | ");
+        assert!(texts.contains("Example Domain"), "{texts}");
+        assert!(texts.contains("Card body text"), "{texts}");
+    }
+}

@@ -1,0 +1,57 @@
+{
+  "fixture": "form_controls",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "f2c754ca294650124dfa5b11dbf3066ea58db40a9e5c1bfef29e6f8e265b6d4b",
+  "rgba_sha256": "2b1ca93a3f05f94446f3e346d40a0ce68f243cb10fa30405ad071d57a4c419a5",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Display name",
+      "x": 60.0,
+      "y": 60.0,
+      "width": 372.0,
+      "height": 18.0
+    },
+    {
+      "id": 2,
+      "role": "TextInput { is_password: false }",
+      "name": "",
+      "x": 60.0,
+      "y": 84.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "PIN",
+      "x": 60.0,
+      "y": 136.0,
+      "width": 372.0,
+      "height": 17.0
+    },
+    {
+      "id": 4,
+      "role": "TextInput { is_password: true }",
+      "name": "",
+      "x": 60.0,
+      "y": 159.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "id": 5,
+      "role": "Button",
+      "name": "Join standup",
+      "x": 60.0,
+      "y": 211.0,
+      "width": 180.0,
+      "height": 40.0
+    }
+  ],
+  "snapshot": "1 Text \"Display name\" 60.0,60.0 372.0x18.0\n2 TextInput { is_password: false } \"\" 60.0,84.0 360.0x36.0\n3 Text \"PIN\" 60.0,136.0 372.0x17.0\n4 TextInput { is_password: true } \"\" 60.0,159.0 360.0x36.0\n5 Button \"Join standup\" 60.0,211.0 180.0x40.0"
+}

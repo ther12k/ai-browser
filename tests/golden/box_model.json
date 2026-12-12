@@ -1,0 +1,30 @@
+{
+  "fixture": "box_model",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "2e38b9b095b62c699a375ad408b37bf23c4e9cadcf190a6d30d761469a05803d",
+  "rgba_sha256": "b5ac900712aad5c70a1a770b0dcf329efa8a037d0d60f5078c914bfcf9efd1c9",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Nested box with em padding and percent width.",
+      "x": 60.0,
+      "y": 68.0,
+      "width": 332.0,
+      "height": 38.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Second inner box, same geometry rules.",
+      "x": 60.0,
+      "y": 146.0,
+      "width": 332.0,
+      "height": 18.0
+    }
+  ],
+  "snapshot": "1 Text \"Nested box with em padding and percent width.\" 60.0,68.0 332.0x38.0\n2 Text \"Second inner box, same geometry rules.\" 60.0,146.0 332.0x18.0"
+}

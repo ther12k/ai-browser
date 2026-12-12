@@ -6438,3 +6438,83 @@ async fn right_and_middle_clicks_do_not_run_primary_click_handler() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// PR #73 Tier 3: policy-gated CaptureFramePng through the
+/// real two-process pipeline. Deterministic byte-identical
+/// PNG, metadata-free, stale epoch and oversized viewport
+/// denied before IPC.
+#[tokio::test]
+async fn capture_frame_png_deterministic_metadata_free_and_gated() {
+    let page_html = "<!DOCTYPE html><html><head><title>Capture</title></head><body>\
+        <h1>Standup notes</h1><p>Visible agenda item</p>\
+        <p style=\"display:none\">SECRET hidden injection</p>\
+        </body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    let (mut child, client, _push_rx, _modal_rx, shm_dir) =
+        spawn_renderer_with_push("capture_png").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to capture page");
+    let snap = client.snapshot(false).await.expect("snapshot");
+
+    let first = client
+        .capture_frame_png(&mut policy, snap.epoch, 800, 600, 1.0)
+        .await
+        .expect("capture png");
+    assert_eq!((first.width, first.height), (800, 600));
+    assert_eq!(first.epoch, snap.epoch);
+    assert!(first.png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG magic");
+    assert_eq!(
+        first.sha256,
+        compositor::raster::sha256_hex(&first.png),
+        "sha256 covers the PNG bytes"
+    );
+    let chunks = compositor::raster::png_chunk_types(&first.png);
+    for forbidden in ["tIME", "tEXt", "zTXt", "iTXt"] {
+        assert!(
+            !chunks.iter().any(|c| c == forbidden),
+            "metadata chunk {forbidden} must not be present: {chunks:?}"
+        );
+    }
+
+    let second = client
+        .capture_frame_png(&mut policy, snap.epoch, 800, 600, 1.0)
+        .await
+        .expect("capture png again");
+    assert_eq!(first.png, second.png, "capture must be byte-identical");
+
+    // Stale epoch: denied by policy, never reaches renderer.
+    let stale = client
+        .capture_frame_png(
+            &mut policy,
+            ipc_proto::types::DomEpoch(snap.epoch.0 + 99),
+            800,
+            600,
+            1.0,
+        )
+        .await;
+    assert!(stale.is_err(), "stale-epoch capture must be denied");
+
+    // Oversized viewport: denied by policy.
+    let oversized = client
+        .capture_frame_png(&mut policy, snap.epoch, 100_000, 100_000, 1.0)
+        .await;
+    assert!(oversized.is_err(), "oversized capture must be denied");
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

@@ -1,0 +1,48 @@
+{
+  "fixture": "example_equivalent",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "765ceb031bc05ec197c252ae5c96476f41323d3496d0ed8cb7ebfdba4dca3786",
+  "rgba_sha256": "0f6064d8648aa2f19118cce02c82435f9486ca7071db645c587d583ecc37887d",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Heading { level: 1 }",
+      "name": "Example Domain",
+      "x": 372.0,
+      "y": 112.0,
+      "width": 536.0,
+      "height": 20.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.",
+      "x": 372.0,
+      "y": 132.0,
+      "width": 536.0,
+      "height": 60.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "More information...",
+      "x": 372.0,
+      "y": 192.0,
+      "width": 536.0,
+      "height": 20.0
+    },
+    {
+      "id": 4,
+      "role": "Link",
+      "name": "More information...",
+      "x": 372.0,
+      "y": 192.0,
+      "width": 536.0,
+      "height": 20.0
+    }
+  ],
+  "snapshot": "1 Heading { level: 1 } \"Example Domain\" 372.0,112.0 536.0x20.0\n2 Text \"This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.\" 372.0,132.0 536.0x60.0\n3 Text \"More information...\" 372.0,192.0 536.0x20.0\n4 Link \"More information...\" 372.0,192.0 536.0x20.0"
+}

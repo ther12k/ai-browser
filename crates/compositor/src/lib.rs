@@ -1,3 +1,4 @@
+pub mod raster;
 pub mod shm;
 pub mod som_overlay;
 

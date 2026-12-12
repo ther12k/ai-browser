@@ -19,3 +19,18 @@ cssparser-macros 0.7.1, dtoa-short 0.3.5 (transitive via cssparser)
 html5ever 0.40 (crates/dom_css only, PR #71)
   License: MIT OR Apache-2.0
   Source: https://github.com/servo/html5ever
+
+DejaVu Sans (crates/compositor/assets/DejaVuSans.ttf, headless PNG sequence)
+  License: DejaVu Fonts License (permissive; Bitstream Vera /
+  Arev derived). Copyright (c) 2003 by Bitstream, Inc. and
+  the DejaVu authors. Vendored unmodified as the pinned
+  capture/CI typeface; SHA-256
+  ae7b7855e115a5966d8b1b3f80f254ccc117ec86f9965e202ee2940453837280
+  is asserted in compositor tests.
+
+fontdue 0.9 (crates/compositor only, headless PNG sequence)
+  License: MIT OR Apache-2.0 OR Zlib
+  Used unmodified for deterministic glyph rasterization.
+
+sha2 0.10 (crates/compositor, headless PNG sequence)
+  License: MIT OR Apache-2.0

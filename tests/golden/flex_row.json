@@ -1,0 +1,66 @@
+{
+  "fixture": "flex_row",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "2d8474eabccaee80e20b034bcf1398a00b770e3ae5a9f75221c85b7774093220",
+  "rgba_sha256": "d29712f50489c4ef8009a9a74714736274d30a9054c45f31691c91303979a028",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Heading { level: 2 }",
+      "name": "Agenda",
+      "x": 52.0,
+      "y": 52.0,
+      "width": 140.0,
+      "height": 25.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Three topics today.",
+      "x": 52.0,
+      "y": 85.0,
+      "width": 140.0,
+      "height": 35.0
+    },
+    {
+      "id": 3,
+      "role": "Heading { level: 2 }",
+      "name": "Blockers",
+      "x": 248.0,
+      "y": 52.0,
+      "width": 140.0,
+      "height": 25.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "None reported.",
+      "x": 248.0,
+      "y": 85.0,
+      "width": 140.0,
+      "height": 18.0
+    },
+    {
+      "id": 5,
+      "role": "Heading { level: 2 }",
+      "name": "Actions",
+      "x": 444.0,
+      "y": 52.0,
+      "width": 140.0,
+      "height": 25.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "Ship the capture gate.",
+      "x": 444.0,
+      "y": 85.0,
+      "width": 140.0,
+      "height": 35.0
+    }
+  ],
+  "snapshot": "1 Heading { level: 2 } \"Agenda\" 52.0,52.0 140.0x25.0\n2 Text \"Three topics today.\" 52.0,85.0 140.0x35.0\n3 Heading { level: 2 } \"Blockers\" 248.0,52.0 140.0x25.0\n4 Text \"None reported.\" 248.0,85.0 140.0x18.0\n5 Heading { level: 2 } \"Actions\" 444.0,52.0 140.0x25.0\n6 Text \"Ship the capture gate.\" 444.0,85.0 140.0x35.0"
+}

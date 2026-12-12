@@ -7,8 +7,8 @@ use compositor::shm::ShmFrameStore;
 use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    ActionError, ActionOutcome, AgentAction, IpcEnvelope, MouseButton, RendererToShell,
-    ShellToRenderer,
+    ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, IpcEnvelope,
+    MouseButton, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
 use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
@@ -421,6 +421,68 @@ impl RendererState {
     /// Paint-order software rasterizer emitting a real RGBA frame into
     /// shared memory: white clear, then each visible box back-to-front
     /// with its effective background colour (see `raster::rasterize_layout`).
+    /// Deterministic headless capture (PR #73): relayout at
+    /// the requested viewport (without mutating session
+    /// viewport/epoch), build the taint-gated display list,
+    /// rasterize with the CPU backend, encode metadata-free
+    /// PNG. Stale epoch and out-of-cap viewports are
+    /// rejected, never silently captured.
+    fn capture_frame_png(
+        &self,
+        expected_epoch: DomEpoch,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> Result<CapturedFramePng, CaptureError> {
+        if expected_epoch != self.epoch {
+            return Err(CaptureError::StaleEpoch {
+                expected: expected_epoch,
+                actual: self.epoch,
+            });
+        }
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport_width as f32,
+            height: viewport_height as f32,
+        };
+        let mut diag = CssDiagnostics::new(self.epoch);
+        let tree = SemanticExtractor::layout_document_with_diagnostics(
+            &self.doc,
+            viewport,
+            self.epoch,
+            &mut diag,
+        );
+        let list =
+            layout::display_list::build_display_list(&tree, viewport, self.scroll_offset);
+        let mut backend = compositor::raster::CpuRasterBackend::new()
+            .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
+        let frame = compositor::raster::RasterBackend::rasterize(
+            &mut backend,
+            &list,
+            compositor::raster::RasterTarget {
+                width: viewport_width,
+                height: viewport_height,
+                scale,
+            },
+        )
+        .map_err(|err| match err {
+            compositor::raster::RasterError::TargetOutOfBounds(w, h, _) => {
+                CaptureError::ViewportOutOfBounds { width: w, height: h }
+            }
+            other => CaptureError::RasterFailed(other.to_string()),
+        })?;
+        let png = compositor::raster::encode_png(&frame)
+            .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
+        Ok(CapturedFramePng {
+            sha256: compositor::raster::sha256_hex(&png),
+            png,
+            width: frame.width,
+            height: frame.height,
+            epoch: self.epoch,
+        })
+    }
+
     fn rasterize_to_shm(&self) -> Option<ipc_proto::types::ShmFrameDescriptor> {
         let (w, h, rgba) =
             raster::rasterize_layout(&self.layout_tree, self.viewport, self.scroll_offset);
@@ -796,6 +858,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .await?;
                 }
+            }
+            ShellToRenderer::CaptureFramePng {
+                expected_epoch,
+                viewport_width,
+                viewport_height,
+                scale,
+            } => {
+                let result = state.capture_frame_png(
+                    expected_epoch,
+                    viewport_width,
+                    viewport_height,
+                    scale,
+                );
+                write_frame(
+                    &mut stream,
+                    &IpcEnvelope {
+                        tab_id,
+                        request_id: req_id,
+                        payload: RendererToShell::FramePngCapture(result),
+                    },
+                )
+                .await?;
             }
             ShellToRenderer::WaitForNetworkIdle { quiet_window_ms, timeout_ms } => {
                 let (timed_out, in_flight_requests) =

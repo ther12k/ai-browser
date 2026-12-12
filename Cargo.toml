@@ -8,6 +8,7 @@ members = [
     "crates/js_runtime",
     "crates/compositor",
     "crates/ai_bridge",
+    "crates/diff_harness",
     "bins/browser_shell",
     "bins/tab_renderer",
 ]
@@ -32,6 +33,8 @@ postcard = { version = "1", features = ["use-std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
 thiserror = "2"
 png = "0.17"
+fontdue = "0.9"
+sha2 = "0.10"
 taffy = "0.7"
 boa_engine = "0.20"
 tracing = "0.1"

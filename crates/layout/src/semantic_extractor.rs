@@ -5,7 +5,8 @@ use ipc_proto::types::{
     VisibilityState,
 };
 use crate::paint_order::{
-    build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PositionKind,
+    build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
+    PositionKind,
 };
 use crate::style_parser::{
     cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
@@ -124,12 +125,22 @@ impl SemanticExtractor {
             .collect();
 
         // 2. Build the taffy tree mirroring the DOM (post-order via recursion).
-        let mut taffy = taffy::TaffyTree::new();
+        // Text leaves carry a measure context so wrapped text
+        // reserves its real multi-line height (PR #73: the
+        // old fixed single-line estimate made painted text
+        // overlap following siblings).
+        #[derive(Clone)]
+        struct TextMeasure {
+            text: String,
+            font_size_px: f32,
+            line_height_mult: f32,
+        }
+        let mut taffy: taffy::TaffyTree<TextMeasure> = taffy::TaffyTree::new();
         let mut dom_to_taffy: HashMap<DomNodeId, taffy::NodeId> = HashMap::new();
         fn build_node(
             doc: &Document,
             resolved: &[ResolvedStyle],
-            taffy: &mut taffy::TaffyTree<()>,
+            taffy: &mut taffy::TaffyTree<TextMeasure>,
             dom_to_taffy: &mut HashMap<DomNodeId, taffy::NodeId>,
             viewport: Rect,
             dom_id: DomNodeId,
@@ -147,14 +158,8 @@ impl SemanticExtractor {
                     width: taffy::Dimension::Length(viewport.width),
                     height: taffy::Dimension::Length(viewport.height),
                 };
-            } else if let NodeKind::Text(text) = &node.kind {
-                // Text leaves have no intrinsic size in taffy; give them an
-                // estimated size so parents size to their content.
-                let (w, h) = text_size_estimate(text, res.font_size_px);
-                style.size = taffy::Size {
-                    width: taffy::Dimension::Length(w),
-                    height: taffy::Dimension::Length(h),
-                };
+            } else if matches!(node.kind, NodeKind::Text(_)) {
+                // Sized by the measure function below.
             } else if children.is_empty() {
                 // Sized leaf elements with no explicit size and no children
                 // (e.g. an empty <button> or <input>) get a usable default
@@ -189,7 +194,16 @@ impl SemanticExtractor {
                     }
                 }
             }
-            let taffy_id = if children.is_empty() {
+            let taffy_id = if let NodeKind::Text(text) = &node.kind {
+                taffy.new_leaf_with_context(
+                    style,
+                    TextMeasure {
+                        text: text.clone(),
+                        font_size_px: res.font_size_px,
+                        line_height_mult: res.parsed.line_height.unwrap_or(1.25),
+                    },
+                )
+            } else if children.is_empty() {
                 taffy.new_leaf(style)
             } else {
                 taffy.new_with_children(style, &children)
@@ -208,11 +222,51 @@ impl SemanticExtractor {
         );
 
         // 3. Compute layout against the viewport.
-        let _ = taffy.compute_layout(
+        let _ = taffy.compute_layout_with_measure(
             root_taffy,
             taffy::Size {
                 width: taffy::AvailableSpace::Definite(viewport.width),
                 height: taffy::AvailableSpace::Definite(viewport.height),
+            },
+            |known, available, _node_id, context, _style| {
+                let Some(ctx) = context else {
+                    return taffy::Size::ZERO;
+                };
+                let (text_w, line_h) =
+                    text_size_estimate(&ctx.text, ctx.font_size_px);
+                let line_h = line_h / 1.25 * ctx.line_height_mult;
+                let avail_w = known.width.or(match available.width {
+                    taffy::AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                match avail_w {
+                    Some(w) if w > 0.0 && text_w > w => {
+                        // Greedy word wrap estimate, mirroring
+                        // the rasterizer's line breaking.
+                        let char_w = ctx.font_size_px * 0.55;
+                        let mut lines = 1.0f32;
+                        let mut line_w = 0.0f32;
+                        for word in ctx.text.split_whitespace() {
+                            let word_w =
+                                word.chars().count() as f32 * char_w;
+                            let sep = if line_w > 0.0 { char_w } else { 0.0 };
+                            if line_w > 0.0 && line_w + sep + word_w > w {
+                                lines += 1.0;
+                                line_w = word_w;
+                            } else {
+                                line_w += sep + word_w;
+                            }
+                        }
+                        taffy::Size {
+                            width: known.width.unwrap_or(w),
+                            height: known.height.unwrap_or(lines * line_h),
+                        }
+                    }
+                    _ => taffy::Size {
+                        width: known.width.unwrap_or(text_w),
+                        height: known.height.unwrap_or(line_h),
+                    },
+                }
             },
         );
 
@@ -329,6 +383,32 @@ impl SemanticExtractor {
                 || res.effective_opacity < 1.0
                 || (res.parsed.z_index.is_some() && position != PositionKind::Static);
 
+            // Paint defaults a real UA sheet would give:
+            // headings bold, links underlined, unless CSS
+            // said otherwise.
+            let paint = PaintStyle {
+                background_color: res.parsed.background_color,
+                border_radius_px: match res.parsed.border_radius {
+                    Some(crate::style_parser::LengthSpec::Px(px)) => px,
+                    Some(crate::style_parser::LengthSpec::Percent(frac)) => {
+                        frac * border_box.width.min(border_box.height)
+                    }
+                    _ => 0.0,
+                },
+                text_align: res
+                    .parsed
+                    .text_align
+                    .unwrap_or(crate::style_parser::TextAlignValue::Left),
+                bold: res.parsed.font_weight_bold.unwrap_or(matches!(
+                    node.role,
+                    Some(SemanticRole::Heading { .. })
+                )),
+                underline: res
+                    .parsed
+                    .text_underline
+                    .unwrap_or(matches!(node.role, Some(SemanticRole::Link))),
+                line_height_mult: res.parsed.line_height.unwrap_or(1.25),
+            };
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -351,6 +431,8 @@ impl SemanticExtractor {
                 paints_opaque_surface: interactive || in_top_layer,
                 blocks_pointer_events: interactive || in_top_layer,
                 style,
+                paint,
+                is_text: matches!(node.kind, NodeKind::Text(_)),
             });
         }
 
