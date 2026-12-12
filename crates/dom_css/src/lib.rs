@@ -937,6 +937,19 @@ impl Document {
         }
     }
 
+    /// Returns `true` if element `id` owns at least one
+    /// attribute. `false` for out-of-range ids and non-elements
+    /// (Task 41).
+    pub fn has_attributes(&self, id: DomNodeId) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => !attrs.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Returns the tag name of element `id` in ASCII uppercase (e.g.
     /// "DIV", "BUTTON"), or `None` for out-of-range ids and
     /// non-elements (Task 30).
@@ -1200,6 +1213,32 @@ impl Document {
             .position(|c| *c == target)
             .and_then(|i| self.nodes[parent.0].children.get(i + 1).copied());
         self.insert_before(parent, new_node, next_child)
+    }
+
+    /// Inserts `new_node` adjacent to `target` at `position`,
+    /// unifying the Tasks 38–40 insertion helpers under the
+    /// standard DOM API. `position` is matched case-insensitively
+    /// (ASCII): "beforebegin" delegates to
+    /// `insert_before_sibling`, "afterbegin" to `prepend_child`,
+    /// "beforeend" to `append_child_node`, and "afterend" to
+    /// `insert_after_sibling`, so all their guards (valid index,
+    /// parent range, self no-op, cycle guard, move semantics)
+    /// apply automatically. Any other position (including an
+    /// empty string) returns `false` without mutating and without
+    /// panicking. (Task 41.)
+    pub fn insert_adjacent_element(
+        &mut self,
+        target: DomNodeId,
+        position: &str,
+        new_node: DomNodeId,
+    ) -> bool {
+        match position.to_ascii_lowercase().as_str() {
+            "beforebegin" => self.insert_before_sibling(target, new_node),
+            "afterbegin" => self.prepend_child(target, new_node),
+            "beforeend" => self.append_child_node(target, new_node),
+            "afterend" => self.insert_after_sibling(target, new_node),
+            _ => false,
+        }
     }
 
     /// Inserts `new_child` as the first child of `parent`.

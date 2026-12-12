@@ -1259,7 +1259,8 @@ fn build_event_object(
 /// `toggleAttribute` / `getAttributeNames` (Task 37), plus
 /// `before` / `after` (Task 38), plus
 /// `prepend` / `replaceWith` (Task 39), plus
-/// `append` / `replaceChildren` (Task 40).
+/// `append` / `replaceChildren` (Task 40),
+/// plus `insertAdjacentElement` / `hasAttributes` (Task 41).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1978,6 +1979,26 @@ fn build_element_object(
         0,
     );
     init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.hasAttributes()` (Task 41): `true` when
+            // this element owns at least one attribute. Works on
+            // connected and detached elements, consistent with
+            // `getAttribute` / `hasAttribute` /
+            // `getAttributeNames` (no `is_connected` gate).
+            // Read-only: never marks the DOM dirty. No active
+            // document is `false`.
+            let has = match bridge.active_doc() {
+                Some(doc) => unsafe { (*doc).has_attributes(id) },
+                None => false,
+            };
+            Ok(JsValue::from(has))
+        }),
+        js_string!("hasAttributes"),
+        0,
+    );
+    init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
@@ -2254,6 +2275,49 @@ fn build_element_object(
         }),
         js_string!("replaceChildren"),
         1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.insertAdjacentElement(position, element)`
+            // (Task 41): unifies the Tasks 38–40 insertion
+            // helpers under the standard DOM API. A non-string,
+            // missing, or empty position, a missing or non-handle
+            // element, no active document, or a helper failure
+            // (invalid position, detached target for
+            // beforebegin/afterend, self, cycle) returns `null`
+            // without mutating the DOM and without panicking. On
+            // success the DOM is marked dirty only when a
+            // connected element was actually changed, and the
+            // handle for the inserted element is returned (the
+            // first binding in the loop to return a handle on
+            // success instead of `undefined`).
+            let Some(pos) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            if pos.is_empty() {
+                return Ok(JsValue::null());
+            }
+            let Some(child_id) = child_node_id(args.get_or_undefined(1), ctx) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let affects_live = unsafe { (*doc).is_connected(id) }
+                || unsafe { (*doc).is_connected(child_id) };
+            let inserted = unsafe { (*doc).insert_adjacent_element(id, &pos, child_id) };
+            if !inserted {
+                return Ok(JsValue::null());
+            }
+            if affects_live {
+                bridge.mutated.set(true);
+            }
+            Ok(build_element_object(ctx, bridge, child_id).into())
+        }),
+        js_string!("insertAdjacentElement"),
+        2,
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
@@ -6056,6 +6120,160 @@ mod tests {
         assert!(
             !mutated,
             "detached-to-detached move must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_insert_adjacent_element_and_has_attributes_work_accurately() {
+        let mut doc = doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
+        let mut js = JsRuntime::new(100_000);
+        // `hasAttributes()` reflects attribute presence on
+        // connected and detached elements, and the four
+        // `insertAdjacentElement` positions (two of them
+        // mixed-case, proving the ASCII case-insensitive match)
+        // place elements exactly where the standard API says,
+        // each returning the inserted element's handle. The
+        // creation/setAttribute calls mark the DOM dirty
+        // unconditionally (Tasks 29–37), so this eval is dirty
+        // by construction (Task 41).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 const box = document.getElementById('box'); \
+                 if (box.hasAttributes() !== true) { throw new Error('box must have attributes (id)'); } \
+                 const plain = document.createElement('span'); \
+                 if (plain.hasAttributes() !== false) { throw new Error('plain span must have no attributes'); } \
+                 plain.setAttribute('data-k', '1'); \
+                 if (plain.hasAttributes() !== true) { throw new Error('plain must have attributes after setAttribute'); } \
+                 const pre = document.createElement('span'); \
+                 pre.setAttribute('id', 'pre'); pre.textContent = 'Pre'; \
+                 const first = document.createElement('span'); \
+                 first.setAttribute('id', 'first'); first.textContent = 'First'; \
+                 const last = document.createElement('span'); \
+                 last.setAttribute('id', 'last'); last.textContent = 'Last'; \
+                 const post = document.createElement('span'); \
+                 post.setAttribute('id', 'post'); post.textContent = 'Post'; \
+                 const rPre = box.insertAdjacentElement('beforebegin', pre); \
+                 if (rPre === null || rPre.getAttribute('id') !== 'pre') { throw new Error('beforebegin must return the pre handle'); } \
+                 const rFirst = box.insertAdjacentElement('AFTERBEGIN', first); \
+                 if (rFirst === null || rFirst.getAttribute('id') !== 'first') { throw new Error('AFTERBEGIN must return the first handle'); } \
+                 const rLast = box.insertAdjacentElement('beforeend', last); \
+                 if (rLast === null || rLast.getAttribute('id') !== 'last') { throw new Error('beforeend must return the last handle'); } \
+                 const rPost = box.insertAdjacentElement('AfterEnd', post); \
+                 if (rPost === null || rPost.getAttribute('id') !== 'post') { throw new Error('AfterEnd must return the post handle'); } \
+                 const wkids = wrap.children; \
+                 if (wkids.length !== 3 || wkids[0].getAttribute('id') !== 'pre' || wkids[1].getAttribute('id') !== 'box' || wkids[2].getAttribute('id') !== 'post') { throw new Error('wrap.children must be [pre, box, post]'); } \
+                 const bkids = box.children; \
+                 if (bkids.length !== 3 || bkids[0].getAttribute('id') !== 'first' || bkids[1].getAttribute('id') !== 'mid' || bkids[2].getAttribute('id') !== 'last') { throw new Error('box.children must be [first, mid, last]'); }",
+            )
+            .expect("insertAdjacentElement/hasAttributes script must run");
+        assert!(
+            mutated,
+            "insertAdjacentElement on connected elements must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_insert_adjacent_element_enforces_guards_and_detached_behavior() {
+        let mut doc = doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
+        let mut js = JsRuntime::new(100_000);
+        // The guard eval must not create anything itself:
+        // `createElement` marks the DOM dirty unconditionally
+        // (Tasks 29–37), so the `extra` handle is created in
+        // this setup eval and stashed on `globalThis`.
+        js.eval_script(
+            &mut doc,
+            "const guardExtra = document.createElement('span'); \
+             guardExtra.setAttribute('id', 'extra'); \
+             globalThis.__guardExtra = guardExtra;",
+        )
+        .expect("guard extra creation script must run");
+        // Invalid positions, non-string arguments, self
+        // insertion, and inserting an ancestor are all safe
+        // no-ops returning null: the tree stays [box] / [mid]
+        // and the DOM stays clean (Task 41).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 const box = document.getElementById('box'); \
+                 const mid = document.getElementById('mid'); \
+                 const extra2 = globalThis.__guardExtra; \
+                 if (box.insertAdjacentElement('invalid', extra2) !== null) { throw new Error('invalid position must return null'); } \
+                 if (box.insertAdjacentElement(123, extra2) !== null) { throw new Error('non-string position must return null'); } \
+                 if (box.insertAdjacentElement('beforeend', 123) !== null) { throw new Error('non-handle element must return null'); } \
+                 if (box.insertAdjacentElement('afterbegin', box) !== null) { throw new Error('self insertion must return null'); } \
+                 if (mid.insertAdjacentElement('beforeend', box) !== null) { throw new Error('ancestor insertion must return null'); } \
+                 const wkids = wrap.children; \
+                 if (wkids.length !== 1 || wkids[0].getAttribute('id') !== 'box') { throw new Error('guard no-ops must leave wrap [box] intact'); } \
+                 const bkids = box.children; \
+                 if (bkids.length !== 1 || bkids[0].getAttribute('id') !== 'mid') { throw new Error('guard no-ops must leave box [mid] intact'); }",
+            )
+            .expect("insertAdjacentElement guard script must run");
+        assert!(
+            !mutated,
+            "insertAdjacentElement guard no-ops must not mark dom_mutated"
+        );
+        // Detached elements: a ghost div (with an id, so
+        // `hasAttributes()` is true) and a plain span (no
+        // attributes) are created in one eval and stashed on
+        // `globalThis` (Tasks 30/32 split-eval pattern).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const extra = document.createElement('span'); \
+             globalThis.__ghost = ghost; \
+             globalThis.__extra = extra;",
+        )
+        .expect("ghost creation script must run");
+        // `beforebegin` on a parentless ghost returns null
+        // (`insert_before_sibling` guard), while `beforeend`
+        // succeeds inside the detached subtree and returns a
+        // handle — but because ghost is not connected, neither
+        // call marks the DOM dirty.
+        // `extra3`, not `extra2`: top-level `const` bindings
+        // persist across evals in the shared Boa global lexical
+        // environment, and `extra2` was already declared in the
+        // guard eval above — redeclaring it is a SyntaxError
+        // (Tasks 29–40 pitfall).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 const extra3 = globalThis.__extra; \
+                 if (ghost2.hasAttributes() !== true) { throw new Error('ghost must have attributes (id)'); } \
+                 if (extra3.hasAttributes() !== false) { throw new Error('plain extra must have no attributes'); } \
+                 if (ghost2.insertAdjacentElement('beforebegin', extra3) !== null) { throw new Error('beforebegin on a detached ghost must return null'); } \
+                 if (ghost2.insertAdjacentElement('beforeend', extra3) === null) { throw new Error('beforeend on a detached ghost must return a handle'); }",
+            )
+            .expect("detached ghost insertAdjacentElement script must run");
+        assert!(
+            !mutated,
+            "insertAdjacentElement on detached elements must not mark dom_mutated"
+        );
+        // The detached `beforeend` really attached extra under
+        // ghost: `children` / `parentElement` are gated by
+        // connectedness (Task 27), so they read empty while
+        // detached — attach ghost to the connected wrap in a
+        // final eval and the subtree becomes observable as one
+        // child (Task 39/40 pattern).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap2 = document.getElementById('wrap'); \
+                 const ghost3 = globalThis.__ghost; \
+                 wrap2.appendChild(ghost3); \
+                 const gkids = ghost3.children; \
+                 if (gkids.length !== 1) { throw new Error('detached ghost insertAdjacentElement(beforeend) must leave ghost with one child once attached'); }",
+            )
+            .expect("detached ghost attach script must run");
+        assert!(
+            mutated,
+            "attaching the ghost to the connected wrap must mark dom_mutated"
         );
     }
 
