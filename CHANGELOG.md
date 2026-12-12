@@ -5,6 +5,24 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+- Medium CSS bug bundle (#73 #74 #75, found by Dot's static
+  review of `main` after PR #72; each reproduced with a
+  failing test first, one commit per bug, all in
+  `dom_css::style_parser`): `z-index: auto` now resets an
+  earlier numeric winner instead of being dropped (#73);
+  the `@media` conjunction keyword is ASCII case-insensitive
+  (`AnD`/`aNd` work like `and`/`AND`; standalone-token,
+  paren-depth-zero split, so idents containing `and` and
+  leading/trailing/doubled `and` stay unknown/never-match)
+  (#74); `opacity` percentages apply (`50%` -> `0.5`,
+  clamped) via one shared `parse_opacity` for validation and
+  application, which also rejects non-finite `NaN`/`inf`
+  spellings so they cannot reach `effective_opacity` and
+  slip past the low-opacity taint check (#75). Invalid
+  values still keep the earlier cascade winner in all three
+  cases. 3 new tests; workspace 262 -> 265 tests.
+
 ### Added
 - Headless PNG (ADR-0065): deterministic CPU raster
   backend trait in `compositor` (fontdue + pinned

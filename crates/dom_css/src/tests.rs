@@ -1301,3 +1301,141 @@ fn stylesheet_deeply_nested_value_rejected_siblings_apply() {
     let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
     assert_eq!(style.color.map(|c| c.r), Some(255));
 }
+
+#[test]
+fn z_index_auto_after_numeric_resets_to_none() {
+    // Issue #73: `z-index: auto` is the valid initial value and
+    // must reset an earlier numeric winner, not be dropped.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { z-index: 5; } div { z-index: auto; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        None,
+        "later z-index:auto resets the earlier numeric value"
+    );
+    // Keyword case is insignificant.
+    let sheet = Stylesheet::parse("div { z-index: 5; z-index: AUTO; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        None,
+        "z-index:AUTO also resets"
+    );
+    // An invalid value still keeps the earlier winner.
+    let sheet = Stylesheet::parse("div { z-index: 5; z-index: bogus; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).z_index,
+        Some(5),
+        "invalid z-index keeps the fallback"
+    );
+}
+
+#[test]
+fn media_query_mixed_case_and_matches_inside_range() {
+    // Issue #74: the `and` keyword is ASCII case-insensitive;
+    // mixed-case forms must conjoin conditions like `and`/`AND`.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; } \
+         @media (min-width: 601px) AnD (max-width: 900px) { div { width: 50px; } } \
+         @media screen aNd (max-width: 600px) { div { height: 10px; } }",
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 800.0).width,
+        Some(DimensionSpec::Length(50.0)),
+        "AnD-combined range matches inside it"
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "AnD-combined range does not match above it"
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 500.0).height,
+        Some(DimensionSpec::Length(10.0)),
+        "screen aNd (max-width) matches below the breakpoint"
+    );
+    // Every spelling behaves identically on both sides of the
+    // range thresholds.
+    for spelling in ["and", "AND", "AnD", "aNd"] {
+        let css = format!(
+            "div {{ width: 100px; }} \
+             @media (min-width: 601px) {spelling} (max-width: 900px) \
+             {{ div {{ width: 50px; }} }}"
+        );
+        let sheet = Stylesheet::parse(&css);
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 800.0).width,
+            Some(DimensionSpec::Length(50.0)),
+            "{spelling}: matches inside the range"
+        );
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 500.0).width,
+            Some(DimensionSpec::Length(100.0)),
+            "{spelling}: no match below the range"
+        );
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 1280.0).width,
+            Some(DimensionSpec::Length(100.0)),
+            "{spelling}: no match above the range"
+        );
+    }
+    // Unknown features still never match, mixed-case `and` or not,
+    // and `and` inside a longer ident is not a conjunction.
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; } \
+         @media (hover: hover) AnD (max-width: 600px) { div { width: 50px; } } \
+         @media (orientation: landscape) { div { height: 10px; } }",
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 500.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "unknown feature with AnD still never matches"
+    );
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 500.0).height, None);
+}
+
+#[test]
+fn opacity_percentage_value_applies_as_fraction() {
+    // Issue #75: `opacity: 50%` is a valid <alpha-value> and
+    // must apply as 0.5, not validate-then-drop.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { opacity: 50%; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity,
+        Some(0.5),
+        "opacity:50% applies as 0.5"
+    );
+    // Percentage overrides an earlier numeric winner and clamps
+    // to 0..=1 like the numeric form.
+    let sheet = Stylesheet::parse("div { opacity: 0.9; opacity: 25%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.25));
+    let sheet = Stylesheet::parse("div { opacity: 150%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(1.0));
+    let sheet = Stylesheet::parse("div { opacity: 0%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.0));
+    // Inline cascade: an inline percentage beats the stylesheet
+    // numeric winner (same apply_declaration path).
+    let sheet = Stylesheet::parse("div { opacity: 0.9; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("style".to_string(), "opacity: 50%".to_string());
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 1280.0).opacity,
+        Some(0.5),
+        "inline opacity:50% wins over stylesheet opacity:0.9"
+    );
+    // Non-finite values are not valid <alpha-value>s: they must
+    // not apply (a NaN effective opacity would slip past the
+    // low-opacity taint check, whose comparisons are all false).
+    let sheet = Stylesheet::parse("div { opacity: 0.2; opacity: NaN; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.2));
+    // An invalid percentage keeps the earlier winner.
+    let sheet = Stylesheet::parse("div { opacity: 0.2; opacity: bogus%; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity,
+        Some(0.2),
+        "invalid opacity keeps the fallback"
+    );
+}
