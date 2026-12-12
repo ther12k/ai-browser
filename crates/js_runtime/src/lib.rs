@@ -1045,7 +1045,9 @@ fn build_event_object(
 /// Element handle returned by `document.getElementById`,
 /// `document.querySelector`, and `document.createElement`: `setText`,
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
-/// `addClass`, `removeClass`, `toggleClass`.
+/// `addClass`, `removeClass`, `toggleClass`, plus subtree-scoped
+/// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
+/// `closest` (Task 26).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1355,6 +1357,52 @@ fn build_element_object(
             Ok(build_js_array(ctx, bridge, &ids))
         }),
         js_string!("querySelectorAll"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.matches` (Task 26): whether this element
+            // matches a simple selector. A non-string or missing
+            // selector, no active document, or a detached element
+            // is `false` — never a panic, and never `ToString`
+            // coercion (`arg_string_strict`).
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(false));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.matches_selector(id, &selector)))
+        }),
+        js_string!("matches"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.closest` (Task 26): the nearest ancestor
+            // (or the element itself) matching a simple selector,
+            // as a fresh element handle — or `null` when nothing
+            // matches. A non-string or missing selector, no active
+            // document, or a detached element is `null`, never a
+            // panic.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.closest(id, &selector) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("closest"),
         1,
     );
     init.build()
@@ -2857,6 +2905,59 @@ mod tests {
         assert!(
             result.is_ok(),
             "element-scoped queries must complete without error, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_matches_and_closest_resolve_self_and_ancestors() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\" class=\"panel\"><section id=\"mid\">\
+             <button id=\"btn\" class=\"action\">Go</button></section></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `matches` checks the element itself; `closest` starts at
+        // the element itself and walks up. Invalid and non-string
+        // selectors are `false` / `null`, never an error (Task 26).
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             if (btn.matches('.action') !== true) { throw new Error('btn must match .action'); } \
+             if (btn.matches('#btn') !== true) { throw new Error('btn must match #btn'); } \
+             if (btn.matches('button') !== true) { throw new Error('btn must match button'); } \
+             if (btn.matches('.panel') !== false) { throw new Error('btn must not match .panel'); } \
+             if (btn.closest('.action').getAttribute('id') !== 'btn') { throw new Error('closest .action must be self'); } \
+             if (btn.closest('.panel').getAttribute('id') !== 'outer') { throw new Error('closest .panel must be #outer'); } \
+             if (btn.closest('.missing') !== null) { throw new Error('closest .missing must be null'); } \
+             if (btn.matches('') !== false) { throw new Error('empty selector matches must be false'); } \
+             if (btn.matches(123) !== false) { throw new Error('non-string matches must be false'); } \
+             if (btn.closest('') !== null) { throw new Error('empty selector closest must be null'); } \
+             if (btn.closest(123) !== null) { throw new Error('non-string closest must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "matches/closest must resolve self and ancestors, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_matches_and_closest_return_false_or_null_when_detached() {
+        let mut doc = doc_with("<html><body><div id=\"root\"></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // A dynamically created, never-appended element matches
+        // nothing and has no ancestor to climb to — even though its
+        // own id/class attributes are set (Task 26).
+        let result = js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); ghost.setAttribute('class', 'panel'); \
+             if (ghost.matches('.panel') !== false) { throw new Error('detached matches must be false'); } \
+             if (ghost.closest('.panel') !== null) { throw new Error('detached closest must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "detached matches/closest must be false/null, got {result:?}"
         );
     }
 

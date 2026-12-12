@@ -164,6 +164,46 @@ impl Document {
         self.collect_within(root, |n| matches_simple_selector(n, &parsed))
     }
 
+    /// Whether connected node `id` matches `selector` in the existing
+    /// `SimpleSelector` grammar (`#id`, `.class`, tag). Returns
+    /// `false` for invalid/empty selectors, out-of-range ids, and
+    /// disconnected nodes (Task 26). Reuses `parse_simple_selector`
+    /// / `matches_simple_selector`; the grammar is not expanded.
+    pub fn matches_selector(&self, id: DomNodeId, selector: &str) -> bool {
+        let Some(parsed) = parse_simple_selector(selector) else {
+            return false;
+        };
+        if !self.is_connected(id) {
+            return false;
+        }
+        matches_simple_selector(&self.nodes[id.0], &parsed)
+    }
+
+    /// First node on `id`'s own ancestor chain (starting at `id`
+    /// itself) matching `selector`, or `None` when nothing matches,
+    /// `id` is disconnected/out-of-range, or the selector is
+    /// empty/invalid (Task 26). The walk is capped at the arena
+    /// size, so a corrupted parent cycle can never loop forever.
+    pub fn closest(&self, id: DomNodeId, selector: &str) -> Option<DomNodeId> {
+        let Some(parsed) = parse_simple_selector(selector) else {
+            return None;
+        };
+        if !self.is_connected(id) {
+            return None;
+        }
+        let mut cur = id;
+        for _ in 0..=self.nodes.len() {
+            if matches_simple_selector(&self.nodes[cur.0], &parsed) {
+                return Some(cur);
+            }
+            match self.nodes[cur.0].parent {
+                Some(parent) => cur = parent,
+                None => return None,
+            }
+        }
+        None
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have
