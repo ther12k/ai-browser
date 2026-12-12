@@ -757,9 +757,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             ShellToRenderer::HumanScroll { delta_x, delta_y } => {
+                // Take Over wheel: move the offset AND present
+                // the new frame, or the visible page never
+                // updates (PR #65 review P2).
                 state.scroll_offset.0 = (state.scroll_offset.0 + delta_x).max(0.0);
                 state.scroll_offset.1 = (state.scroll_offset.1 + delta_y).max(0.0);
-                let _ = state.relayout_and_commit();
+                let (new_epoch, _) = state.relayout_and_commit();
+                state.push_epoch_advanced(&mut stream, new_epoch).await;
+                state.push_frame_presented(&mut stream, new_epoch).await;
             }
             ShellToRenderer::HumanKeyInput { key, modifiers: _ } => {
                 // Human Take Over typing: acts on the currently focused
