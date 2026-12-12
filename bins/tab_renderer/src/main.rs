@@ -12,8 +12,9 @@ use ipc_proto::messages::{
 };
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
 use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
+use layout::actionability::{check_actionability, Actionability};
 use layout::diff_ring::SemanticHistory;
-use layout::paint_order::{build_paint_list, hit_test_point, LayoutTree};
+use layout::paint_order::{build_paint_list, hit_test_topmost, interactive_ancestor, LayoutTree};
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
@@ -544,13 +545,60 @@ impl RendererState {
             ) {
                 return Err(ActionError::SensitiveFieldBlocked(node_id));
             }
-            let border_box = self
+            let target_box = self
                 .layout_tree
                 .boxes
                 .iter()
                 .find(|b| b.agent_id == Some(node_id))
-                .map(|b| b.border_box)
                 .ok_or(ActionError::NodeNotFound(node_id))?;
+            // PR4: a display:none target (own or ancestor)
+            // has no painted box to scroll to — the old
+            // code found its zero/stale layout box and
+            // scrolled to those coordinates anyway. Hidden
+            // targets refuse as NodeHidden. Occlusion does
+            // not block scrolling: making the node visible
+            // is the point of the action.
+            let mut display_none_chain = target_box.style.display_none;
+            let mut cursor = target_box.parent;
+            while !display_none_chain {
+                match cursor {
+                    Some(parent_id) => {
+                        let parent = self.layout_tree.get(parent_id);
+                        display_none_chain = parent.style.display_none;
+                        cursor = parent.parent;
+                    }
+                    None => break,
+                }
+            }
+            if display_none_chain {
+                return Err(ActionError::NodeNotFound(node_id));
+            }
+            if target_box.style.visibility_hidden
+                || target_box.style.aria_hidden
+                || target_box.style.effective_opacity < TaintFilterConfig::default().min_opacity
+            {
+                return Err(ActionError::NodeHidden(node_id));
+            }
+            let border_box = target_box.border_box;
+            if !border_box.x.is_finite()
+                || !border_box.y.is_finite()
+                || !border_box.width.is_finite()
+                || !border_box.height.is_finite()
+            {
+                return Err(ActionError::NodeNotFound(node_id));
+            }
+            // Fixed/top-layer boxes already live in viewport
+            // space; scrolling the document cannot move them
+            // into view and must not jump to their viewport
+            // coordinates as if they were document space.
+            if target_box.in_fixed_subtree {
+                let (new_epoch, _) = self.relayout_and_commit();
+                return Ok(ActionOutcome {
+                    new_epoch,
+                    triggered_navigation: false,
+                    focused_node: None,
+                });
+            }
             let (mut ox, mut oy) = self.scroll_offset;
             if border_box.width >= self.viewport.width || border_box.x < ox {
                 ox = border_box.x;
@@ -601,32 +649,83 @@ impl RendererState {
             }
         }
 
-        // Verify target is not occluded using paint-order hit testing before clicking.
-        if let AgentAction::Click { .. } = &action {
-            let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
-            let target_item = paint_list
-                .iter()
-                .find(|item| item.agent_id == Some(target_id))
-                .copied()
-                .ok_or(ActionError::NodeNotFound(target_id))?;
-
-            let cx =
-                target_item.clipped_viewport_rect.x + target_item.clipped_viewport_rect.width * 0.5;
-            let cy = target_item.clipped_viewport_rect.y
-                + target_item.clipped_viewport_rect.height * 0.5;
-            if target_item.clipped_viewport_rect.width < 1.0 {
+        // PR4 defense-in-depth: re-verify occlusion-aware
+        // actionability here, bound to the expected epoch,
+        // for every action that acts on the node — Click,
+        // TypeText, SelectOption, and Focus alike. Policy
+        // approval upstream never substitutes for this
+        // check, and a plain overlay div (transparent or
+        // opaque) blocks exactly as it would a human.
+        // Password and mouse-button rejections above keep
+        // their established precedence.
+        let actionability = check_actionability(
+            &self.layout_tree,
+            expected_epoch,
+            target_id,
+            self.viewport,
+            self.scroll_offset,
+        );
+        match actionability {
+            Actionability::Actionable { point } => {
+                // Clicks dispatch at the verified point:
+                // re-hit-test it as a final guard so the
+                // dispatched target is provably the topmost
+                // box there (or its ancestor control).
+                if matches!(action, AgentAction::Click { .. }) {
+                    let paint_list =
+                        build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+                    let target_box_id = self
+                        .layout_tree
+                        .boxes
+                        .iter()
+                        .find(|b| b.agent_id == Some(target_id))
+                        .map(|b| b.id)
+                        .ok_or(ActionError::NodeNotFound(target_id))?;
+                    match hit_test_topmost(&paint_list, point.0, point.1) {
+                        Some(hit)
+                            if self
+                                .layout_tree
+                                .is_ancestor_or_self(target_box_id, hit.box_id) => {}
+                        Some(hit) => {
+                            return Err(ActionError::NodeOccluded {
+                                target: target_id,
+                                occluded_by: hit.agent_id,
+                            });
+                        }
+                        // No hit at a verified point is a
+                        // refusal, never a pass (SPEC G13).
+                        None => {
+                            return Err(ActionError::NodeOccluded {
+                                target: target_id,
+                                occluded_by: None,
+                            });
+                        }
+                    }
+                }
+            }
+            Actionability::Occluded { by } => {
+                return Err(ActionError::NodeOccluded {
+                    target: target_id,
+                    occluded_by: by,
+                });
+            }
+            Actionability::Offscreen | Actionability::ZeroArea => {
                 return Err(ActionError::NodeOffscreen(target_id));
             }
-            if let Some(hit) = hit_test_point(&paint_list, cx, cy) {
-                if !self
-                    .layout_tree
-                    .is_ancestor_or_self(target_item.box_id, hit.box_id)
-                {
-                    return Err(ActionError::NodeOccluded {
-                        target: target_id,
-                        occluded_by: hit.agent_id,
-                    });
-                }
+            Actionability::Clipped => {
+                return Err(ActionError::NodeClipped(target_id));
+            }
+            Actionability::Hidden => {
+                return Err(ActionError::NodeHidden(target_id));
+            }
+            Actionability::Disabled => {
+                return Err(ActionError::NodeDisabled(target_id));
+            }
+            Actionability::NotInteractive => {
+                return Err(ActionError::NodeNotInteractive(target_id));
+            }
+            Actionability::StaleEpoch { expected, actual } => {
+                return Err(ActionError::StaleEpoch { expected, actual });
             }
         }
 
@@ -985,8 +1084,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // AI's PerformAction uses, including link navigation.
                 let paint_list =
                     build_paint_list(&state.layout_tree, state.viewport, state.scroll_offset);
-                if let Some(hit) = hit_test_point(&paint_list, x, y) {
-                    if let Some(target) = hit.agent_id {
+                // PR4: the topmost box wins, as in a real
+                // browser — an overlay swallows the click,
+                // and a span/text inside a button resolves
+                // to the button. A disabled control does
+                // not fire.
+                if let Some(hit) = hit_test_topmost(&paint_list, x, y) {
+                    let resolved = interactive_ancestor(&state.layout_tree, hit.box_id)
+                        .filter(|b| !b.disabled)
+                        .and_then(|b| b.agent_id);
+                    if let Some(target) = resolved {
                         if let Ok(report) = state.js.dispatch_synthetic_event(
                             &mut state.doc,
                             SyntheticEvent::Click { target },
@@ -1323,5 +1430,181 @@ mod tests {
         assert_eq!(history.go_back(), Some("about:blank"));
         assert_eq!(history.peek_back(), None, "back at the seed");
         assert_eq!(history.current(), "about:blank");
+    }
+
+    /// Renderer state over a local document, plus a dummy
+    /// IPC stream pair: `execute_action` only writes to
+    /// the stream on navigation, which these tests never
+    /// trigger. No network, no fixed sleeps.
+    async fn state_with_html(name: &str, html: &str) -> (RendererState, TcpStream, PathBuf) {
+        let shm_dir = std::env::temp_dir().join(format!(
+            "ai_browser_actionability_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&shm_dir);
+        std::fs::create_dir_all(&shm_dir).expect("create shm dir");
+        let mut state = RendererState::new(TabId(1), shm_dir.clone());
+        state.doc = Document::parse_simple_html("https://example.test/", html);
+        state.relayout_and_commit();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("listener addr");
+        let client = TcpStream::connect(addr).await.expect("connect loopback");
+        let (stream, _) = listener.accept().await.expect("accept loopback");
+        drop(client);
+        (state, stream, shm_dir)
+    }
+
+    fn agent_id_named(state: &RendererState, name: &str) -> AgentNodeId {
+        state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.raw_name.contains(name) && b.agent_id.is_some() && b.interactive)
+            .and_then(|b| b.agent_id)
+            .expect("interactive agent id")
+    }
+
+    #[tokio::test]
+    async fn renderer_click_occluded_by_overlay_returns_node_occluded() {
+        // Defense-in-depth: even if policy were bypassed,
+        // the renderer itself refuses a click whose target
+        // sits under a plain opaque overlay div, and the
+        // epoch does not advance.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "click_occluded",
+            "<div style=\"position:relative; width:400px; height:200px\">\
+             <button style=\"width:200px; height:40px\">Pay</button>\
+             <div style=\"position:absolute; left:0; top:0; width:400px; height:200px; \
+             background-color:#111111\"></div></div>",
+        )
+        .await;
+        let target = agent_id_named(&state, "Pay");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ActionError::NodeOccluded {
+                target,
+                occluded_by: None,
+            },
+            "plain overlay div blocks the agent click in the renderer"
+        );
+        assert_eq!(state.epoch, epoch, "refused action must not advance epoch");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_type_text_into_occluded_input_is_rejected() {
+        // TypeText gets the same occlusion check as Click:
+        // a transparent overlay over the input refuses the
+        // typing and the field value stays untouched.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "type_occluded",
+            "<div style=\"position:relative; width:400px; height:200px\">\
+             <input type=\"text\" placeholder=\"Name\" style=\"width:200px; height:40px\">\
+             <div style=\"position:absolute; left:0; top:0; width:400px; height:200px\"></div></div>",
+        )
+        .await;
+        let target = agent_id_named(&state, "Name");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::TypeText {
+                    node_id: target,
+                    text: "Rizky".to_string(),
+                    clear_first: true,
+                    press_enter: false,
+                },
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ActionError::NodeOccluded {
+                target,
+                occluded_by: None,
+            }
+        );
+        let dom_id = state.doc.lookup_agent_node(target).expect("input node");
+        assert!(
+            state
+                .doc
+                .get(dom_id)
+                .value
+                .as_deref()
+                .unwrap_or("")
+                .is_empty(),
+            "occluded typing must not mutate the field"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_action_after_epoch_advance_returns_stale_epoch() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "stale_epoch",
+            "<button style=\"width:200px; height:40px\">Pay</button>",
+        )
+        .await;
+        let target = agent_id_named(&state, "Pay");
+        let stale = DomEpoch(state.epoch.0 - 1);
+        let result = state
+            .execute_action(
+                &mut stream,
+                stale,
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ActionError::StaleEpoch {
+                expected: stale,
+                actual: state.epoch,
+            },
+            "epoch changed since observation: abort fail-safe, no blind retry"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_click_visible_button_succeeds() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "click_visible",
+            "<button style=\"width:200px; height:40px\">Pay</button>",
+        )
+        .await;
+        let target = agent_id_named(&state, "Pay");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert!(result.is_ok(), "visible button click succeeds: {result:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 }
