@@ -44,6 +44,13 @@ move to a release section when merged via PR.
   Workspace 136 tests, 0 warnings.
 
 ### Added
+- Task 48: element dataset — `element.dataset` live Proxy
+  (get/set/has/deleteProperty/ownKeys/
+  getOwnPropertyDescriptor) over the element's `data-*`
+  attributes, spec-exact camelCase <-> kebab-case conversion,
+  invalid set name throws `SyntaxError`, constructed through
+  the captured intrinsic `Proxy` so page script cannot hijack
+  it. Workspace 179 tests, 0 warnings.
 - Task 47: node value accessor — `nodeValue` live read/write
   accessor in js_runtime over new dom_css helpers
   (`text_node_value`, `set_text_node_value`); a string for
