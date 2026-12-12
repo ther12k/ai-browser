@@ -1411,11 +1411,9 @@ impl Document {
 
     /// Removes focus from element `id` (Task 43): out-of-range
     /// ids or a not-focused node return `false` (no-op). No
-    /// `is_connected` check is required here — a node that was
-    /// focused and then detached via `remove()` can still be
-    /// blurred (returns `true`, clears its flag); the JS
-    /// binding decides separately whether that dirties the DOM.
-    /// Never a panic.
+    /// `is_connected` check is required here; removal already
+    /// clears focus (bug #48), so blurring a detached node is
+    /// a plain no-op. Never a panic.
     pub fn blur_element(&mut self, id: DomNodeId) -> bool {
         let Some(node) = self.nodes.get_mut(id.0) else {
             return false;
@@ -1427,14 +1425,34 @@ impl Document {
         true
     }
 
+    /// Clears `focused` on `root` and every descendant (bug
+    /// #48): when a subtree leaves the connected tree, focus
+    /// inside it dies with the removal instead of being
+    /// hidden until reinsertion. Bounded by arena size so a
+    /// corrupted children cycle terminates.
+    fn clear_focus_in_subtree(&mut self, root: DomNodeId) {
+        let mut stack = vec![root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            self.nodes[cur.0].focused = false;
+            stack.extend(self.nodes[cur.0].children.iter().copied());
+        }
+    }
+
     /// Returns the currently active element (Task 43): the first
     /// element node in arena order that is connected
     /// (`is_connected`) and `focused`. When no connected element
     /// is focused, falls back to the standard DOM default,
     /// `body_element()` — `None` when there is no `<body>`.
-    /// A focused node detached by `remove()` keeps its flag
-    /// (removal never clears focus), but it is skipped here
-    /// because it is no longer connected.
+    /// Removal clears focus (bug #48), so a reinserted element
+    /// is not active again without an explicit focus call.
     pub fn active_element(&self) -> Option<DomNodeId> {
         for (i, node) in self.nodes.iter().enumerate() {
             if matches!(node.kind, NodeKind::Element { .. })
@@ -1627,6 +1645,10 @@ impl Document {
         if parent.0 >= self.nodes.len() || child.0 >= self.nodes.len() {
             return;
         }
+        // Moving out of the connected tree into a detached
+        // parent clears focus inside the moved subtree; a
+        // connected-to-connected move keeps it (bug #48).
+        let leaves_connected = self.is_connected(child) && !self.is_connected(parent);
         if let Some(old_parent) = self.nodes[child.0].parent {
             self.nodes[old_parent.0]
                 .children
@@ -1634,6 +1656,9 @@ impl Document {
         }
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
+        if leaves_connected {
+            self.clear_focus_in_subtree(child);
+        }
     }
 
     /// Detaches `id` from its parent (if any) and leaves it parentless
@@ -1650,10 +1675,16 @@ impl Document {
         let Some(parent) = self.nodes[id.0].parent else {
             return false;
         };
+        let was_connected = self.is_connected(id);
         if parent.0 < self.nodes.len() {
             self.nodes[parent.0].children.retain(|c| *c != id);
         }
         self.nodes[id.0].parent = None;
+        if was_connected {
+            // Focus inside the removed subtree dies here, so
+            // reinsertion cannot resurrect it (bug #48).
+            self.clear_focus_in_subtree(id);
+        }
         true
     }
 
@@ -1708,6 +1739,8 @@ impl Document {
                 return true;
             }
         }
+        let leaves_connected =
+            self.is_connected(new_child) && !self.is_connected(parent);
         if let Some(old_parent) = self.nodes[new_child.0].parent {
             if old_parent.0 < self.nodes.len() {
                 self.nodes[old_parent.0]
@@ -1725,6 +1758,9 @@ impl Document {
         };
         self.nodes[parent.0].children.insert(index, new_child);
         self.nodes[new_child.0].parent = Some(parent);
+        if leaves_connected {
+            self.clear_focus_in_subtree(new_child);
+        }
         true
     }
 
@@ -2033,10 +2069,14 @@ impl Document {
     /// range-checked before its `parent` is cleared, so a stale
     /// id in the list can never panic. (Task 40.)
     fn detach_all_children(&mut self, parent: DomNodeId) {
+        let parent_connected = self.is_connected(parent);
         let children: Vec<DomNodeId> = std::mem::take(&mut self.nodes[parent.0].children);
         for child in children {
             if child.0 < self.nodes.len() {
                 self.nodes[child.0].parent = None;
+                if parent_connected {
+                    self.clear_focus_in_subtree(child);
+                }
             }
         }
     }
@@ -3122,6 +3162,77 @@ mod tests {
             doc.query_selector_within(scope, ".missing"),
             None,
             "no-match search must terminate even on a corrupted cycle"
+        );
+    }
+
+    #[test]
+    fn removing_focused_element_clears_focus_before_reinsertion() {
+        // Bug #48: removal (of the element or an ancestor) must
+        // clear focus, so reinsertion without an explicit focus
+        // call does not resurrect it. Ordinary connected moves
+        // keep focus.
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"wrap\"><input id=\"field\" type=\"text\"></div>\
+             <div id=\"elsewhere\"></div></body></html>",
+        );
+        let field = doc.get_element_by_id("field").expect("#field");
+        let wrap = doc.get_element_by_id("wrap").expect("#wrap");
+        let elsewhere = doc.get_element_by_id("elsewhere").expect("#elsewhere");
+        let body = doc.body_element().expect("body");
+
+        assert!(doc.focus_element(field));
+        assert_eq!(doc.active_element(), Some(field));
+        // Connected move: focus survives.
+        doc.append_child(elsewhere, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(field),
+            "moving within the connected tree must keep focus"
+        );
+        // Remove an ancestor of the focused element.
+        doc.append_child(wrap, field);
+        assert!(doc.remove_node(wrap));
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "removing a focused element's ancestor must clear focus"
+        );
+        // Reinsert without focus(): must stay unfocused.
+        doc.append_child(body, wrap);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "reinsertion must not restore old focus"
+        );
+        assert!(!doc.get(field).focused, "focused flag must be cleared");
+        // Explicit focus works again; direct removal clears too.
+        assert!(doc.focus_element(field));
+        assert!(doc.remove_node(field));
+        doc.append_child(body, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "direct removal + reinsertion must not restore focus"
+        );
+        // Connected -> detached move clears focus too.
+        assert!(doc.focus_element(field));
+        let detached_parent = doc.create_detached_element("div");
+        doc.append_child(detached_parent, field);
+        doc.append_child(body, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "connected-to-detached move must clear focus"
+        );
+        // detach_all_children path (replaceChildren) clears focus.
+        assert!(doc.focus_element(field));
+        assert!(doc.replace_children(body, None));
+        doc.append_child(body, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "replaceChildren detaching the focused element must clear focus"
         );
     }
 }

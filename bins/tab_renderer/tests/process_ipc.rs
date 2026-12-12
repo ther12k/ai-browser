@@ -6551,3 +6551,93 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 regression for issue #54: a new top-level navigation
+/// must start unscrolled instead of inheriting the previous
+/// page's scroll offset; history traversal restores the offset
+/// saved for that entry.
+#[tokio::test]
+async fn navigation_resets_scroll_and_history_traversal_restores_it() {
+    let page1 = "<!DOCTYPE html><html><head><title>Long</title></head><body>\
+        <div style=\"display:block; width:200px; height:2000px\"></div>\
+        <p>Bottom</p></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let page2_url = format!("http://127.0.0.1:{http_port}/page2");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("nav_scroll_reset").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to long page1");
+    let snap = client.snapshot(false).await.expect("snapshot page1");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::ScrollBy {
+                delta_x: 0.0,
+                delta_y: 300.0,
+            },
+        )
+        .await
+        .expect("scroll long page");
+    assert_eq!(snap.scroll_offset, (0.0, 300.0), "setup: page1 scrolled");
+
+    client
+        .navigate(&mut policy, &page2_url)
+        .await
+        .expect("navigate to short page2");
+    let snap = client.snapshot(false).await.expect("snapshot page2");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 0.0),
+        "new document must start unscrolled, got {:?}",
+        snap.scroll_offset
+    );
+
+    let snap = client.go_back().await.expect("go back to page1");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 300.0),
+        "history traversal must restore page1's saved offset, got {:?}",
+        snap.scroll_offset
+    );
+    let snap = client.reload(false).await.expect("reload page1");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 300.0),
+        "reload must keep the reader's place, got {:?}",
+        snap.scroll_offset
+    );
+    let snap = client.go_forward().await.expect("go forward to page2");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 0.0),
+        "history traversal must restore page2's saved offset, got {:?}",
+        snap.scroll_offset
+    );
+    assert!(modal_rx.try_recv().is_err(), "no modal prompt expected");
+    while push_rx.try_recv().is_ok() {}
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
