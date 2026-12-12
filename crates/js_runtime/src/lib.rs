@@ -1,3 +1,42 @@
+//! Sandboxed JavaScript execution for one tab document.
+//!
+//! # Host-owned boundary (PR #70 amendment)
+//!
+//! The host — never this crate — is the sole authority for policy,
+//! taint, epoch, and reference tables:
+//!
+//! - **Policy**: `ai_bridge::policy::PolicyEngine` decides whether an
+//!   AI action or navigation is allowed. This crate receives no
+//!   `PolicyEngine` handle and makes no allow/deny decision; the
+//!   `requested_navigation` in [`EventDispatchReport`] is a *report*
+//!   of what the page asked for, and `tab_renderer` / the shell
+//!   decide whether to honour it (scheme checks, policy gate).
+//! - **Taint**: `layout::taint_filter::TaintFilterConfig` and the
+//!   semantic extractor decide what page text is honest enough to
+//!   expose to the model. This crate never sees taint configuration
+//!   or `TaintedText` and cannot mark content trusted.
+//! - **Epoch**: `DomEpoch` is owned and advanced only by
+//!   `tab_renderer` (`RendererState::relayout_and_commit`) after it
+//!   observes a mutation report. This crate holds no epoch value and
+//!   cannot advance, rewind, or forge one; it only reports
+//!   `dom_mutated`.
+//! - **Reference tables**: the `AgentNodeId` -> `DomNodeId` mapping
+//!   (`agent_index` / `next_agent_id`) is private to
+//!   `dom_css::Document`. This crate resolves a host-supplied
+//!   [`SyntheticEvent`] target through `Document::lookup_agent_node`
+//!   — a read-only lookup in the host-owned table — and cannot mint,
+//!   remap, or enumerate agent ids.
+//!
+//! The engine's whole input is a host-owned `&mut Document` plus a
+//! script or synthetic event; its whole output is a mutation flag /
+//! [`EventDispatchReport`]. Keeping the boundary this narrow is what
+//! lets the Boa implementation sit behind [`JsEngine`] without any
+//! policy, taint, epoch, or ref-table authority leaking into the
+//! engine. (One deliberate mirror, not a decision: form GET
+//! serialization excludes password fields, matching the host policy
+//! invariant documented at `form_query_string`; it can only ever
+//! *withhold* data from a reported URL, never authorize anything.)
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -41,6 +80,60 @@ pub enum SyntheticEvent {
 pub struct EventDispatchReport {
     pub dom_mutated: bool,
     pub requested_navigation: Option<String>,
+}
+
+/// The host-facing JavaScript engine surface.
+///
+/// `tab_renderer` holds a `Box<dyn JsEngine>` so the concrete engine
+/// (currently Boa, via [`JsRuntime`]) can be swapped without touching
+/// host code. The trait deliberately exposes only document-in /
+/// report-out operations — no policy, taint, epoch, or ref-table
+/// handles cross it (see the module-level host-owned boundary docs).
+/// [`JsRuntime`] keeps its inherent methods with identical
+/// signatures; this impl delegates to them, so behavior is unchanged
+/// whichever surface a caller uses.
+pub trait JsEngine {
+    /// Evaluate `source` against `doc`; `Ok(dom_mutated)`.
+    fn eval_script(&mut self, doc: &mut Document, source: &str) -> Result<bool, JsError>;
+    /// Dispatch a host-originated synthetic event; returns the
+    /// mutation / requested-navigation report for the host to judge.
+    fn dispatch_synthetic_event(
+        &mut self,
+        doc: &mut Document,
+        event: SyntheticEvent,
+    ) -> Result<EventDispatchReport, JsError>;
+    /// Drop all per-document JS state before a navigation.
+    fn reset_for_navigation(&mut self);
+    /// Queue a microtask script for the next drain.
+    fn enqueue_microtask(&mut self, script: String);
+    /// Drain queued microtasks; returns how many ran.
+    fn drain_microtasks(&mut self) -> Result<usize, JsError>;
+}
+
+impl JsEngine for JsRuntime {
+    fn eval_script(&mut self, doc: &mut Document, source: &str) -> Result<bool, JsError> {
+        JsRuntime::eval_script(self, doc, source)
+    }
+
+    fn dispatch_synthetic_event(
+        &mut self,
+        doc: &mut Document,
+        event: SyntheticEvent,
+    ) -> Result<EventDispatchReport, JsError> {
+        JsRuntime::dispatch_synthetic_event(self, doc, event)
+    }
+
+    fn reset_for_navigation(&mut self) {
+        JsRuntime::reset_for_navigation(self);
+    }
+
+    fn enqueue_microtask(&mut self, script: String) {
+        JsRuntime::enqueue_microtask(self, script);
+    }
+
+    fn drain_microtasks(&mut self) -> Result<usize, JsError> {
+        JsRuntime::drain_microtasks(self)
+    }
 }
 
 /// Fuel-metered JavaScript runtime backed by the pure-Rust Boa engine.
