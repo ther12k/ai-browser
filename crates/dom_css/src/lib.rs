@@ -2323,13 +2323,14 @@ impl Document {
             if !text_chunk.trim().is_empty() {
                 let parent = *stack.last().unwrap();
                 if matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "title") {
-                    doc.title = text_chunk.trim().to_string();
+                    doc.title = decode_character_references(text_chunk.trim());
                 } else if matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "script") {
                     // Inline script body: collected for the sandboxed JS runtime,
-                    // never added as a visible DOM text node.
+                    // never added as a visible DOM text node. Raw text:
+                    // character references stay literal (bug #64).
                     doc.scripts.push(text_chunk.trim().to_string());
                 } else if !matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "style") {
-                    doc.append_text(parent, text_chunk.trim());
+                    doc.append_text(parent, decode_character_references(text_chunk.trim()));
                 }
             }
         }
@@ -2466,6 +2467,112 @@ fn infer_semantic_role(tag: &str, attrs: &HashMap<String, String>) -> Option<Sem
     }
 }
 
+/// Decode HTML character references in `input` (bug #64):
+/// common named references (`&amp;`, `&lt;`, …), decimal
+/// (`&#169;`), and hex (`&#x201C;`) numeric references. Unknown
+/// or malformed references stay literal, as does a bare `&`.
+/// Applied to normal text, `<title>`, and attribute values —
+/// never to raw `<script>` / `<style>` bodies. This is a
+/// deliberately small table for a prototype parser, not the
+/// full WHATWG named-reference list.
+fn decode_character_references(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        // A reference is `&` + up to 10 chars + `;`.
+        let semi = after.find(';').filter(|&p| p <= 10);
+        let decoded = semi.and_then(|p| {
+            let body = &after[..p];
+            let ch = if let Some(hex) =
+                body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = body.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                named_character_reference(body)
+            };
+            ch.map(|c| (c, p))
+        });
+        match decoded {
+            Some((ch, p)) => {
+                out.push(ch);
+                rest = &after[p + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn named_character_reference(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{00A0}',
+        "copy" => '\u{00A9}',
+        "reg" => '\u{00AE}',
+        "trade" => '\u{2122}',
+        "hellip" => '\u{2026}',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201C}',
+        "rdquo" => '\u{201D}',
+        "laquo" => '\u{00AB}',
+        "raquo" => '\u{00BB}',
+        "times" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        "plusmn" => '\u{00B1}',
+        "deg" => '\u{00B0}',
+        "micro" => '\u{00B5}',
+        "para" => '\u{00B6}',
+        "middot" => '\u{00B7}',
+        "bull" => '\u{2022}',
+        "dagger" => '\u{2020}',
+        "permil" => '\u{2030}',
+        "prime" => '\u{2032}',
+        "Prime" => '\u{2033}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "rarr" => '\u{2192}',
+        "darr" => '\u{2193}',
+        "harr" => '\u{2194}',
+        "euro" => '\u{20AC}',
+        "pound" => '\u{00A3}',
+        "yen" => '\u{00A5}',
+        "cent" => '\u{00A2}',
+        "sect" => '\u{00A7}',
+        "uml" => '\u{00A8}',
+        "ordf" => '\u{00AA}',
+        "ordm" => '\u{00BA}',
+        "iexcl" => '\u{00A1}',
+        "iquest" => '\u{00BF}',
+        "szlig" => '\u{00DF}',
+        "agrave" => '\u{00E0}',
+        "aacute" => '\u{00E1}',
+        "eacute" => '\u{00E9}',
+        "ccedil" => '\u{00E7}',
+        "ntilde" => '\u{00F1}',
+        "ouml" => '\u{00F6}',
+        "uuml" => '\u{00FC}',
+        _ => return None,
+    })
+}
+
 fn parse_tag_and_attrs(input: &str) -> (String, HashMap<String, String>) {
     let mut chars = input.chars().peekable();
     let mut tag = String::new();
@@ -2527,7 +2634,7 @@ fn parse_tag_and_attrs(input: &str) -> (String, HashMap<String, String>) {
             String::new()
         };
 
-        attrs.insert(key, value);
+        attrs.insert(key, decode_character_references(&value));
     }
 
     (tag, attrs)
@@ -2810,5 +2917,42 @@ mod tests {
             "single-quoted attribute value must keep its '>'"
         );
         assert_eq!(doc.inner_text(single), "Single");
+    }
+
+    #[test]
+    fn character_references_decode_in_text_and_attributes_not_raw_text() {
+        // Bug #64: named + numeric references decode in normal
+        // text, title, and quoted attributes; script/style raw
+        // bodies stay literal; unknown references stay literal.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><head><title>Tea &amp; Coffee</title>\
+             <style>.x::after { content: \"&amp;\"; }</style>\
+             <script>var s = \"&amp;\";</script></head>\
+             <body><p id=\"label\" title=\"Fish &amp; Chips &#8212; &#x201C;best&#x201D;\">\
+             Tea &amp; Coffee &lt;3 &#169; &unknown;</p></body></html>",
+        );
+        assert_eq!(doc.title, "Tea & Coffee", "title references must decode");
+        let label = doc.get_element_by_id("label").expect("#label must parse");
+        assert_eq!(
+            doc.get_attribute(label, "title").as_deref(),
+            Some("Fish & Chips \u{2014} \u{201C}best\u{201D}"),
+            "quoted attribute references (named, decimal, hex) must decode"
+        );
+        assert_eq!(
+            doc.inner_text(label),
+            "Tea & Coffee <3 \u{00A9} &unknown;",
+            "text references must decode; unknown ones stay literal"
+        );
+        assert!(
+            doc.scripts.iter().any(|s| s.contains("\"&amp;\"")),
+            "script raw text must not decode, got {:?}",
+            doc.scripts
+        );
+        assert!(
+            doc.stylesheets.iter().any(|s| s.contains("\"&amp;\"")),
+            "style raw text must not decode, got {:?}",
+            doc.stylesheets
+        );
     }
 }
