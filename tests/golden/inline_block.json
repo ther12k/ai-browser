@@ -1,0 +1,102 @@
+{
+  "fixture": "inline_block",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "8be5c9a2cf71c329a156ee1da72f63f06355e4a0c6226d8844321392baa85c41",
+  "rgba_sha256": "6aec0c9fbc4775441e2bdc5d5481df9008751040cba6b7bcc0cc2680e47f0ff7",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Read the layout guide before joining.",
+      "x": 56.0,
+      "y": 56.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "id": 2,
+      "role": "Link",
+      "name": "layout guide",
+      "x": 135.0,
+      "y": 56.0,
+      "width": 106.0,
+      "height": 20.0
+    },
+    {
+      "id": 3,
+      "role": "Button",
+      "name": "Join standup",
+      "x": 56.0,
+      "y": 92.0,
+      "width": 150.0,
+      "height": 42.0
+    },
+    {
+      "id": 4,
+      "role": "Button",
+      "name": "Mute",
+      "x": 218.0,
+      "y": 92.0,
+      "width": 150.0,
+      "height": 42.0
+    },
+    {
+      "id": 5,
+      "role": "Button",
+      "name": "Leave",
+      "x": 380.0,
+      "y": 92.0,
+      "width": 150.0,
+      "height": 42.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "alpha",
+      "x": 56.0,
+      "y": 146.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 7,
+      "role": "Text",
+      "name": "beta",
+      "x": 188.0,
+      "y": 146.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 8,
+      "role": "Text",
+      "name": "gamma",
+      "x": 320.0,
+      "y": 146.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 9,
+      "role": "Text",
+      "name": "delta wraps",
+      "x": 56.0,
+      "y": 202.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 10,
+      "role": "Text",
+      "name": "epsilon",
+      "x": 188.0,
+      "y": 202.0,
+      "width": 122.0,
+      "height": 46.0
+    }
+  ],
+  "snapshot": "1 Text \"Read the layout guide before joining.\" 56.0,56.0 520.0x20.0\n2 Link \"layout guide\" 135.0,56.0 106.0x20.0\n3 Button \"Join standup\" 56.0,92.0 150.0x42.0\n4 Button \"Mute\" 218.0,92.0 150.0x42.0\n5 Button \"Leave\" 380.0,92.0 150.0x42.0\n6 Text \"alpha\" 56.0,146.0 122.0x46.0\n7 Text \"beta\" 188.0,146.0 122.0x46.0\n8 Text \"gamma\" 320.0,146.0 122.0x46.0\n9 Text \"delta wraps\" 56.0,202.0 122.0x46.0\n10 Text \"epsilon\" 188.0,202.0 122.0x46.0"
+}

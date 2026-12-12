@@ -188,6 +188,57 @@ pub fn build_display_list(
             });
         }
 
+        // CSS border (PR2): uniform width strokes the border
+        // box; non-uniform widths paint per-side fills.
+        // border-color defaults to currentColor. A CSS border
+        // replaces the default control outline below.
+        let css_border = b.border_widths.iter().any(|w| *w > 0.0);
+        if css_border {
+            let color = to_rgba8(b.paint.border_color.unwrap_or(b.style.text_color), opacity);
+            let [top, right, bottom, left] = b.border_widths;
+            if top == right && right == bottom && bottom == left {
+                ops.push(DisplayOp::StrokeRect {
+                    rect: rect_f(rect),
+                    color,
+                    width: top,
+                    radius,
+                });
+            } else {
+                let side = |x: f32, y: f32, width: f32, height: f32| DisplayOp::FillRect {
+                    rect: RectF {
+                        x,
+                        y,
+                        width: width.max(0.0),
+                        height: height.max(0.0),
+                    },
+                    color,
+                    radius: 0.0,
+                };
+                if top > 0.0 {
+                    ops.push(side(rect.x, rect.y, rect.width, top));
+                }
+                if bottom > 0.0 {
+                    ops.push(side(
+                        rect.x,
+                        rect.y + rect.height - bottom,
+                        rect.width,
+                        bottom,
+                    ));
+                }
+                if left > 0.0 {
+                    ops.push(side(rect.x, rect.y + top, left, rect.height - top - bottom));
+                }
+                if right > 0.0 {
+                    ops.push(side(
+                        rect.x + rect.width - right,
+                        rect.y + top,
+                        right,
+                        rect.height - top - bottom,
+                    ));
+                }
+            }
+        }
+
         // Control border (links are text, not boxed
         // controls; top-layer boxes keep their outline).
         let is_control = matches!(
@@ -201,7 +252,9 @@ pub fn build_display_list(
                     | SemanticRole::Radio
             )
         );
-        if is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))) {
+        if !css_border
+            && (is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))))
+        {
             let border_radius = if matches!(b.role, Some(SemanticRole::Radio)) {
                 rect.width.min(rect.height) / 2.0
             } else if radius > 0.0 {
@@ -335,20 +388,35 @@ pub fn build_display_list(
         if is_placeholder {
             color = PLACEHOLDER_COLOR;
         }
-        // Wrap width: the parent content box when the text
-        // leaf's own estimate overflows it, else the leaf.
-        let parent_width = b
-            .parent
-            .map(|pid| tree.get(pid).border_box.width)
-            .unwrap_or(rect.width);
+        // Wrap width: the laid-out text leaf. Since PR2 a
+        // short text leaf is shrink-wrapped and positioned by
+        // the line container (text-align already applied to
+        // its x), so paint left-aligned from its origin with
+        // room to the parent content edge for glyph-estimate
+        // slack. A leaf that fills the parent content width
+        // wrapped during layout; there text-align still
+        // centres/right-aligns each painted line.
+        let parent_content = b.parent.map(|pid| tree.get(pid).content_box);
+        let parent_width = parent_content.map(|c| c.width).unwrap_or(rect.width);
+        let leaf_fills_parent = rect.width >= parent_width - 1.0;
         let max_width = if let Some(btn) = button_rect {
             btn.width
         } else if b.is_text {
-            parent_width.max(rect.width.min(parent_width))
+            if leaf_fills_parent {
+                rect.width.max(1.0)
+            } else {
+                // Viewport-space parent content right edge,
+                // via this box's document->viewport offset.
+                let offset_x = rect.x - b.border_box.x;
+                let parent_right = parent_content
+                    .map(|c| c.x + c.width + offset_x)
+                    .unwrap_or(rect.x + rect.width);
+                (parent_right - rect.x).max(rect.width).max(1.0)
+            }
         } else {
             (rect.width - 12.0).max(1.0)
         };
-        let (tx, ty) = if let Some(btn) = button_rect {
+        let (mut tx, ty) = if let Some(btn) = button_rect {
             (
                 btn.x,
                 btn.y + (btn.height - b.style.font_size_px * b.paint.line_height_mult) / 2.0,
@@ -361,6 +429,38 @@ pub fn build_display_list(
                 rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0,
             )
         };
+        if b.is_text && raw_text.starts_with(char::is_whitespace) {
+            // Boundary space preserved by the parser for
+            // inline separation; the normalized paint text
+            // has it stripped, so offset by one space.
+            tx += b.style.font_size_px * 0.55;
+        }
+        // A single-line text leaf must not re-wrap at paint
+        // time just because real glyphs are wider than the
+        // 0.55em layout estimate (label text wrapping inside
+        // its shrink-wrapped box overlapped the next line).
+        // Left-aligned single-line text paints on one line;
+        // multi-line leaves keep their wrap width.
+        let single_line = rect.height <= b.style.font_size_px * b.paint.line_height_mult * 1.5;
+        let max_width = if b.is_text && single_line && button_rect.is_none() {
+            if !leaf_fills_parent || matches!(b.paint.text_align, TextAlignValue::Left) {
+                max_width.max(2048.0)
+            } else {
+                // Centred/right single line in a shrink-wrapped
+                // or filling leaf: widen the paint box around
+                // the leaf so wider real glyphs do not re-wrap,
+                // keeping the alignment centre/right edge.
+                let widened = rect.width * 1.25;
+                tx -= match b.paint.text_align {
+                    TextAlignValue::Center => (widened - rect.width) / 2.0,
+                    TextAlignValue::Right => widened - rect.width,
+                    TextAlignValue::Left => 0.0,
+                };
+                widened
+            }
+        } else {
+            max_width
+        };
         ops.push(DisplayOp::Text {
             x: tx,
             y: ty,
@@ -371,6 +471,9 @@ pub fn build_display_list(
             color: to_rgba8(color, opacity),
             align: if button_rect.is_some() {
                 TextAlign::Center
+            } else if b.is_text && !leaf_fills_parent {
+                // Position already encodes text-align (above).
+                TextAlign::Left
             } else {
                 match b.paint.text_align {
                     TextAlignValue::Left => TextAlign::Left,
@@ -476,5 +579,122 @@ mod tests {
         let texts = text_ops(&list).join(" | ");
         assert!(texts.contains("Example Domain"), "{texts}");
         assert!(texts.contains("Card body text"), "{texts}");
+    }
+
+    #[test]
+    fn css_border_uniform_paints_stroke_rect_with_color() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border:4px solid #ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::StrokeRect { width, color, .. }
+                    if *width == 4.0 && color.r == 255 && color.g == 0
+            )),
+            "uniform CSS border strokes 4px red: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_top_only_paints_single_side_fill() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border-top:6px solid #0000ff\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::FillRect { rect, color, .. }
+                    if rect.height == 6.0 && rect.width == 200.0 && color.b == 255
+            )),
+            "top border paints one 6px side fill: {:?}",
+            list.ops
+        );
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "non-uniform border must not stroke: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_width_alone_paints_and_lays_out_no_border() {
+        // Dot PR #79 P2: initial border-style is none, so
+        // width + color alone must not paint or take space
+        // (content-box 200px stays 200px, not 208px).
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div id=\"a\" style=\"width:200px;height:80px;\
+             border-width:4px;border-color:#ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let a = &tree.boxes[doc.get_element_by_id("a").expect("a").0];
+        assert_eq!(a.border_widths, [0.0; 4], "effective widths: {a:?}");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        assert_eq!(a.border_box.height, 80.0, "{:?}", a.border_box);
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "border-width alone paints nothing: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_none_then_width_override_paints_no_border() {
+        // `border: none` followed by a width override stays
+        // borderless until a style enables it.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div id=\"a\" style=\"width:200px;height:80px;border:none;\
+             border-width:4px;border-color:#ff0000\"></div>\
+             <div id=\"b\" style=\"width:200px;height:80px;border:none;\
+             border-width:4px;border-style:solid;border-color:#ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let a = &tree.boxes[doc.get_element_by_id("a").expect("a").0];
+        assert_eq!(a.border_widths, [0.0; 4], "none + width: {a:?}");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        let b = &tree.boxes[doc.get_element_by_id("b").expect("b").0];
+        assert_eq!(b.border_widths, [4.0; 4], "style re-enables: {b:?}");
+        assert_eq!(b.border_box.width, 208.0, "{:?}", b.border_box);
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let strokes = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::StrokeRect { width, .. } if *width == 4.0))
+            .count();
+        assert_eq!(strokes, 1, "only the styled border paints: {:?}", list.ops);
+    }
+
+    #[test]
+    fn css_border_none_style_paints_no_border() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border:4px none #ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "border:none paints nothing: {:?}",
+            list.ops
+        );
     }
 }

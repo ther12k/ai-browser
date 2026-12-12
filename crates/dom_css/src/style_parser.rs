@@ -12,10 +12,13 @@
 //! The cascade itself stays ours (no Stylo).
 //!
 //! Parses the subset of CSS needed to drive both taffy geometry and
-//! `ComputedVisualStyle`: display / flex-direction / width / height / padding /
-//! margin / gap / position / z-index, plus opacity / visibility / font-size /
-//! color / background-color / overflow / aria-hidden. Anything unrecognised is
-//! ignored (defaults apply) rather than failing the whole document.
+//! `ComputedVisualStyle`: display (with UA per-tag defaults) /
+//! flexbox longhands + shorthands / box model (box-sizing, border
+//! widths) / width / height / min-max both axes / padding / margin
+//! (signed) / gap axes / position / z-index, plus opacity /
+//! visibility / font-size / color / background-color / overflow /
+//! aria-hidden. Anything unrecognised is a diagnostic, never
+//! silently approximated, and never fails the whole document.
 //!
 //! `overflow: hidden` maps to `clips_children` on the layout box, **not** to
 //! `ComputedVisualStyle::clipped_to_zero`: an overflow-hidden container is
@@ -89,8 +92,64 @@ pub enum DimensionSpec {
 pub enum DisplayValue {
     None,
     Block,
-    Flex,
+    Inline,
     InlineBlock,
+    Flex,
+    InlineFlex,
+}
+
+impl DisplayValue {
+    /// Inline-level boxes participate in an inline formatting
+    /// context (grouped into anonymous line containers by
+    /// `layout`); block-level boxes stack vertically.
+    pub fn is_inline_level(self) -> bool {
+        matches!(
+            self,
+            DisplayValue::Inline | DisplayValue::InlineBlock | DisplayValue::InlineFlex
+        )
+    }
+}
+
+/// CSS `box-sizing`; the initial value is `content-box`
+/// (taffy's own default is border-box, so `layout` always
+/// sets it explicitly — PR2 / ADR-0066).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxSizingValue {
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexWrapValue {
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// Alignment keyword shared by `justify-content`,
+/// `align-items`, `align-self`, and `align-content`. Which
+/// keywords are valid depends on the property (enforced in
+/// `parse_align`); `normal`/`auto` map to `None` in
+/// `ParsedStyle`, never to a variant here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignValue {
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlexBasisValue {
+    Auto,
+    Content,
+    Dimension(DimensionSpec),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,9 +180,36 @@ pub struct ParsedStyle {
     pub height: Option<DimensionSpec>,
     pub max_width: Option<DimensionSpec>,
     pub min_width: Option<DimensionSpec>,
+    pub min_height: Option<DimensionSpec>,
+    pub max_height: Option<DimensionSpec>,
+    pub box_sizing: BoxSizingValue,
     pub padding: Spacing,
     pub margin: Spacing,
-    pub gap: Option<LengthSpec>,
+    /// Authored border widths `[top, right, bottom, left]`
+    /// (initial `medium`). The width only takes effect on
+    /// sides whose border style is enabled; see
+    /// [`ParsedStyle::effective_border_width`].
+    pub border_width: Spacing,
+    /// Per-side border-style state: `true` when the winning
+    /// `border-style`/`border` declaration set a style other
+    /// than `none`/`hidden`. The initial style is `none`, so
+    /// `border-width` alone paints and lays out as zero
+    /// (CSS Backgrounds §4.3). Kept through the cascade so a
+    /// later width override cannot resurrect a `none` border.
+    pub border_style_enabled: [bool; 4],
+    pub border_color: Option<Rgba>,
+    pub flex_wrap: FlexWrapValue,
+    /// `None` = `normal` (taffy default for the context).
+    pub justify_content: Option<AlignValue>,
+    pub align_items: Option<AlignValue>,
+    /// `None` = `auto` (inherit the container's align-items).
+    pub align_self: Option<AlignValue>,
+    pub align_content: Option<AlignValue>,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: FlexBasisValue,
+    pub row_gap: Option<LengthSpec>,
+    pub column_gap: Option<LengthSpec>,
     pub position: PositionValue,
     pub z_index: Option<i32>,
     pub opacity: Option<f32>,
@@ -164,9 +250,24 @@ impl Default for ParsedStyle {
             height: None,
             max_width: None,
             min_width: None,
+            min_height: None,
+            max_height: None,
+            box_sizing: BoxSizingValue::ContentBox,
             padding: [LengthSpec::Px(0.0); 4],
             margin: [LengthSpec::Px(0.0); 4],
-            gap: None,
+            border_width: [LengthSpec::Px(3.0); 4],
+            border_style_enabled: [false; 4],
+            border_color: None,
+            flex_wrap: FlexWrapValue::NoWrap,
+            justify_content: None,
+            align_items: None,
+            align_self: None,
+            align_content: None,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: FlexBasisValue::Auto,
+            row_gap: None,
+            column_gap: None,
             position: PositionValue::Static,
             z_index: None,
             opacity: None,
@@ -183,6 +284,22 @@ impl Default for ParsedStyle {
             text_underline: None,
             line_height: None,
         }
+    }
+}
+
+impl ParsedStyle {
+    /// Border widths that actually lay out and paint: the
+    /// authored width on style-enabled sides, zero where the
+    /// border style is `none`/`hidden` (including the
+    /// initial state, so `border-width` alone is inert).
+    pub fn effective_border_width(&self) -> Spacing {
+        let mut effective = self.border_width;
+        for (width, enabled) in effective.iter_mut().zip(self.border_style_enabled) {
+            if !enabled {
+                *width = LengthSpec::Px(0.0);
+            }
+        }
+        effective
     }
 }
 
@@ -224,6 +341,35 @@ fn apply_spacing_side(spacing: &mut Spacing, side: usize, value: &str, allow_aut
     }
 }
 
+/// Margin side: `auto` or a signed length (negative margins
+/// are valid CSS; padding/width/border reject negatives).
+fn apply_margin_side(spacing: &mut Spacing, side: usize, value: &str) {
+    let parsed = if value == "auto" {
+        Some(LengthSpec::Auto)
+    } else {
+        parse_length_signed(value)
+    };
+    if let Some(len) = parsed {
+        spacing[side] = len;
+    }
+}
+
+fn apply_border_side(spacing: &mut Spacing, side: usize, value: &str) {
+    if let Some(len) = parse_border_width_token(value) {
+        spacing[side] = len;
+    }
+}
+
+fn apply_border_shorthand_side(style: &mut ParsedStyle, side: usize, value: &str) {
+    if let Some((width, enabled, color)) = parse_border_shorthand(value) {
+        style.border_width[side] = width;
+        style.border_style_enabled[side] = enabled;
+        if color.is_some() {
+            style.border_color = color;
+        }
+    }
+}
+
 fn font_size_keyword_px(value: &str) -> Option<f32> {
     Some(match value {
         "xx-small" => 9.0,
@@ -253,6 +399,283 @@ fn parse_opacity(value: &str) -> Option<f32> {
     parsed.is_finite().then(|| parsed.clamp(0.0, 1.0))
 }
 
+/// Which alignment keywords a property accepts. `space-*`
+/// distribution is only valid for content distribution
+/// (`justify-content`/`align-content`); `baseline` only for
+/// item alignment (`align-items`/`align-self`, plus
+/// `align-content` per Box Alignment).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlignKind {
+    JustifyContent,
+    AlignItems,
+    AlignSelf,
+    AlignContent,
+}
+
+/// Parse an alignment value. Outer `None` = invalid for this
+/// property (cascade winner survives); inner `None` =
+/// `normal`/`auto`, a valid reset to the initial value.
+fn parse_align(kind: AlignKind, value: &str) -> Option<Option<AlignValue>> {
+    let parsed = match value {
+        "normal" => return Some(None),
+        "auto" if kind == AlignKind::AlignSelf => return Some(None),
+        "stretch" => AlignValue::Stretch,
+        "flex-start" => AlignValue::FlexStart,
+        "flex-end" => AlignValue::FlexEnd,
+        "start" | "self-start" => AlignValue::Start,
+        "end" | "self-end" => AlignValue::End,
+        "center" => AlignValue::Center,
+        "baseline"
+            if matches!(
+                kind,
+                AlignKind::AlignItems | AlignKind::AlignSelf | AlignKind::AlignContent
+            ) =>
+        {
+            AlignValue::Baseline
+        }
+        "space-between" if matches!(kind, AlignKind::JustifyContent | AlignKind::AlignContent) => {
+            AlignValue::SpaceBetween
+        }
+        "space-around" if matches!(kind, AlignKind::JustifyContent | AlignKind::AlignContent) => {
+            AlignValue::SpaceAround
+        }
+        "space-evenly" if matches!(kind, AlignKind::JustifyContent | AlignKind::AlignContent) => {
+            AlignValue::SpaceEvenly
+        }
+        _ => return None,
+    };
+    Some(Some(parsed))
+}
+
+/// A non-negative finite CSS number (`flex-grow`/`flex-shrink`).
+fn parse_flex_factor(value: &str) -> Option<f32> {
+    let n: f32 = value.parse().ok()?;
+    (n.is_finite() && n >= 0.0).then_some(n)
+}
+
+fn parse_flex_basis(value: &str) -> Option<FlexBasisValue> {
+    match value {
+        "auto" => Some(FlexBasisValue::Auto),
+        "content" => Some(FlexBasisValue::Content),
+        _ => parse_dimension(value).map(FlexBasisValue::Dimension),
+    }
+}
+
+/// `flex` shorthand: `none | auto | initial |
+/// <grow> [<shrink>] [<basis>] | <basis>`. A lone grow
+/// factor implies `flex-basis: 0%` (CSS Flexbox §7.1.1).
+fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, FlexBasisValue)> {
+    match value {
+        "none" => return Some((0.0, 0.0, FlexBasisValue::Auto)),
+        "auto" => return Some((1.0, 1.0, FlexBasisValue::Auto)),
+        "initial" => return Some((0.0, 1.0, FlexBasisValue::Auto)),
+        _ => {}
+    }
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let zero_percent = FlexBasisValue::Dimension(DimensionSpec::Percent(0.0));
+    match parts.as_slice() {
+        [grow] => match parse_flex_factor(grow) {
+            Some(g) => Some((g, 1.0, zero_percent)),
+            // `flex: 100px` / `flex: content` = `1 1 <basis>`.
+            None => parse_flex_basis(grow).map(|b| (1.0, 1.0, b)),
+        },
+        [grow, second] => {
+            let g = parse_flex_factor(grow)?;
+            if let Some(shrink) = parse_flex_factor(second) {
+                Some((g, shrink, zero_percent))
+            } else {
+                parse_flex_basis(second).map(|b| (g, 1.0, b))
+            }
+        }
+        [grow, shrink, basis] => Some((
+            parse_flex_factor(grow)?,
+            parse_flex_factor(shrink)?,
+            parse_flex_basis(basis)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Border width token: `thin|medium|thick|<length>`.
+/// Percentages are not valid border widths.
+fn parse_border_width_token(value: &str) -> Option<LengthSpec> {
+    match value {
+        "thin" => Some(LengthSpec::Px(1.0)),
+        "medium" => Some(LengthSpec::Px(3.0)),
+        "thick" => Some(LengthSpec::Px(5.0)),
+        _ => match parse_length(value) {
+            Some(len @ (LengthSpec::Px(_) | LengthSpec::Em(_) | LengthSpec::Rem(_))) => Some(len),
+            _ => None,
+        },
+    }
+}
+
+/// `border-width` 1–4 value shorthand (no `auto`, no `%`).
+fn parse_border_widths(value: &str) -> Option<Spacing> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let vals: Option<Vec<LengthSpec>> = parts.iter().map(|p| parse_border_width_token(p)).collect();
+    let vals = vals?;
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        4 => [vals[0], vals[1], vals[2], vals[3]],
+        _ => return None,
+    })
+}
+
+/// Split a shorthand value on whitespace, keeping
+/// parenthesised groups (`rgb(255, 0, 0)`) as one token.
+fn split_css_tokens(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, c) in value.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&value[st..i]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        out.push(&value[st..]);
+    }
+    out
+}
+
+const BORDER_STYLES: &[&str] = &[
+    "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
+];
+
+/// Whether a border-style keyword enables the border
+/// (`none`/`hidden` keep the effective width at zero).
+fn border_style_enabled(style: &str) -> bool {
+    !matches!(style, "none" | "hidden")
+}
+
+/// `border-style` 1–4 value shorthand, expanded to per-side
+/// enabled flags `[top, right, bottom, left]`.
+fn parse_border_styles(value: &str) -> Option<[bool; 4]> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 4 || !parts.iter().all(|p| BORDER_STYLES.contains(p)) {
+        return None;
+    }
+    let vals: Vec<bool> = parts.iter().map(|p| border_style_enabled(p)).collect();
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        _ => [vals[0], vals[1], vals[2], vals[3]],
+    })
+}
+
+/// `border` / `border-top` shorthand: width, style, and
+/// color tokens in any order, each at most once. Omitted
+/// components reset to their initial values (width `medium`,
+/// style `none`, color `currentColor`). Returns the authored
+/// `(width, style_enabled, color)`; the effective width is
+/// zero unless the style is enabled. Non-solid styles paint
+/// solid (ADR-0066).
+fn parse_border_shorthand(value: &str) -> Option<(LengthSpec, bool, Option<Rgba>)> {
+    let mut width: Option<LengthSpec> = None;
+    let mut style: Option<&str> = None;
+    let mut color: Option<Rgba> = None;
+    let mut saw_color = false;
+    for token in split_css_tokens(value) {
+        if BORDER_STYLES.contains(&token) {
+            if style.is_some() {
+                return None;
+            }
+            style = Some(token);
+        } else if let Some(w) = parse_border_width_token(token) {
+            if width.is_some() {
+                return None;
+            }
+            width = Some(w);
+        } else if token == "currentcolor" {
+            if saw_color {
+                return None;
+            }
+            saw_color = true;
+            color = None;
+        } else {
+            let c = parse_color(token)?;
+            if saw_color {
+                return None;
+            }
+            saw_color = true;
+            color = Some(c);
+        }
+    }
+    if width.is_none() && style.is_none() && !saw_color {
+        return None;
+    }
+    let enabled = style.is_some_and(border_style_enabled);
+    Some((width.unwrap_or(LengthSpec::Px(3.0)), enabled, color))
+}
+
+/// `gap: <row> [<column>]`; `normal` resets both axes.
+fn parse_gap(value: &str) -> Option<(Option<LengthSpec>, Option<LengthSpec>)> {
+    if value == "normal" {
+        return Some((None, None));
+    }
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    match parts.as_slice() {
+        [row] => parse_length(row).map(|r| (Some(r), Some(r))),
+        [row, column] => Some((Some(parse_length(row)?), Some(parse_length(column)?))),
+        _ => None,
+    }
+}
+
+/// `flex-flow: <direction> || <wrap>` in any order; omitted
+/// components reset to `row`/`nowrap`.
+fn parse_flex_flow(value: &str) -> Option<(FlexDirectionValue, FlexWrapValue)> {
+    let mut direction: Option<FlexDirectionValue> = None;
+    let mut wrap: Option<FlexWrapValue> = None;
+    for token in value.split_whitespace() {
+        match token {
+            "row" | "row-reverse" | "column" | "column-reverse" => {
+                if direction.is_some() {
+                    return None;
+                }
+                direction = Some(match token {
+                    "row" => FlexDirectionValue::Row,
+                    "row-reverse" => FlexDirectionValue::RowReverse,
+                    "column" => FlexDirectionValue::Column,
+                    _ => FlexDirectionValue::ColumnReverse,
+                });
+            }
+            "nowrap" | "wrap" | "wrap-reverse" => {
+                if wrap.is_some() {
+                    return None;
+                }
+                wrap = Some(match token {
+                    "nowrap" => FlexWrapValue::NoWrap,
+                    "wrap" => FlexWrapValue::Wrap,
+                    _ => FlexWrapValue::WrapReverse,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if direction.is_none() && wrap.is_none() {
+        return None;
+    }
+    Some((
+        direction.unwrap_or(FlexDirectionValue::Row),
+        wrap.unwrap_or(FlexWrapValue::NoWrap),
+    ))
+}
+
 /// Apply one `property: value` CSS declaration to a `ParsedStyle`.
 /// Shared by inline `style="..."` parsing and the stylesheet cascade, so
 /// both paths interpret every property identically. Unknown properties
@@ -265,19 +688,30 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
     // the invalid declaration, the cascade keeps the earlier
     // winner. Valid resets (`max-width: none`, `width: auto`)
     // are Supported and still apply below.
-    if matches!(
+    if !matches!(
         declaration_status(&prop, &value),
-        DeclarationStatus::InvalidValue
+        DeclarationStatus::Supported
     ) {
+        // Invalid values keep the cascade winner; unsupported
+        // properties (e.g. `display: grid`) are diagnostics,
+        // never silently approximated as something else.
         return;
     }
     match prop.as_str() {
         "display" => {
             style.display = match value.as_str() {
                 "none" => DisplayValue::None,
-                "flex" => DisplayValue::Flex,
+                "inline" => DisplayValue::Inline,
                 "inline-block" => DisplayValue::InlineBlock,
+                "flex" => DisplayValue::Flex,
+                "inline-flex" => DisplayValue::InlineFlex,
                 _ => DisplayValue::Block,
+            };
+        }
+        "box-sizing" => {
+            style.box_sizing = match value.as_str() {
+                "border-box" => BoxSizingValue::BorderBox,
+                _ => BoxSizingValue::ContentBox,
             };
         }
         "flex-direction" => {
@@ -298,20 +732,28 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             }
         }
         "min-width" => style.min_width = parse_dimension(&value),
+        "min-height" => style.min_height = parse_dimension(&value),
+        "max-height" => {
+            style.max_height = if value == "none" {
+                None
+            } else {
+                parse_dimension(&value)
+            }
+        }
         "padding" => {
             if let Some(sp) = parse_spacing(&value, false) {
                 style.padding = sp;
             }
         }
         "margin" => {
-            if let Some(sp) = parse_spacing(&value, true) {
+            if let Some(sp) = parse_spacing_signed(&value) {
                 style.margin = sp;
             }
         }
-        "margin-top" => apply_spacing_side(&mut style.margin, 0, &value, true),
-        "margin-right" => apply_spacing_side(&mut style.margin, 1, &value, true),
-        "margin-bottom" => apply_spacing_side(&mut style.margin, 2, &value, true),
-        "margin-left" => apply_spacing_side(&mut style.margin, 3, &value, true),
+        "margin-top" => apply_margin_side(&mut style.margin, 0, &value),
+        "margin-right" => apply_margin_side(&mut style.margin, 1, &value),
+        "margin-bottom" => apply_margin_side(&mut style.margin, 2, &value),
+        "margin-left" => apply_margin_side(&mut style.margin, 3, &value),
         "padding-top" => apply_spacing_side(&mut style.padding, 0, &value, false),
         "padding-right" => apply_spacing_side(&mut style.padding, 1, &value, false),
         "padding-bottom" => apply_spacing_side(&mut style.padding, 2, &value, false),
@@ -322,7 +764,120 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
                 style.border_radius = parse_length(first);
             }
         }
-        "gap" => style.gap = parse_length(&value),
+        "gap" => {
+            if let Some((row, column)) = parse_gap(&value) {
+                style.row_gap = row;
+                style.column_gap = column;
+            }
+        }
+        "row-gap" => {
+            style.row_gap = if value == "normal" {
+                None
+            } else {
+                parse_length(&value)
+            };
+        }
+        "column-gap" => {
+            style.column_gap = if value == "normal" {
+                None
+            } else {
+                parse_length(&value)
+            };
+        }
+        "flex-wrap" => {
+            style.flex_wrap = match value.as_str() {
+                "wrap" => FlexWrapValue::Wrap,
+                "wrap-reverse" => FlexWrapValue::WrapReverse,
+                _ => FlexWrapValue::NoWrap,
+            };
+        }
+        "flex-flow" => {
+            if let Some((direction, wrap)) = parse_flex_flow(&value) {
+                style.flex_direction = direction;
+                style.flex_wrap = wrap;
+            }
+        }
+        "justify-content" => {
+            if let Some(v) = parse_align(AlignKind::JustifyContent, &value) {
+                style.justify_content = v;
+            }
+        }
+        "align-items" => {
+            if let Some(v) = parse_align(AlignKind::AlignItems, &value) {
+                style.align_items = v;
+            }
+        }
+        "align-self" => {
+            if let Some(v) = parse_align(AlignKind::AlignSelf, &value) {
+                style.align_self = v;
+            }
+        }
+        "align-content" => {
+            if let Some(v) = parse_align(AlignKind::AlignContent, &value) {
+                style.align_content = v;
+            }
+        }
+        "flex-grow" => {
+            if let Some(n) = parse_flex_factor(&value) {
+                style.flex_grow = n;
+            }
+        }
+        "flex-shrink" => {
+            if let Some(n) = parse_flex_factor(&value) {
+                style.flex_shrink = n;
+            }
+        }
+        "flex-basis" => {
+            if let Some(b) = parse_flex_basis(&value) {
+                style.flex_basis = b;
+            }
+        }
+        "flex" => {
+            if let Some((grow, shrink, basis)) = parse_flex_shorthand(&value) {
+                style.flex_grow = grow;
+                style.flex_shrink = shrink;
+                style.flex_basis = basis;
+            }
+        }
+        "border-width" => {
+            if let Some(sp) = parse_border_widths(&value) {
+                style.border_width = sp;
+            }
+        }
+        "border-top-width" => apply_border_side(&mut style.border_width, 0, &value),
+        "border-right-width" => apply_border_side(&mut style.border_width, 1, &value),
+        "border-bottom-width" => apply_border_side(&mut style.border_width, 2, &value),
+        "border-left-width" => apply_border_side(&mut style.border_width, 3, &value),
+        "border-color" => {
+            // Single stored color: a 1-4 value list keeps the
+            // first (top) color for every side (ADR-0066).
+            if let Some(first) = split_css_tokens(&value).first() {
+                style.border_color = parse_color(first);
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            style.border_color = parse_color(&value);
+        }
+        "border-style" => {
+            if let Some(enabled) = parse_border_styles(&value) {
+                style.border_style_enabled = enabled;
+            }
+        }
+        "border-top-style" => style.border_style_enabled[0] = border_style_enabled(&value),
+        "border-right-style" => style.border_style_enabled[1] = border_style_enabled(&value),
+        "border-bottom-style" => style.border_style_enabled[2] = border_style_enabled(&value),
+        "border-left-style" => style.border_style_enabled[3] = border_style_enabled(&value),
+        "border" => {
+            if let Some((width, enabled, color)) = parse_border_shorthand(&value) {
+                style.border_width = [width; 4];
+                style.border_style_enabled = [enabled; 4];
+                style.border_color = color;
+            }
+        }
+        "border-top" => apply_border_shorthand_side(style, 0, &value),
+        "border-right" => apply_border_shorthand_side(style, 1, &value),
+        "border-bottom" => apply_border_shorthand_side(style, 2, &value),
+        "border-left" => apply_border_shorthand_side(style, 3, &value),
         "position" => {
             style.position = match value.as_str() {
                 "relative" => PositionValue::Relative,
@@ -515,34 +1070,73 @@ fn parse_line_height(value: &str) -> Option<f32> {
 
 fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
     let value = value.trim().to_ascii_lowercase();
-    let valid = match property {
-        "display" => matches!(
+    // Known display types we do not lay out are Unsupported
+    // (diagnostic), not Supported-but-approximated as block
+    // and not InvalidValue (the value itself is fine CSS).
+    if property == "display"
+        && matches!(
             value.as_str(),
-            "none"
-                | "block"
-                | "flex"
-                | "inline"
-                | "inline-block"
-                | "inline-flex"
-                | "grid"
+            "grid"
                 | "inline-grid"
                 | "contents"
                 | "list-item"
                 | "table"
+                | "inline-table"
                 | "table-row"
                 | "table-cell"
+                | "table-column"
+                | "flow-root"
+                | "run-in"
+        )
+    {
+        return DeclarationStatus::Unsupported;
+    }
+    let valid = match property {
+        "display" => matches!(
+            value.as_str(),
+            "none" | "block" | "flex" | "inline" | "inline-block" | "inline-flex"
         ),
+        "box-sizing" => matches!(value.as_str(), "content-box" | "border-box"),
         "flex-direction" => matches!(
             value.as_str(),
             "row" | "row-reverse" | "column" | "column-reverse"
         ),
-        "width" | "height" | "min-width" => value == "auto" || parse_dimension(&value).is_some(),
-        "max-width" => value == "none" || parse_dimension(&value).is_some(),
-        "padding" => parse_spacing(&value, false).is_some(),
-        "margin" => parse_spacing(&value, true).is_some(),
-        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
-            value == "auto" || parse_length(&value).is_some()
+        "width" | "height" | "min-width" | "min-height" => {
+            value == "auto" || parse_dimension(&value).is_some()
         }
+        "max-width" | "max-height" => value == "none" || parse_dimension(&value).is_some(),
+        "padding" => parse_spacing(&value, false).is_some(),
+        "margin" => parse_spacing_signed(&value).is_some(),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            value == "auto" || parse_length_signed(&value).is_some()
+        }
+        "border-width" => parse_border_widths(&value).is_some(),
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            parse_border_width_token(&value).is_some()
+        }
+        "border-color" => {
+            let parts: Vec<&str> = split_css_tokens(&value);
+            (1..=4).contains(&parts.len()) && parts.iter().all(|p| parse_color(p).is_some())
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            parse_color(&value).is_some()
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            parse_border_shorthand(&value).is_some()
+        }
+        "border-style" => parse_border_styles(&value).is_some(),
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            BORDER_STYLES.contains(&value.as_str())
+        }
+        "flex-wrap" => matches!(value.as_str(), "nowrap" | "wrap" | "wrap-reverse"),
+        "flex-flow" => parse_flex_flow(&value).is_some(),
+        "justify-content" => parse_align(AlignKind::JustifyContent, &value).is_some(),
+        "align-items" => parse_align(AlignKind::AlignItems, &value).is_some(),
+        "align-self" => parse_align(AlignKind::AlignSelf, &value).is_some(),
+        "align-content" => parse_align(AlignKind::AlignContent, &value).is_some(),
+        "flex-grow" | "flex-shrink" => parse_flex_factor(&value).is_some(),
+        "flex-basis" => parse_flex_basis(&value).is_some(),
+        "flex" => parse_flex_shorthand(&value).is_some(),
         "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
             parse_length(&value).is_some()
         }
@@ -550,7 +1144,8 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
             .split_whitespace()
             .next()
             .is_some_and(|first| parse_length(first).is_some()),
-        "gap" => parse_length(&value).is_some(),
+        "gap" => parse_gap(&value).is_some(),
+        "row-gap" | "column-gap" => value == "normal" || parse_length(&value).is_some(),
         "position" => matches!(
             value.as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
@@ -930,6 +1525,24 @@ pub fn parse_stylesheets_with_diagnostics(
 /// inline. `tag` is the element's lowercase tag name;
 /// `viewport_width` (CSS px) evaluates `@media` conditions —
 /// an explicit parameter, never a global.
+/// Minimal UA display defaults (PR2): only `display`, no
+/// UA margins/font sizes (those would shift every golden
+/// baseline; separate decision, ADR-0066). Author rules of
+/// any specificity win over this tier.
+pub fn ua_display_default(tag: &str) -> DisplayValue {
+    match tag {
+        "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript" => {
+            DisplayValue::None
+        }
+        "a" | "span" | "em" | "strong" | "small" | "label" | "code" | "b" | "i" | "u" | "sub"
+        | "sup" | "abbr" | "cite" | "q" | "time" | "mark" => DisplayValue::Inline,
+        "button" | "input" | "select" | "textarea" | "img" | "video" | "canvas" => {
+            DisplayValue::InlineBlock
+        }
+        _ => DisplayValue::Block,
+    }
+}
+
 pub fn cascaded_style(
     tag: &str,
     attrs: &HashMap<String, String>,
@@ -937,6 +1550,7 @@ pub fn cascaded_style(
     viewport_width: f32,
 ) -> ParsedStyle {
     let mut style = ParsedStyle {
+        display: ua_display_default(tag),
         aria_hidden: attrs
             .get("aria-hidden")
             .map(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -1495,12 +2109,20 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     };
     parsed.padding = parsed.padding.map(resolve_len);
     parsed.margin = parsed.margin.map(resolve_len);
-    parsed.gap = parsed.gap.map(resolve_len);
+    parsed.border_width = parsed.border_width.map(resolve_len);
+    parsed.row_gap = parsed.row_gap.map(resolve_len);
+    parsed.column_gap = parsed.column_gap.map(resolve_len);
     parsed.border_radius = parsed.border_radius.map(resolve_len);
     parsed.width = resolve_dim(parsed.width);
     parsed.height = resolve_dim(parsed.height);
     parsed.max_width = resolve_dim(parsed.max_width);
     parsed.min_width = resolve_dim(parsed.min_width);
+    parsed.min_height = resolve_dim(parsed.min_height);
+    parsed.max_height = resolve_dim(parsed.max_height);
+    if let FlexBasisValue::Dimension(dim) = parsed.flex_basis {
+        parsed.flex_basis =
+            FlexBasisValue::Dimension(resolve_dim(Some(dim)).expect("dimension stays dimension"));
+    }
     // aria-hidden hides the whole subtree from assistive
     // tech and from the agent snapshot/capture alike.
     if parent.is_some_and(|p| p.parsed.aria_hidden) {
@@ -1572,6 +2194,48 @@ pub fn parse_length(value: &str) -> Option<LengthSpec> {
     } else {
         parse_px(v).map(LengthSpec::Px)
     }
+}
+
+/// Signed length for margins (and, later, insets):
+/// negative lengths/percentages are valid there. Finite
+/// only, percentage clamped to ±1000% like `parse_length`.
+pub fn parse_length_signed(value: &str) -> Option<LengthSpec> {
+    let v = value.trim();
+    let finite = |n: f32| n.is_finite().then_some(n);
+    if let Some(pct) = v.strip_suffix('%') {
+        let n = finite(pct.parse().ok()?)?;
+        Some(LengthSpec::Percent((n / 100.0).clamp(-10.0, 10.0)))
+    } else if let Some(rem) = v.strip_suffix("rem") {
+        finite(rem.parse().ok()?).map(LengthSpec::Rem)
+    } else if let Some(em) = v.strip_suffix("em") {
+        finite(em.parse().ok()?).map(LengthSpec::Em)
+    } else {
+        let num = v.strip_suffix("px").unwrap_or(v);
+        finite(num.parse().ok()?).map(LengthSpec::Px)
+    }
+}
+
+/// Margin shorthand: 1–4 signed lengths or `auto`.
+fn parse_spacing_signed(value: &str) -> Option<Spacing> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let vals: Option<Vec<LengthSpec>> = parts
+        .iter()
+        .map(|p| {
+            if *p == "auto" {
+                Some(LengthSpec::Auto)
+            } else {
+                parse_length_signed(p)
+            }
+        })
+        .collect();
+    let vals = vals?;
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        4 => [vals[0], vals[1], vals[2], vals[3]],
+        _ => return None,
+    })
 }
 
 pub fn parse_dimension(value: &str) -> Option<DimensionSpec> {

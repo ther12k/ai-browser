@@ -1,0 +1,120 @@
+{
+  "fixture": "inline_separator",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "1200f32bdf262039cb9348bb550c47b7d83ff3cfb73ce17372e17fb67488ed13",
+  "rgba_sha256": "5106899ec3e29afaafe38ee85f4640c3814c471df5c574a8a347d98e5650206a",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Spaced tags keep the source separator gap:",
+      "x": 56.0,
+      "y": 56.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "alpha",
+      "x": 56.0,
+      "y": 92.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "beta",
+      "x": 187.0,
+      "y": 92.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "gamma",
+      "x": 318.0,
+      "y": 92.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 5,
+      "role": "Text",
+      "name": "Unspaced tags stay flush:",
+      "x": 56.0,
+      "y": 138.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "delta",
+      "x": 56.0,
+      "y": 174.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 7,
+      "role": "Text",
+      "name": "epsilon",
+      "x": 178.0,
+      "y": 174.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 8,
+      "role": "Text",
+      "name": "zeta",
+      "x": 300.0,
+      "y": 174.0,
+      "width": 122.0,
+      "height": 46.0
+    },
+    {
+      "id": 9,
+      "role": "Text",
+      "name": "one two three",
+      "x": 56.0,
+      "y": 220.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "id": 10,
+      "role": "Text",
+      "name": "one",
+      "x": 56.0,
+      "y": 220.0,
+      "width": 26.0,
+      "height": 20.0
+    },
+    {
+      "id": 11,
+      "role": "Text",
+      "name": "two",
+      "x": 91.0,
+      "y": 220.0,
+      "width": 27.0,
+      "height": 20.0
+    },
+    {
+      "id": 12,
+      "role": "Text",
+      "name": "three",
+      "x": 126.0,
+      "y": 220.0,
+      "width": 44.0,
+      "height": 20.0
+    }
+  ],
+  "snapshot": "1 Text \"Spaced tags keep the source separator gap:\" 56.0,56.0 520.0x20.0\n2 Text \"alpha\" 56.0,92.0 122.0x46.0\n3 Text \"beta\" 187.0,92.0 122.0x46.0\n4 Text \"gamma\" 318.0,92.0 122.0x46.0\n5 Text \"Unspaced tags stay flush:\" 56.0,138.0 520.0x20.0\n6 Text \"delta\" 56.0,174.0 122.0x46.0\n7 Text \"epsilon\" 178.0,174.0 122.0x46.0\n8 Text \"zeta\" 300.0,174.0 122.0x46.0\n9 Text \"one two three\" 56.0,220.0 520.0x20.0\n10 Text \"one\" 56.0,220.0 26.0x20.0\n11 Text \"two\" 91.0,220.0 27.0x20.0\n12 Text \"three\" 126.0,220.0 44.0x20.0"
+}

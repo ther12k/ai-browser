@@ -1550,3 +1550,392 @@ fn opacity_percentage_value_applies_as_fraction() {
         "invalid opacity keeps the fallback"
     );
 }
+
+// --- PR2 taffy bridge: flex/box-model parsing (ADR-0066) ---
+
+fn inline_style(css: &str) -> crate::style_parser::ParsedStyle {
+    use std::collections::HashMap;
+    let mut attrs = HashMap::new();
+    attrs.insert("style".to_string(), css.to_string());
+    crate::style_parser::parse_style(&attrs)
+}
+
+#[test]
+fn flex_wrap_wrap_value_parses_and_applies() {
+    use crate::style_parser::FlexWrapValue;
+    assert_eq!(
+        inline_style("flex-wrap: wrap").flex_wrap,
+        FlexWrapValue::Wrap
+    );
+    assert_eq!(
+        inline_style("flex-wrap: wrap-reverse").flex_wrap,
+        FlexWrapValue::WrapReverse
+    );
+    // flex-flow sets direction + wrap together, any order.
+    let style = inline_style("flex-flow: wrap column");
+    assert_eq!(style.flex_wrap, FlexWrapValue::Wrap);
+    assert_eq!(
+        style.flex_direction,
+        crate::style_parser::FlexDirectionValue::Column
+    );
+}
+
+#[test]
+fn justify_content_space_between_parses_and_applies() {
+    use crate::style_parser::AlignValue;
+    assert_eq!(
+        inline_style("justify-content: space-between").justify_content,
+        Some(AlignValue::SpaceBetween)
+    );
+    assert_eq!(
+        inline_style("align-content: space-evenly").align_content,
+        Some(AlignValue::SpaceEvenly)
+    );
+    // `normal` is a valid reset, not an invalid value.
+    assert_eq!(
+        inline_style("justify-content: center; justify-content: normal").justify_content,
+        None
+    );
+}
+
+#[test]
+fn align_items_invalid_value_keeps_cascade_winner() {
+    use crate::style_parser::AlignValue;
+    // space-between is distribution, invalid for align-items.
+    let style = inline_style("align-items: center; align-items: space-between");
+    assert_eq!(style.align_items, Some(AlignValue::Center));
+    let style = inline_style("align-self: flex-end; align-self: banana");
+    assert_eq!(style.align_self, Some(AlignValue::FlexEnd));
+    // align-self: auto resets to inheriting align-items.
+    assert_eq!(
+        inline_style("align-self: center; align-self: auto").align_self,
+        None
+    );
+}
+
+#[test]
+fn flex_shorthand_grow_only_sets_basis_zero_percent() {
+    use crate::style_parser::{DimensionSpec, FlexBasisValue};
+    let style = inline_style("flex: 2");
+    assert_eq!(style.flex_grow, 2.0);
+    assert_eq!(style.flex_shrink, 1.0);
+    assert_eq!(
+        style.flex_basis,
+        FlexBasisValue::Dimension(DimensionSpec::Percent(0.0))
+    );
+    let style = inline_style("flex: none");
+    assert_eq!((style.flex_grow, style.flex_shrink), (0.0, 0.0));
+    assert_eq!(style.flex_basis, FlexBasisValue::Auto);
+    let style = inline_style("flex: 1 0 120px");
+    assert_eq!(
+        style.flex_basis,
+        FlexBasisValue::Dimension(DimensionSpec::Length(120.0))
+    );
+}
+
+#[test]
+fn flex_grow_negative_value_is_rejected() {
+    let style = inline_style("flex-grow: 3; flex-grow: -1");
+    assert_eq!(style.flex_grow, 3.0, "negative grow keeps the winner");
+    let style = inline_style("flex-shrink: 2; flex: -1");
+    assert_eq!(style.flex_shrink, 2.0, "invalid shorthand keeps winners");
+}
+
+#[test]
+fn box_sizing_border_box_parses_and_applies() {
+    use crate::style_parser::BoxSizingValue;
+    // CSS initial value is content-box (not taffy's default).
+    assert_eq!(inline_style("").box_sizing, BoxSizingValue::ContentBox);
+    assert_eq!(
+        inline_style("box-sizing: border-box").box_sizing,
+        BoxSizingValue::BorderBox
+    );
+    assert_eq!(
+        inline_style("box-sizing: border-box; box-sizing: banana").box_sizing,
+        BoxSizingValue::BorderBox,
+        "invalid value keeps the winner"
+    );
+}
+
+#[test]
+fn border_shorthand_none_style_zeroes_width() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("border: 4px solid #ff0000");
+    assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
+    assert_eq!(style.border_color.map(|c| c.r), Some(255));
+    // Style none/hidden (or omitted) => effective width 0,
+    // while the authored width is preserved for a later
+    // style change.
+    let style = inline_style("border: 4px none red");
+    assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    assert_eq!(
+        inline_style("border: 4px").effective_border_width(),
+        [LengthSpec::Px(0.0); 4]
+    );
+    // Omitted width with a style resets to medium (3px).
+    assert_eq!(
+        inline_style("border: solid blue").border_width,
+        [LengthSpec::Px(3.0); 4]
+    );
+    // Per-side shorthand only touches that side.
+    let style = inline_style("border: 1px solid black; border-top: 6px solid red");
+    assert_eq!(style.border_width[0], LengthSpec::Px(6.0));
+    assert_eq!(style.border_width[1], LengthSpec::Px(1.0));
+}
+
+#[test]
+fn border_width_alone_initial_style_none_effective_zero() {
+    use crate::style_parser::LengthSpec;
+    // Dot PR #79 P2: the initial border-style is none, so a
+    // width (and color) without a style is inert.
+    let style = inline_style("border-width: 4px; border-color: #ff0000");
+    assert_eq!(style.border_width, [LengthSpec::Px(4.0); 4]);
+    assert_eq!(style.border_style_enabled, [false; 4]);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border-top-width: 4px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+}
+
+#[test]
+fn border_none_then_width_override_stays_zero() {
+    use crate::style_parser::LengthSpec;
+    // A later width override must not resurrect a border
+    // whose style is none; only a style change can.
+    let style = inline_style("border: none; border-width: 4px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border: 2px solid red; border-style: none; border-width: 6px");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let style = inline_style("border: none; border-width: 4px; border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(4.0); 4]);
+}
+
+#[test]
+fn border_width_then_style_solid_applies_authored_width() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("border-width: 4px; border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(4.0); 4]);
+    // Style alone uses the initial medium width.
+    let style = inline_style("border-style: solid");
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(3.0); 4]);
+    // Per-side style state: only the top side is disabled.
+    let style = inline_style("border: 4px solid red; border-top-style: none");
+    assert_eq!(
+        style.effective_border_width(),
+        [
+            LengthSpec::Px(0.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(4.0)
+        ]
+    );
+    // 1-4 value border-style expansion matches spacing.
+    let style = inline_style("border-width: 4px; border-style: solid none");
+    assert_eq!(
+        style.effective_border_width(),
+        [
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(0.0),
+            LengthSpec::Px(4.0),
+            LengthSpec::Px(0.0)
+        ]
+    );
+}
+
+#[test]
+fn border_style_state_survives_stylesheet_cascade() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    // The style-enabled state is part of the cascaded style:
+    // a width from a later rule cannot resurrect `none`,
+    // and a width override keeps an enabled border enabled.
+    let sheet = Stylesheet::parse(".a { border: none; } .a { border-width: 4px; }");
+    let mut attrs = std::collections::HashMap::new();
+    attrs.insert("class".to_string(), "a".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(0.0); 4]);
+    let sheet = Stylesheet::parse(".a { border: 2px solid red; } .a { border-width: 6px; }");
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.effective_border_width(), [LengthSpec::Px(6.0); 4]);
+}
+
+#[test]
+fn border_width_negative_value_is_rejected() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("border-width: 2px; border-width: -3px");
+    assert_eq!(style.border_width, [LengthSpec::Px(2.0); 4]);
+    // Percentages are not valid border widths either.
+    let style = inline_style("border-width: 2px; border-top-width: 10%");
+    assert_eq!(style.border_width[0], LengthSpec::Px(2.0));
+    // 1-4 value expansion matches the spacing shorthand.
+    let style = inline_style("border-width: 1px 2px");
+    assert_eq!(
+        style.border_width,
+        [
+            LengthSpec::Px(1.0),
+            LengthSpec::Px(2.0),
+            LengthSpec::Px(1.0),
+            LengthSpec::Px(2.0)
+        ]
+    );
+}
+
+#[test]
+fn margin_negative_length_parses_and_applies() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("margin: -10px 5%");
+    assert_eq!(style.margin[0], LengthSpec::Px(-10.0));
+    assert_eq!(style.margin[1], LengthSpec::Percent(0.05));
+    assert_eq!(
+        inline_style("margin-left: -2em").margin[3],
+        LengthSpec::Em(-2.0)
+    );
+    assert_eq!(
+        inline_style("margin-top: -5%").margin[0],
+        LengthSpec::Percent(-0.05)
+    );
+}
+
+#[test]
+fn padding_negative_length_is_rejected() {
+    use crate::style_parser::LengthSpec;
+    let style = inline_style("padding: 8px; padding: -4px");
+    assert_eq!(style.padding, [LengthSpec::Px(8.0); 4]);
+    let style = inline_style("padding-left: 8px; padding-left: -4px");
+    assert_eq!(style.padding[3], LengthSpec::Px(8.0));
+}
+
+#[test]
+fn display_grid_reports_unsupported_diagnostic() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{parse_declaration_list_with_diagnostics, DisplayValue};
+    let mut diag = CssDiagnostics::default();
+    let decls = parse_declaration_list_with_diagnostics("display: grid", &mut diag);
+    assert_eq!(decls.len(), 1);
+    assert!(
+        diag.entries()
+            .iter()
+            .any(|d| d.kind == DiagKind::UnsupportedProperty && d.key == "display"),
+        "grid must be an unsupported diagnostic, got {:?}",
+        diag.entries()
+    );
+    // And it is never silently approximated as block: the
+    // element keeps its UA/author display.
+    assert_eq!(
+        inline_style("display: inline; display: grid").display,
+        DisplayValue::Inline
+    );
+    assert_eq!(
+        inline_style("display: inline-flex").display,
+        DisplayValue::InlineFlex
+    );
+}
+
+#[test]
+fn ua_display_default_span_is_inline_author_rule_wins() {
+    use crate::style_parser::{cascaded_style, DisplayValue, Stylesheet};
+    use std::collections::HashMap;
+    let empty = Stylesheet::parse("");
+    assert_eq!(
+        cascaded_style("span", &HashMap::new(), &empty, 1280.0).display,
+        DisplayValue::Inline
+    );
+    assert_eq!(
+        cascaded_style("button", &HashMap::new(), &empty, 1280.0).display,
+        DisplayValue::InlineBlock
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &empty, 1280.0).display,
+        DisplayValue::Block
+    );
+    // Any author rule beats the UA tier.
+    let sheet = Stylesheet::parse("span { display: block; }");
+    assert_eq!(
+        cascaded_style("span", &HashMap::new(), &sheet, 1280.0).display,
+        DisplayValue::Block
+    );
+}
+
+#[test]
+fn ua_display_default_head_is_none() {
+    use crate::style_parser::{cascaded_style, DisplayValue, Stylesheet};
+    use std::collections::HashMap;
+    let empty = Stylesheet::parse("");
+    for tag in ["head", "title", "style", "script", "meta", "link"] {
+        assert_eq!(
+            cascaded_style(tag, &HashMap::new(), &empty, 1280.0).display,
+            DisplayValue::None,
+            "{tag} must default to display:none"
+        );
+    }
+}
+
+#[test]
+fn gap_axes_and_min_max_height_parse_and_apply() {
+    use crate::style_parser::{DimensionSpec, LengthSpec};
+    let style = inline_style("gap: 10px 20px");
+    assert_eq!(style.row_gap, Some(LengthSpec::Px(10.0)));
+    assert_eq!(style.column_gap, Some(LengthSpec::Px(20.0)));
+    let style = inline_style("row-gap: 4px; column-gap: 8px; gap: normal");
+    assert_eq!(style.row_gap, None);
+    assert_eq!(style.column_gap, None);
+    let style = inline_style("min-height: 40px; max-height: 50%");
+    assert_eq!(style.min_height, Some(DimensionSpec::Length(40.0)));
+    assert_eq!(style.max_height, Some(DimensionSpec::Percent(0.5)));
+    assert_eq!(
+        inline_style("max-height: 90px; max-height: none").max_height,
+        None,
+        "max-height: none resets like max-width"
+    );
+}
+
+#[test]
+fn inline_boundary_whitespace_preserved_as_single_space() {
+    // Inline layout needs the separation between text and an
+    // adjacent inline element; snapshot normalization trims
+    // it back off, inner_text stays clean.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p>Hello <a href=\"/x\">link</a> world</p>",
+    );
+    let p = doc.query_selector("p").expect("p");
+    assert_eq!(doc.inner_text(p), "Hello link world");
+    let texts: Vec<String> = doc
+        .get(p)
+        .children
+        .iter()
+        .filter_map(|&c| match &doc.get(c).kind {
+            NodeKind::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["Hello ".to_string(), " world".to_string()]);
+}
+
+#[test]
+fn inline_sibling_separator_space_preserved_as_single_space_node() {
+    // Dot PR #79 P3: whitespace-only text between adjacent
+    // inline elements must survive parsing (collapsed to
+    // one space) or layout can never render the gap.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p><span>alpha</span> <span>beta</span></p>\
+         <p><span>gamma</span>\n   <span>delta</span></p>\
+         <p><span>one</span><span>two</span></p>",
+    );
+    let separators: Vec<String> = doc
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            NodeKind::Text(t) if t.trim().is_empty() => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        separators,
+        vec![" ".to_string(), " ".to_string()],
+        "one collapsed separator per spaced pair, none for the unspaced pair"
+    );
+    // inner_text still reads as separated words.
+    let p = doc.query_selector("p").expect("p");
+    assert_eq!(doc.inner_text(p), "alpha beta");
+}

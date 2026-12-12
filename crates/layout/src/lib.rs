@@ -61,6 +61,10 @@ mod tests {
             focused: false,
             checked: None,
             border_box: rect,
+            padding_box: rect,
+            content_box: rect,
+            border_widths: [0.0; 4],
+            doc_order: id,
             clips_children: false,
             position: PositionKind::Static,
             z_index: None,
@@ -575,5 +579,368 @@ mod tests {
             text_box.border_box,
             late_box.border_box
         );
+    }
+
+    // --- PR2 taffy bridge geometry (ADR-0066) ---
+
+    fn box_by_id<'a>(doc: &dom_css::Document, tree: &'a LayoutTree, id: &str) -> &'a LayoutBox {
+        let node = doc.get_element_by_id(id).expect("element by id");
+        &tree.boxes[node.0]
+    }
+
+    fn layout_html(html: &str) -> (dom_css::Document, LayoutTree) {
+        let doc = dom_css::Document::parse_simple_html("https://example.test", html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        (doc, tree)
+    }
+
+    #[test]
+    fn box_model_content_box_width_excludes_padding_and_border() {
+        // CSS initial box-sizing: width is the content width;
+        // padding and border add on top (200 + 40 + 10).
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"width:200px;height:50px;padding:20px;             border:5px solid black\"></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a");
+        assert_eq!(a.border_box.width, 250.0, "{:?}", a.border_box);
+        assert_eq!(a.border_box.height, 100.0, "{:?}", a.border_box);
+        assert_eq!(a.content_box.width, 200.0, "{:?}", a.content_box);
+        assert_eq!(a.padding_box.width, 240.0, "{:?}", a.padding_box);
+        assert_eq!(a.border_widths, [5.0; 4]);
+    }
+
+    #[test]
+    fn box_model_border_box_width_includes_padding_and_border() {
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"box-sizing:border-box;width:200px;height:50px;             padding:20px;border:5px solid black\"></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        assert_eq!(a.content_box.width, 150.0, "{:?}", a.content_box);
+        assert_eq!(a.content_box.height, 0.0, "{:?}", a.content_box);
+    }
+
+    #[test]
+    fn box_model_max_height_clamps_tall_block() {
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"max-height:100px;width:200px\">             <div style=\"height:300px\"></div></div>             <div id=\"b\" style=\"min-height:80px;width:200px\"></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.height, 100.0);
+        assert_eq!(box_by_id(&doc, &tree, "b").border_box.height, 80.0);
+    }
+
+    #[test]
+    fn flex_row_justify_space_between_spreads_items_to_edges() {
+        let (doc, tree) = layout_html(
+            "<div id=\"row\" style=\"display:flex;width:500px;             justify-content:space-between\">             <div id=\"a\" style=\"width:100px;height:40px\"></div>             <div id=\"b\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let row = box_by_id(&doc, &tree, "row").border_box;
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.x, row.x);
+        assert_eq!(b.x + b.width, row.x + row.width);
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn flex_row_wrap_moves_overflow_item_to_next_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;flex-wrap:wrap;width:300px\">             <div id=\"a\" style=\"width:140px;height:40px\"></div>             <div id=\"b\" style=\"width:140px;height:40px\"></div>             <div id=\"c\" style=\"width:140px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        assert_eq!(a.y, b.y, "first two share a line");
+        assert_eq!(c.y, a.y + 40.0, "third wraps below: {c:?}");
+        assert_eq!(c.x, a.x, "wrapped item starts at the left edge");
+    }
+
+    #[test]
+    fn flex_column_align_center_centers_items_cross_axis() {
+        let (doc, tree) = layout_html(
+            "<div id=\"col\" style=\"display:flex;flex-direction:column;             align-items:center;width:300px\">             <div id=\"a\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let col = box_by_id(&doc, &tree, "col").border_box;
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!(a.x, col.x + 100.0, "100px item centred in 300px: {a:?}");
+    }
+
+    #[test]
+    fn flex_grow_distributes_free_space_proportionally() {
+        // Container 600, bases 100+100, free 400 split 1:2.
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:600px\">             <div id=\"a\" style=\"flex:1 1 100px;height:40px\"></div>             <div id=\"b\" style=\"flex:2 1 100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert!((a.width - 233.33).abs() < 1.0, "a width {}", a.width);
+        assert!((b.width - 366.67).abs() < 1.0, "b width {}", b.width);
+    }
+
+    #[test]
+    fn flex_shrink_below_basis_respects_min_width() {
+        // Bases 200+200 in 300 must shrink, but min-width
+        // 180 stops each item (overflow is the CSS result).
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:300px\">             <div id=\"a\" style=\"flex:0 1 200px;min-width:180px;height:40px\"></div>             <div id=\"b\" style=\"flex:0 1 200px;min-width:180px;height:40px\"></div></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.width, 180.0);
+        assert_eq!(box_by_id(&doc, &tree, "b").border_box.width, 180.0);
+    }
+
+    #[test]
+    fn flex_basis_percent_resolves_against_container() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">             <div id=\"a\" style=\"flex:0 0 25%;height:40px\"></div></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.width, 100.0);
+    }
+
+    #[test]
+    fn inline_block_siblings_share_one_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.y, b.y, "same line: {a:?} {b:?}");
+        // The source whitespace between the divs collapses
+        // to one separator space (16px font * 0.55 estimate).
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "one separator space gap: {a:?} {b:?}"
+        );
+    }
+
+    #[test]
+    fn inline_spans_single_source_space_keep_separator_gap() {
+        // Dot PR #79 P3: adjacent spans separated by one
+        // source space keep a one-space gap (8.8px estimate,
+        // taffy rounds layout to whole px); the unspaced
+        // pair stays flush.
+        let tag = "display:inline-block;width:100px;height:40px";
+        let (doc, tree) = layout_html(&format!(
+            "<div style=\"width:500px\"><span id=\"a\" style=\"{tag}\">alpha</span> \
+             <span id=\"b\" style=\"{tag}\">beta</span></div>\
+             <div style=\"width:500px\"><span id=\"c\" style=\"{tag}\">gamma</span>\
+             <span id=\"d\" style=\"{tag}\">delta</span></div>"
+        ));
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.y, b.y, "spaced pair shares a line: {a:?} {b:?}");
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "single source space is a one-space gap: {a:?} {b:?}"
+        );
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        let d = box_by_id(&doc, &tree, "d").border_box;
+        assert_eq!(d.x, c.x + 100.0, "unspaced pair flush: {c:?} {d:?}");
+    }
+
+    #[test]
+    fn block_siblings_source_whitespace_keeps_margin_collapsing() {
+        // Whitespace-only text between blocks generates no
+        // line box, so adjacent vertical margins still
+        // collapse to one 8px gap instead of stacking.
+        let (doc, tree) = layout_html(
+            "<div><div id=\"a\" style=\"height:20px;margin:8px 0\"></div>\n\
+             <div id=\"b\" style=\"height:20px;margin:8px 0\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.y, a.y + 28.0, "collapsed 8px margin: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn flex_items_source_whitespace_adds_no_item_or_gap() {
+        // Formatted flex source: whitespace-only text between
+        // items is not a flex item, so only the authored
+        // gap separates them.
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;gap:12px;width:500px\">\n  \
+             <div id=\"a\" style=\"width:100px;height:40px\"></div>\n  \
+             <div id=\"b\" style=\"width:100px;height:40px\"></div>\n</div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(b.x, a.x + 112.0, "authored gap only: {a:?} {b:?}");
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn inline_block_overflow_wraps_below_first_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:250px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div>             <div id=\"c\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        assert_eq!(c.y, a.y + 40.0, "third wraps to line two: {c:?}");
+        assert_eq!(c.x, a.x, "wrapped item at line start: {c:?}");
+        assert_eq!(c.width, 100.0, "wraps instead of shrinking: {c:?}");
+    }
+
+    #[test]
+    fn inline_text_and_link_flow_on_same_line() {
+        // <a> is inline by UA default; it flows after the
+        // preceding text instead of stacking below it.
+        let (doc, tree) = layout_html(
+            "<p id=\"p\" style=\"width:500px;margin:0\">Hello              <a id=\"link\" href=\"https://example.test\">link</a> world</p>",
+        );
+        let p = box_by_id(&doc, &tree, "p").border_box;
+        let link = box_by_id(&doc, &tree, "link").border_box;
+        assert_eq!(link.y, p.y, "link on the text line: {link:?} vs {p:?}");
+        assert!(link.x > p.x, "link after Hello: {link:?}");
+        assert!(
+            link.width < 100.0,
+            "link shrink-wraps its text, not the column: {link:?}"
+        );
+    }
+
+    #[test]
+    fn inline_width_height_are_ignored() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\"><span id=\"s\"              style=\"width:300px;height:100px\">Hi</span></div>",
+        );
+        let span = box_by_id(&doc, &tree, "s").border_box;
+        assert!(
+            span.width < 100.0,
+            "inline width ignored, content sizes it: {span:?}"
+        );
+        assert!(span.height < 40.0, "inline height ignored: {span:?}");
+    }
+
+    #[test]
+    fn flex_item_inline_span_keeps_authored_size_and_vertical_margin() {
+        // Dot PR #79 P2: a direct flex child is blockified,
+        // so the same styled span that ignores width/height/
+        // min/max and vertical margins in inline flow keeps
+        // them as a flex item.
+        let span_style = "width:120px;max-width:90px;height:40px;\
+                          min-height:55px;margin-top:15px";
+        let (doc, tree) = layout_html(&format!(
+            "<div id=\"row\" style=\"display:flex;width:500px\">\
+             <span id=\"flex_span\" style=\"{span_style}\">Hi</span></div>\
+             <div id=\"block\" style=\"width:500px\">\
+             <span id=\"inline_span\" style=\"{span_style}\">Hi</span></div>"
+        ));
+        let row = box_by_id(&doc, &tree, "row").border_box;
+        let flex_span = box_by_id(&doc, &tree, "flex_span").border_box;
+        assert_eq!(
+            flex_span.width, 90.0,
+            "max-width clamps flex item: {flex_span:?}"
+        );
+        assert_eq!(
+            flex_span.height, 55.0,
+            "min-height raises flex item: {flex_span:?}"
+        );
+        assert_eq!(
+            flex_span.y,
+            row.y + 15.0,
+            "vertical margin applies to flex item: {flex_span:?} vs {row:?}"
+        );
+        let block = box_by_id(&doc, &tree, "block").border_box;
+        let inline_span = box_by_id(&doc, &tree, "inline_span").border_box;
+        assert!(
+            inline_span.width < 90.0,
+            "inline flow ignores authored width: {inline_span:?}"
+        );
+        assert!(
+            inline_span.height < 40.0,
+            "inline flow ignores authored height: {inline_span:?}"
+        );
+        assert_eq!(
+            inline_span.y, block.y,
+            "inline flow ignores vertical margin: {inline_span:?} vs {block:?}"
+        );
+    }
+
+    #[test]
+    fn inline_run_between_blocks_keeps_document_order() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"top\" style=\"height:30px\"></div>             <span id=\"mid\" style=\"display:inline-block;width:80px;height:20px\"></span>             <div id=\"bottom\" style=\"height:30px\"></div></div>",
+        );
+        let top = box_by_id(&doc, &tree, "top").border_box;
+        let mid = box_by_id(&doc, &tree, "mid").border_box;
+        let bottom = box_by_id(&doc, &tree, "bottom").border_box;
+        assert_eq!(mid.y, top.y + 30.0, "run below first block: {mid:?}");
+        assert_eq!(bottom.y, mid.y + 20.0, "block below run: {bottom:?}");
+        assert!(
+            box_by_id(&doc, &tree, "top").doc_order < box_by_id(&doc, &tree, "mid").doc_order
+                && box_by_id(&doc, &tree, "mid").doc_order
+                    < box_by_id(&doc, &tree, "bottom").doc_order,
+            "doc_order follows the document"
+        );
+    }
+
+    #[test]
+    fn reparented_inline_child_uses_wrapper_origin() {
+        // #59 variant: an older inline-block moved under a
+        // later-created container must include the anonymous
+        // line container's offset (taffy-chain origin), not
+        // just its DOM parent's.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<span id=\"kid\" style=\"display:inline-block;width:60px;height:20px\"></span>             <div style=\"height:200px\"></div>             <div id=\"late\" style=\"height:60px\"></div>",
+        );
+        let kid = doc.get_element_by_id("kid").expect("kid node");
+        let late = doc.get_element_by_id("late").expect("late node");
+        assert!(kid.0 < late.0, "test setup: kid predates container");
+        doc.append_child(late, kid);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let late_box = &tree.boxes[late.0];
+        let kid_box = &tree.boxes[kid.0];
+        assert!(late_box.border_box.y >= 190.0, "setup: {late_box:?}");
+        assert!(
+            kid_box.border_box.y >= late_box.border_box.y,
+            "moved inline child inside its container: kid {:?} container {:?}",
+            kid_box.border_box,
+            late_box.border_box
+        );
+    }
+
+    #[test]
+    fn display_none_inline_child_keeps_single_separator_space() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:500px\">             <div id=\"a\" style=\"display:inline-block;width:100px;height:40px\"></div>             <span style=\"display:none\">hidden</span>             <div id=\"b\" style=\"display:inline-block;width:100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        // The hidden span generates no box; the whitespace
+        // on both sides of it collapses to one separator
+        // space, not two and not zero.
+        assert!(
+            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            "one collapsed separator around display:none: {a:?} {b:?}"
+        );
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn text_align_center_shifts_inline_run_to_center() {
+        let (doc, tree) = layout_html(
+            "<div id=\"box\" style=\"width:400px;text-align:center\">             <span id=\"s\" style=\"display:inline-block;width:100px;height:20px\"></span></div>",
+        );
+        let container = box_by_id(&doc, &tree, "box").border_box;
+        let span = box_by_id(&doc, &tree, "s").border_box;
+        assert_eq!(span.x, container.x + 150.0, "centred run: {span:?}");
+    }
+
+    #[test]
+    fn inline_long_text_wraps_inside_line_container() {
+        // A long text leaf beside a link must shrink and wrap
+        // within the column (min-content = longest word), not
+        // overflow at its unwrapped width on one line.
+        let (doc, tree) = layout_html(
+            "<p id=\"p\" style=\"width:300px;margin:0\">Today we review the              headless capture pipeline and the golden fixture gates that keep              the meeting companion honest.              <a href=\"https://example.test\">link</a></p>",
+        );
+        let p = box_by_id(&doc, &tree, "p").border_box;
+        assert!(p.height >= 60.0, "wrapped text reserves height: {p:?}");
+        for b in tree.boxes.iter().filter(|b| b.is_text) {
+            assert!(
+                b.border_box.width <= 300.0,
+                "text leaf stays in the column: {:?}",
+                b.border_box
+            );
+        }
     }
 }

@@ -258,9 +258,18 @@ impl SinkState {
         self.pending_text.push((target, text.to_string()));
     }
 
-    /// Materialize buffered text as trimmed text nodes,
-    /// dropping whitespace-only chunks (the old parser's
-    /// behavior). Called before every structural operation so
+    /// Materialize buffered text as text nodes. Interior
+    /// whitespace is kept; boundary whitespace collapses to
+    /// a single leading / trailing space, and a
+    /// whitespace-only chunk collapses to a single space
+    /// node, so inline layout keeps the separation between
+    /// adjacent inline elements (`<span>a</span> <span>b</span>`,
+    /// Dot PR #79 P3) as well as between text and elements
+    /// (`Hello <a>link</a> world`). Layout decides whether a
+    /// separator space generates a box (between inline
+    /// siblings) or not (run edges, between blocks, flex
+    /// items); snapshot/inner-text normalization trims it
+    /// back off. Called before every structural operation so
     /// text keeps its document position and `AgentNodeId`
     /// allocation order relative to following elements.
     fn flush_text(&mut self) {
@@ -269,10 +278,30 @@ impl SinkState {
         }
         let pending = std::mem::take(&mut self.pending_text);
         for (target, raw) in pending {
-            let text = raw.trim();
-            if text.is_empty() || self.arena_full() {
+            let trimmed = raw.trim();
+            if self.arena_full() {
                 continue;
             }
+            let text = if trimmed.is_empty() {
+                // Whitespace-only separator: exactly one space.
+                " ".to_string()
+            } else {
+                format!(
+                    "{}{}{}",
+                    if raw.starts_with(char::is_whitespace) {
+                        " "
+                    } else {
+                        ""
+                    },
+                    trimmed,
+                    if raw.ends_with(char::is_whitespace) {
+                        " "
+                    } else {
+                        ""
+                    }
+                )
+            };
+            let text = text.as_str();
             let (parent, before) = match target {
                 TextTarget::ChildOf(parent) => (parent, None),
                 TextTarget::BeforeSibling(sibling) => match self.doc.nodes[sibling.0].parent {

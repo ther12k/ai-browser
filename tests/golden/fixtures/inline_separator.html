@@ -1,0 +1,15 @@
+<!DOCTYPE html><html><head><title>Inline Separator</title><style>
+body { margin: 0; font-family: sans-serif; }
+.panel { width: 520px; margin: 32px; padding: 24px; background-color: #fafafa; }
+p { font-size: 16px; margin: 0 0 16px 0; color: #222222; }
+.tag { display: inline-block; width: 110px; height: 34px; padding: 6px; background-color: #dde8f5; font-size: 14px; }
+.tag.alt { background-color: #f5e3dd; }
+</style></head><body>
+<div class="panel">
+<p>Spaced tags keep the source separator gap:</p>
+<div><span class="tag">alpha</span> <span class="tag alt">beta</span> <span class="tag">gamma</span></div>
+<p>Unspaced tags stay flush:</p>
+<div><span class="tag">delta</span><span class="tag alt">epsilon</span><span class="tag">zeta</span></div>
+<p><span>one</span> <span>two</span> <span>three</span></p>
+</div>
+</body></html>
