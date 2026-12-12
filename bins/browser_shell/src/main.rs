@@ -1,4 +1,5 @@
 mod compositor_pass;
+mod headless;
 mod human_input;
 mod panel_state;
 mod ui_layout;
@@ -1234,6 +1235,30 @@ async fn run_ipc_bridge(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
+
+    // Headless capture (PR #73) parses before any winit/GPU
+    // setup so it runs on machines without a display.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    match headless::parse_headless_args(&cli_args) {
+        Ok(Some(headless_args)) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            match runtime.block_on(headless::run_headless(headless_args)) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    return Ok(());
+                }
+                Err(err) => {
+                    eprintln!("headless capture failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    }
 
     let event_loop = EventLoop::<ShellWakeEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
