@@ -505,3 +505,211 @@ fn removing_focused_element_clears_focus_before_reinsertion() {
         "replaceChildren detaching the focused element must clear focus"
     );
 }
+
+// ---- PR #71 Tier 1: HTML5 tree-construction quirks + DoS caps ----
+
+fn tag_of(doc: &Document, id: DomNodeId) -> String {
+    doc.tag_name(id).unwrap_or_default()
+}
+
+#[test]
+fn implicit_structure_fragment_gets_html_head_body() {
+    // A bare fragment gains the spec's implicit html/head/body;
+    // content lands in body, documentElement/body/head resolve.
+    let doc = Document::parse_simple_html("https://example.test/", "<p id=\"x\">Hi</p>");
+    let html = doc.document_element().expect("implicit <html>");
+    assert_eq!(tag_of(&doc, html), "HTML");
+    let head = doc.head_element().expect("implicit <head>");
+    assert_eq!(tag_of(&doc, head), "HEAD");
+    let body = doc.body_element().expect("implicit <body>");
+    assert_eq!(tag_of(&doc, body), "BODY");
+    let p = doc.get_element_by_id("x").expect("#x must parse");
+    assert_eq!(doc.get(p).parent, Some(body), "fragment content must land in body");
+    assert_eq!(doc.inner_text(body), "Hi");
+}
+
+#[test]
+fn implicit_structure_head_content_moves_to_head() {
+    // <title>/<meta> before any body content go to the implicit
+    // head; the title still populates Document::title and does
+    // not become visible body text.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<title>T &amp; C</title><meta charset=\"utf-8\"><p>Body</p>",
+    );
+    assert_eq!(doc.title, "T & C");
+    let head = doc.head_element().expect("implicit <head>");
+    assert!(
+        doc.get_elements_by_tag_name(head, "title").len() == 1,
+        "title element must be in head"
+    );
+    let body = doc.body_element().expect("implicit <body>");
+    assert_eq!(doc.inner_text(body), "Body");
+}
+
+#[test]
+fn void_elements_do_not_swallow_following_siblings() {
+    // Void elements (br/img/input/hr) never become parents of
+    // following content, and form state is derived as before.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div id=\"d\">a<br>b<img id=\"i\" src=\"x.png\">c\
+         <input id=\"cb\" type=\"checkbox\" checked><hr><span id=\"s\">tail</span></div>",
+    );
+    let d = doc.get_element_by_id("d").expect("#d");
+    let span = doc.get_element_by_id("s").expect("#s");
+    assert_eq!(doc.get(span).parent, Some(d), "span must be a child of the div, not of a void element");
+    let img = doc.get_element_by_id("i").expect("#i");
+    assert!(doc.get(img).children.is_empty(), "img must have no children");
+    assert_eq!(doc.get_attribute(img, "src").as_deref(), Some("x.png"));
+    let cb = doc.get_element_by_id("cb").expect("#cb");
+    assert_eq!(doc.node_checked(cb), true, "checked attribute must set checked state");
+    assert_eq!(doc.inner_text(d), "a b c tail");
+}
+
+#[test]
+fn entities_named_numeric_and_nbsp_decode() {
+    // Full WHATWG character references: named, decimal, hex,
+    // and &nbsp; (U+00A0, preserved inside the text run).
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p id=\"e\">Fish &amp; Chips&nbsp;Menu &#169; &#x2014; &copy;</p>",
+    );
+    let e = doc.get_element_by_id("e").expect("#e");
+    assert_eq!(
+        doc.inner_text(e),
+        "Fish & Chips\u{00A0}Menu \u{00A9} \u{2014} \u{00A9}"
+    );
+}
+
+#[test]
+fn malformed_nesting_recovers_without_losing_text() {
+    // Misnested formatting elements (adoption agency) and
+    // unclosed <p>/<li> (implied end tags) recover per spec:
+    // all text survives, siblings are not swallowed.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p id=\"a\">one<p id=\"b\">two<ul><li>first<li>second</ul>\
+         <b><i>bold-italic</b>italic-only</i><p id=\"c\">three",
+    );
+    let a = doc.get_element_by_id("a").expect("#a");
+    let b = doc.get_element_by_id("b").expect("#b");
+    assert_eq!(doc.inner_text(a), "one", "second <p> must close the first");
+    assert_eq!(doc.inner_text(b), "two");
+    let items = doc.query_selector_all("li");
+    assert_eq!(items.len(), 2, "implied </li> must split items");
+    assert_eq!(doc.inner_text(items[0]), "first");
+    assert_eq!(doc.inner_text(items[1]), "second");
+    let body = doc.body_element().expect("body");
+    let text = doc.inner_text(body);
+    assert!(text.contains("bold-italic"), "misnested text must survive: {text:?}");
+    assert!(text.contains("italic-only"), "misnested text must survive: {text:?}");
+    assert!(text.contains("three"), "unclosed trailing <p> text must survive: {text:?}");
+}
+
+#[test]
+fn duplicate_attributes_first_value_wins() {
+    // Spec: later duplicates of an attribute are dropped.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<p id=\"first\" id=\"second\" class=\"a\" class=\"b\">x</p>",
+    );
+    let p = doc.get_element_by_id("first").expect("first id must win");
+    assert_eq!(doc.get_attribute(p, "class").as_deref(), Some("a"));
+    assert!(doc.get_element_by_id("second").is_none());
+}
+
+#[test]
+fn unclosed_tags_at_eof_still_produce_tree() {
+    // EOF inside open elements (and inside a tag) must not
+    // panic or lose the already-parsed content.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div id=\"outer\"><span id=\"inner\">deep text",
+    );
+    let inner = doc.get_element_by_id("inner").expect("#inner");
+    assert_eq!(doc.inner_text(inner), "deep text");
+    let doc = Document::parse_simple_html("https://example.test/", "<p id=\"ok\">fine</p><div class=\"unterminated");
+    assert!(doc.get_element_by_id("ok").is_some(), "content before EOF-truncated tag must survive");
+}
+
+#[test]
+fn deep_nesting_hostile_input_is_capped_not_crashing() {
+    // 100k nested divs: depth cap drops the deep subtree;
+    // parsing, text collection, and queries complete without
+    // stack overflow or panic, and shallow content survives.
+    let mut html = String::from("<p id=\"shallow\">top</p>");
+    for _ in 0..100_000 {
+        html.push_str("<div>");
+    }
+    html.push_str("bottom");
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    assert!(doc.get_element_by_id("shallow").is_some());
+    assert!(
+        doc.nodes.len() <= MAX_HTML_ARENA_NODES + 1,
+        "arena must stay bounded, got {}",
+        doc.nodes.len()
+    );
+    // Attached depth never exceeds the cap (iterative walk).
+    let mut max_depth = 0usize;
+    let mut stack = vec![(doc.root, 0usize)];
+    while let Some((id, d)) = stack.pop() {
+        max_depth = max_depth.max(d);
+        for &child in &doc.get(id).children {
+            stack.push((child, d + 1));
+        }
+    }
+    assert!(max_depth <= MAX_HTML_DEPTH, "attached depth {max_depth} exceeds cap");
+    let body = doc.body_element().expect("body");
+    assert!(doc.inner_text(body).contains("top"));
+}
+
+#[test]
+fn wide_sibling_flood_hostile_input_is_capped_not_crashing() {
+    // 400k sibling elements: arena cap bounds allocation
+    // (dummy aliasing past the cap); parse completes and the
+    // early, attached content is queryable.
+    let mut html = String::from("<p id=\"early\">early</p>");
+    for _ in 0..400_000 {
+        html.push_str("<span>x</span>");
+    }
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    assert!(
+        doc.nodes.len() <= MAX_HTML_ARENA_NODES + 1,
+        "arena must stay bounded, got {}",
+        doc.nodes.len()
+    );
+    assert!(doc.get_element_by_id("early").is_some());
+    assert!(doc.body_element().is_some());
+}
+
+#[test]
+fn foster_parenting_table_text_moves_before_table() {
+    // Character data inside <table> but outside cells is
+    // foster-parented before the table (spec), not lost and
+    // not left inside the table.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div id=\"wrap\">before<table id=\"t\">stray<tr><td>cell</td></tr></table>after</div>",
+    );
+    let wrap = doc.get_element_by_id("wrap").expect("#wrap");
+    let text = doc.inner_text(wrap);
+    assert_eq!(text, "before stray cell after", "foster-parented text order: {text:?}");
+    let table = doc.get_element_by_id("t").expect("#t");
+    assert_eq!(doc.inner_text(table), "cell", "stray text must not stay in the table");
+}
+
+#[test]
+fn template_contents_are_inert_not_in_tree() {
+    // <template> children live in detached template contents:
+    // not queryable, not visible text, scripts not collected.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<template><p id=\"inside\">hidden</p><script>evil()</script></template><p id=\"outside\">shown</p>",
+    );
+    assert!(doc.get_element_by_id("inside").is_none(), "template content must not be in the tree");
+    assert!(doc.get_element_by_id("outside").is_some());
+    assert!(doc.scripts.is_empty(), "template scripts must not be collected");
+    let body = doc.body_element().expect("body");
+    assert_eq!(doc.inner_text(body), "shown");
+}
