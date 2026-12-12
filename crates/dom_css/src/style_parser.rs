@@ -208,6 +208,22 @@ fn font_size_keyword_px(value: &str) -> Option<f32> {
     })
 }
 
+/// Parse an `opacity` <alpha-value>: a number (`0.5`) or a
+/// percentage (`50%`, issue #75), clamped to `0.0..=1.0`.
+/// Non-finite spellings Rust's float parser accepts (`NaN`,
+/// `inf`) are not valid CSS and are rejected, so a NaN can
+/// never reach `effective_opacity` and slip past the
+/// low-opacity taint check. Shared by validation
+/// (`declaration_status`) and application so the two cannot
+/// drift apart again.
+fn parse_opacity(value: &str) -> Option<f32> {
+    let parsed = match value.strip_suffix('%') {
+        Some(number) => number.parse::<f32>().ok()? / 100.0,
+        None => value.parse::<f32>().ok()?,
+    };
+    parsed.is_finite().then(|| parsed.clamp(0.0, 1.0))
+}
+
 /// Apply one `property: value` CSS declaration to a `ParsedStyle`.
 /// Shared by inline `style="..."` parsing and the stylesheet cascade, so
 /// both paths interpret every property identically. Unknown properties
@@ -300,8 +316,8 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             }
         }
         "opacity" => {
-            if let Ok(o) = value.parse::<f32>() {
-                style.opacity = Some(o.clamp(0.0, 1.0));
+            if let Some(o) = parse_opacity(&value) {
+                style.opacity = Some(o);
             }
         }
         "visibility" => {
@@ -449,8 +465,7 @@ fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
             "static" | "relative" | "absolute" | "fixed" | "sticky"
         ),
         "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
-        "opacity" => value.parse::<f32>().is_ok()
-            || value.strip_suffix('%').is_some_and(|n| n.parse::<f32>().is_ok()),
+        "opacity" => parse_opacity(&value).is_some(),
         "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
         "font-size" => parse_length(&value).is_some()
             || matches!(

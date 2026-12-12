@@ -1395,3 +1395,47 @@ fn media_query_mixed_case_and_matches_inside_range() {
     );
     assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 500.0).height, None);
 }
+
+#[test]
+fn opacity_percentage_value_applies_as_fraction() {
+    // Issue #75: `opacity: 50%` is a valid <alpha-value> and
+    // must apply as 0.5, not validate-then-drop.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { opacity: 50%; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity,
+        Some(0.5),
+        "opacity:50% applies as 0.5"
+    );
+    // Percentage overrides an earlier numeric winner and clamps
+    // to 0..=1 like the numeric form.
+    let sheet = Stylesheet::parse("div { opacity: 0.9; opacity: 25%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.25));
+    let sheet = Stylesheet::parse("div { opacity: 150%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(1.0));
+    let sheet = Stylesheet::parse("div { opacity: 0%; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.0));
+    // Inline cascade: an inline percentage beats the stylesheet
+    // numeric winner (same apply_declaration path).
+    let sheet = Stylesheet::parse("div { opacity: 0.9; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("style".to_string(), "opacity: 50%".to_string());
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 1280.0).opacity,
+        Some(0.5),
+        "inline opacity:50% wins over stylesheet opacity:0.9"
+    );
+    // Non-finite values are not valid <alpha-value>s: they must
+    // not apply (a NaN effective opacity would slip past the
+    // low-opacity taint check, whose comparisons are all false).
+    let sheet = Stylesheet::parse("div { opacity: 0.2; opacity: NaN; }");
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity, Some(0.2));
+    // An invalid percentage keeps the earlier winner.
+    let sheet = Stylesheet::parse("div { opacity: 0.2; opacity: bogus%; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).opacity,
+        Some(0.2),
+        "invalid opacity keeps the fallback"
+    );
+}
