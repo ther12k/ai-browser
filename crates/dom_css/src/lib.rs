@@ -2374,6 +2374,12 @@ fn find_tag_end(input: &str) -> Option<usize> {
         return input.find('>');
     }
     let mut quote: Option<u8> = None;
+    // A quote only opens a quoted value when it starts an
+    // attribute value, i.e. the previous non-whitespace byte
+    // is `=` (PR #67 review P2). An apostrophe inside an
+    // already-started unquoted value (`title=O'Reilly`) is
+    // part of that value per HTML unquoted-value recovery.
+    let mut prev_non_ws: u8 = 0;
     for (idx, &b) in bytes.iter().enumerate().skip(1) {
         match quote {
             Some(q) => {
@@ -2382,10 +2388,13 @@ fn find_tag_end(input: &str) -> Option<usize> {
                 }
             }
             None => match b {
-                b'"' | b'\'' => quote = Some(b),
+                b'"' | b'\'' if prev_non_ws == b'=' => quote = Some(b),
                 b'>' => return Some(idx),
                 _ => {}
             },
+        }
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = b;
         }
     }
     None
@@ -2937,6 +2946,26 @@ mod tests {
             "single-quoted attribute value must keep its '>'"
         );
         assert_eq!(doc.inner_text(single), "Single");
+        // An apostrophe inside an unquoted value is part of the
+        // value, not a quote opener (PR #67 review P2): the tag
+        // must still end at its real '>' and the sibling parse.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p id=\"name\" title=O'Reilly>Name</p>\
+             <p id=\"after\">After</p></body></html>",
+        );
+        let name = doc
+            .get_element_by_id("name")
+            .expect("element with unquoted apostrophe value must parse");
+        assert_eq!(
+            doc.get_attribute(name, "title").as_deref(),
+            Some("O'Reilly"),
+            "unquoted value must keep its apostrophe"
+        );
+        assert!(
+            doc.get_element_by_id("after").is_some(),
+            "sibling after unquoted apostrophe value must survive"
+        );
     }
 
     #[test]
