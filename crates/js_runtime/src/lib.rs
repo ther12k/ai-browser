@@ -475,7 +475,7 @@ impl JsRuntime {
                         .get_attribute(dom_id, "type")
                         .unwrap_or_default()
                         .to_ascii_lowercase();
-                    if input_type == "radio" {
+                    if input_type == "radio" && doc.get(dom_id).checked.is_some() {
                         let name = doc.get_attribute(dom_id, "name");
                         let form_of = |doc: &Document, mut cur: DomNodeId| {
                             for _ in 0..=doc.nodes.len() {

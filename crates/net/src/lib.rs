@@ -64,8 +64,12 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        // Stamp BEFORE decrementing (Gemini pre-push P2): a
+        // concurrent wait_for_idle observing active == 0 must
+        // never read the stale pre-request timestamp and skip
+        // the quiet window.
         Self::stamp(&self.last_activity);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -179,6 +183,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let (headers_tx, headers_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut buf = [0u8; 4096];
@@ -192,7 +197,9 @@ mod tests {
                 .expect("write headers+partial");
             socket.flush().await.expect("flush");
             let _ = headers_tx.send(());
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Hold the body open until the test releases it:
+            // deterministic, no fixed sleep.
+            let _ = release_rx.await;
             socket.write_all(b" world").await.expect("write rest");
             socket.flush().await.expect("flush rest");
         });
@@ -217,6 +224,7 @@ mod tests {
         let (timed_out, active) = client.wait_for_idle(50, 150).await;
         assert!(timed_out, "idle wait must time out mid-body");
         assert_eq!(active, 1, "one request still active mid-body");
+        let _ = release_tx.send(());
 
         let resp = fetch.await.expect("fetch task").expect("fetch ok");
         assert_eq!(resp.body, "hello world");

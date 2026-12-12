@@ -6649,7 +6649,7 @@ async fn navigation_resets_scroll_and_history_traversal_restores_it() {
 async fn select_option_rejects_value_not_offered_by_dropdown() {
     let page = "<!DOCTYPE html><html><head><title>Pick</title></head><body>\
         <select id=\"color\"><option value=\"red\">Red</option>\
-        <option value=\"blue\">Blue</option></select></body></html>"
+        <option value=\"blue\">Blue</option><option>Purple</option></select></body></html>"
         .to_string();
     let page2_loads = Arc::new(AtomicUsize::new(0));
     let http_listener = TcpListener::bind("127.0.0.1:0")
@@ -6699,6 +6699,31 @@ async fn select_option_rejects_value_not_offered_by_dropdown() {
         .and_then(|n| n.value.as_ref())
         .map(|v| v.as_untrusted_str().to_string());
     assert_eq!(value.as_deref(), Some("blue"), "valid selection applies");
+
+    // Text-content fallback: <option>Purple</option> has no
+    // value attribute, so its text is the value.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "Purple".to_string(),
+            },
+        )
+        .await
+        .expect("text-content option value must succeed");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "blue".to_string(),
+            },
+        )
+        .await
+        .expect("reselect blue");
 
     // Unknown option is rejected; selection unchanged.
     let result = client
