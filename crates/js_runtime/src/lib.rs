@@ -460,12 +460,100 @@ impl JsRuntime {
                         }
                     }
                 }
-                // The checked flip is the click's default action
-                // too: a listener that called `preventDefault()`
-                // cancels it, so a canceled checkbox click leaves
-                // `checked` unchanged (Review 1/3 P1, PR #6).
+                // The checked change is the click's default
+                // action too: a listener that called
+                // `preventDefault()` cancels it, so a canceled
+                // click leaves `checked` unchanged (Review 1/3
+                // P1, PR #6). Checkbox toggles; radio selects
+                // exclusively within its form/name group and
+                // clicking the selected radio keeps it checked
+                // (issue #62). Radios without a name form their
+                // own group; group scope is the enclosing form
+                // (or the whole document when formless).
                 if !self.bridge.default_prevented.get() {
-                    if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
+                    let input_type = doc
+                        .get_attribute(dom_id, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if input_type == "radio" && doc.get(dom_id).checked.is_some() {
+                        let name = doc.get_attribute(dom_id, "name");
+                        // Tree root of a node (PR #69 review P2):
+                        // radio groups are same-tree only, so a
+                        // retained detached radio never interacts
+                        // with connected ones.
+                        let tree_root = |doc: &Document, mut cur: DomNodeId| {
+                            for _ in 0..=doc.nodes.len() {
+                                match doc.get(cur).parent {
+                                    Some(parent) => cur = parent,
+                                    None => return cur,
+                                }
+                            }
+                            cur
+                        };
+                        // Form owner: explicit `form="id"`
+                        // association wins, else nearest ancestor
+                        // form, else none (HTML radio group rule).
+                        let form_of = |doc: &Document, id: DomNodeId| {
+                            if let Some(form_id) = doc.get_attribute(id, "form") {
+                                if let Some(owner) = doc.get_element_by_id(&form_id) {
+                                    if matches!(
+                                        &doc.get(owner).kind,
+                                        dom_css::NodeKind::Element { tag, .. }
+                                            if tag == "form"
+                                    ) {
+                                        return Some(owner);
+                                    }
+                                }
+                                return None;
+                            }
+                            let mut cur = id;
+                            for _ in 0..=doc.nodes.len() {
+                                match doc.get(cur).parent {
+                                    Some(parent) => {
+                                        if matches!(
+                                            &doc.get(parent).kind,
+                                            dom_css::NodeKind::Element { tag, .. }
+                                                if tag == "form"
+                                        ) {
+                                            return Some(parent);
+                                        }
+                                        cur = parent;
+                                    }
+                                    None => return None,
+                                }
+                            }
+                            None
+                        };
+                        let group_form = form_of(doc, dom_id);
+                        let group_tree = tree_root(doc, dom_id);
+                        if let Some(name) = name.filter(|n| !n.is_empty()) {
+                            let peers: Vec<DomNodeId> = doc
+                                .nodes
+                                .iter()
+                                .filter(|node| {
+                                    node.id != dom_id
+                                        && node.checked.is_some()
+                                        && matches!(
+                                            &node.kind,
+                                            dom_css::NodeKind::Element { tag, attrs }
+                                                if tag == "input"
+                                                    && attrs.get("type").is_some_and(|t| {
+                                                        t.eq_ignore_ascii_case("radio")
+                                                    })
+                                                    && attrs.get("name") == Some(&name)
+                                        )
+                                        && tree_root(doc, node.id) == group_tree
+                                        && form_of(doc, node.id) == group_form
+                                })
+                                .map(|node| node.id)
+                                .collect();
+                            for peer in peers {
+                                doc.get_mut(peer).checked = Some(false);
+                            }
+                        }
+                        doc.get_mut(dom_id).checked = Some(true);
+                        report.dom_mutated = true;
+                    } else if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
                         *checked = !*checked;
                         report.dom_mutated = true;
                     }
@@ -5027,6 +5115,125 @@ mod tests {
             "a second uncanceled click must uncheck the checkbox, got {:?}",
             doc.get(box_id).checked
         );
+    }
+
+    #[test]
+    fn radio_click_selects_exclusively_within_form_name_group() {
+        // Bug #62: radios are not checkboxes. Selecting one
+        // checks it and clears same form/name peers; clicking
+        // the selected one keeps it checked; a canceled click
+        // changes nothing; another form's group is untouched.
+        let mut doc = doc_with(
+            "<html><body>\
+             <form id=\"f1\">\
+             <input type=\"radio\" id=\"r1\" name=\"size\" value=\"s\">\
+             <input type=\"radio\" id=\"r2\" name=\"size\" value=\"m\" checked>\
+             </form>\
+             <form id=\"f2\">\
+             <input type=\"radio\" id=\"r3\" name=\"size\" value=\"s\" checked>\
+             </form>\
+             <input type=\"radio\" id=\"r4\" name=\"size\" value=\"l\">\
+             <input type=\"radio\" id=\"r5\" name=\"size\" value=\"xl\" form=\"f1\" checked>\
+             </body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let ids: Vec<_> = ["r1", "r2", "r3"]
+            .iter()
+            .map(|id| doc.get_element_by_id(id).expect("radio exists"))
+            .collect();
+        let targets: Vec<_> = ids
+            .iter()
+            .map(|id| doc.get(*id).agent_id.expect("radio has agent id"))
+            .collect();
+        assert_eq!(doc.get(ids[1]).checked, Some(true), "r2 starts checked");
+
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[0] },
+        )
+        .expect("click r1");
+        assert_eq!(doc.get(ids[0]).checked, Some(true), "r1 selected");
+        assert_eq!(
+            doc.get(ids[1]).checked,
+            Some(false),
+            "r2 peer in same form/name group must clear"
+        );
+        assert_eq!(
+            doc.get(ids[2]).checked,
+            Some(true),
+            "r3 in another form must stay checked"
+        );
+
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[0] },
+        )
+        .expect("click selected r1 again");
+        assert_eq!(
+            doc.get(ids[0]).checked,
+            Some(true),
+            "clicking the selected radio must not clear it"
+        );
+
+        // Canceled click: selection unchanged.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('r2').addEventListener('click', function(e) { e.preventDefault(); });",
+        )
+        .expect("register cancel listener");
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[1] },
+        )
+        .expect("canceled click r2");
+        assert_eq!(doc.get(ids[0]).checked, Some(true), "cancel keeps r1");
+        assert_eq!(doc.get(ids[1]).checked, Some(false), "cancel keeps r2 off");
+
+        // Same tree + form owner rules (PR #69 review P2): a
+        // retained detached formless radio is a different tree
+        // and must not be cleared by a connected formless
+        // click; a radio associated via form="f1" belongs to
+        // f1's group even though it sits outside the form.
+        let r4 = doc.get_element_by_id("r4").expect("r4");
+        let r5 = doc.get_element_by_id("r5").expect("r5");
+        // r5 (form="f1") was already cleared by the first r1
+        // click above — owner-group exclusivity. Re-check it
+        // to prove the final r1 click clears it again.
+        assert_eq!(doc.get(r5).checked, Some(false), "r5 cleared via owner");
+        doc.set_node_checked(r5, true);
+        let detached = doc.create_detached_element("input");
+        doc.set_attribute(detached, "type".to_string(), "radio".to_string());
+        doc.set_attribute(detached, "name".to_string(), "size".to_string());
+        doc.set_node_checked(detached, true);
+        let r4_target = doc.get(r4).agent_id.expect("r4 agent id");
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: r4_target },
+        )
+        .expect("click formless r4");
+        assert_eq!(doc.get(r4).checked, Some(true), "r4 selected");
+        assert_eq!(
+            doc.get(detached).checked,
+            Some(true),
+            "detached radio is another tree; must not clear"
+        );
+        assert_eq!(
+            doc.get(ids[0]).checked,
+            Some(true),
+            "formless click must not clear f1 group"
+        );
+        // Clicking r1 (f1) must clear r5 (form="f1" owner).
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[0] },
+        )
+        .expect("click r1 again");
+        assert_eq!(
+            doc.get(r5).checked,
+            Some(false),
+            "form= associated peer must clear with its owner group"
+        );
+        assert_eq!(doc.get(r4).checked, Some(true), "formless r4 untouched");
     }
 
     #[test]

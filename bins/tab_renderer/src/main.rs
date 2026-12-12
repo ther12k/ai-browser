@@ -7,7 +7,8 @@ use compositor::shm::ShmFrameStore;
 use dom_css::Document;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    ActionError, ActionOutcome, AgentAction, IpcEnvelope, RendererToShell, ShellToRenderer,
+    ActionError, ActionOutcome, AgentAction, IpcEnvelope, MouseButton, RendererToShell,
+    ShellToRenderer,
 };
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
 use js_runtime::{JsRuntime, SyntheticEvent};
@@ -496,6 +497,15 @@ impl RendererState {
             return Err(ActionError::SensitiveFieldBlocked(target_id));
         }
 
+        // Non-primary buttons are not implemented: reject them
+        // instead of silently running the primary-click path
+        // (issue #61).
+        if let AgentAction::Click { button, .. } = &action {
+            if *button != MouseButton::Left {
+                return Err(ActionError::UnsupportedMouseButton(target_id));
+            }
+        }
+
         // Verify target is not occluded using paint-order hit testing before clicking.
         if let AgentAction::Click { .. } = &action {
             let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
@@ -517,6 +527,52 @@ impl RendererState {
                         occluded_by: hit.agent_id,
                     });
                 }
+            }
+        }
+
+        // SelectOption must resolve against the dropdown's own
+        // options before mutating anything (issue #60): an
+        // unknown value is rejected and the previous selection
+        // stays. Option value = `value` attribute, else its
+        // text content (HTML rule).
+        if let AgentAction::SelectOption { option_value, .. } = &action {
+            let is_select = matches!(
+                &self.doc.get(dom_id).kind,
+                dom_css::NodeKind::Element { tag, .. } if tag == "select"
+            );
+            let offered = is_select && {
+                let mut stack: Vec<_> =
+                    self.doc.get(dom_id).children.iter().copied().collect();
+                let mut steps = 0usize;
+                let mut found = false;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > self.doc.nodes.len() || cur.0 >= self.doc.nodes.len() {
+                        if steps > self.doc.nodes.len() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let dom_css::NodeKind::Element { tag, attrs } =
+                        &self.doc.get(cur).kind
+                    {
+                        if tag == "option" {
+                            let value = attrs
+                                .get("value")
+                                .cloned()
+                                .unwrap_or_else(|| self.doc.inner_text(cur));
+                            if value == *option_value {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    stack.extend(self.doc.get(cur).children.iter().copied());
+                }
+                found
+            };
+            if !offered {
+                return Err(ActionError::InvalidOption(target_id));
             }
         }
 
@@ -778,7 +834,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::HumanPointerClick { x, y, button: _ } => {
+            ShellToRenderer::HumanPointerClick { x, y, button } => {
+                // Same rule as agent clicks (issue #61): a human
+                // right/middle click must not run primary handlers.
+                if button != MouseButton::Left {
+                    continue;
+                }
                 // Human Take Over click: hit-test the paint list at the
                 // pointer position and dispatch a real Click on whatever
                 // interactive box is on top — the same onclick path the

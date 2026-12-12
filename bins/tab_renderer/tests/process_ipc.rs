@@ -6641,3 +6641,210 @@ async fn navigation_resets_scroll_and_history_traversal_restores_it() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 regression for issue #60: SelectOption must resolve
+/// the requested value against the dropdown's options; an
+/// unknown value is rejected and leaves the selection unchanged.
+#[tokio::test]
+async fn select_option_rejects_value_not_offered_by_dropdown() {
+    let page = "<!DOCTYPE html><html><head><title>Pick</title></head><body>\
+        <select id=\"color\"><option value=\"red\">Red</option>\
+        <option value=\"blue\">Blue</option><option>Purple</option></select></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page,
+        Arc::clone(&page2_loads),
+    ));
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("select_option_validation").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to select page");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let select = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::Select)
+        .expect("select must be in snapshot");
+    let select_id = select.id;
+
+    // Valid option succeeds.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "blue".to_string(),
+            },
+        )
+        .await
+        .expect("valid option must succeed");
+    let value = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == select_id)
+        .and_then(|n| n.value.as_ref())
+        .map(|v| v.as_untrusted_str().to_string());
+    assert_eq!(value.as_deref(), Some("blue"), "valid selection applies");
+
+    // Text-content fallback: <option>Purple</option> has no
+    // value attribute, so its text is the value.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "Purple".to_string(),
+            },
+        )
+        .await
+        .expect("text-content option value must succeed");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "blue".to_string(),
+            },
+        )
+        .await
+        .expect("reselect blue");
+
+    // Unknown option is rejected; selection unchanged.
+    let result = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::SelectOption {
+                node_id: select_id,
+                option_value: "green".to_string(),
+            },
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "unknown option value must be rejected, got {result:?}"
+    );
+    let snap = client.snapshot(false).await.expect("snapshot after reject");
+    let value = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == select_id)
+        .and_then(|n| n.value.as_ref())
+        .map(|v| v.as_untrusted_str().to_string());
+    assert_eq!(
+        value.as_deref(),
+        Some("blue"),
+        "rejected choice must leave previous selection unchanged"
+    );
+    assert!(modal_rx.try_recv().is_err(), "no modal prompt expected");
+    while push_rx.try_recv().is_ok() {}
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 regression for issue #61: right/middle click
+/// requests must be rejected, never run the primary-click
+/// handler. Left click still works.
+#[tokio::test]
+async fn right_and_middle_clicks_do_not_run_primary_click_handler() {
+    let page = "<!DOCTYPE html><html><head><title>Click</title></head><body>\
+        <button id=\"btn\" onclick=\"document.getElementById('flag').setText('clicked')\">Go</button>\
+        <p id=\"flag\">idle</p></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page,
+        Arc::clone(&page2_loads),
+    ));
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("non_primary_click").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to click page");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Go"))
+        .expect("button in snapshot");
+    let button_id = button.id;
+    let mut epoch = snap.epoch;
+
+    for button_kind in [MouseButton::Right, MouseButton::Middle] {
+        let result = client
+            .execute_gated_action(
+                &mut policy,
+                epoch,
+                AgentAction::Click {
+                    node_id: button_id,
+                    button: button_kind,
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "{button_kind:?} click must be rejected, got {result:?}"
+        );
+        let snap = client.snapshot(false).await.expect("snapshot after reject");
+        epoch = snap.epoch;
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.name.as_untrusted_str().contains("idle")),
+            "{button_kind:?} click must not run the primary handler"
+        );
+    }
+
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            epoch,
+            AgentAction::Click {
+                node_id: button_id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("left click must succeed");
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("clicked")),
+        "left click must still run the handler"
+    );
+    assert!(modal_rx.try_recv().is_err(), "no modal prompt expected");
+    while push_rx.try_recv().is_ok() {}
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

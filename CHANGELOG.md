@@ -6,6 +6,14 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- Issues #60/#61/#62/#63 (Dot audit, medium round C):
+  SelectOption validates against the dropdown's options
+  (unknown values rejected, selection unchanged);
+  right/middle clicks are rejected instead of running the
+  primary-click path (agent and human Take Over); radio
+  inputs select exclusively within their form/name group;
+  network in-flight tracking covers the full response body
+  via an RAII guard. Workspace 203 tests, 0 warnings.
 - Issues #52/#55/#54/#48 (Dot audit, medium round B): GET
   form fields serialize depth-first in document order and
   land in the query before any URL fragment; new

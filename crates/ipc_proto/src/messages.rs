@@ -143,6 +143,11 @@ pub enum ActionError {
     NodeOccluded { target: AgentNodeId, occluded_by: Option<AgentNodeId> },
     NodeOffscreen(AgentNodeId),
     SensitiveFieldBlocked(AgentNodeId),
+    /// SelectOption value is not among the dropdown's options (issue #60).
+    InvalidOption(AgentNodeId),
+    /// Right/middle click is not implemented; never run the
+    /// primary-click path for it (issue #61).
+    UnsupportedMouseButton(AgentNodeId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
