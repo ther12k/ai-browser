@@ -6,6 +6,11 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #33 follow-up review 2 P2: the parsed `<title>` can now be
+  cleared directly through its `textContent` setter — the
+  setter's no-op check compares against the effective title
+  (`document_title()`) for the current title element instead of
+  its empty `inner_text`. Workspace 138 tests, 0 warnings.
 - PR #33 follow-up review P2: editing a detached `<title>`
   element no longer changes the active document's title state —
   `set_text_content` syncs title metadata only for the document's
