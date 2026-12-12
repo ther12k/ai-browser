@@ -871,6 +871,72 @@ impl Document {
         }
     }
 
+    /// Toggles attribute `name` on element `id` (same exact-key
+    /// matching as `has_attribute` / `remove_attribute`). Returns
+    /// `(present_after, mutated)`: `force == Some(true)` adds the
+    /// attribute (empty value) unless already present; `force ==
+    /// Some(false)` removes it unless already absent; `force ==
+    /// None` flips presence. A no-op reports `mutated == false`.
+    /// Returns `(false, false)` without mutation for out-of-range
+    /// ids, non-elements, or an empty name — never a panic
+    /// (Task 37).
+    pub fn toggle_attribute(
+        &mut self,
+        id: DomNodeId,
+        name: &str,
+        force: Option<bool>,
+    ) -> (bool, bool) {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind else {
+            return (false, false);
+        };
+        match force {
+            Some(true) => {
+                if attrs.contains_key(name) {
+                    (true, false)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+            Some(false) => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+            None => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+        }
+    }
+
+    /// Returns the lexicographically sorted list of attribute
+    /// names owned by element `id`, so the order is deterministic
+    /// even though `attrs` is a `HashMap`. Returns an empty list
+    /// for out-of-range ids and non-elements (Task 37).
+    pub fn attribute_names(&self, id: DomNodeId) -> Vec<String> {
+        if id.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                let mut names: Vec<String> = attrs.keys().cloned().collect();
+                names.sort();
+                names
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Returns the tag name of element `id` in ASCII uppercase (e.g.
     /// "DIV", "BUTTON"), or `None` for out-of-range ids and
     /// non-elements (Task 30).

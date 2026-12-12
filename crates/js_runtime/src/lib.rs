@@ -1255,7 +1255,8 @@ fn build_event_object(
 /// accessors (Task 33), and the live read-only
 /// `childElementCount` accessor (Task 34), and the
 /// subtree-scoped `getElementsByTagName` /
-/// `getElementsByClassName` (Task 36).
+/// `getElementsByClassName` (Task 36), plus
+/// `toggleAttribute` / `getAttributeNames` (Task 37).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1903,6 +1904,75 @@ fn build_element_object(
         }),
         js_string!("removeAttribute"),
         1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.toggleAttribute(name, force)` (Task 37):
+            // toggles the attribute and returns whether it is
+            // present afterwards. A non-string, missing, or empty
+            // name is `false` without mutation and without
+            // `ToString` coercion (`arg_string_strict`). The
+            // optional 2nd argument is `force`: `undefined` (or
+            // missing) means flip, otherwise it is evaluated with
+            // `to_boolean()` — so `0` / `null` coerce to `false`
+            // and `'yes'` to `true`. The brief specifies this
+            // coercion deliberately, unlike the Task 33 `checked`
+            // setter, which used strict `as_boolean()`. The DOM
+            // is marked dirty only when a connected element
+            // actually gained or lost the attribute (`mutated &&
+            // is_connected(id)`), so force no-ops and toggles on
+            // detached elements never raise `DomEpoch`. No active
+            // document is `false`.
+            let Some(name) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(false));
+            };
+            if name.is_empty() {
+                return Ok(JsValue::from(false));
+            }
+            let force_arg = args.get_or_undefined(1);
+            let force = if force_arg.is_undefined() {
+                None
+            } else {
+                Some(force_arg.to_boolean())
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let connected = unsafe { (*doc).is_connected(id) };
+            let (present, mutated) = unsafe { (*doc).toggle_attribute(id, &name, force) };
+            if connected && mutated {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::from(present))
+        }),
+        js_string!("toggleAttribute"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.getAttributeNames()` (Task 37): the
+            // lexicographically sorted list of this element's
+            // attribute names. Works on connected and detached
+            // elements, consistent with `getAttribute` /
+            // `hasAttribute` / `tagName` (no `is_connected`
+            // gate, unlike the Task 27/36 query APIs).
+            // Read-only: never marks the DOM dirty. No active
+            // document is `[]`.
+            let names = match bridge.active_doc() {
+                Some(doc) => unsafe { &*doc }.attribute_names(id),
+                None => Vec::new(),
+            };
+            Ok(JsValue::from(JsArray::from_iter(
+                names.into_iter().map(|n| JsValue::from(JsString::from(n))),
+                ctx,
+            )))
+        }),
+        js_string!("getAttributeNames"),
+        0,
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
@@ -5169,5 +5239,125 @@ mod tests {
         assert!(mutated, "clearing the parsed title must mark dom_mutated");
     }
 
+
+
+    #[test]
+    fn element_toggle_attribute_and_get_attribute_names_work_accurately() {
+        let mut doc = doc_with("<div id=\"card\" data-open=\"\">Hi</div>");
+        let mut js = JsRuntime::new(100_000);
+        // Read-only eval: the attribute names are sorted
+        // ('data-open' < 'id') and reading never marks the DOM
+        // dirty (Task 37).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const card = document.getElementById('card'); \
+                 const names = card.getAttributeNames(); \
+                 if (names.length !== 2 || names[0] !== 'data-open' || names[1] !== 'id') { throw new Error('getAttributeNames() must be [data-open, id] in order, got ' + names.join(',')); }",
+            )
+            .expect("getAttributeNames read script must run");
+        assert!(
+            !mutated,
+            "getAttributeNames read must not mark dom_mutated"
+        );
+        // Toggle without force flips presence: 'data-open' is
+        // removed, 'hidden' is added with the empty value; the
+        // name list follows the change and the DOM is dirty.
+        // `card` (a top-level `const`) persists across evals.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (card.toggleAttribute('data-open') !== false) { throw new Error('toggling present data-open must return false'); } \
+                 if (card.hasAttribute('data-open') !== false) { throw new Error('data-open must be gone after the toggle'); } \
+                 if (card.toggleAttribute('hidden') !== true) { throw new Error('toggling absent hidden must return true'); } \
+                 if (card.getAttribute('hidden') !== '') { throw new Error('toggled-in hidden must have the empty value'); } \
+                 const names2 = card.getAttributeNames(); \
+                 if (names2.length !== 2 || names2[0] !== 'hidden' || names2[1] !== 'id') { throw new Error('getAttributeNames() must be [hidden, id] after the toggles, got ' + names2.join(',')); }",
+            )
+            .expect("toggleAttribute script must run");
+        assert!(
+            mutated,
+            "toggling attributes on a connected element must mark dom_mutated"
+        );
+        // Force no-ops: forcing 'hidden' on (already present)
+        // and 'data-open' off (already absent) change nothing,
+        // so the DOM stays clean. `card2` is a re-fetch under a
+        // distinct name (top-level bindings persist across
+        // evals).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const card2 = document.getElementById('card'); \
+                 if (card2.toggleAttribute('hidden', true) !== true) { throw new Error('forcing present hidden on must return true'); } \
+                 if (card2.toggleAttribute('data-open', false) !== false) { throw new Error('forcing absent data-open off must return false'); }",
+            )
+            .expect("force no-op script must run");
+        assert!(
+            !mutated,
+            "force no-op toggles must not mark dom_mutated"
+        );
+        // Forcing 'hidden' off removes it and marks the DOM
+        // dirty again.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const card3 = document.getElementById('card'); \
+                 if (card3.toggleAttribute('hidden', false) !== false) { throw new Error('forcing present hidden off must return false'); } \
+                 if (card3.hasAttribute('hidden') !== false) { throw new Error('hidden must be gone after forcing it off'); }",
+            )
+            .expect("force removal script must run");
+        assert!(
+            mutated,
+            "forcing hidden off must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_toggle_attribute_handles_invalid_args_and_detached_nodes() {
+        let mut doc = doc_with("<div id=\"card\">Hi</div>");
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments are safe no-ops returning `false`,
+        // never an error, a coercion, or a dirty mark (Task 37).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const card = document.getElementById('card'); \
+                 if (card.toggleAttribute(123) !== false) { throw new Error('non-string toggleAttribute must return false'); } \
+                 if (card.toggleAttribute('') !== false) { throw new Error('empty toggleAttribute must return false'); } \
+                 if (card.toggleAttribute() !== false) { throw new Error('missing toggleAttribute argument must return false'); }",
+            )
+            .expect("invalid toggleAttribute script must run");
+        assert!(
+            !mutated,
+            "invalid toggleAttribute calls must not mark dom_mutated"
+        );
+        // Detached element: a ghost button is created in one
+        // eval and stashed on `globalThis` (Tasks 30/32
+        // split-eval pattern); the toggles run in the next eval,
+        // so the handle is re-fetched under a distinct name.
+        // Toggling works on the detached node, but — because it
+        // is not connected — never marks the DOM dirty.
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('button'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.toggleAttribute('disabled') !== true) { throw new Error('toggling absent disabled on the detached ghost must return true'); } \
+                 const ghostNames = ghost2.getAttributeNames(); \
+                 if (ghostNames.length !== 1 || ghostNames[0] !== 'disabled') { throw new Error('detached ghost getAttributeNames() must be [disabled], got ' + ghostNames.join(',')); } \
+                 if (ghost2.toggleAttribute('disabled') !== false) { throw new Error('toggling present disabled on the detached ghost must return false'); }",
+            )
+            .expect("detached ghost toggle script must run");
+        assert!(
+            !mutated,
+            "toggles on a detached element must not mark dom_mutated"
+        );
+    }
 
 }

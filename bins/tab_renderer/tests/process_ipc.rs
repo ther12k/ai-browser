@@ -4532,3 +4532,140 @@ async fn get_elements_by_tag_and_class_update_dom_in_real_renderer() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+#[tokio::test]
+async fn element_toggle_attribute_updates_dom_in_real_renderer() {
+    // 1. Live local HTTP page: #box holds #btn and #status; the
+    // <script> registers the listener on #btn. The page is served
+    // as a full document, like the Task 34/35/36 Tier 3 pages
+    // (Task 37); the brief's structure is the body.
+    let page1 = "<!DOCTYPE html><html><head><title>Toggle Page</title></head><body>\
+        <div id=\"box\"><button id=\"btn\" style=\"display:block; width:120px; height:40px\">Toggle</button><p id=\"status\">Off</p></div>\
+        <script>document.getElementById('btn').addEventListener('click', function(e) { var box = document.getElementById('box'); var status = document.getElementById('status'); var added = box.toggleAttribute('data-active'); if (box.getAttributeNames().join(',') !== 'data-active,id') { throw new Error('box attribute names must be data-active,id after the toggle'); } status.textContent = 'Active:' + added + ':' + box.getAttributeNames().join(','); });</script>\
+        </body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    // 2. Real tab_renderer child + client with a push channel.
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("element_toggle_attribute_click").await;
+
+    // 3. Navigate to /page1 (origin allow-listed, so AutoAllow, no
+    // modal). The initial snapshot must show "Off" on #status.
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    assert!(
+        snap.url.ends_with("/page1"),
+        "must start on /page1, got {}",
+        snap.url
+    );
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Off")),
+        "initial snapshot must contain Off, got {names:?}"
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Toggle"))
+        .expect("Toggle button must be in the snapshot");
+    let epoch_before = snap.epoch;
+
+    // 4. Click #btn by element id through the gated action path
+    // (the same path the subagent uses): the listener toggles
+    // 'data-active' on #box, checks the sorted attribute names,
+    // and rewrites #status. Await the epoch advance (channel
+    // sync, no fixed sleeps; 5s outer timeout is only a safety
+    // net).
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epoch,
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Toggle button");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::DomEpochAdvanced { new_epoch, .. })
+                    if new_epoch.0 > epoch_before.0 =>
+                {
+                    break new_epoch;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before DomEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("DomEpochAdvanced push timed out");
+    assert_eq!(
+        new_epoch.0,
+        epoch_before.0 + 1,
+        "toggle click must advance DomEpoch by exactly one"
+    );
+
+    // 5. #status must read "Active:true:data-active,id" and "Off"
+    // must be gone; /page2 must never have been fetched; no modal
+    // must have fired.
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Toggle click");
+    assert_eq!(snap.epoch, new_epoch);
+    let names: Vec<String> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.contains("Active:true:data-active,id")),
+        "snapshot must contain Active:true:data-active,id after the click, got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("Off")),
+        "snapshot must no longer contain Off after the click, got {names:?}"
+    );
+    assert_eq!(
+        page2_loads.load(Ordering::SeqCst),
+        0,
+        "/page2 must never have been fetched, got {} loads",
+        page2_loads.load(Ordering::SeqCst)
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for the toggle click"
+    );
+
+    // 6. Clean child shutdown: renderer must exit with status 0.
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
