@@ -535,17 +535,95 @@ impl Document {
     }
 
     /// Detaches `id` from its parent (if any) and leaves it parentless
-    /// in the arena. Removing the root is a safe no-op. The node's
-    /// `AgentNodeId` is never reused: `agent_index` keeps pointing at
-    /// the detached node, so a later allocation is strictly greater.
-    pub fn remove_node(&mut self, id: DomNodeId) {
+    /// in the arena. Returns `true` only when `id` was valid and
+    /// previously had a parent; `false` for out-of-range ids, already
+    /// detached nodes, and the root (which has no parent) — all safe
+    /// no-ops, never a panic (Task 28). The node's `AgentNodeId` is
+    /// never reused: `agent_index` keeps pointing at the detached
+    /// node, so a later allocation is strictly greater.
+    pub fn remove_node(&mut self, id: DomNodeId) -> bool {
         if id == self.root || id.0 >= self.nodes.len() {
-            return;
+            return false;
         }
-        if let Some(parent) = self.nodes[id.0].parent {
+        let Some(parent) = self.nodes[id.0].parent else {
+            return false;
+        };
+        if parent.0 < self.nodes.len() {
             self.nodes[parent.0].children.retain(|c| *c != id);
         }
         self.nodes[id.0].parent = None;
+        true
+    }
+
+    /// Inserts `new_child` into `parent`'s children just before
+    /// `ref_child` (or at the end when `ref_child` is `None`).
+    /// Returns `false` without mutating when `parent` or `new_child`
+    /// is out of range, `parent` is a text node, `new_child` is the
+    /// root, `new_child == parent`, `new_child` is an ancestor of
+    /// `parent` (cycle guard — the parent chain is walked capped at
+    /// the arena size, so a corrupted parent cycle can never loop
+    /// forever), or `ref_child` is `Some` but not currently a direct
+    /// child of `parent`. Inserting a node before itself is a safe
+    /// no-op returning `true` without removing it. A child that
+    /// already has a parent (including the same parent at another
+    /// position) is detached first and then inserted — a move, not a
+    /// copy — and the reference index is computed after the detach,
+    /// so a move within the same parent cannot shift the target
+    /// (Task 28).
+    pub fn insert_before(
+        &mut self,
+        parent: DomNodeId,
+        new_child: DomNodeId,
+        ref_child: Option<DomNodeId>,
+    ) -> bool {
+        if parent.0 >= self.nodes.len()
+            || new_child.0 >= self.nodes.len()
+            || new_child == self.root
+        {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if new_child == parent {
+            return false;
+        }
+        let mut cur = parent;
+        for _ in 0..=self.nodes.len() {
+            if cur == new_child {
+                return false;
+            }
+            match self.nodes[cur.0].parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        if let Some(rc) = ref_child {
+            if !self.nodes[parent.0].children.contains(&rc) {
+                return false;
+            }
+            if new_child == rc {
+                return true;
+            }
+        }
+        if let Some(old_parent) = self.nodes[new_child.0].parent {
+            if old_parent.0 < self.nodes.len() {
+                self.nodes[old_parent.0]
+                    .children
+                    .retain(|c| *c != new_child);
+            }
+        }
+        let index = match ref_child {
+            Some(rc) => self.nodes[parent.0]
+                .children
+                .iter()
+                .position(|c| *c == rc)
+                .unwrap_or_else(|| self.nodes[parent.0].children.len()),
+            None => self.nodes[parent.0].children.len(),
+        };
+        self.nodes[parent.0].children.insert(index, new_child);
+        self.nodes[new_child.0].parent = Some(parent);
+        true
     }
 
     /// Replaces the element's text content: detaches existing child text

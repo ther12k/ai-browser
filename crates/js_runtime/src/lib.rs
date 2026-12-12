@@ -1049,7 +1049,8 @@ fn build_event_object(
 /// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
 /// `closest` (Task 26), plus live read-only `parentElement` /
 /// `children` / `nextElementSibling` / `previousElementSibling`
-/// accessors (Task 27).
+/// accessors (Task 27), plus `insertBefore` / `remove`
+/// (Task 28).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1257,14 +1258,61 @@ fn build_element_object(
         1,
     );
     init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.insertBefore(newNode, referenceNode)` (Task
+            // 28): inserts `newNode` into this element's children
+            // just before `referenceNode` — or at the end when it
+            // is null / undefined / missing. A non-handle newNode,
+            // an invalid referenceNode, no active document, or an
+            // `insert_before` failure (cycle, or the reference is
+            // not a child of this element) returns `null` without
+            // mutating the DOM and without panicking. On success
+            // the DOM is marked dirty like `appendChild` and the
+            // handle for the inserted child is returned.
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let ref_id = match args.get(1) {
+                None => None,
+                Some(v) if v.is_null_or_undefined() => None,
+                Some(v) => match child_node_id(v, ctx) {
+                    Some(ref_id) => Some(ref_id),
+                    None => return Ok(JsValue::null()),
+                },
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            if child_id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::null());
+            }
+            let inserted = unsafe { (*doc).insert_before(id, child_id, ref_id) };
+            if !inserted {
+                return Ok(JsValue::null());
+            }
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, child_id).into())
+        }),
+        js_string!("insertBefore"),
+        2,
+    );
+    init.function(
         NativeFunction::from_copy_closure(move |_, _, _| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
-                unsafe {
-                    (*doc).remove_node(id);
+                // The DOM is marked dirty only when a connected node
+                // was actually detached, so `tab_renderer` raises
+                // `DomEpoch` for visible changes only — removing an
+                // already-detached element (or the root) is a safe
+                // no-op that leaves the epoch alone (Task 28).
+                let connected = unsafe { (*doc).is_connected(id) };
+                let detached = unsafe { (*doc).remove_node(id) };
+                if connected && detached {
+                    bridge.mutated.set(true);
                 }
-                bridge.mutated.set(true);
             }
             Ok(JsValue::undefined())
         }),
@@ -3157,6 +3205,105 @@ mod tests {
         assert!(
             result.is_ok(),
             "detached traversal must return null/empty without error, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_insert_before_and_remove_update_child_order() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"a\">A</span><span id=\"c\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `insertBefore` places a new child before its reference,
+        // appends at the end for a null reference, and moves an
+        // existing child (never duplicates it); `remove()` detaches
+        // it again, leaving `parentElement` null (Task 28).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let a = document.getElementById('a'); \
+                 let c = document.getElementById('c'); \
+                 let b = document.createElement('span'); \
+                 b.setAttribute('id', 'b'); b.setText('B'); \
+                 list.insertBefore(b, c); \
+                 if (list.children.length !== 3) { throw new Error('insertBefore(b, c) must give 3 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'a') { throw new Error('children[0] must be a'); } \
+                 if (list.children[1].getAttribute('id') !== 'b') { throw new Error('children[1] must be b'); } \
+                 if (list.children[2].getAttribute('id') !== 'c') { throw new Error('children[2] must be c'); } \
+                 let d = document.createElement('span'); \
+                 d.setAttribute('id', 'd'); d.setText('D'); \
+                 list.insertBefore(d, null); \
+                 if (list.children.length !== 4 || list.children[3].getAttribute('id') !== 'd') { throw new Error('insertBefore(d, null) must append d at the end'); } \
+                 list.insertBefore(d, a); \
+                 if (list.children.length !== 4) { throw new Error('moving d must not duplicate it'); } \
+                 if (list.children[0].getAttribute('id') !== 'd') { throw new Error('children[0] must be d after the move'); } \
+                 if (list.children[1].getAttribute('id') !== 'a') { throw new Error('children[1] must be a after the move'); } \
+                 if (list.children[2].getAttribute('id') !== 'b') { throw new Error('children[2] must be b after the move'); } \
+                 if (list.children[3].getAttribute('id') !== 'c') { throw new Error('children[3] must be c after the move'); } \
+                 b.remove(); \
+                 if (list.children.length !== 3) { throw new Error('remove() must leave 3 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'd') { throw new Error('children[0] must be d after remove'); } \
+                 if (list.children[1].getAttribute('id') !== 'a') { throw new Error('children[1] must be a after remove'); } \
+                 if (list.children[2].getAttribute('id') !== 'c') { throw new Error('children[2] must be c after remove'); } \
+                 if (b.parentElement !== null) { throw new Error('removed b.parentElement must be null'); }",
+            )
+            .expect("insertBefore/remove script must run");
+        assert!(mutated, "insertBefore/remove must report dom_mutated");
+        // Rust-side proof of the final order: d, a, c.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let a = doc.get_element_by_id("a").expect("a node exists");
+        let c = doc.get_element_by_id("c").expect("c node exists");
+        let d = doc.get_element_by_id("d").expect("d node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![d, a, c],
+            "final child order must be d, a, c"
+        );
+    }
+
+
+    #[test]
+    fn element_insert_before_and_remove_handle_invalid_and_cycle_guards() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"child\">C</span></div>\
+             <div id=\"other\"><span id=\"unrelated\">U</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Cycle and reference guards must return null without
+        // mutating; a non-handle argument must return null without
+        // error; `remove()` on a detached element is a safe no-op
+        // (Task 28).
+        let result = js.eval_script(
+            &mut doc,
+            "let list = document.getElementById('list'); \
+             let child = document.getElementById('child'); \
+             let other = document.getElementById('other'); \
+             let unrelated = document.getElementById('unrelated'); \
+             if (child.insertBefore(list, null) !== null) { throw new Error('inserting an ancestor must return null'); } \
+             if (list.insertBefore(list, null) !== null) { throw new Error('inserting self must return null'); } \
+             let fresh = document.createElement('span'); \
+             fresh.setAttribute('id', 'fresh'); \
+             if (list.insertBefore(fresh, unrelated) !== null) { throw new Error('inserting before a non-child must return null'); } \
+             if (list.insertBefore(123, null) !== null) { throw new Error('insertBefore(123) must return null'); } \
+             if (list.children.length !== 1 || list.children[0].getAttribute('id') !== 'child') { throw new Error('list children must stay intact'); } \
+             if (other.children.length !== 1 || other.children[0].getAttribute('id') !== 'unrelated') { throw new Error('other children must stay intact'); } \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached'); } \
+             fresh.remove(); \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached after remove()'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid insertBefore/remove guards must hold without error, got {result:?}"
+        );
+        // Rust-side proof the tree is intact.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let child = doc.get_element_by_id("child").expect("child node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![child],
+            "list must still have exactly one child after the failed inserts"
         );
     }
 
