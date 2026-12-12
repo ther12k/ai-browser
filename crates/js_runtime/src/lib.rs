@@ -813,7 +813,8 @@ fn build_js_array(
 /// `getElementsByClassName` (Task 36), `setTitle` / `getTitle`,
 /// plus the live read-only `documentElement` / `body` accessors
 /// (Task 34), the live read-only `head` accessor and the live
-/// read/write `title` accessor (Task 35).
+/// read/write `title` accessor (Task 35), plus the live
+/// read-only `activeElement` accessor (Task 43).
 ///
 /// The closures capture only the bridge pointer (a `Copy` capture).
 /// The bridge is owned by `JsRuntime` and outlives the `Context` that
@@ -925,6 +926,31 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
     )
     .name(js_string!("set title"))
     .length(1)
+    .constructor(false)
+    .build();
+    // The `activeElement` getter (Task 43): reads the live DOM
+    // at access time, so it tracks focus moves and falls back
+    // to <body> when nothing is focused (via
+    // `doc.active_element()`); `null` with no active document
+    // or when there is no active element at all — never a
+    // panic, and never marks the DOM dirty (read-only).
+    let get_active_element = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.active_element() {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get activeElement"))
+    .length(0)
     .constructor(false)
     .build();
     let mut init = ObjectInitializer::new(context);
@@ -1110,6 +1136,15 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
         Some(set_title),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
+    // Live focus accessor (Task 43): `activeElement` reads the
+    // DOM at access time, so it tracks focus moves, blur, and
+    // removal of the focused element (falling back to <body>).
+    init.accessor(
+        js_string!("activeElement"),
+        Some(get_active_element),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
     init.build()
 }
 
@@ -1262,7 +1297,8 @@ fn build_event_object(
 /// `append` / `replaceChildren` (Task 40),
 /// plus `insertAdjacentElement` / `hasAttributes` (Task 41),
 /// plus the live read-only `isConnected` / `nodeType` /
-/// `nodeName` accessors (Task 42).
+/// `nodeName` accessors (Task 42),
+/// plus `focus` / `blur` (Task 43).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -2382,6 +2418,55 @@ fn build_element_object(
         }),
         js_string!("insertAdjacentElement"),
         2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _args, _ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.focus()` (Task 43): moves focus to this
+            // element. No active document, or a helper failure
+            // (out-of-range, detached, non-element, or an
+            // already-focused no-op) is a safe no-op returning
+            // `undefined` without panicking. The DOM is marked
+            // dirty only when focus actually moved — and the
+            // helper only moves focus to a connected element,
+            // so a dirty mark always means a connected focus
+            // change (which raises `DomEpoch`).
+            if let Some(doc) = bridge.active_doc() {
+                let moved = unsafe { (*doc).focus_element(id) };
+                if moved {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("focus"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _args, _ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.blur()` (Task 43): removes focus from
+            // this element. No active document, or a helper
+            // failure (out-of-range or not-focused no-op) is a
+            // safe no-op returning `undefined` without
+            // panicking. The DOM is marked dirty only when a
+            // connected element actually lost focus: the helper
+            // itself needs no `is_connected` check, so a
+            // detached-but-still-focused node can be blurred
+            // (its flag is cleared) without raising
+            // `DomEpoch`.
+            if let Some(doc) = bridge.active_doc() {
+                let blurred = unsafe { (*doc).blur_element(id) };
+                if blurred && unsafe { (*doc).is_connected(id) } {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("blur"),
+        0,
     );
     init.function(
         NativeFunction::from_copy_closure(move |_, args, ctx| {
@@ -6456,6 +6541,153 @@ mod tests {
         assert!(
             !mutated,
             "reading/writing identity accessors on a detached element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_focus_blur_and_document_active_element_track_state() {
+        let mut doc =
+            doc_with("<html><body><input id=\"first\" type=\"text\"><button id=\"second\">Go</button></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Initial read: nothing is focused yet, so the standard
+        // DOM fallback applies and `document.activeElement` is
+        // <body>; reading it never marks the DOM dirty (Task 43).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ae = document.activeElement; \
+                 if (ae === null || ae.tagName !== 'BODY') { throw new Error('activeElement must start as BODY'); }",
+            )
+            .expect("activeElement initial read script must run");
+        assert!(
+            !mutated,
+            "reading document.activeElement must not mark dom_mutated"
+        );
+        // `first.focus()` moves focus: `activeElement.id` is
+        // 'first' and the DOM is dirty.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const first = document.getElementById('first'); \
+                 first.focus(); \
+                 if (document.activeElement.id !== 'first') { throw new Error('activeElement must be first after first.focus()'); }",
+            )
+            .expect("first.focus() script must run");
+        assert!(
+            mutated,
+            "first.focus() must mark dom_mutated"
+        );
+        // Re-focusing the already-focused element in a separate
+        // eval is a no-op: focus does not move and the DOM stays
+        // clean (Task 43).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const first2 = document.getElementById('first'); \
+                 first2.focus(); \
+                 if (document.activeElement.id !== 'first') { throw new Error('activeElement must stay first after a re-focus no-op'); }",
+            )
+            .expect("first re-focus script must run");
+        assert!(
+            !mutated,
+            "re-focusing the already-focused element must not mark dom_mutated"
+        );
+        // Moving focus to #second: `activeElement.id` is
+        // 'second' and the DOM is dirty.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const second2 = document.getElementById('second'); \
+                 second2.focus(); \
+                 if (document.activeElement.id !== 'second') { throw new Error('activeElement must be second after second.focus()'); }",
+            )
+            .expect("second.focus() script must run");
+        assert!(
+            mutated,
+            "second.focus() must mark dom_mutated"
+        );
+        // `second.blur()` drops focus: `activeElement` falls
+        // back to <body> and the DOM is dirty.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const second3 = document.getElementById('second'); \
+                 second3.blur(); \
+                 if (document.activeElement.tagName !== 'BODY') { throw new Error('activeElement must fall back to BODY after second.blur()'); }",
+            )
+            .expect("second.blur() script must run");
+        assert!(
+            mutated,
+            "second.blur() must mark dom_mutated"
+        );
+        // Blurring the already-blurred element in a separate
+        // eval is a no-op: nothing changes and the DOM stays
+        // clean (Task 43).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const second4 = document.getElementById('second'); \
+                 second4.blur(); \
+                 if (document.activeElement.tagName !== 'BODY') { throw new Error('activeElement must stay BODY after a re-blur no-op'); }",
+            )
+            .expect("second re-blur script must run");
+        assert!(
+            !mutated,
+            "re-blurring an unfocused element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_focus_and_blur_ignore_detached_and_non_focused_nodes() {
+        let mut doc =
+            doc_with("<html><body><input id=\"first\" type=\"text\"><button id=\"second\">Go</button></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // A detached <input> is created in one eval and stashed
+        // on `globalThis` (Tasks 30/32 split-eval pattern).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('input'); \
+             ghost.setAttribute('id', 'ghost'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        // `focus()` and `blur()` on the detached ghost are both
+        // safe no-ops: `activeElement` stays <body> (the
+        // fallback) and the DOM stays clean (Task 43).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 ghost2.focus(); \
+                 ghost2.blur(); \
+                 if (document.activeElement.tagName !== 'BODY') { throw new Error('activeElement must stay BODY after detached focus/blur no-ops'); }",
+            )
+            .expect("detached ghost focus/blur script must run");
+        assert!(
+            !mutated,
+            "focus()/blur() on a detached element must not mark dom_mutated"
+        );
+        // Removing the connected, focused element: `remove()`
+        // detaches it but never clears its `focused` flag, yet
+        // `activeElement` still falls back to <body> because
+        // `active_element` checks `is_connected` first
+        // (Task 43). Verified by reading `document.activeElement`
+        // after the remove, in the same eval.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const first3 = document.getElementById('first'); \
+                 first3.focus(); \
+                 if (document.activeElement.id !== 'first') { throw new Error('activeElement must be first after first.focus()'); } \
+                 first3.remove(); \
+                 if (document.activeElement.tagName !== 'BODY') { throw new Error('activeElement must fall back to BODY after the focused element is removed'); }",
+            )
+            .expect("remove focused element script must run");
+        assert!(
+            mutated,
+            "focus() + remove() on a connected element must mark dom_mutated"
         );
     }
 

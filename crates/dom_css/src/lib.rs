@@ -980,6 +980,69 @@ impl Document {
         }
     }
 
+    /// Moves focus to element `id` (Task 43): requires
+    /// `is_connected(id)` and an element node; out-of-range,
+    /// detached, or non-element ids return `false` without
+    /// mutation and without panic. An already-focused target is
+    /// a no-op returning `false` — checked before the clear, so
+    /// a re-focus does not clear-and-reset anything. Otherwise
+    /// clears `focused` on every node in the arena and sets it
+    /// on the target, returning `true`.
+    pub fn focus_element(&mut self, id: DomNodeId) -> bool {
+        if !self.is_connected(id) {
+            return false;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        if self.nodes[id.0].focused {
+            return false;
+        }
+        for node in self.nodes.iter_mut() {
+            node.focused = false;
+        }
+        self.nodes[id.0].focused = true;
+        true
+    }
+
+    /// Removes focus from element `id` (Task 43): out-of-range
+    /// ids or a not-focused node return `false` (no-op). No
+    /// `is_connected` check is required here — a node that was
+    /// focused and then detached via `remove()` can still be
+    /// blurred (returns `true`, clears its flag); the JS
+    /// binding decides separately whether that dirties the DOM.
+    /// Never a panic.
+    pub fn blur_element(&mut self, id: DomNodeId) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if !node.focused {
+            return false;
+        }
+        node.focused = false;
+        true
+    }
+
+    /// Returns the currently active element (Task 43): the first
+    /// element node in arena order that is connected
+    /// (`is_connected`) and `focused`. When no connected element
+    /// is focused, falls back to the standard DOM default,
+    /// `body_element()` — `None` when there is no `<body>`.
+    /// A focused node detached by `remove()` keeps its flag
+    /// (removal never clears focus), but it is skipped here
+    /// because it is no longer connected.
+    pub fn active_element(&self) -> Option<DomNodeId> {
+        for (i, node) in self.nodes.iter().enumerate() {
+            if matches!(node.kind, NodeKind::Element { .. })
+                && node.focused
+                && self.is_connected(DomNodeId(i))
+            {
+                return Some(DomNodeId(i));
+            }
+        }
+        self.body_element()
+    }
+
     /// Returns the stored form-control `value` of node `id` as a
     /// string slice, or `None` if the id is out-of-range or the node
     /// has no value yet. `value` is `Option<String>` on `DomNode`
