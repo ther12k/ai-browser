@@ -89,8 +89,9 @@ round B fixes (#52/#55/#54/#48), 0063 by PR #71
 PR #72 (cssparser), 0065 by the headless raster sequence,
 0066 by PR2 (taffy layout bridge + box model), 0067 by
 PR3 (positioning/stacking/paint order), 0068 by PR4
-(occlusion-aware hit-testing), so the next free
-number is 0069. (Medium round C bugfixes carry CHANGELOG only,
+(occlusion-aware hit-testing), 0069 by PR5
+(overflow/scroll clipping + verified visual diff), so
+the next free number is 0070. (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
 ## How it works going forward

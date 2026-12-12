@@ -6,6 +6,40 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Overflow/scroll clipping + verified visual-diff hook
+  (PR5, ADR-0069): `overflow` parses per axis in
+  `dom_css` (shorthand one/two values, independent
+  longhands, invalid values keep the cascade winner,
+  CSS computed-value adjustment `visible`->`auto` /
+  `clip`->`hidden` beside a scrolling axis). Paint
+  carries a per-owner clip/scroll/sticky effect stack:
+  descendants clip to the padding box, an absolute box
+  escapes clippers that are not ancestors-or-self of
+  its containing block, and fixed/top-layer subtrees
+  escape all ancestor clips. Display list emits
+  `PushClip`/`PopClip` (stack-diffed against layered
+  paint order) and the rasterizer clips fill, stroke,
+  and text per pixel with balance/depth validation, so
+  clipped text no longer paints outside its container
+  (SPEC G15/G16). Scroll containers own clamped offsets
+  in the renderer, surface in the snapshot as
+  `GenericInteractive` (aria-label name only), and are
+  driven by the new `ScrollContainer` action (scroll
+  tool `container_node_id`; policy like ScrollToNode,
+  password/unknown/disabled/fully-occluded still
+  hard-denied, epoch advances); `ScrollToNode` reveals
+  through containers, and human wheel scrolls the
+  container under the pointer first. Visual diff is a
+  thin hook over the gated capture path only:
+  `VerifiedFrame` is constructible solely from a
+  `CapturedFramePng` with re-verified SHA-256/caps/
+  dimensions, reports are metadata-only, no new LLM
+  tool, and `compositor`'s GPU surface moved behind a
+  `gpu` feature so the bridge pulls no wgpu. Golden
+  fixtures `overflow_clip`/`scroll_container` added;
+  existing baselines unchanged. 40 new tests;
+  workspace 409 -> 449 tests.
+
 - Occlusion-aware hit-testing bound to DomEpoch (PR4,
   ADR-0068): `pointer-events` parses in `dom_css`
   (inherited, explicit `auto` re-enables); opaque
