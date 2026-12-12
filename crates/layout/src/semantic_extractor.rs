@@ -956,16 +956,22 @@ impl SemanticExtractor {
             // Stacking-context creation for the supported
             // subset (PR3): root/top-layer, fixed/sticky
             // always, positioned with z-index, flex item
-            // with z-index (even static), opacity < 1, and
-            // isolation: isolate. Transform/filter are not
-            // parsed, so they create no context here; adding
-            // those properties must add rules here too.
+            // with z-index (even static), own opacity < 1,
+            // and isolation: isolate. Ancestor opacity does
+            // not contextualize ordinary descendants: the
+            // effective (ancestor-multiplied) opacity stays
+            // a visibility input only, so a positioned
+            // descendant still competes with positioned
+            // siblings inside the translucent ancestor's
+            // context. Transform/filter are not parsed, so
+            // they create no context here; adding those
+            // properties must add rules here too.
             let creates_stacking_context = node.id == doc.root
                 || in_top_layer
                 || matches!(position, PositionKind::Fixed | PositionKind::Sticky)
                 || (res.parsed.z_index.is_some()
                     && (position != PositionKind::Static || parent_is_flex_box[node.id.0]))
-                || res.effective_opacity < 1.0
+                || res.parsed.opacity.unwrap_or(1.0) < 1.0
                 || res.parsed.isolation_isolate;
 
             // Paint defaults a real UA sheet would give:

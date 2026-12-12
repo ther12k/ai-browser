@@ -1384,6 +1384,39 @@ mod tests {
     }
 
     #[test]
+    fn stacking_ancestor_opacity_does_not_contextualize_ordinary_wrapper() {
+        // Regression (Dot PR #82 P2-1): only the panel's own
+        // opacity < 1 creates a stacking context. The ordinary
+        // wrapper inherits effective opacity for visibility, but
+        // must not trap its positioned descendant behind the
+        // panel's positioned sibling: inside the panel context,
+        // z-index 2 paints above z-index 1.
+        let (doc, tree) = layout_html(
+            "<div id=\"panel\" style=\"opacity:0.5;width:300px;height:300px\">\
+             <div id=\"wrapper\" style=\"width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:2;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"sibling\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "panel").creates_stacking_context);
+        let wrapper = box_by_id(&doc, &tree, "wrapper");
+        assert!(
+            !wrapper.creates_stacking_context,
+            "ancestor opacity alone must not create a context on an ordinary descendant"
+        );
+        assert!(
+            (wrapper.style.effective_opacity - 0.5).abs() < f32::EPSILON,
+            "effective opacity still applies to visibility: {}",
+            wrapper.style.effective_opacity
+        );
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let sibling = paint_index(&tree, box_by_id(&doc, &tree, "sibling").id);
+        assert!(
+            sibling < inner,
+            "positioned descendant z-index 2 paints above positioned sibling z-index 1"
+        );
+    }
+
+    #[test]
     fn stacking_isolation_isolate_creates_context() {
         let (doc, tree) = layout_html(
             "<div id=\"iso\" style=\"isolation:isolate;width:200px;height:200px\">\

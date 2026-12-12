@@ -72,7 +72,10 @@ the CSS static position (including flex alignment).
 4. **Stacking-context rules for the supported subset:**
    root/top-layer, fixed/sticky always, positioned with
    z-index, flex item with z-index (even static),
-   `effective_opacity < 1`, `isolation: isolate`.
+   own `opacity < 1`, `isolation: isolate`. Ancestor
+   opacity does not contextualize ordinary descendants;
+   the ancestor-multiplied effective opacity remains a
+   visibility input only.
    Transform/filter/will-change are not parsed and create
    no context; adding those properties must add rules.
 5. **Layered deterministic paint order.** Inside each
