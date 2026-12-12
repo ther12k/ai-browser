@@ -386,13 +386,54 @@ impl RendererState {
             });
         }
 
+        // ScrollToNode (issue #47): scroll the target's layout
+        // box into view with the minimal offset change, WITHOUT
+        // dispatching a focus event. A target with no layout
+        // box (e.g. display:none) is NodeNotFound.
+        if let AgentAction::ScrollToNode { node_id } = action {
+            let dom_id = self
+                .doc
+                .lookup_agent_node(node_id)
+                .ok_or(ActionError::NodeNotFound(node_id))?;
+            if matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { is_password: true })
+            ) {
+                return Err(ActionError::SensitiveFieldBlocked(node_id));
+            }
+            let border_box = self
+                .layout_tree
+                .boxes
+                .iter()
+                .find(|b| b.agent_id == Some(node_id))
+                .map(|b| b.border_box)
+                .ok_or(ActionError::NodeNotFound(node_id))?;
+            let (mut ox, mut oy) = self.scroll_offset;
+            if border_box.width >= self.viewport.width || border_box.x < ox {
+                ox = border_box.x;
+            } else if border_box.x + border_box.width > ox + self.viewport.width {
+                ox = border_box.x + border_box.width - self.viewport.width;
+            }
+            if border_box.height >= self.viewport.height || border_box.y < oy {
+                oy = border_box.y;
+            } else if border_box.y + border_box.height > oy + self.viewport.height {
+                oy = border_box.y + border_box.height - self.viewport.height;
+            }
+            self.scroll_offset = (ox.max(0.0), oy.max(0.0));
+            let (new_epoch, _) = self.relayout_and_commit();
+            return Ok(ActionOutcome {
+                new_epoch,
+                triggered_navigation: false,
+                focused_node: None,
+            });
+        }
+
         let target_id = match &action {
             AgentAction::Click { node_id, .. }
             | AgentAction::TypeText { node_id, .. }
             | AgentAction::SelectOption { node_id, .. }
-            | AgentAction::ScrollToNode { node_id }
             | AgentAction::Focus { node_id } => *node_id,
-            AgentAction::ScrollBy { .. } => unreachable!(),
+            AgentAction::ScrollBy { .. } | AgentAction::ScrollToNode { .. } => unreachable!(),
         };
 
         let dom_id = self
@@ -462,10 +503,8 @@ impl RendererState {
                 target: node_id,
                 new_value: option_value,
             },
-            AgentAction::Focus { node_id } | AgentAction::ScrollToNode { node_id } => {
-                SyntheticEvent::Focus { target: node_id }
-            }
-            AgentAction::ScrollBy { .. } => unreachable!(),
+            AgentAction::Focus { node_id } => SyntheticEvent::Focus { target: node_id },
+            AgentAction::ScrollBy { .. } | AgentAction::ScrollToNode { .. } => unreachable!(),
         };
 
         let mut report = self
