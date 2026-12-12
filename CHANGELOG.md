@@ -29,8 +29,8 @@ move to a release section when merged via PR.
   to the nearest interactive ancestor. Golden fixture
   `occlusion` added; existing baselines promoted only
   for the snapshot text gaining `actionable`/
-  `occluded_by` (geometry/raster unchanged). 32 new
-  tests; workspace 373 -> 405 tests.
+  `occluded_by` (geometry/raster unchanged). 36 new
+  tests; workspace 373 -> 409 tests.
 
 ### Fixed
 - Agent clicks no longer pass through overlay divs, and
@@ -38,6 +38,17 @@ move to a release section when merged via PR.
   check as Click (SPEC G12/G13). ScrollToNode refuses
   display-none/hidden targets instead of scrolling to a
   stale box.
+- Snapshot actionability work is now bounded by the
+  snapshot's `max_nodes` output limit (ADR-0068): a
+  256-unit-per-node work budget (one unit per check,
+  ancestor edge, or paint item examined) plus a shared
+  spatial hit-test index replace the per-interactive-node
+  paint-list scan that ran before truncation. Visible
+  targets verify first; entries the budget cannot reach
+  stay non-actionable with no claimed blocker instead
+  of being optimistically actionable. The renderer's
+  single-target dispatch re-check stays exact and
+  unbudgeted.
 
 ### Added
 - Positioning + stacking + deterministic paint order

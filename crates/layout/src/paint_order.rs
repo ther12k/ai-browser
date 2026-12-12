@@ -864,7 +864,7 @@ pub fn intersect_rect(a: Rect, b: Rect) -> Rect {
 }
 
 #[inline]
-fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+pub(crate) fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
     r.width > 0.0
         && r.height > 0.0
         && x >= r.x

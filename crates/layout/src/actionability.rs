@@ -18,7 +18,8 @@
 //! slips through (SPEC G13).
 
 use crate::paint_order::{
-    build_paint_list, hit_test_topmost, intersect_rect, LayoutTree, PaintItem,
+    build_paint_list, hit_test_topmost, intersect_rect, rect_contains, LayoutBoxId, LayoutTree,
+    PaintItem,
 };
 use crate::taint_filter::TaintFilterConfig;
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect};
@@ -67,6 +68,14 @@ pub enum Actionability {
         expected: DomEpoch,
         actual: DomEpoch,
     },
+    /// Snapshot extraction ran out of its bounded
+    /// actionability work budget before this target could
+    /// be verified. This is not a claim that the target
+    /// is occluded — it is unverified, and unverified is
+    /// non-actionable (fail-safe, ADR-0068). The
+    /// single-target dispatch check is unbudgeted and
+    /// never returns this.
+    UnverifiedBudgetExhausted,
 }
 
 impl Actionability {
@@ -75,11 +84,253 @@ impl Actionability {
     }
 }
 
+/// Work units of snapshot actionability analysis allowed
+/// per node of the snapshot's `max_nodes` output bound
+/// (ADR-0068). One unit is one step of the analysis: the
+/// base cost of a check, one ancestor edge walked, or one
+/// paint item examined by a hit test. 256 units cover a
+/// check's base cost and ancestor walk plus its nine
+/// candidate points examining a few dozen indexed paint
+/// items each, so ordinary documents verify every visible
+/// target while the total analysis stays bounded by
+/// `max_nodes * 256` units — never by the number of
+/// interactive nodes in the document times the paint list.
+pub(crate) const ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE: usize = 256;
+
+/// Bounded work budget for snapshot actionability
+/// analysis. When it is exhausted, remaining targets are
+/// [`Actionability::UnverifiedBudgetExhausted`] and stay
+/// non-actionable; the budget never lets an unverified
+/// target through.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActionabilityWorkBudget {
+    limit: usize,
+    spent: usize,
+}
+
+impl ActionabilityWorkBudget {
+    /// The snapshot budget derived from its documented
+    /// `max_nodes` output bound.
+    pub(crate) fn for_snapshot(max_nodes: usize) -> Self {
+        Self::with_limit(max_nodes.saturating_mul(ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE))
+    }
+
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self { limit, spent: 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spent(&self) -> usize {
+        self.spent
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit - self.spent
+    }
+
+    /// Spend one work unit; `false` when the budget is
+    /// already exhausted (nothing is spent then, so
+    /// `spent` never exceeds `limit`).
+    fn try_spend(&mut self) -> bool {
+        if self.spent >= self.limit {
+            return false;
+        }
+        self.spent += 1;
+        true
+    }
+}
+
+/// Marker: the work budget ran out mid-analysis.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BudgetExhausted;
+
+/// Spatial index over one paint list, built once per
+/// snapshot and reused by every budgeted actionability
+/// check, so a hit test examines only the paint items
+/// near the point instead of scanning the whole list per
+/// interactive node (ADR-0068).
+///
+/// Only pointer-blocking items whose clipped rect
+/// intersects the viewport are indexed — candidate points
+/// always lie inside the viewport, so nothing else can
+/// win one. Building scans the paint list once (linear,
+/// like building the list itself); an item is inserted
+/// into at most [`HitTestIndex::MAX_CELLS_PER_ITEM`] grid
+/// cells, and items spanning more cells (page-sized
+/// wrappers, full-viewport overlays) go to a short
+/// always-examined list instead, so index memory stays
+/// linear in the paint list. Query results are identical
+/// to [`hit_test_topmost`]: the containing item with the
+/// highest paint index wins.
+pub(crate) struct HitTestIndex<'a> {
+    paint_list: &'a [PaintItem],
+    viewport: Rect,
+    cell_size: f32,
+    cols: usize,
+    rows: usize,
+    /// Paint indices per grid cell, ascending paint order.
+    buckets: Vec<Vec<usize>>,
+    /// Paint indices of viewport-spanning items, ascending.
+    large: Vec<usize>,
+}
+
+impl<'a> HitTestIndex<'a> {
+    const MAX_CELLS_PER_ITEM: usize = 32;
+    const MIN_CELL_SIZE_PX: f32 = 128.0;
+    /// Cap the grid at roughly 64x64 cells however large
+    /// the viewport is, by growing the cell size.
+    const MAX_GRID_AXIS: f32 = 64.0;
+
+    pub(crate) fn build(paint_list: &'a [PaintItem], viewport: Rect) -> Self {
+        let mut index = Self {
+            paint_list,
+            viewport,
+            cell_size: Self::MIN_CELL_SIZE_PX,
+            cols: 0,
+            rows: 0,
+            buckets: Vec::new(),
+            large: Vec::new(),
+        };
+        if !rect_is_finite(viewport) || viewport.width <= 0.0 || viewport.height <= 0.0 {
+            // No candidate point can lie in this viewport;
+            // queries fall back to the charged linear scan.
+            return index;
+        }
+        index.cell_size = Self::MIN_CELL_SIZE_PX
+            .max(viewport.width / Self::MAX_GRID_AXIS)
+            .max(viewport.height / Self::MAX_GRID_AXIS);
+        index.cols = ((viewport.width / index.cell_size).ceil() as usize).max(1);
+        index.rows = ((viewport.height / index.cell_size).ceil() as usize).max(1);
+        index.buckets = vec![Vec::new(); index.cols * index.rows];
+
+        for (paint_idx, item) in paint_list.iter().enumerate() {
+            let rect = item.clipped_viewport_rect;
+            if !item.blocks_pointer_events
+                || !rect_is_finite(rect)
+                || rect.width <= 0.0
+                || rect.height <= 0.0
+                || rect.x > viewport.x + viewport.width
+                || rect.x + rect.width < viewport.x
+                || rect.y > viewport.y + viewport.height
+                || rect.y + rect.height < viewport.y
+            {
+                continue;
+            }
+            let col0 = index.cell_coord(rect.x, viewport.x, index.cols);
+            let col1 = index.cell_coord(rect.x + rect.width, viewport.x, index.cols);
+            let row0 = index.cell_coord(rect.y, viewport.y, index.rows);
+            let row1 = index.cell_coord(rect.y + rect.height, viewport.y, index.rows);
+            if (col1 - col0 + 1) * (row1 - row0 + 1) > Self::MAX_CELLS_PER_ITEM {
+                index.large.push(paint_idx);
+                continue;
+            }
+            for row in row0..=row1 {
+                for col in col0..=col1 {
+                    index.buckets[row * index.cols + col].push(paint_idx);
+                }
+            }
+        }
+        index
+    }
+
+    fn cell_coord(&self, pos: f32, origin: f32, cells: usize) -> usize {
+        let coord = ((pos - origin) / self.cell_size).floor();
+        if coord <= 0.0 {
+            0
+        } else if coord >= cells as f32 {
+            cells - 1
+        } else {
+            coord as usize
+        }
+    }
+
+    /// Topmost pointer-blocking item at `(x, y)`, charging
+    /// one work unit per paint item examined. Identical
+    /// result to [`hit_test_topmost`] on the same list;
+    /// `Err(BudgetExhausted)` when the budget runs out
+    /// before the winner is proven.
+    pub(crate) fn query(
+        &self,
+        x: f32,
+        y: f32,
+        budget: &mut ActionabilityWorkBudget,
+    ) -> Result<Option<PaintItem>, BudgetExhausted> {
+        if !x.is_finite() || !y.is_finite() {
+            return Ok(None);
+        }
+        let in_viewport = self.cols > 0
+            && x >= self.viewport.x
+            && x <= self.viewport.x + self.viewport.width
+            && y >= self.viewport.y
+            && y <= self.viewport.y + self.viewport.height;
+        if !in_viewport {
+            // Outside the indexed area (never a snapshot
+            // candidate point): fall back to the exact
+            // linear scan, still charged per item examined
+            // so the budget bound holds for any point.
+            for item in self.paint_list.iter().rev() {
+                if !budget.try_spend() {
+                    return Err(BudgetExhausted);
+                }
+                if item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y) {
+                    return Ok(Some(*item));
+                }
+            }
+            return Ok(None);
+        }
+        let col = self.cell_coord(x, self.viewport.x, self.cols);
+        let row = self.cell_coord(y, self.viewport.y, self.rows);
+        let bucket = &self.buckets[row * self.cols + col];
+        // Merge the cell bucket and the large list in
+        // descending paint order; the first containing
+        // item is the topmost hit, exactly as the reverse
+        // linear scan would find it.
+        let mut bucket_pos = bucket.len();
+        let mut large_pos = self.large.len();
+        while bucket_pos > 0 || large_pos > 0 {
+            let paint_idx = match (bucket_pos, large_pos) {
+                (0, _) => {
+                    large_pos -= 1;
+                    self.large[large_pos]
+                }
+                (_, 0) => {
+                    bucket_pos -= 1;
+                    bucket[bucket_pos]
+                }
+                _ if bucket[bucket_pos - 1] > self.large[large_pos - 1] => {
+                    bucket_pos -= 1;
+                    bucket[bucket_pos]
+                }
+                _ => {
+                    large_pos -= 1;
+                    self.large[large_pos]
+                }
+            };
+            if !budget.try_spend() {
+                return Err(BudgetExhausted);
+            }
+            let item = self.paint_list[paint_idx];
+            if rect_contains(item.clipped_viewport_rect, x, y) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Check whether `target` can be acted on in `tree` at
 /// `expected_epoch`, building the paint list for the
-/// given viewport/scroll. Snapshot extraction uses the
-/// paint-list-sharing variant below so the list is built
-/// once per snapshot, not once per node.
+/// given viewport/scroll. This single-target dispatch
+/// check is exact and unbudgeted. Snapshot extraction
+/// uses the budgeted, indexed variant below so the paint
+/// list and hit-test index are built once per snapshot
+/// and the total analysis work is bounded by the
+/// snapshot's `max_nodes` (ADR-0068).
 pub fn check_actionability(
     tree: &LayoutTree,
     expected_epoch: DomEpoch,
@@ -102,6 +353,104 @@ pub fn check_actionability_with_paint_list(
     target: AgentNodeId,
     viewport: Rect,
 ) -> Actionability {
+    check_actionability_inner(
+        tree,
+        paint_list,
+        None,
+        None,
+        expected_epoch,
+        TargetRef::Agent(target),
+        viewport,
+    )
+}
+
+/// Budgeted snapshot variant: the caller already holds
+/// the target's box and paint index from its traversal
+/// (no per-node linear search), hit tests go through the
+/// shared [`HitTestIndex`], and every step of the
+/// analysis charges `budget`. Exhaustion at any point
+/// returns [`Actionability::UnverifiedBudgetExhausted`]
+/// — non-actionable, never a guess.
+#[allow(clippy::too_many_arguments)] // one snapshot extraction context
+pub(crate) fn check_actionability_budgeted(
+    tree: &LayoutTree,
+    paint_list: &[PaintItem],
+    index: &HitTestIndex<'_>,
+    budget: &mut ActionabilityWorkBudget,
+    expected_epoch: DomEpoch,
+    target_box: LayoutBoxId,
+    target_paint_idx: usize,
+    viewport: Rect,
+) -> Actionability {
+    check_actionability_inner(
+        tree,
+        paint_list,
+        Some(index),
+        Some(budget),
+        expected_epoch,
+        TargetRef::Indexed {
+            box_id: target_box,
+            paint_idx: target_paint_idx,
+        },
+        viewport,
+    )
+}
+
+/// How the target box is resolved: by agent id (linear
+/// search, single-target dispatch) or by the box/paint
+/// indices snapshot extraction already holds.
+#[derive(Clone, Copy)]
+enum TargetRef {
+    Agent(AgentNodeId),
+    Indexed {
+        box_id: LayoutBoxId,
+        paint_idx: usize,
+    },
+}
+
+/// Spend one work unit when budgeted; unbudgeted checks
+/// always proceed.
+fn spend(budget: &mut Option<&mut ActionabilityWorkBudget>) -> bool {
+    match budget {
+        Some(budget) => budget.try_spend(),
+        None => true,
+    }
+}
+
+/// `tree.is_ancestor_or_self`, charging one work unit
+/// per ancestor edge walked when budgeted.
+fn is_ancestor_or_self_budgeted(
+    tree: &LayoutTree,
+    maybe_ancestor: LayoutBoxId,
+    mut node: LayoutBoxId,
+    budget: &mut Option<&mut ActionabilityWorkBudget>,
+) -> Result<bool, BudgetExhausted> {
+    loop {
+        if node == maybe_ancestor {
+            return Ok(true);
+        }
+        match tree.get(node).parent {
+            Some(parent) => {
+                if !spend(budget) {
+                    return Err(BudgetExhausted);
+                }
+                node = parent;
+            }
+            None => return Ok(false),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one actionability context
+fn check_actionability_inner(
+    tree: &LayoutTree,
+    paint_list: &[PaintItem],
+    index: Option<&HitTestIndex<'_>>,
+    mut budget: Option<&mut ActionabilityWorkBudget>,
+    expected_epoch: DomEpoch,
+    target: TargetRef,
+    viewport: Rect,
+) -> Actionability {
     // 1. Epoch binding first, before anything else: the
     //    agent's observation and this layout must be the
     //    same page state. No "epoch 0 means ignore"
@@ -114,14 +463,29 @@ pub fn check_actionability_with_paint_list(
             actual: tree.epoch,
         };
     }
+    // Base cost of one check, so the number of checks a
+    // snapshot runs is itself inside the budget even when
+    // every target refuses on a cheap pre-check.
+    if !spend(&mut budget) {
+        return Actionability::UnverifiedBudgetExhausted;
+    }
     if !rect_is_finite(viewport) {
         return Actionability::Occluded { by: None };
     }
 
     // 2. Missing target fails closed. The old renderer
     //    treated `hit == None` as "not occluded, proceed"
-    //    (SPEC G13); here every absence is a refusal.
-    let Some(target_box) = tree.boxes.iter().find(|b| b.agent_id == Some(target)) else {
+    //    (SPEC G13); here every absence is a refusal. The
+    //    indexed snapshot path reuses the box its
+    //    traversal already holds instead of searching.
+    let target_box = match target {
+        TargetRef::Agent(agent_id) => tree.boxes.iter().find(|b| b.agent_id == Some(agent_id)),
+        TargetRef::Indexed { box_id, .. } => tree
+            .boxes
+            .get(box_id.0)
+            .filter(|b| b.id == box_id && b.agent_id.is_some()),
+    };
+    let Some(target_box) = target_box else {
         return Actionability::Occluded { by: None };
     };
     if !rect_is_finite(target_box.border_box) || !target_box.style.effective_opacity.is_finite() {
@@ -136,6 +500,12 @@ pub fn check_actionability_with_paint_list(
     let mut ancestor_display_none = false;
     let mut cursor = target_box.parent;
     while let Some(parent_id) = cursor {
+        // One work unit per ancestor edge: a deeply
+        // nested target cannot make this walk unbounded
+        // snapshot work.
+        if !spend(&mut budget) {
+            return Actionability::UnverifiedBudgetExhausted;
+        }
         let parent = tree.get(parent_id);
         if parent.style.display_none {
             ancestor_display_none = true;
@@ -165,8 +535,20 @@ pub fn check_actionability_with_paint_list(
     // 5. Geometry: the paint item is authoritative for
     //    scroll/sticky/fixed/clip. Absence from the paint
     //    list (detached, top-layer bookkeeping, anything
-    //    unexpected) fails closed.
-    let Some(item) = paint_list.iter().find(|item| item.box_id == target_box.id) else {
+    //    unexpected) fails closed. The indexed snapshot
+    //    path reuses its paint index, verified against
+    //    the target box so a stale index fails closed.
+    let item = match target {
+        TargetRef::Agent(_) => paint_list
+            .iter()
+            .find(|item| item.box_id == target_box.id)
+            .copied(),
+        TargetRef::Indexed { paint_idx, .. } => paint_list
+            .get(paint_idx)
+            .copied()
+            .filter(|item| item.box_id == target_box.id),
+    };
+    let Some(item) = item else {
         return Actionability::Occluded { by: None };
     };
     if !rect_is_finite(item.viewport_rect) || !rect_is_finite(item.clipped_viewport_rect) {
@@ -196,16 +578,34 @@ pub fn check_actionability_with_paint_list(
     //    — does not count, and neither does no hit.
     let candidates = candidate_points(visible);
     let mut centre_blocker: Option<AgentNodeId> = None;
-    for (index, (x, y)) in candidates.iter().enumerate() {
-        match hit_test_topmost(paint_list, *x, *y) {
-            Some(hit) if tree.is_ancestor_or_self(target_box.id, hit.box_id) => {
-                return Actionability::Actionable { point: (*x, *y) };
+    for (candidate_idx, (x, y)) in candidates.iter().enumerate() {
+        // Snapshot checks hit-test through the shared
+        // index, charging the budget per paint item
+        // examined; dispatch checks scan exactly. Both
+        // return the same topmost hit.
+        let hit = match (index, budget.as_deref_mut()) {
+            (Some(index), Some(budget)) => match index.query(*x, *y, budget) {
+                Ok(hit) => hit,
+                Err(BudgetExhausted) => {
+                    return Actionability::UnverifiedBudgetExhausted;
+                }
+            },
+            _ => hit_test_topmost(paint_list, *x, *y),
+        };
+        if let Some(hit) = hit {
+            match is_ancestor_or_self_budgeted(tree, target_box.id, hit.box_id, &mut budget) {
+                Ok(true) => {
+                    return Actionability::Actionable { point: (*x, *y) };
+                }
+                Ok(false) => {
+                    if candidate_idx == 0 {
+                        centre_blocker = hit.agent_id;
+                    }
+                }
+                Err(BudgetExhausted) => {
+                    return Actionability::UnverifiedBudgetExhausted;
+                }
             }
-            Some(hit) if index == 0 => {
-                centre_blocker = hit.agent_id;
-            }
-            Some(_) => {}
-            None => {}
         }
     }
     Actionability::Occluded { by: centre_blocker }
@@ -597,6 +997,103 @@ mod tests {
             resolved.agent_id,
             Some(id),
             "clicking the span/text inside a button activates the button"
+        );
+    }
+
+    #[test]
+    fn hit_test_index_grid_points_match_topmost_scan() {
+        // The snapshot index must return exactly the
+        // topmost hit the linear scan returns, across
+        // covered, uncovered, pointer-events:none, and
+        // empty areas, including cell/viewport edges.
+        let html = format!(
+            "<div style=\"{STAGE}\"><button style=\"{BTN}\">Pay</button>\
+             <div style=\"position:absolute; left:80px; top:0; width:320px; height:200px; \
+             background-color:rgba(17,17,17,0.2)\"></div>\
+             <div style=\"position:absolute; left:0; top:100px; width:400px; height:100px; \
+             pointer-events:none\"></div></div>\
+             <button style=\"width:120px; height:36px\">Later</button>"
+        );
+        let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let paint_list = build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let index = HitTestIndex::build(&paint_list, viewport());
+        let mut budget = ActionabilityWorkBudget::with_limit(usize::MAX);
+        for x in [
+            0.0, 1.0, 40.0, 79.0, 80.0, 100.0, 127.0, 128.0, 129.0, 199.0, 200.0, 399.0, 400.0,
+            640.0, 1279.0, 1280.0,
+        ] {
+            for y in [
+                0.0, 1.0, 20.0, 39.0, 40.0, 99.0, 100.0, 127.0, 128.0, 199.0, 200.0, 400.0, 799.0,
+                800.0,
+            ] {
+                let indexed = index
+                    .query(x, y, &mut budget)
+                    .expect("unbounded test budget")
+                    .map(|hit| hit.box_id);
+                let scanned = hit_test_topmost(&paint_list, x, y).map(|hit| hit.box_id);
+                assert_eq!(indexed, scanned, "index/scan mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn actionability_budget_exhausted_reports_unverified_not_actionable() {
+        let (tree, id) = tree_with_button(
+            &format!("<div style=\"{STAGE}\"><button style=\"{BTN}\">Pay</button></div>"),
+            "Pay",
+        );
+        let paint_list = build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let index = HitTestIndex::build(&paint_list, viewport());
+        let box_id = tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(id))
+            .unwrap()
+            .id;
+        let paint_idx = paint_list
+            .iter()
+            .position(|item| item.box_id == box_id)
+            .unwrap();
+
+        // One unit covers only the base cost of the
+        // check; the ancestor walk then exhausts it.
+        let mut budget = ActionabilityWorkBudget::with_limit(1);
+        let result = check_actionability_budgeted(
+            &tree,
+            &paint_list,
+            &index,
+            &mut budget,
+            DomEpoch(0),
+            box_id,
+            paint_idx,
+            viewport(),
+        );
+        assert_eq!(result, Actionability::UnverifiedBudgetExhausted);
+        assert!(!result.is_actionable(), "unverified must fail safe");
+        assert_eq!(budget.spent(), budget.limit(), "spent never exceeds limit");
+
+        // The same target verifies within a snapshot
+        // budget, spending only a bounded slice of it.
+        let mut budget = ActionabilityWorkBudget::for_snapshot(512);
+        let result = check_actionability_budgeted(
+            &tree,
+            &paint_list,
+            &index,
+            &mut budget,
+            DomEpoch(0),
+            box_id,
+            paint_idx,
+            viewport(),
+        );
+        assert!(
+            result.is_actionable(),
+            "visible button verifies: {result:?}"
+        );
+        assert!(
+            budget.spent() <= ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE,
+            "one ordinary check spends {} units",
+            budget.spent()
         );
     }
 }

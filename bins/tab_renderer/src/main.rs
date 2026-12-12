@@ -727,6 +727,15 @@ impl RendererState {
             Actionability::StaleEpoch { expected, actual } => {
                 return Err(ActionError::StaleEpoch { expected, actual });
             }
+            // Unreachable from the unbudgeted dispatch
+            // check above; if a budgeted check ever feeds
+            // dispatch, unverified still refuses.
+            Actionability::UnverifiedBudgetExhausted => {
+                return Err(ActionError::NodeOccluded {
+                    target: target_id,
+                    occluded_by: None,
+                });
+            }
         }
 
         // SelectOption must resolve against the dropdown's own

@@ -105,6 +105,36 @@ check could bind to the epoch the agent observed.
    and hidden targets instead of scrolling to a stale
    box, and does not scroll for fixed/top-layer targets
    already in viewport space.
+8. **Snapshot actionability work is bounded by
+   `max_nodes`.** The node limit caps snapshot output,
+   so it also caps the analysis that runs before
+   truncation: extraction collects interactive entries
+   as non-actionable placeholders, then verifies them
+   under a work budget of 256 units per `max_nodes`
+   node (`ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE`).
+   One unit is one analysis step — a check's base cost,
+   one ancestor edge walked, or one paint item examined
+   by a hit test — so total snapshot actionability work
+   is at most `max_nodes * 256` units plus building the
+   shared hit-test index, never interactive-nodes ×
+   paint-list. The index is built once per snapshot
+   (one linear paint-list scan; each pointer-blocking,
+   viewport-intersecting item enters at most 32 grid
+   cells, viewport-spanning items go to a short
+   always-examined list, so index memory is linear in
+   the paint list) and returns exactly the topmost hit
+   the linear scan returns. Targets verify in the order
+   truncation values them — visible, then partially
+   occluded, then the rest, document order within a
+   tier — so an offscreen tail cannot starve visible
+   controls. When the budget is exhausted, remaining
+   entries are unverified: they stay non-actionable
+   with `occluded_by: None` (no blocker is claimed for
+   a check that did not complete), and policy therefore
+   hard-denies acting on them. The single-target
+   dispatch re-check in decision 7 is unbudgeted and
+   exact; the budget only limits how much of a large
+   document one snapshot verifies.
 
 ## Deviations (known, recorded)
 
@@ -121,9 +151,13 @@ check could bind to the epoch the agent observed.
   actionability would let a click through; policy then
   denies because the node is absent. Seeing is required
   for acting, not merely landing the click.
-- Snapshot extraction is O(paint) per interactive node
-  (paint list built once, shared); bounded by
-  `max_nodes`, accepted without blind optimization.
+- Snapshot actionability analysis is bounded by the
+  `max_nodes`-derived work budget in decision 8; on a
+  document with more interactive targets than the
+  budget verifies, the unverified tail is
+  non-actionable in that snapshot (scrolling or a
+  larger `max_nodes` snapshot is the remedy), never
+  optimistically actionable.
 - Real pages with decorative `pointer-events: auto`
   overlays (hero gradients) will make covered controls
   non-actionable. That is correct browser behaviour;
