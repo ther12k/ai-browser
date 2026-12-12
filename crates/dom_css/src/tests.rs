@@ -752,7 +752,7 @@ fn selector_compound_tag_class_matches_only_both() {
     let many = crate::CssSelector::parse(".a.b.c.d.e.f.g.h.i.j.k").expect("classes parse");
     assert!(many.specificity() < crate::CssSelector::parse("#x").unwrap().specificity());
     assert!(crate::CssSelector::parse("div .card").is_none(), "combinators deferred");
-    assert!(crate::CssSelector::parse("a:link").is_none(), "pseudo-classes unsupported");
+    assert!(crate::CssSelector::parse("a:hover").is_none(), "other pseudo-classes unsupported");
 }
 
 #[test]
@@ -911,8 +911,8 @@ fn selector_list_one_invalid_keeps_valid_siblings() {
     use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
     use std::collections::HashMap;
     // Deliberate deviation from CSS L3 (whole list dropped):
-    // `a:link` is outside the grammar, `a` still applies.
-    let sheet = Stylesheet::parse("a:link, a { width: 33px; }");
+    // `a:hover` is outside the grammar, `a` still applies.
+    let sheet = Stylesheet::parse("a:hover, a { width: 33px; }");
     assert_eq!(sheet.rules.len(), 1);
     assert_eq!(
         cascaded_style("a", &HashMap::new(), &sheet, 1280.0).width,
@@ -1177,4 +1177,39 @@ fn stylesheet_deeply_nested_media_capped_without_stack_overflow() {
         !sheet.rules.iter().any(|r| r.selector == crate::CssSelector::Tag("div".into())),
         "rule past the depth cap is skipped"
     );
+}
+
+#[test]
+fn selector_link_visited_example_com_rule_zero_diagnostics() {
+    // Mailbox prep-#72 refinement: example.com literally uses
+    // `a:link, a:visited { color: #38488f; }`. :link must
+    // style <a href>, :visited is recognised but never
+    // matches, and neither emits a diagnostic (the #73 golden
+    // fixture gate is zero diagnostics).
+    use crate::diagnostics::CssDiagnostics;
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use ipc_proto::types::DomEpoch;
+    use std::collections::HashMap;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(
+        "a:link, a:visited { color: #38488f; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    diag.assert_no_diagnostics();
+    assert_eq!(sheet.rules.len(), 2);
+    let mut attrs = HashMap::new();
+    attrs.insert("href".to_string(), "https://example.test/".to_string());
+    let style = cascaded_style("a", &attrs, &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| (c.r, c.g, c.b)), Some((0x38, 0x48, 0x8f)));
+    // No href: :link does not match, :visited never does.
+    let style = cascaded_style("a", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color, None);
+    // querySelector shares the grammar.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<a href=\"/x\">link</a><a>plain</a>",
+    );
+    assert!(doc.query_selector("a:link").is_some());
+    assert!(doc.query_selector("a:visited").is_none());
 }

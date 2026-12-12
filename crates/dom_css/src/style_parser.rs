@@ -773,7 +773,10 @@ pub fn cascaded_style(
         {
             continue;
         }
-        if rule.selector.matches(tag, &classes, id) {
+        if rule
+            .selector
+            .matches_element(tag, &classes, id, attrs.contains_key("href"))
+        {
             for decl in &rule.declarations {
                 let tier = if decl.important { 2 } else { 0 };
                 matched.push((tier, rule.specificity, rule.order, decl));
@@ -1008,6 +1011,8 @@ fn selector_from_tokens(tokens: &[cssparser::Token]) -> SelectorItem {
     let mut tag: Option<String> = None;
     let mut classes: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
+    let mut link = false;
+    let mut visited = false;
     if let Some(cssparser::Token::Ident(name)) = toks.first() {
         tag = Some(name.to_ascii_lowercase());
         i = 1;
@@ -1025,10 +1030,25 @@ fn selector_from_tokens(tokens: &[cssparser::Token]) -> SelectorItem {
                 ids.push(name.to_string());
                 i += 1;
             }
+            cssparser::Token::Colon => match toks.get(i + 1) {
+                Some(cssparser::Token::Ident(name))
+                    if name.eq_ignore_ascii_case("link") =>
+                {
+                    link = true;
+                    i += 2;
+                }
+                Some(cssparser::Token::Ident(name))
+                    if name.eq_ignore_ascii_case("visited") =>
+                {
+                    visited = true;
+                    i += 2;
+                }
+                _ => return invalid(),
+            },
             _ => return invalid(),
         }
     }
-    match CssSelector::from_parts(tag, classes, ids) {
+    match CssSelector::from_parts(tag, classes, ids, link, visited) {
         Some(sel) => SelectorItem::Valid(sel),
         None => invalid(),
     }

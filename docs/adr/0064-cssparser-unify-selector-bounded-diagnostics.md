@@ -33,9 +33,14 @@ for compound selectors.
   tuple `(ids, classes, tags)`, replacing 1/10/100 (same
   ordering for the old grammar; eleven classes no longer
   beat one id). Combinators (descendant/child) and
-  pseudo-classes remain unsupported and parse to `None`;
-  revisit when a real page needs them for the snapshot,
-  with cascade tests first.
+  pseudo-classes remain unsupported and parse to `None`,
+  except `:link` (matches `<a href>`) and `:visited`
+  (recognised, never matches — visited state must not leak
+  into the snapshot), so example.com's
+  `a:link, a:visited` rule styles links with zero
+  diagnostics (mailbox prep-spec review refinement).
+  Revisit combinators when a real page needs them for the
+  snapshot, with cascade tests first.
 - **Selector-list deviation (deliberate):** CSS L3 drops a
   whole rule when one selector in the list is invalid
   (`a:link, a { … }`). We skip only the invalid selector

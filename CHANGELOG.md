@@ -16,7 +16,8 @@ move to a release section when merged via PR.
   escape decoding, tuple specificity `(ids, classes, tags)`
   replacing 1/10/100, `!important` four-tier cascade,
   selector-list invalid siblings skipped (deliberate L3
-  deviation, ADR-0064). Bounded `CssDiagnostics` per
+  deviation, ADR-0064); `:link` matches `<a href>`,
+  `:visited` recognised but never matches. Bounded `CssDiagnostics` per
   `DomEpoch` (256 unique entries, 64-byte keys, dropped
   counter; non-fatal local telemetry, never IPC/snapshot;
   `assert_no_diagnostics` strict gate for fixtures) wired
@@ -26,7 +27,7 @@ move to a release section when merged via PR.
   `em`/`rem` resolution, `border-radius` parse/cascade.
   Hostile caps: sheet 2 MiB rejected whole, aggregate
   8 MiB, 10k rules, 512 declarations/rule, `@media` depth
-  8. 23 new tests; workspace 235 -> 258 tests, 0 warnings.
+  8. 24 new tests; workspace 235 -> 259 tests, 0 warnings.
   One layout test updated from "@media skipped whole" to
   the new evaluated semantics.
 ### Added

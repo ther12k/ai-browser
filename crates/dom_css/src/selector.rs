@@ -15,7 +15,14 @@
 //! character can be part of a name. Tag names are stored
 //! lowercased and matched ASCII-case-insensitively. Anything
 //! else (empty, whitespace/combinators, attribute selectors,
-//! pseudo-classes, `*`) parses to `None` and matches nothing.
+//! other pseudo-classes, `*`) parses to `None` and matches
+//! nothing. The two link pseudo-classes are supported
+//! (mailbox review of the PR #72 prep spec): `:link` matches
+//! an `<a>` with an `href`, `:visited` is recognised but
+//! never matches (visited-state styling would leak history
+//! into the agent snapshot) — so example.com's
+//! `a:link, a:visited { … }` styles links with zero
+//! diagnostics.
 //! Combinators (descendant/child) are deliberately deferred
 //! (ADR-0064); the cascade does not need them yet and a wrong
 //! combinator implementation would silently mis-style pages.
@@ -35,6 +42,10 @@ pub enum CssSelector {
         tag: Option<String>,
         classes: Vec<String>,
         ids: Vec<String>,
+        /// `:link` component: requires `<a href>`.
+        link: bool,
+        /// `:visited` component: recognised, never matches.
+        visited: bool,
     },
 }
 
@@ -118,8 +129,20 @@ impl CssSelector {
             tag = Some(name.to_ascii_lowercase());
             i = next;
         }
+        let mut link = false;
+        let mut visited = false;
         while i < bytes.len() {
             let marker = bytes[i];
+            if marker == b':' {
+                let (name, next) = read_name(sel, i + 1)?;
+                match name.to_ascii_lowercase().as_str() {
+                    "link" => link = true,
+                    "visited" => visited = true,
+                    _ => return None,
+                }
+                i = next;
+                continue;
+            }
             if marker != b'.' && marker != b'#' {
                 return None;
             }
@@ -131,7 +154,7 @@ impl CssSelector {
             }
             i = next;
         }
-        CssSelector::from_parts(tag, classes, ids)
+        CssSelector::from_parts(tag, classes, ids, link, visited)
     }
 
     /// Build a selector from already-decoded components (the
@@ -141,8 +164,11 @@ impl CssSelector {
         tag: Option<String>,
         classes: Vec<String>,
         ids: Vec<String>,
+        link: bool,
+        visited: bool,
     ) -> Option<CssSelector> {
-        let components = tag.is_some() as usize + classes.len() + ids.len();
+        let components =
+            tag.is_some() as usize + classes.len() + ids.len() + link as usize + visited as usize;
         if components == 0 {
             return None;
         }
@@ -158,7 +184,13 @@ impl CssSelector {
             }
             return None;
         }
-        Some(CssSelector::Compound { tag, classes, ids })
+        Some(CssSelector::Compound {
+            tag,
+            classes,
+            ids,
+            link,
+            visited,
+        })
     }
 
     /// Specificity as the CSS lexicographic tuple
@@ -171,9 +203,16 @@ impl CssSelector {
             CssSelector::Tag(_) => (0, 0, 1),
             CssSelector::Class(_) => (0, 1, 0),
             CssSelector::Id(_) => (1, 0, 0),
-            CssSelector::Compound { tag, classes, ids } => (
+            CssSelector::Compound {
+                tag,
+                classes,
+                ids,
+                link,
+                visited,
+            } => (
                 ids.len() as u32,
-                classes.len() as u32,
+                // Pseudo-classes count at class level.
+                classes.len() as u32 + *link as u32 + *visited as u32,
                 tag.is_some() as u32,
             ),
         }
@@ -185,6 +224,19 @@ impl CssSelector {
     /// comparisons are exact. A compound matches only when
     /// every component matches.
     pub fn matches(&self, tag: &str, classes: &[&str], id: Option<&str>) -> bool {
+        self.matches_element(tag, classes, id, false)
+    }
+
+    /// [`CssSelector::matches`] with `href` presence, which
+    /// `:link` needs. The cascade and `matches_node` use this;
+    /// plain `matches` assumes no `href`.
+    pub fn matches_element(
+        &self,
+        tag: &str,
+        classes: &[&str],
+        id: Option<&str>,
+        has_href: bool,
+    ) -> bool {
         match self {
             CssSelector::Tag(t) => t.eq_ignore_ascii_case(tag),
             CssSelector::Class(c) => classes.iter().any(|cls| cls == c),
@@ -193,7 +245,15 @@ impl CssSelector {
                 tag: want_tag,
                 classes: want_classes,
                 ids: want_ids,
+                link,
+                visited,
             } => {
+                if *visited {
+                    return false;
+                }
+                if *link && !(tag.eq_ignore_ascii_case("a") && has_href) {
+                    return false;
+                }
                 if let Some(t) = want_tag {
                     if !t.eq_ignore_ascii_case(tag) {
                         return false;
@@ -219,7 +279,12 @@ impl CssSelector {
                     .get("class")
                     .map(|c| c.split_ascii_whitespace().collect())
                     .unwrap_or_default();
-                self.matches(tag, &classes, attrs.get("id").map(|v| v.as_str()))
+                self.matches_element(
+                    tag,
+                    &classes,
+                    attrs.get("id").map(|v| v.as_str()),
+                    attrs.contains_key("href"),
+                )
             }
             _ => false,
         }
