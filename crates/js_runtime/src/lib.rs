@@ -6948,4 +6948,28 @@ mod tests {
         .expect("attach ghost script must run");
     }
 
+
+    #[test]
+    fn element_class_list_nonbreaking_space_token_round_trips() {
+        // PR #44 review P2: a token containing a nonbreaking
+        // space (U+00A0) is valid under ASCII-whitespace rules,
+        // so add / contains / remove must all treat it as one
+        // token (Unicode splitting would break the round trip).
+        let mut doc = doc_with("<div id=\"box\" class=\"a\"></div>");
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box = document.getElementById('box'); \
+                 box.classList.add('x\u{00a0}y'); \
+                 if (box.classList.contains('x\u{00a0}y') !== true) { throw new Error('NBSP token must be found after add'); } \
+                 box.classList.remove('x\u{00a0}y'); \
+                 if (box.classList.contains('x\u{00a0}y') !== false) { throw new Error('NBSP token must be gone after remove'); } \
+                 if (box.getAttribute('class') !== 'a') { throw new Error('class must be back to a'); }",
+            )
+            .expect("NBSP classList script must run");
+        assert!(mutated, "classList NBSP mutations must mark dom_mutated");
+    }
+
+
 }

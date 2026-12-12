@@ -847,7 +847,7 @@ impl Document {
         match &self.nodes[id.0].kind {
             NodeKind::Element { attrs, .. } => attrs
                 .get("class")
-                .map(|v| v.split_whitespace().any(|t| t == class))
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class))
                 .unwrap_or(false),
             _ => false,
         }
@@ -857,21 +857,31 @@ impl Document {
     /// (Task 44, `classList.add`). Returns `true` only when the
     /// attribute actually changed. `false` without mutation for
     /// out-of-range ids, non-elements, invalid tokens, or a token
-    /// that is already present. Delegates the token manipulation
-    /// to the Task 18 `add_class` — exact, because a strictly
-    /// valid token has no whitespace for `trim()` to remove.
+    /// that is already present. Token splitting uses ASCII
+    /// whitespace only (PR #44 review P2), matching
+    /// `valid_class_token`: a token containing a nonbreaking
+    /// space is one token here, so it round-trips through
+    /// `class_list_contains` / `class_list_remove`. (The Task 18
+    /// `add_class` rejects Unicode-whitespace tokens, so this
+    /// does its own token manipulation instead of delegating.)
     pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
         if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
-            return false;
-        }
-        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
             return false;
         }
         if self.class_list_contains(id, class) {
             return false;
         }
-        self.add_class(id, class);
-        true
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            tokens.push(class.to_string());
+            attrs.insert("class".to_string(), tokens.join(" "));
+            true
+        } else {
+            false
+        }
     }
 
     /// Removes token `class` from element `id`'s `class` attribute
@@ -879,8 +889,9 @@ impl Document {
     /// attribute actually changed. `false` without mutation for
     /// invalid tokens, or when the token is absent — the
     /// `class_list_contains` check also covers out-of-range ids
-    /// and non-elements. Delegates to the Task 18 `remove_class`,
-    /// which drops the attribute entirely when no tokens remain.
+    /// and non-elements. ASCII-whitespace splitting only (PR #44
+    /// review P2), dropping the attribute entirely when no tokens
+    /// remain.
     pub fn class_list_remove(&mut self, id: DomNodeId, class: &str) -> bool {
         if !Self::valid_class_token(class) {
             return false;
@@ -888,7 +899,19 @@ impl Document {
         if !self.class_list_contains(id, class) {
             return false;
         }
-        self.remove_class(id, class);
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(current) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = current
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != class)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
         true
     }
 
@@ -910,10 +933,10 @@ impl Document {
             return (false, false);
         }
         if self.class_list_contains(id, class) {
-            self.remove_class(id, class);
+            self.class_list_remove(id, class);
             (false, true)
         } else {
-            self.add_class(id, class);
+            self.class_list_add(id, class);
             (true, true)
         }
     }
