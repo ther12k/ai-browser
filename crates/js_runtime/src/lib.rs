@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -786,6 +787,35 @@ fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> JsResult
 /// closure checks the active-document pointer for null before
 /// dereferencing it, so a host call outside an `eval_script` is a
 /// harmless no-op instead of a dangling-pointer dereference.
+/// Reads argument `index` as a string only when it is actually a JS
+/// string. Non-string arguments (numbers, objects, `undefined`) and
+/// missing arguments read as `None` — unlike `arg_string`, which
+/// coerces via `ToString`. `querySelectorAll` (Task 25) returns an
+/// empty array for a non-string selector instead of coercing it.
+fn arg_string_strict(args: &[JsValue], index: usize) -> Option<String> {
+    args.get(index)
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_std_string_lossy())
+}
+
+/// Builds a JS Array (`JsArray`) of element handles for `ids`, in
+/// order — the return type of `querySelectorAll` (Task 25). A static
+/// snapshot: later DOM mutations do not change the array's contents,
+/// and each handle is a fresh wrapper around the same `DomNodeId`.
+fn build_js_array(
+    context: &mut Context,
+    bridge: *const HostBridge,
+    ids: &[DomNodeId],
+) -> JsValue {
+    // Collect first: the lazy iterator would hold `context` while
+    // `from_iter` also needs it mutably.
+    let handles: Vec<JsValue> = ids
+        .iter()
+        .map(|&id| JsValue::from(build_element_object(context, bridge, id)))
+        .collect();
+    JsValue::from(JsArray::from_iter(handles, context))
+}
+
 fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
     let mut init = ObjectInitializer::new(context);
     init.function(
@@ -835,6 +865,25 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             }
         }),
         js_string!("querySelector"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // A non-string (or missing) selector is an empty array,
+            // not a coercion or an error (Task 25); the same holds
+            // when there is no active document.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let ids = unsafe { (*doc).query_selector_all(&selector) };
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("querySelectorAll"),
         1,
     );
     init.function(
@@ -1256,6 +1305,57 @@ fn build_element_object(
         }),
         js_string!("removeEventListener"),
         2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.querySelector` (Task 25):
+            // first matching descendant only — the element itself is
+            // never matched. A non-string selector, no active
+            // document, or a detached element is `null`, never a
+            // panic.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::null());
+            }
+            match doc.query_selector_within(id, &selector) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("querySelector"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.querySelectorAll` (Task 25):
+            // all matching descendants in document order, as a static
+            // `JsArray` snapshot. A non-string selector, no active
+            // document, or a detached element is an empty array.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            }
+            let ids = doc.query_selector_all_within(id, &selector);
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("querySelectorAll"),
+        1,
     );
     init.build()
 }
@@ -2688,4 +2788,76 @@ mod tests {
             report.requested_navigation
         );
     }
+
+    #[test]
+    fn query_selector_all_returns_matching_connected_elements_in_order() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"a\"><p class=\"item\">One</p><p class=\"item\">Two</p></div>\
+             <p class=\"item\">Three</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // All three connected .item nodes, in document order; the
+        // dynamically created but unattached <p class="item"> must
+        // NOT be included. Mutating each item via a for loop must
+        // update all three in the DOM.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let detached = document.createElement('p'); \
+                 detached.setAttribute('class', 'item'); detached.setText('Detached'); \
+                 let items = document.querySelectorAll('.item'); \
+                 if (items.length !== 3) { throw new Error('querySelectorAll .item must find 3 connected, got ' + items.length); } \
+                 if (items[0].getText() !== 'One' || items[1].getText() !== 'Two' || items[2].getText() !== 'Three') { throw new Error('querySelectorAll must return One, Two, Three in document order'); } \
+                 for (let i = 0; i < items.length; i++) { items[i].setText('Updated ' + (i + 1)); } \
+                 if (items[0].getText() !== 'Updated 1' || items[1].getText() !== 'Updated 2' || items[2].getText() !== 'Updated 3') { throw new Error('for-loop mutation must update all three items'); } \
+                 if (document.querySelectorAll('.missing').length !== 0) { throw new Error('missing class must be an empty array'); } \
+                 if (document.querySelectorAll('').length !== 0) { throw new Error('empty selector must be an empty array'); } \
+                 if (document.querySelectorAll('div p').length !== 0) { throw new Error('invalid selector must be an empty array'); } \
+                 if (document.querySelectorAll(123).length !== 0) { throw new Error('non-string selector must be an empty array'); } \
+                 if (document.querySelectorAll().length !== 0) { throw new Error('missing selector must be an empty array'); }",
+            )
+            .expect("querySelectorAll script must run");
+        assert!(mutated, "setText mutations must report dom_mutated");
+        // The detached <p> was never appended, so it stays invisible
+        // to the Rust-side lookup too.
+        assert_eq!(
+            doc.query_selector_all(".item").len(),
+            3,
+            "Rust-side query_selector_all must also find exactly 3 connected .item nodes"
+        );
+    }
+
+
+    #[test]
+    fn element_query_selector_and_all_scope_to_descendants_only() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box1\" class=\"box\"><span class=\"tag\">A</span><span class=\"tag\">B</span></div>\
+             <div id=\"box2\" class=\"box\"><span class=\"tag\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // box1's scoped queries must see only A and B — never C from
+        // box2 — and must exclude box1 itself; a detached element's
+        // scoped queries return null / [] cleanly.
+        let result = js.eval_script(
+            &mut doc,
+            "let box1 = document.getElementById('box1'); \
+             if (box1.querySelector('.tag').getText() !== 'A') { throw new Error('box1.querySelector .tag must be A'); } \
+             let tags = box1.querySelectorAll('.tag'); \
+             if (tags.length !== 2) { throw new Error('box1.querySelectorAll .tag must be 2, got ' + tags.length); } \
+             if (tags[0].getText() !== 'A' || tags[1].getText() !== 'B') { throw new Error('box1 tags must be A, B in order'); } \
+             if (box1.querySelector('.box') !== null) { throw new Error('element.querySelector must exclude self'); } \
+             if (box1.querySelector('.missing') !== null) { throw new Error('missing descendant must be null'); } \
+             if (box1.querySelectorAll('.missing').length !== 0) { throw new Error('missing descendants must be an empty array'); } \
+             let box2 = document.getElementById('box2'); \
+             if (box2.querySelector('.tag').getText() !== 'C') { throw new Error('box2.querySelector .tag must be C'); } \
+             let d = document.createElement('div'); \
+             if (d.querySelector('.tag') !== null) { throw new Error('detached querySelector must be null'); } \
+             if (d.querySelectorAll('.tag').length !== 0) { throw new Error('detached querySelectorAll must be an empty array'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "element-scoped queries must complete without error, got {result:?}"
+        );
+    }
+
 }

@@ -117,49 +117,136 @@ impl Document {
     /// (case-insensitive), matched in document order from the root.
     /// Returns `None` cleanly for empty selectors and for unsupported
     /// complex selectors (descendant/combinator/attribute/pseudo).
+    /// `tag.class` is NOT supported (it parses to `None`, as before);
+    /// the grammar is exactly what this parser accepts, and
+    /// `query_selector_all` shares it (Task 25).
     pub fn query_selector(&self, selector: &str) -> Option<DomNodeId> {
-        let selector = selector.trim();
-        if selector.is_empty() {
-            return None;
+        let parsed = parse_simple_selector(selector)?;
+        self.find_connected(|n| matches_simple_selector(n, &parsed))
+    }
+
+    /// All connected nodes matching `selector`, in document tree order
+    /// (pre-order traversal from the root). Returns an empty vec for
+    /// empty/invalid selectors and when nothing matches — never an
+    /// error. Detached nodes are never returned: the walk starts at
+    /// the root, so only connected nodes are visited (Task 25).
+    pub fn query_selector_all(&self, selector: &str) -> Vec<DomNodeId> {
+        let Some(parsed) = parse_simple_selector(selector) else {
+            return Vec::new();
+        };
+        self.collect_connected(|n| matches_simple_selector(n, &parsed))
+    }
+
+    /// First descendant of `root` matching `selector`, in document
+    /// order. The root itself is never matched (subtree-scoped
+    /// `element.querySelector`, Task 25). Returns `None` for an
+    /// out-of-range root, empty/invalid selectors, and no match.
+    pub fn query_selector_within(
+        &self,
+        root: DomNodeId,
+        selector: &str,
+    ) -> Option<DomNodeId> {
+        let parsed = parse_simple_selector(selector)?;
+        self.find_within(root, |n| matches_simple_selector(n, &parsed))
+    }
+
+    /// All descendants of `root` matching `selector`, in document
+    /// order (the root itself excluded). Empty vec for out-of-range
+    /// roots, empty/invalid selectors, and no match (Task 25).
+    pub fn query_selector_all_within(
+        &self,
+        root: DomNodeId,
+        selector: &str,
+    ) -> Vec<DomNodeId> {
+        let Some(parsed) = parse_simple_selector(selector) else {
+            return Vec::new();
+        };
+        self.collect_within(root, |n| matches_simple_selector(n, &parsed))
+    }
+
+    /// Whether `id` is connected to the document tree: the root
+    /// itself, or any node whose parent chain reaches the root.
+    /// Detached nodes (created but never appended, or removed) have
+    /// no parent chain to the root. The walk is capped at the arena
+    /// size, so a corrupted parent cycle can never loop forever
+    /// (Task 25).
+    pub fn is_connected(&self, id: DomNodeId) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
         }
-        // Reject anything with selector syntax beyond a single simple
-        // token: whitespace, combinators, attribute brackets, commas,
-        // pseudo-classes, or a second simple selector glued on.
-        if selector
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
-        {
-            return None;
-        }
-        if let Some(id) = selector.strip_prefix('#') {
-            if id.is_empty() || id.contains(['.', '#']) {
-                return None;
+        let mut cur = id;
+        for _ in 0..=self.nodes.len() {
+            if cur == self.root {
+                return true;
             }
-            return self.get_element_by_id(id);
-        }
-        if let Some(class) = selector.strip_prefix('.') {
-            if class.is_empty() || class.contains(['.', '#']) {
-                return None;
+            match self.nodes[cur.0].parent {
+                Some(parent) => cur = parent,
+                None => return false,
             }
-            return self.find_connected(|n| match &n.kind {
-                NodeKind::Element { attrs, .. } => attrs
-                    .get("class")
-                    .map(|v| v.split_whitespace().any(|t| t == class))
-                    .unwrap_or(false),
-                _ => false,
-            });
         }
-        // Plain tag name: letters, digits, hyphens only.
-        if !selector
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        false
+    }
+
+    /// Depth-first pre-order traversal from `self.root` (document
+    /// order), collecting every node matching `pred`. Only nodes
+    /// connected to the tree are visited.
+    fn collect_connected<F: Fn(&DomNode) -> bool>(&self, pred: F) -> Vec<DomNodeId> {
+        self.walk_from(&[self.root])
+            .into_iter()
+            .filter(|&id| pred(&self.nodes[id.0]))
+            .collect()
+    }
+
+    /// First descendant of `root` matching `pred`, in document order.
+    /// The root itself is never matched. `None` for an out-of-range
+    /// root and when nothing matches.
+    fn find_within<F: Fn(&DomNode) -> bool>(
+        &self,
+        root: DomNodeId,
+        pred: F,
+    ) -> Option<DomNodeId> {
+        if root.0 >= self.nodes.len() {
             return None;
         }
-        let tag = selector.to_ascii_lowercase();
-        self.find_connected(|n| {
-            matches!(&n.kind, NodeKind::Element { tag: t, .. } if *t == tag)
-        })
+        self.walk_from(&self.nodes[root.0].children)
+            .into_iter()
+            .find(|&id| pred(&self.nodes[id.0]))
+    }
+
+    /// All descendants of `root` matching `pred`, in document order
+    /// (the root itself excluded). Empty vec for an out-of-range root
+    /// and when nothing matches.
+    fn collect_within<F: Fn(&DomNode) -> bool>(
+        &self,
+        root: DomNodeId,
+        pred: F,
+    ) -> Vec<DomNodeId> {
+        if root.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        self.walk_from(&self.nodes[root.0].children)
+            .into_iter()
+            .filter(|&id| pred(&self.nodes[id.0]))
+            .collect()
+    }
+
+    /// Every node reachable from `starts`, in pre-order (document
+    /// order within each start's subtree). `starts` are visited in
+    /// order. Out-of-range starts are skipped.
+    fn walk_from(&self, starts: &[DomNodeId]) -> Vec<DomNodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<DomNodeId> = starts.iter().rev().copied().collect();
+        while let Some(cur) = stack.pop() {
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            out.push(cur);
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
     }
 
     /// Adds `class_name` to the element's whitespace-separated `class`
@@ -543,6 +630,64 @@ impl Document {
         }
 
         doc
+    }
+}
+
+enum SimpleSelector {
+    Id(String),
+    Class(String),
+    Tag(String),
+}
+
+fn parse_simple_selector(selector: &str) -> Option<SimpleSelector> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return None;
+    }
+    // Reject anything with selector syntax beyond a single simple
+    // token: whitespace, combinators, attribute brackets, commas,
+    // pseudo-classes, or a second simple selector glued on.
+    if selector
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
+    {
+        return None;
+    }
+    if let Some(id) = selector.strip_prefix('#') {
+        if id.is_empty() || id.contains(['.', '#']) {
+            return None;
+        }
+        return Some(SimpleSelector::Id(id.to_string()));
+    }
+    if let Some(class) = selector.strip_prefix('.') {
+        if class.is_empty() || class.contains(['.', '#']) {
+            return None;
+        }
+        return Some(SimpleSelector::Class(class.to_string()));
+    }
+    // Plain tag name: letters, digits, hyphens only.
+    if !selector
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    Some(SimpleSelector::Tag(selector.to_ascii_lowercase()))
+}
+
+/// Whether `node` is an element matching a parsed simple selector.
+/// Non-elements never match.
+fn matches_simple_selector(node: &DomNode, selector: &SimpleSelector) -> bool {
+    match (&node.kind, selector) {
+        (NodeKind::Element { attrs, .. }, SimpleSelector::Id(id)) => {
+            attrs.get("id").map(|v| v.as_str()) == Some(id.as_str())
+        }
+        (NodeKind::Element { attrs, .. }, SimpleSelector::Class(class)) => attrs
+            .get("class")
+            .map(|v| v.split_whitespace().any(|t| t == class))
+            .unwrap_or(false),
+        (NodeKind::Element { tag, .. }, SimpleSelector::Tag(tag_name)) => tag == tag_name,
+        _ => false,
     }
 }
 
