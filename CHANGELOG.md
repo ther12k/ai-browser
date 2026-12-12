@@ -6,6 +6,14 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #43 review P2: moving a connected node into a detached
+  subtree through `before` / `after` / `prepend` /
+  `replaceWith` / `append` / `replaceChildren` now marks the
+  DOM dirty — the bindings capture connectivity of both the
+  destination and the incoming node before the move and dirty
+  on a real change when either side affects the live tree.
+  Detached-to-detached moves stay clean. Workspace 151 tests,
+  0 warnings.
 - PR #33 follow-up review 2 P2: the parsed `<title>` can now be
   cleared directly through its `textContent` setter — the
   setter's no-op check compares against the effective title
