@@ -6,6 +6,12 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #57 review P2: `dataset` `ownKeys` now appends the
+  target's own symbol keys after the live data-property
+  names, so symbol properties stored through a held proxy
+  appear in `Reflect.ownKeys` and spread like a plain
+  object's (`Object.keys` still excludes them).
+  Workspace 179 tests, 0 warnings.
 - PR #45 review P2: editing the active `<title>` element's
   text node through `nodeValue` now refreshes the cached
   document title, so `document.title` and
@@ -44,6 +50,13 @@ move to a release section when merged via PR.
   Workspace 136 tests, 0 warnings.
 
 ### Added
+- Task 48: element dataset — `element.dataset` live Proxy
+  (get/set/has/deleteProperty/ownKeys/
+  getOwnPropertyDescriptor) over the element's `data-*`
+  attributes, spec-exact camelCase <-> kebab-case conversion,
+  invalid set name throws `SyntaxError`, constructed through
+  the captured intrinsic `Proxy` so page script cannot hijack
+  it. Workspace 179 tests, 0 warnings.
 - Task 47: node value accessor — `nodeValue` live read/write
   accessor in js_runtime over new dom_css helpers
   (`text_node_value`, `set_text_node_value`); a string for

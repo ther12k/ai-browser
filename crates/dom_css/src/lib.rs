@@ -1166,6 +1166,174 @@ impl Document {
         }
     }
 
+    /// Converts a `dataset` property name to its attribute name
+    /// (Task 48, HTML `DOMStringMap`): `"data-"` plus the name
+    /// with each ASCII uppercase letter replaced by `'-'` and
+    /// its lowercase form; every other character passes through
+    /// unchanged. Returns `None` for an invalid name — one
+    /// containing `'-'` followed by an ASCII lowercase letter,
+    /// which the named setter rejects with a `SyntaxError`
+    /// because it could not round-trip (`"user-id"` would read
+    /// back as `userId`). The empty name maps to `"data-"`,
+    /// matching browsers.
+    fn dataset_attr_name(prop: &str) -> Option<String> {
+        let bytes = prop.as_bytes();
+        for pair in bytes.windows(2) {
+            if pair[0] == b'-' && pair[1].is_ascii_lowercase() {
+                return None;
+            }
+        }
+        let mut name = String::with_capacity(prop.len() + 5);
+        name.push_str("data-");
+        for ch in prop.chars() {
+            if ch.is_ascii_uppercase() {
+                name.push('-');
+                name.push(ch.to_ascii_lowercase());
+            } else {
+                name.push(ch);
+            }
+        }
+        Some(name)
+    }
+
+    /// Converts an attribute name to its `dataset` property name
+    /// (Task 48), or `None` when the attribute is not a data
+    /// attribute. The name must start with `"data-"`; in the
+    /// remainder, each `'-'` followed by an ASCII lowercase
+    /// letter is dropped and the letter uppercased, every other
+    /// character passes through unchanged (so `"data-"` reads
+    /// as the empty property and `"data-x-1"` as `"x-1"`).
+    fn dataset_prop_name(attr: &str) -> Option<String> {
+        let rest = attr.strip_prefix("data-")?;
+        let mut prop = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '-'
+                && chars
+                    .peek()
+                    .is_some_and(|next| next.is_ascii_lowercase())
+            {
+                prop.push(chars.next().unwrap().to_ascii_uppercase());
+            } else {
+                prop.push(ch);
+            }
+        }
+        Some(prop)
+    }
+
+    /// Whether `prop` is a valid `dataset` property name
+    /// (Task 48): no `'-'` followed by an ASCII lowercase
+    /// letter. The JS binding checks this before writing so
+    /// the `SyntaxError` fires even with no active document.
+    pub fn dataset_name_valid(prop: &str) -> bool {
+        Self::dataset_attr_name(prop).is_some()
+    }
+
+    /// Reads `dataset[prop]` on element `id` (Task 48): the
+    /// value of the converted `data-*` attribute, or `None`
+    /// when absent, the name is invalid, or `id` is
+    /// out-of-range / not an element — never a panic. Detached
+    /// elements read normally, like `get_attribute`.
+    pub fn dataset_get(&self, id: DomNodeId, prop: &str) -> Option<String> {
+        if id.0 >= self.nodes.len() {
+            return None;
+        }
+        let attr = Self::dataset_attr_name(prop)?;
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.get(&attr).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Whether `dataset[prop]` exists on element `id` (Task 48,
+    /// the `in` operator). `false` for invalid names,
+    /// out-of-range ids, and non-elements.
+    pub fn dataset_has(&self, id: DomNodeId, prop: &str) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        let Some(attr) = Self::dataset_attr_name(prop) else {
+            return false;
+        };
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.contains_key(&attr),
+            _ => false,
+        }
+    }
+
+    /// Writes `dataset[prop] = value` on element `id` (Task 48).
+    /// `Err(())` for an invalid property name (the JS binding
+    /// throws `SyntaxError`); otherwise `Ok(changed)` where
+    /// `changed` is `false` for a same-value write, an
+    /// out-of-range id, or a non-element, so the binding marks
+    /// the DOM dirty only on a real change. Detached elements
+    /// write normally, like `set_attribute`.
+    pub fn dataset_set(
+        &mut self,
+        id: DomNodeId,
+        prop: &str,
+        value: &str,
+    ) -> Result<bool, ()> {
+        let attr = Self::dataset_attr_name(prop).ok_or(())?;
+        if id.0 >= self.nodes.len() {
+            return Ok(false);
+        }
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                if attrs.get(&attr).is_some_and(|v| v == value) {
+                    Ok(false)
+                } else {
+                    attrs.insert(attr, value.to_string());
+                    Ok(true)
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Deletes `dataset[prop]` from element `id` (Task 48).
+    /// Returns `true` only when the attribute existed and was
+    /// removed; `false` for invalid names, missing attributes,
+    /// out-of-range ids, and non-elements.
+    pub fn dataset_remove(&mut self, id: DomNodeId, prop: &str) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        let Some(attr) = Self::dataset_attr_name(prop) else {
+            return false;
+        };
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.remove(&attr).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The live `dataset` entries of element `id` as
+    /// `(property, value)` pairs (Task 48, `Object.keys` /
+    /// ownKeys), sorted by property name so the order is
+    /// deterministic even though `attrs` is a `HashMap` (the
+    /// `attribute_names` pattern, Task 37). Empty for
+    /// out-of-range ids and non-elements.
+    pub fn dataset_entries(&self, id: DomNodeId) -> Vec<(String, String)> {
+        if id.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                let mut entries: Vec<(String, String)> = attrs
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Self::dataset_prop_name(name)
+                            .map(|prop| (prop, value.clone()))
+                    })
+                    .collect();
+                entries.sort();
+                entries
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Returns the tag name of element `id` in ASCII uppercase (e.g.
     /// "DIV", "BUTTON"), or `None` for out-of-range ids and
     /// non-elements (Task 30).
