@@ -1225,6 +1225,29 @@ impl Document {
         self.insert_before(parent, new_child, first_child)
     }
 
+    /// Inserts `new_child` as the last child of `parent`.
+    /// Returns `false` without mutating when `parent` is out of
+    /// range or a text node. When `new_child` is already the
+    /// last child, it is a safe no-op returning `false` (no order
+    /// change) — this check runs before delegating, because
+    /// `insert_before`'s before-itself path would return `true`
+    /// after detaching and reinserting it. Otherwise delegates
+    /// to `insert_before` with a `None` reference (append at the
+    /// end), so the valid-index, non-root, cycle, and move
+    /// guards all apply. (Task 40.)
+    pub fn append_child_node(&mut self, parent: DomNodeId, new_child: DomNodeId) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        if self.nodes[parent.0].children.last().copied() == Some(new_child) {
+            return false;
+        }
+        self.insert_before(parent, new_child, None)
+    }
+
     /// Copies one node (type + data, no children, no parent) into the
     /// arena and returns its new id. Returns `None` for an out-of-range
     /// id or the root. A source `AgentNodeId` is replaced by a fresh
@@ -1398,6 +1421,80 @@ impl Document {
             return false;
         };
         self.replace_child(parent, new_node, target)
+    }
+
+    /// Detaches every child of `parent` (each child's `parent`
+    /// set to `None`) and clears the child list. Callers must
+    /// have range-checked `parent` first; each child is itself
+    /// range-checked before its `parent` is cleared, so a stale
+    /// id in the list can never panic. (Task 40.)
+    fn detach_all_children(&mut self, parent: DomNodeId) {
+        let children: Vec<DomNodeId> = std::mem::take(&mut self.nodes[parent.0].children);
+        for child in children {
+            if child.0 < self.nodes.len() {
+                self.nodes[child.0].parent = None;
+            }
+        }
+    }
+
+    /// Replaces all children of `parent` with `new_child`, or
+    /// empties `parent` when `new_child` is `None`. Returns
+    /// `false` without mutating when `parent` is out of range
+    /// or a text node. With `None`: emptying an already-empty
+    /// parent is a safe no-op returning `false`; otherwise every
+    /// current child is detached and the child list is cleared,
+    /// returning `true`. With `Some(nc)`: everything is
+    /// validated before anything is mutated — `nc` must be in
+    /// arena range, not the root, and not `parent` or an ancestor
+    /// of `parent` (cycle guard, the parent chain walked capped
+    /// at the arena size, as in `insert_before`); a failed check
+    /// returns `false` without mutation. When `nc` is already
+    /// the only child it is a safe no-op returning `false`.
+    /// Otherwise `nc` is detached from its old parent first (via
+    /// `remove_node`), the parent's remaining children are
+    /// detached, and `nc` is attached as the parent's only
+    /// child. The `[nc]` no-op check runs before the detach
+    /// steps, so detaching the parent's children cannot remove
+    /// `nc` itself. (Task 40.)
+    pub fn replace_children(&mut self, parent: DomNodeId, new_child: Option<DomNodeId>) -> bool {
+        if parent.0 >= self.nodes.len() {
+            return false;
+        }
+        if matches!(self.nodes[parent.0].kind, NodeKind::Text(_)) {
+            return false;
+        }
+        match new_child {
+            None => {
+                if self.nodes[parent.0].children.is_empty() {
+                    return false;
+                }
+                self.detach_all_children(parent);
+                true
+            }
+            Some(nc) => {
+                if nc.0 >= self.nodes.len() || nc == self.root || nc == parent {
+                    return false;
+                }
+                let mut cur = parent;
+                for _ in 0..=self.nodes.len() {
+                    if cur == nc {
+                        return false;
+                    }
+                    match self.nodes[cur.0].parent {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                if self.nodes[parent.0].children.as_slice() == [nc] {
+                    return false;
+                }
+                self.remove_node(nc);
+                self.detach_all_children(parent);
+                self.nodes[parent.0].children.push(nc);
+                self.nodes[nc.0].parent = Some(parent);
+                true
+            }
+        }
     }
 
     /// Replaces the element's text content: detaches existing child text

@@ -1258,7 +1258,8 @@ fn build_event_object(
 /// `getElementsByClassName` (Task 36), plus
 /// `toggleAttribute` / `getAttributeNames` (Task 37), plus
 /// `before` / `after` (Task 38), plus
-/// `prepend` / `replaceWith` (Task 39).
+/// `prepend` / `replaceWith` (Task 39), plus
+/// `append` / `replaceChildren` (Task 40).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -2172,6 +2173,69 @@ fn build_element_object(
             Ok(JsValue::undefined())
         }),
         js_string!("replaceWith"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.append(node)` (Task 40): inserts `node`
+            // as this element's last child. A missing or
+            // non-handle argument, no active document, or a
+            // helper failure (out-of-range parent, text parent,
+            // cycle, or already-last no-op) is a safe no-op
+            // returning `undefined` without panicking. The DOM
+            // is marked dirty only when a connected parent
+            // actually gained a child, so appending inside a
+            // detached subtree never raises `DomEpoch`.
+            let Some(child_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::undefined());
+            };
+            if let Some(doc) = bridge.active_doc() {
+                let appended = unsafe { (*doc).append_child_node(id, child_id) };
+                if appended && unsafe { (*doc).is_connected(id) } {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("append"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.replaceChildren(node)` (Task 40):
+            // replaces all of this element's children with
+            // `node`, or empties the element when called with
+            // no argument. A missing first argument (undefined)
+            // means `None`; any other non-handle value (null,
+            // a number, a string) is a safe no-op returning
+            // `undefined` without mutating the DOM. No active
+            // document, or a helper failure (out-of-range
+            // parent, text parent, cycle, or no-op), is likewise
+            // a safe no-op. The DOM is marked dirty only when a
+            // connected parent's children actually changed, so
+            // clearing a detached subtree never raises
+            // `DomEpoch`.
+            let new_child = if args.get_or_undefined(0).is_undefined() {
+                None
+            } else {
+                match child_node_id(args.get_or_undefined(0), ctx) {
+                    Some(child_id) => Some(child_id),
+                    None => return Ok(JsValue::undefined()),
+                }
+            };
+            if let Some(doc) = bridge.active_doc() {
+                let mutated = unsafe { (*doc).replace_children(id, new_child) };
+                if mutated && unsafe { (*doc).is_connected(id) } {
+                    bridge.mutated.set(true);
+                }
+            }
+            Ok(JsValue::undefined())
+        }),
+        js_string!("replaceChildren"),
         1,
     );
     init.function(
@@ -5706,6 +5770,176 @@ mod tests {
                  list2.appendChild(ghost3); \
                  const gkids = ghost3.children; \
                  if (gkids.length !== 1 || gkids[0].getAttribute('id') !== 'extra') { throw new Error('detached ghost.prepend(extra) must leave ghost with [extra] once attached'); }",
+            )
+            .expect("detached ghost attach script must run");
+        assert!(
+            mutated,
+            "attaching the ghost to the connected list must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_append_and_replace_children_update_dom_order() {
+        let mut doc = doc_with("<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // `append` adds at the end and moves an existing child
+        // without duplicating it: [a, b] -> [a, b, c] -> [b, c,
+        // a]. `replaceChildren` swaps the whole child list for
+        // one new element: [b, c, a] -> [solo] with a, b, and c
+        // all detached. Each mutation marks the DOM dirty
+        // (Task 40).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list = document.getElementById('list'); \
+                 const a = document.getElementById('a'); \
+                 const b = document.getElementById('b'); \
+                 const c = document.createElement('span'); \
+                 c.setAttribute('id', 'c'); c.textContent = 'C'; \
+                 list.append(c); \
+                 const kids1 = list.children; \
+                 if (kids1.length !== 3 || kids1[0].getAttribute('id') !== 'a' || kids1[1].getAttribute('id') !== 'b' || kids1[2].getAttribute('id') !== 'c') { throw new Error('list.append(c) must give [a, b, c]'); } \
+                 list.append(a); \
+                 const kids2 = list.children; \
+                 if (kids2.length !== 3 || kids2[0].getAttribute('id') !== 'b' || kids2[1].getAttribute('id') !== 'c' || kids2[2].getAttribute('id') !== 'a') { throw new Error('list.append(a) must move a to [b, c, a]'); } \
+                 const solo = document.createElement('span'); \
+                 solo.setAttribute('id', 'solo'); solo.textContent = 'Solo'; \
+                 list.replaceChildren(solo); \
+                 const kids3 = list.children; \
+                 if (kids3.length !== 1 || kids3[0].getAttribute('id') !== 'solo') { throw new Error('list.replaceChildren(solo) must give [solo]'); } \
+                 if (a.parentElement !== null || b.parentElement !== null || c.parentElement !== null) { throw new Error('replaced a, b, c must all be detached (parentElement null)'); }",
+            )
+            .expect("append/replaceChildren order script must run");
+        assert!(
+            mutated,
+            "append/replaceChildren on connected elements must mark dom_mutated"
+        );
+        // No-ops in a separate eval (handles re-fetched under
+        // distinct names, top-level bindings persist across
+        // evals): `solo2` is already last, so `list2.append
+        // (solo2)` changes nothing, and it is already the only
+        // child, so `list2.replaceChildren(solo2)` is a safe
+        // no-op too. The DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list2 = document.getElementById('list'); \
+                 const solo2 = document.getElementById('solo'); \
+                 list2.append(solo2); \
+                 list2.replaceChildren(solo2); \
+                 const kids4 = list2.children; \
+                 if (kids4.length !== 1 || kids4[0].getAttribute('id') !== 'solo') { throw new Error('append/replaceChildren no-ops must leave [solo] intact'); }",
+            )
+            .expect("append/replaceChildren no-op script must run");
+        assert!(
+            !mutated,
+            "append/replaceChildren no-ops must not mark dom_mutated"
+        );
+        // Emptying with no argument in a further eval:
+        // `list3.replaceChildren()` clears [solo] and detaches
+        // it, so the DOM is dirty.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list3 = document.getElementById('list'); \
+                 const solo3 = document.getElementById('solo'); \
+                 list3.replaceChildren(); \
+                 if (list3.childElementCount !== 0) { throw new Error('list.replaceChildren() must empty the list'); } \
+                 if (solo3.parentElement !== null) { throw new Error('emptied solo must be detached (parentElement null)'); }",
+            )
+            .expect("replaceChildren() empty script must run");
+        assert!(
+            mutated,
+            "replaceChildren() on a non-empty list must mark dom_mutated"
+        );
+        // Emptying an already-empty container is a no-op.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list4 = document.getElementById('list'); \
+                 list4.replaceChildren(); \
+                 if (list4.childElementCount !== 0) { throw new Error('replaceChildren() on an empty list must stay empty'); }",
+            )
+            .expect("replaceChildren() empty no-op script must run");
+        assert!(
+            !mutated,
+            "replaceChildren() on an empty list must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_append_and_replace_children_enforce_guards_and_detached_noop() {
+        let mut doc = doc_with("<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // Invalid arguments, self-insertion, and inserting or
+        // replacing with an ancestor are all safe no-ops: the
+        // tree stays [a, b] and the DOM stays clean (Task 40).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list = document.getElementById('list'); \
+                 const a = document.getElementById('a'); \
+                 list.append(123); \
+                 list.append(list); \
+                 a.append(list); \
+                 list.replaceChildren(null); \
+                 list.replaceChildren(123); \
+                 a.replaceChildren(list); \
+                 const kids = list.children; \
+                 if (kids.length !== 2 || kids[0].getAttribute('id') !== 'a' || kids[1].getAttribute('id') !== 'b') { throw new Error('guard no-ops must leave [a, b] intact'); }",
+            )
+            .expect("append/replaceChildren guard script must run");
+        assert!(
+            !mutated,
+            "append/replaceChildren guard no-ops must not mark dom_mutated"
+        );
+        // Detached elements: a ghost div and an extra span are
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern); the calls run in the
+        // next eval under distinct names. `ghost2.append(extra2)`
+        // succeeds inside the detached subtree (extra becomes
+        // ghost's child) and `ghost2.replaceChildren()` empties
+        // it again — but because ghost is not connected, neither
+        // call marks the DOM dirty.
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const extra = document.createElement('span'); \
+             extra.setAttribute('id', 'extra'); \
+             globalThis.__ghost = ghost; \
+             globalThis.__extra = extra;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 const extra2 = globalThis.__extra; \
+                 ghost2.append(extra2); \
+                 ghost2.replaceChildren();",
+            )
+            .expect("detached ghost append/replaceChildren script must run");
+        assert!(
+            !mutated,
+            "append/replaceChildren on detached elements must not mark dom_mutated"
+        );
+        // The detached append really attached extra under ghost
+        // and the detached replaceChildren really emptied it:
+        // `children` / `parentElement` are gated by connectedness
+        // (Task 27), so they read empty while detached — attach
+        // ghost to the connected list in a final eval and the
+        // subtree becomes observable as [] (Task 39 pattern).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const list2 = document.getElementById('list'); \
+                 const ghost3 = globalThis.__ghost; \
+                 list2.appendChild(ghost3); \
+                 const gkids = ghost3.children; \
+                 if (gkids.length !== 0) { throw new Error('detached ghost.replaceChildren() must leave ghost with no children once attached'); }",
             )
             .expect("detached ghost attach script must run");
         assert!(
