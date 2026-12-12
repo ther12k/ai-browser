@@ -575,12 +575,21 @@ impl JsRuntime {
                         if !is_post {
                             if let Some(action) = doc.get_attribute(form_id, "action") {
                                 let query = self.form_query_string(doc, form_id);
+                                // Fields go in the query component,
+                                // before any fragment (bug #55):
+                                // split the fragment off, append to
+                                // the query, then re-attach it.
                                 let url_with_query = if query.is_empty() {
                                     action.clone()
-                                } else if action.contains('?') {
-                                    format!("{action}&{query}")
                                 } else {
-                                    format!("{action}?{query}")
+                                    let (base, fragment) = match action.split_once('#') {
+                                        Some((base, frag)) => {
+                                            (base.to_string(), format!("#{frag}"))
+                                        }
+                                        None => (action.clone(), String::new()),
+                                    };
+                                    let sep = if base.contains('?') { '&' } else { '?' };
+                                    format!("{base}{sep}{query}{fragment}")
                                 };
                                 report.requested_navigation = Some(url_with_query);
                             }
@@ -3876,6 +3885,37 @@ mod tests {
             Some("/results?tag=nested-first&tag=direct-second"),
             "nested earlier field must serialize before the later direct field"
         );
+    }
+
+    #[test]
+    fn submit_puts_query_before_url_fragment() {
+        // Bug #55: GET fields belong in the query, not inside
+        // the fragment. Existing query params are kept and the
+        // fragment stays last.
+        for (action, expected) in [
+            ("/results#summary", "/results?q=rust#summary"),
+            ("/results?lang=en#summary", "/results?lang=en&q=rust#summary"),
+            ("/results?lang=en", "/results?lang=en&q=rust"),
+        ] {
+            let mut doc = doc_with(&format!(
+                "<html><body><form action=\"{action}\">\
+                 <input id=\"q\" name=\"q\" value=\"rust\">\
+                 </form></body></html>"
+            ));
+            let mut js = JsRuntime::new(100_000);
+            let target = doc
+                .get_element_by_id("q")
+                .and_then(|id| doc.get(id).agent_id)
+                .expect("q input has an agent id");
+            let report = js
+                .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+                .expect("submit dispatch must succeed");
+            assert_eq!(
+                report.requested_navigation.as_deref(),
+                Some(expected),
+                "action {action} must submit fields in the query before any fragment"
+            );
+        }
     }
 
     #[test]
