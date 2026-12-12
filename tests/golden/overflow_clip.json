@@ -1,0 +1,57 @@
+{
+  "fixture": "overflow_clip",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "7367d2045a21bef28f00b42c92a8dd4677b6f2189cbf5d6e29ab8a10c68f4122",
+  "rgba_sha256": "328f8a35fd81a5f86e38db3597b0720e3d4a97940a14da3496cd4deac98b36bc",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Wide child clipped at padding box edge",
+      "x": 90.0,
+      "y": 90.0,
+      "width": 316.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Tall child clipped below",
+      "x": 90.0,
+      "y": 154.0,
+      "width": 180.0,
+      "height": 38.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Static clipper",
+      "x": 517.0,
+      "y": 93.0,
+      "width": 140.0,
+      "height": 19.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "Escaped badge",
+      "x": 736.0,
+      "y": 126.0,
+      "width": 110.0,
+      "height": 19.0
+    },
+    {
+      "id": 5,
+      "role": "Text",
+      "name": "X clipped, Y spills",
+      "x": 73.0,
+      "y": 337.0,
+      "width": 300.0,
+      "height": 19.0
+    }
+  ],
+  "snapshot": "1 Text \"Wide child clipped at padding box edge\" 90.0,90.0 316.0x19.0 actionable=false occluded_by=-\n2 Text \"Tall child clipped below\" 90.0,154.0 180.0x38.0 actionable=false occluded_by=-\n3 Text \"Static clipper\" 517.0,93.0 140.0x19.0 actionable=false occluded_by=-\n4 Text \"Escaped badge\" 736.0,126.0 110.0x19.0 actionable=false occluded_by=-\n5 Text \"X clipped, Y spills\" 73.0,337.0 300.0x19.0 actionable=false occluded_by=-"
+}

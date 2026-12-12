@@ -1,0 +1,23 @@
+<!DOCTYPE html><html><head><title>Scroll Container</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.feed { width: 420px; height: 260px; margin: 36px; padding: 12px; overflow: auto; background-color: #ffffff; border: 3px solid #3366aa; }
+.item { height: 72px; margin-bottom: 12px; padding: 10px; background-color: #dde8f5; border: 2px solid #7fa6cc; }
+.item-alt { background-color: #e2f5e8; border: 2px solid #66aa88; }
+.side { position: absolute; left: 540px; top: 36px; width: 300px; height: 260px; padding: 12px; overflow: hidden; background-color: #fff4dd; border: 3px solid #aa8833; }
+p { font-size: 15px; margin: 0; color: #222222; }
+button { width: 160px; height: 40px; font-size: 15px; }
+</style></head><body>
+<div class="feed" aria-label="Feed">
+<div class="item"><p>Feed item one</p></div>
+<div class="item item-alt"><p>Feed item two</p></div>
+<div class="item"><p>Feed item three partly clipped</p></div>
+<div class="item item-alt"><p>Feed item four below fold</p></div>
+<button>Load more</button>
+</div>
+<div class="side">
+<p>Side panel is overflow hidden, not scrollable.</p>
+<div class="item"><p>Panel item one</p></div>
+<div class="item item-alt"><p>Panel item two</p></div>
+<div class="item"><p>Panel item three clipped</p></div>
+</div>
+</body></html>
