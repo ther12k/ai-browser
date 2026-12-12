@@ -198,7 +198,7 @@ impl Document {
 
     /// All descendant element nodes under `root` (not including
     /// `root` itself) in document order whose `"class"` attribute
-    /// contains every class token from whitespace-splitting
+    /// contains every class token from ASCII-whitespace-splitting
     /// `class_names` (exact, case-sensitive token matching — not
     /// substring, so `class="item2"` never matches `"item"`).
     /// Empty vec when `class_names` is empty or only whitespace,
@@ -211,7 +211,7 @@ impl Document {
         root: DomNodeId,
         class_names: &str,
     ) -> Vec<DomNodeId> {
-        let wanted: Vec<&str> = class_names.split_whitespace().collect();
+        let wanted: Vec<&str> = class_names.split_ascii_whitespace().collect();
         if wanted.is_empty() || !self.is_connected(root) {
             return Vec::new();
         }
@@ -220,7 +220,7 @@ impl Document {
                 let Some(class) = attrs.get("class") else {
                     return false;
                 };
-                let present: Vec<&str> = class.split_whitespace().collect();
+                let present: Vec<&str> = class.split_ascii_whitespace().collect();
                 wanted.iter().all(|w| present.iter().any(|p| p == w))
             }
             _ => false,
@@ -767,7 +767,11 @@ impl Document {
 
     /// First descendant of `root` matching `pred`, in document order.
     /// The root itself is never matched. `None` for an out-of-range
-    /// root and when nothing matches.
+    /// root and when nothing matches. Depth-first stack that
+    /// returns on the first match without walking or allocating
+    /// the rest of the subtree (bug #53); steps are bounded by
+    /// the arena size so a corrupted children cycle terminates,
+    /// matching `collect_within_bounded`.
     fn find_within<F: Fn(&DomNode) -> bool>(
         &self,
         root: DomNodeId,
@@ -776,9 +780,26 @@ impl Document {
         if root.0 >= self.nodes.len() {
             return None;
         }
-        self.walk_from(&self.nodes[root.0].children)
-            .into_iter()
-            .find(|&id| pred(&self.nodes[id.0]))
+        let mut stack: Vec<DomNodeId> =
+            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if pred(&self.nodes[cur.0]) {
+                return Some(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
     }
 
     /// All descendants of `root` matching `pred`, in document order
@@ -859,9 +880,9 @@ impl Document {
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
     /// whitespace-containing names; never duplicates a token).
     pub fn add_class(&mut self, id: DomNodeId, class_name: &str) {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return;
@@ -869,7 +890,7 @@ impl Document {
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
             let mut tokens: Vec<String> = attrs
                 .get("class")
-                .map(|v| v.split_whitespace().map(String::from).collect())
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
                 .unwrap_or_default();
             if !tokens.iter().any(|t| t == class_name) {
                 tokens.push(class_name.to_string());
@@ -882,9 +903,9 @@ impl Document {
     /// (no-op when absent; drops the attribute entirely when no
     /// tokens remain).
     pub fn remove_class(&mut self, id: DomNodeId, class_name: &str) {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return;
@@ -892,7 +913,7 @@ impl Document {
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
             if let Some(class) = attrs.get("class").cloned() {
                 let tokens: Vec<&str> = class
-                    .split_whitespace()
+                    .split_ascii_whitespace()
                     .filter(|t| *t != class_name)
                     .collect();
                 if tokens.is_empty() {
@@ -908,9 +929,9 @@ impl Document {
     /// class is now present, `false` if it was removed. Invalid
     /// names are a no-op returning `false`.
     pub fn toggle_class(&mut self, id: DomNodeId, class_name: &str) -> bool {
-        let class_name = class_name.trim();
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
         if class_name.is_empty()
-            || class_name.chars().any(|c| c.is_whitespace())
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
             || id.0 >= self.nodes.len()
         {
             return false;
@@ -918,7 +939,7 @@ impl Document {
         let present = match &self.nodes[id.0].kind {
             NodeKind::Element { attrs, .. } => attrs
                 .get("class")
-                .map(|v| v.split_whitespace().any(|t| t == class_name))
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class_name))
                 .unwrap_or(false),
             _ => false,
         };
@@ -964,9 +985,8 @@ impl Document {
     /// whitespace only (PR #44 review P2), matching
     /// `valid_class_token`: a token containing a nonbreaking
     /// space is one token here, so it round-trips through
-    /// `class_list_contains` / `class_list_remove`. (The Task 18
-    /// `add_class` rejects Unicode-whitespace tokens, so this
-    /// does its own token manipulation instead of delegating.)
+    /// `class_list_contains` / `class_list_remove`. All class
+    /// readers/writers share this ASCII tokenizer (bug #51).
     pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
         if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
             return false;
@@ -2241,7 +2261,7 @@ impl Document {
 
         while i < bytes.len() {
             if bytes[i] == b'<' {
-                if let Some(close_rel) = html[i..].find('>') {
+                if let Some(close_rel) = find_tag_end(&html[i..]) {
                     let raw_tag = html[i + 1..i + close_rel].trim();
                     i += close_rel + 1;
 
@@ -2323,19 +2343,78 @@ impl Document {
             if !text_chunk.trim().is_empty() {
                 let parent = *stack.last().unwrap();
                 if matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "title") {
-                    doc.title = text_chunk.trim().to_string();
+                    doc.title = decode_character_references(text_chunk.trim());
                 } else if matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "script") {
                     // Inline script body: collected for the sandboxed JS runtime,
-                    // never added as a visible DOM text node.
+                    // never added as a visible DOM text node. Raw text:
+                    // character references stay literal (bug #64).
                     doc.scripts.push(text_chunk.trim().to_string());
                 } else if !matches!(&doc.get(parent).kind, NodeKind::Element { tag, .. } if tag == "style") {
-                    doc.append_text(parent, text_chunk.trim());
+                    doc.append_text(parent, decode_character_references(text_chunk.trim()));
                 }
             }
         }
 
         doc
     }
+}
+
+/// Byte offset of the `>` closing the tag that starts at the
+/// beginning of `input` (which starts with `<`), or `None` when
+/// the tag is unterminated. A `>` inside a single- or
+/// double-quoted attribute value does not close the tag
+/// (bug #50), so `<div title="2 > 1" id="x">` scans to the
+/// final `>`. Comments, declarations, processing instructions,
+/// and closing tags carry no quoted attributes, so they keep
+/// the plain first-`>` scan (a quote inside a comment must not
+/// swallow the rest of the document).
+fn find_tag_end(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if matches!(bytes.get(1), Some(b'!') | Some(b'?') | Some(b'/')) {
+        return input.find('>');
+    }
+    // Explicit attribute-value state machine (PR #67 reviews):
+    // a quote only opens a quoted value as the first byte of
+    // a value after `=`. Inside an already-started unquoted
+    // value, quotes and `=` are part of the value per HTML
+    // unquoted-value recovery (`title=O'Reilly`, `title=a='b`).
+    #[derive(PartialEq)]
+    enum Scan {
+        InTag,
+        BeforeValue,
+        Quoted(u8),
+        Unquoted,
+    }
+    let mut state = Scan::InTag;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        match state {
+            Scan::Quoted(q) => {
+                if b == q {
+                    state = Scan::InTag;
+                }
+            }
+            Scan::Unquoted => {
+                if b == b'>' {
+                    return Some(idx);
+                }
+                if b.is_ascii_whitespace() {
+                    state = Scan::InTag;
+                }
+            }
+            Scan::BeforeValue => match b {
+                b'"' | b'\'' => state = Scan::Quoted(b),
+                b'>' => return Some(idx),
+                _ if b.is_ascii_whitespace() => {}
+                _ => state = Scan::Unquoted,
+            },
+            Scan::InTag => match b {
+                b'=' => state = Scan::BeforeValue,
+                b'>' => return Some(idx),
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 enum SimpleSelector {
@@ -2354,7 +2433,7 @@ fn parse_simple_selector(selector: &str) -> Option<SimpleSelector> {
     // pseudo-classes, or a second simple selector glued on.
     if selector
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
+        .any(|c| c.is_ascii_whitespace() || matches!(c, '>' | '+' | '~' | ',' | '[' | ']' | ':' | '*'))
     {
         return None;
     }
@@ -2389,7 +2468,7 @@ fn matches_simple_selector(node: &DomNode, selector: &SimpleSelector) -> bool {
         }
         (NodeKind::Element { attrs, .. }, SimpleSelector::Class(class)) => attrs
             .get("class")
-            .map(|v| v.split_whitespace().any(|t| t == class))
+            .map(|v| v.split_ascii_whitespace().any(|t| t == class))
             .unwrap_or(false),
         (NodeKind::Element { tag, .. }, SimpleSelector::Tag(tag_name)) => tag == tag_name,
         _ => false,
@@ -2432,6 +2511,112 @@ fn infer_semantic_role(tag: &str, attrs: &HashMap<String, String>) -> Option<Sem
         "p" | "span" | "li" | "label" => Some(SemanticRole::Text),
         _ => None,
     }
+}
+
+/// Decode HTML character references in `input` (bug #64):
+/// common named references (`&amp;`, `&lt;`, …), decimal
+/// (`&#169;`), and hex (`&#x201C;`) numeric references. Unknown
+/// or malformed references stay literal, as does a bare `&`.
+/// Applied to normal text, `<title>`, and attribute values —
+/// never to raw `<script>` / `<style>` bodies. This is a
+/// deliberately small table for a prototype parser, not the
+/// full WHATWG named-reference list.
+fn decode_character_references(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        // A reference is `&` + up to 10 chars + `;`.
+        let semi = after.find(';').filter(|&p| p <= 10);
+        let decoded = semi.and_then(|p| {
+            let body = &after[..p];
+            let ch = if let Some(hex) =
+                body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = body.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                named_character_reference(body)
+            };
+            ch.map(|c| (c, p))
+        });
+        match decoded {
+            Some((ch, p)) => {
+                out.push(ch);
+                rest = &after[p + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn named_character_reference(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{00A0}',
+        "copy" => '\u{00A9}',
+        "reg" => '\u{00AE}',
+        "trade" => '\u{2122}',
+        "hellip" => '\u{2026}',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201C}',
+        "rdquo" => '\u{201D}',
+        "laquo" => '\u{00AB}',
+        "raquo" => '\u{00BB}',
+        "times" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        "plusmn" => '\u{00B1}',
+        "deg" => '\u{00B0}',
+        "micro" => '\u{00B5}',
+        "para" => '\u{00B6}',
+        "middot" => '\u{00B7}',
+        "bull" => '\u{2022}',
+        "dagger" => '\u{2020}',
+        "permil" => '\u{2030}',
+        "prime" => '\u{2032}',
+        "Prime" => '\u{2033}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "rarr" => '\u{2192}',
+        "darr" => '\u{2193}',
+        "harr" => '\u{2194}',
+        "euro" => '\u{20AC}',
+        "pound" => '\u{00A3}',
+        "yen" => '\u{00A5}',
+        "cent" => '\u{00A2}',
+        "sect" => '\u{00A7}',
+        "uml" => '\u{00A8}',
+        "ordf" => '\u{00AA}',
+        "ordm" => '\u{00BA}',
+        "iexcl" => '\u{00A1}',
+        "iquest" => '\u{00BF}',
+        "szlig" => '\u{00DF}',
+        "agrave" => '\u{00E0}',
+        "aacute" => '\u{00E1}',
+        "eacute" => '\u{00E9}',
+        "ccedil" => '\u{00E7}',
+        "ntilde" => '\u{00F1}',
+        "ouml" => '\u{00F6}',
+        "uuml" => '\u{00FC}',
+        _ => return None,
+    })
 }
 
 fn parse_tag_and_attrs(input: &str) -> (String, HashMap<String, String>) {
@@ -2495,7 +2680,7 @@ fn parse_tag_and_attrs(input: &str) -> (String, HashMap<String, String>) {
             String::new()
         };
 
-        attrs.insert(key, value);
+        attrs.insert(key, decode_character_references(&value));
     }
 
     (tag, attrs)
@@ -2745,6 +2930,198 @@ mod tests {
             doc.query_selector("table"),
             None,
             "a missing tag must return None"
+        );
+    }
+
+    #[test]
+    fn quoted_greater_than_in_attribute_does_not_truncate_tag() {
+        // Bug #50: the start-tag scanner must find the closing '>'
+        // outside quoted attribute values, for both quote styles,
+        // and keep attributes that follow the quoted value.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body>\
+             <div title=\"2 > 1\" id=\"result\">Pass</div>\
+             <p title='a > b' id='single'>Single</p>\
+             </body></html>",
+        );
+        let result = doc
+            .get_element_by_id("result")
+            .expect("id after a double-quoted '>' must survive parsing");
+        assert_eq!(
+            doc.get_attribute(result, "title").as_deref(),
+            Some("2 > 1"),
+            "double-quoted attribute value must keep its '>'"
+        );
+        assert_eq!(doc.inner_text(result), "Pass");
+        let single = doc
+            .get_element_by_id("single")
+            .expect("id after a single-quoted '>' must survive parsing");
+        assert_eq!(
+            doc.get_attribute(single, "title").as_deref(),
+            Some("a > b"),
+            "single-quoted attribute value must keep its '>'"
+        );
+        assert_eq!(doc.inner_text(single), "Single");
+        // An apostrophe inside an unquoted value is part of the
+        // value, not a quote opener (PR #67 review P2): the tag
+        // must still end at its real '>' and the sibling parse.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p id=\"name\" title=O'Reilly>Name</p>\
+             <p id=\"after\">After</p></body></html>",
+        );
+        let name = doc
+            .get_element_by_id("name")
+            .expect("element with unquoted apostrophe value must parse");
+        assert_eq!(
+            doc.get_attribute(name, "title").as_deref(),
+            Some("O'Reilly"),
+            "unquoted value must keep its apostrophe"
+        );
+        assert!(
+            doc.get_element_by_id("after").is_some(),
+            "sibling after unquoted apostrophe value must survive"
+        );
+        // An '=' inside an unquoted value is also part of the
+        // value; a quote after it must not open quote mode
+        // either (PR #67 follow-up review).
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><p id=\"eq\" title=a='b>Eq</p>\
+             <p id=\"after2\">After</p></body></html>",
+        );
+        let eq = doc
+            .get_element_by_id("eq")
+            .expect("element with '=' in unquoted value must parse");
+        assert_eq!(
+            doc.get_attribute(eq, "title").as_deref(),
+            Some("a='b"),
+            "unquoted value must keep its '=' and apostrophe"
+        );
+        assert!(
+            doc.get_element_by_id("after2").is_some(),
+            "sibling after '='-in-unquoted-value must survive"
+        );
+    }
+
+    #[test]
+    fn character_references_decode_in_text_and_attributes_not_raw_text() {
+        // Bug #64: named + numeric references decode in normal
+        // text, title, and quoted attributes; script/style raw
+        // bodies stay literal; unknown references stay literal.
+        let doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><head><title>Tea &amp; Coffee</title>\
+             <style>.x::after { content: \"&amp;\"; }</style>\
+             <script>var s = \"&amp;\";</script></head>\
+             <body><p id=\"label\" title=\"Fish &amp; Chips &#8212; &#x201C;best&#x201D;\">\
+             Tea &amp; Coffee &lt;3 &#169; &unknown;</p></body></html>",
+        );
+        assert_eq!(doc.title, "Tea & Coffee", "title references must decode");
+        let label = doc.get_element_by_id("label").expect("#label must parse");
+        assert_eq!(
+            doc.get_attribute(label, "title").as_deref(),
+            Some("Fish & Chips \u{2014} \u{201C}best\u{201D}"),
+            "quoted attribute references (named, decimal, hex) must decode"
+        );
+        assert_eq!(
+            doc.inner_text(label),
+            "Tea & Coffee <3 \u{00A9} &unknown;",
+            "text references must decode; unknown ones stay literal"
+        );
+        assert!(
+            doc.scripts.iter().any(|s| s.contains("\"&amp;\"")),
+            "script raw text must not decode, got {:?}",
+            doc.scripts
+        );
+        assert!(
+            doc.stylesheets.iter().any(|s| s.contains("\"&amp;\"")),
+            "style raw text must not decode, got {:?}",
+            doc.stylesheets
+        );
+    }
+
+    #[test]
+    fn nonbreaking_space_class_token_consistent_across_readers_and_writers() {
+        // Bug #51: classList tokenizes on ASCII whitespace only
+        // (PR #44), so "a\u{a0}b" is ONE token. Class-name
+        // queries, selector matching, and legacy class edits
+        // must agree instead of splitting on Unicode whitespace.
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"box\">Box</div></body></html>",
+        );
+        let box_id = doc.get_element_by_id("box").expect("#box must parse");
+        assert!(doc.class_list_add(box_id, "a\u{a0}b"));
+        assert!(doc.class_list_contains(box_id, "a\u{a0}b"));
+        assert!(
+            doc.get_elements_by_class_name(doc.root, "a").is_empty(),
+            "half of an NBSP token must not match a class-name query"
+        );
+        assert_eq!(
+            doc.get_elements_by_class_name(doc.root, "a\u{a0}b"),
+            vec![box_id],
+            "the whole NBSP token must match a class-name query"
+        );
+        assert_eq!(
+            doc.query_selector(".a"),
+            None,
+            "half of an NBSP token must not match a class selector"
+        );
+        // An unrelated legacy edit must not split the token.
+        doc.add_class(box_id, "other");
+        assert!(
+            doc.class_list_contains(box_id, "a\u{a0}b"),
+            "legacy add_class must preserve the NBSP token, class={:?}",
+            doc.get_attribute(box_id, "class")
+        );
+        assert!(doc.class_list_contains(box_id, "other"));
+        doc.remove_class(box_id, "other");
+        assert!(
+            doc.class_list_contains(box_id, "a\u{a0}b"),
+            "legacy remove_class must preserve the NBSP token, class={:?}",
+            doc.get_attribute(box_id, "class")
+        );
+        assert!(!doc.class_list_contains(box_id, "other"));
+    }
+
+    #[test]
+    fn scoped_query_selector_stops_at_first_match_in_document_order() {
+        // Bug #53: find_within must stop at the first match
+        // instead of materializing the whole subtree first.
+        // Document order is preserved (nested earlier match wins
+        // over a later sibling), and a corrupted cycle after the
+        // match is never walked.
+        let mut doc = Document::parse_simple_html(
+            "https://example.test/",
+            "<html><body><div id=\"scope\">\
+             <section><span class=\"hit\" id=\"nested\">N</span></section>\
+             <span class=\"hit\" id=\"later\">L</span>\
+             <div id=\"loopy\"></div>\
+             </div></body></html>",
+        );
+        let scope = doc.get_element_by_id("scope").expect("#scope");
+        let nested = doc.get_element_by_id("nested").expect("#nested");
+        assert_eq!(
+            doc.query_selector_within(scope, ".hit"),
+            Some(nested),
+            "first match in document order must win"
+        );
+        // Corrupt the tree: #loopy becomes its own child. A
+        // whole-subtree walk would never terminate; an
+        // early-exit search returns before reaching it.
+        let loopy = doc.get_element_by_id("loopy").expect("#loopy");
+        doc.nodes[loopy.0].children.push(loopy);
+        assert_eq!(
+            doc.query_selector_within(scope, ".hit"),
+            Some(nested),
+            "search must return at the first match without walking the rest"
+        );
+        assert_eq!(
+            doc.query_selector_within(scope, ".missing"),
+            None,
+            "no-match search must terminate even on a corrupted cycle"
         );
     }
 }

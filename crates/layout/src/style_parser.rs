@@ -465,7 +465,7 @@ pub fn cascaded_style(
 
     let classes: Vec<&str> = attrs
         .get("class")
-        .map(|c| c.split_whitespace().collect())
+        .map(|c| c.split_ascii_whitespace().collect())
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
