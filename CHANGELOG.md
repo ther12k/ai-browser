@@ -6,6 +6,25 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Task 27: DOM element traversal — live read-only `parentElement`,
+  `children`, `nextElementSibling`, `previousElementSibling` accessors
+  in js_runtime (getters built before the `ObjectInitializer`, each
+  reading the live DOM at access time) over new dom_css helpers
+  (`parent_element`, `element_children`, `next_element_sibling`,
+  `previous_element_sibling`, all `is_connected`-gated). Workspace
+  106 tests, 0 warnings.
+- Task 26: event delegation helpers — `element.matches(selector)` &
+  `element.closest(selector)` in js_runtime over new dom_css
+  `matches_selector` / `closest` (shared `SimpleSelector` grammar,
+  `is_connected` gate first). Workspace 103 tests, 0 warnings.
+- Task 25: `document.querySelectorAll()` + subtree-scoped
+  `element.querySelector()` / `element.querySelectorAll()` — shared
+  `SimpleSelector` parser/matcher in dom_css (`query_selector`
+  refactored onto it, behavior unchanged, `tag.class` still
+  rejected), `query_selector_all` / `query_selector_within` /
+  `query_selector_all_within` / `is_connected`; js_runtime returns a
+  real `JsArray` snapshot, strict string arguments (no `ToString`
+  coercion). Workspace 100 tests, 0 warnings.
 - Task 24: `this` bound to the currentTarget element handle in
   `addEventListener` callbacks (the same handle object exposed as
   `event.currentTarget`, so `this === e.currentTarget` inside a regular
