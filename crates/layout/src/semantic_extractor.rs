@@ -191,6 +191,7 @@ impl SemanticExtractor {
             dom_id: DomNodeId,
             text_role: TextRole,
             in_line_container: bool,
+            is_flex_item: bool,
         ) -> taffy::NodeId {
             let node = doc.get(dom_id);
             let res = &resolved[dom_id.0];
@@ -218,6 +219,7 @@ impl SemanticExtractor {
                         child,
                         TextRole::Normal,
                         false,
+                        true,
                     ));
                 }
             } else {
@@ -256,6 +258,7 @@ impl SemanticExtractor {
                             child,
                             TextRole::Normal,
                             false,
+                            false,
                         )),
                         Segment::Run(run) => {
                             let first_content =
@@ -284,6 +287,7 @@ impl SemanticExtractor {
                                     child,
                                     role,
                                     true,
+                                    false,
                                 ));
                             }
                             // Anonymous line container. Baseline
@@ -323,6 +327,7 @@ impl SemanticExtractor {
                 style.flex_shrink = 0.0;
             }
             if res.parsed.display == DisplayValue::Inline
+                && !is_flex_item
                 && !matches!(
                     res.parsed.position,
                     PositionValue::Absolute | PositionValue::Fixed
@@ -331,6 +336,9 @@ impl SemanticExtractor {
                 // Non-replaced inline: width/height and
                 // vertical margins do not apply (CSS 2.1
                 // §10.3.1/§10.6.1); content sizes the box.
+                // A direct flex child is blockified (CSS
+                // Flexbox §4), so its authored sizes and
+                // vertical margins do apply there.
                 style.size = taffy::Size {
                     width: taffy::Dimension::Auto,
                     height: taffy::Dimension::Auto,
@@ -424,6 +432,7 @@ impl SemanticExtractor {
             viewport,
             doc.root,
             TextRole::Normal,
+            false,
             false,
         );
 

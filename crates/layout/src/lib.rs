@@ -750,6 +750,51 @@ mod tests {
     }
 
     #[test]
+    fn flex_item_inline_span_keeps_authored_size_and_vertical_margin() {
+        // Dot PR #79 P2: a direct flex child is blockified,
+        // so the same styled span that ignores width/height/
+        // min/max and vertical margins in inline flow keeps
+        // them as a flex item.
+        let span_style = "width:120px;max-width:90px;height:40px;\
+                          min-height:55px;margin-top:15px";
+        let (doc, tree) = layout_html(&format!(
+            "<div id=\"row\" style=\"display:flex;width:500px\">\
+             <span id=\"flex_span\" style=\"{span_style}\">Hi</span></div>\
+             <div id=\"block\" style=\"width:500px\">\
+             <span id=\"inline_span\" style=\"{span_style}\">Hi</span></div>"
+        ));
+        let row = box_by_id(&doc, &tree, "row").border_box;
+        let flex_span = box_by_id(&doc, &tree, "flex_span").border_box;
+        assert_eq!(
+            flex_span.width, 90.0,
+            "max-width clamps flex item: {flex_span:?}"
+        );
+        assert_eq!(
+            flex_span.height, 55.0,
+            "min-height raises flex item: {flex_span:?}"
+        );
+        assert_eq!(
+            flex_span.y,
+            row.y + 15.0,
+            "vertical margin applies to flex item: {flex_span:?} vs {row:?}"
+        );
+        let block = box_by_id(&doc, &tree, "block").border_box;
+        let inline_span = box_by_id(&doc, &tree, "inline_span").border_box;
+        assert!(
+            inline_span.width < 90.0,
+            "inline flow ignores authored width: {inline_span:?}"
+        );
+        assert!(
+            inline_span.height < 40.0,
+            "inline flow ignores authored height: {inline_span:?}"
+        );
+        assert_eq!(
+            inline_span.y, block.y,
+            "inline flow ignores vertical margin: {inline_span:?} vs {block:?}"
+        );
+    }
+
+    #[test]
     fn inline_run_between_blocks_keeps_document_order() {
         let (doc, tree) = layout_html(
             "<div style=\"width:500px\">             <div id=\"top\" style=\"height:30px\"></div>             <span id=\"mid\" style=\"display:inline-block;width:80px;height:20px\"></span>             <div id=\"bottom\" style=\"height:30px\"></div></div>",
