@@ -106,28 +106,73 @@ impl HostBridge {
     }
 }
 
-/// RAII guard: clears the bridge's document pointer when it drops, so
-/// the pointer is unconditionally cleared when `eval_script` exits — on
-/// success, on error, or on panic unwinding.
+/// RAII guard: restores the bridge's previous document pointer when
+/// it drops, so the pointer is unconditionally restored when
+/// `eval_script` exits — on success, on error, or on panic
+/// unwinding. Restoring the previous pointer (instead of always
+/// clearing to null) keeps nested binds re-entrancy-safe: an inner
+/// `invoke_listeners`/`eval_inline_handler` guard dropping cannot
+/// cut the outer eval's document pointer (Gemini pre-push P2,
+/// PR #70).
 pub(crate) struct DocBindingGuard<'a> {
     bridge: &'a HostBridge,
+    prev: *mut Document,
 }
 
 impl<'a> DocBindingGuard<'a> {
     /// Binds `doc` as the bridge's active document and returns the
-    /// guard that clears it on drop. Setting the pointer and
-    /// constructing the guard happen together here, so there is no
-    /// window in which the pointer is non-null but unguarded (RAII
-    /// audit, PR #70): every non-null `doc.set` in the crate goes
-    /// through this constructor.
+    /// guard that restores the previous pointer on drop. Setting
+    /// the pointer and constructing the guard happen together here,
+    /// so there is no window in which the pointer is non-null but
+    /// unguarded (RAII audit, PR #70): every non-null `doc.set` in
+    /// the crate goes through this constructor.
     pub(crate) fn bind(bridge: &'a HostBridge, doc: *mut Document) -> Self {
-        bridge.doc.set(doc);
-        Self { bridge }
+        let prev = bridge.doc.replace(doc);
+        Self { bridge, prev }
     }
 }
 
 impl Drop for DocBindingGuard<'_> {
     fn drop(&mut self) {
-        self.bridge.doc.set(std::ptr::null_mut());
+        self.bridge.doc.set(self.prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bridge() -> HostBridge {
+        HostBridge {
+            doc: Cell::new(std::ptr::null_mut()),
+            mutated: Cell::new(false),
+            listeners: RefCell::new(HashMap::new()),
+            next_listener_id: Cell::new(0),
+            listener_count: Cell::new(0),
+            default_prevented: Cell::new(false),
+            propagation_stopped: Cell::new(false),
+            immediate_propagation_stopped: Cell::new(false),
+            proxy_ctor: RefCell::new(None),
+        }
+    }
+
+    #[test]
+    fn doc_binding_guard_nested_bind_restores_outer_pointer() {
+        let bridge = bridge();
+        let mut outer_doc = Document::new("about:blank");
+        let mut inner_doc = Document::new("about:blank");
+        let outer_ptr = &mut outer_doc as *mut Document;
+        let inner_ptr = &mut inner_doc as *mut Document;
+        assert!(bridge.active_doc().is_none());
+        let _outer = DocBindingGuard::bind(&bridge, outer_ptr);
+        assert_eq!(bridge.active_doc(), Some(outer_ptr));
+        {
+            let _inner = DocBindingGuard::bind(&bridge, inner_ptr);
+            assert_eq!(bridge.active_doc(), Some(inner_ptr));
+        }
+        // Inner drop must restore the outer pointer, not null.
+        assert_eq!(bridge.active_doc(), Some(outer_ptr));
+        drop(_outer);
+        assert!(bridge.active_doc().is_none());
     }
 }
