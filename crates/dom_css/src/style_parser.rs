@@ -3,7 +3,13 @@
 //! style values. `layout` re-exports this module and keeps
 //! only the taffy adapter (`layout::style_parser::to_taffy_style`).
 //!
-//! Minimal inline-CSS parser for `style="..."` attributes.
+//! Stylesheet and inline-style parsing via Servo `cssparser`
+//! (PR #72): tokenization, qualified rules, at-rules, and
+//! declaration lists are spec-compliant CSS Syntax L3 with
+//! error recovery; declaration *values* stay raw strings that
+//! the existing `parse_length`/`parse_color`/... validators
+//! interpret, so value behaviour did not change in the swap.
+//! The cascade itself stays ours (no Stylo).
 //!
 //! Parses the subset of CSS needed to drive both taffy geometry and
 //! `ComputedVisualStyle`: display / flex-direction / width / height / padding /
@@ -20,6 +26,29 @@
 use std::collections::HashMap;
 
 pub use crate::selector::CssSelector;
+
+use crate::diagnostics::{CssDiagnostics, DiagKind};
+use ipc_proto::types::DomEpoch;
+
+/// Hostile-input caps (PR #72, ADR-0064). A sheet past the
+/// per-sheet cap is rejected whole (parsing a prefix could
+/// silently change the cascade); past the aggregate cap,
+/// further sheets are rejected. Rule/declaration caps stop
+/// emission and record `Truncated` instead of allocating
+/// without bound.
+pub const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_STYLESHEETS_AGGREGATE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CSS_RULES: usize = 10_000;
+pub const MAX_DECLARATIONS_PER_RULE: usize = 512;
+/// Maximum `@media` nesting depth; deeper blocks are skipped
+/// whole with a `Truncated` diagnostic (no stack overflow).
+pub const MAX_MEDIA_DEPTH: usize = 8;
+/// Maximum nesting depth when reconstructing a declaration
+/// value from tokens (`f(g(h(...)))`, parenthesised blocks).
+/// Past it the declaration is rejected cleanly (Dot PR #72
+/// re-review P2) instead of recursing without bound on
+/// hostile CSS; sibling declarations still apply.
+pub const MAX_VALUE_NESTING_DEPTH: usize = 32;
 
 /// An RGBA color as parsed from CSS (`color` /
 /// `background-color`). Owned by `dom_css` since PR #71;
@@ -38,12 +67,22 @@ pub enum LengthSpec {
     Px(f32),
     /// Fraction in [0.0, 1.0], e.g. `50%` -> `Percent(0.5)`.
     Percent(f32),
+    /// `auto` (margins only; horizontal auto margins centre
+    /// a block with a definite width).
+    Auto,
+    /// `em`, resolved against font size in `resolve_style`
+    /// (own font size, or the parent's for `font-size` itself).
+    Em(f32),
+    /// `rem`, resolved against the 16px root default.
+    Rem(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DimensionSpec {
     Length(f32),
     Percent(f32),
+    Em(f32),
+    Rem(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +119,8 @@ pub struct ParsedStyle {
     pub flex_direction: FlexDirectionValue,
     pub width: Option<DimensionSpec>,
     pub height: Option<DimensionSpec>,
+    pub max_width: Option<DimensionSpec>,
+    pub min_width: Option<DimensionSpec>,
     pub padding: Spacing,
     pub margin: Spacing,
     pub gap: Option<LengthSpec>,
@@ -88,6 +129,11 @@ pub struct ParsedStyle {
     pub opacity: Option<f32>,
     pub visibility_hidden: bool,
     pub font_size_px: Option<f32>,
+    /// Relative `font-size` (`em`/`rem`/`%`), resolved against
+    /// the parent/root in `resolve_style`.
+    pub font_size_spec: Option<LengthSpec>,
+    /// `border-radius` (single value); consumed by paint.
+    pub border_radius: Option<LengthSpec>,
     pub color: Option<Rgba>,
     pub background_color: Option<Rgba>,
     pub overflow_hidden: bool,
@@ -101,6 +147,8 @@ impl Default for ParsedStyle {
             flex_direction: FlexDirectionValue::Row,
             width: None,
             height: None,
+            max_width: None,
+            min_width: None,
             padding: [LengthSpec::Px(0.0); 4],
             margin: [LengthSpec::Px(0.0); 4],
             gap: None,
@@ -109,6 +157,8 @@ impl Default for ParsedStyle {
             opacity: None,
             visibility_hidden: false,
             font_size_px: None,
+            font_size_spec: None,
+            border_radius: None,
             color: None,
             background_color: None,
             overflow_hidden: false,
@@ -134,6 +184,30 @@ pub const DEFAULT_TEXT_COLOR: Rgba = Rgba { r: 20, g: 20, b: 20, a: 1.0 };
 pub const DEFAULT_BG_COLOR: Rgba = Rgba { r: 255, g: 255, b: 255, a: 1.0 };
 pub const DEFAULT_FONT_SIZE_PX: f32 = 16.0;
 
+fn apply_spacing_side(spacing: &mut Spacing, side: usize, value: &str, allow_auto: bool) {
+    let parsed = if allow_auto && value == "auto" {
+        Some(LengthSpec::Auto)
+    } else {
+        parse_length(value)
+    };
+    if let Some(len) = parsed {
+        spacing[side] = len;
+    }
+}
+
+fn font_size_keyword_px(value: &str) -> Option<f32> {
+    Some(match value {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        _ => return None,
+    })
+}
+
 /// Apply one `property: value` CSS declaration to a `ParsedStyle`.
 /// Shared by inline `style="..."` parsing and the stylesheet cascade, so
 /// both paths interpret every property identically. Unknown properties
@@ -141,6 +215,17 @@ pub const DEFAULT_FONT_SIZE_PX: f32 = 16.0;
 fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
     let prop = prop.trim().to_ascii_lowercase();
     let value = value.trim().to_ascii_lowercase();
+    // An invalid value must never erase a valid
+    // lower-priority declaration (Dot PR #72 P2): CSS drops
+    // the invalid declaration, the cascade keeps the earlier
+    // winner. Valid resets (`max-width: none`, `width: auto`)
+    // are Supported and still apply below.
+    if matches!(
+        declaration_status(&prop, &value),
+        DeclarationStatus::InvalidValue
+    ) {
+        return;
+    }
     match prop.as_str() {
         "display" => {
             style.display = match value.as_str() {
@@ -160,14 +245,36 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
         }
         "width" => style.width = parse_dimension(&value),
         "height" => style.height = parse_dimension(&value),
+        "max-width" => {
+            style.max_width = if value == "none" {
+                None
+            } else {
+                parse_dimension(&value)
+            }
+        }
+        "min-width" => style.min_width = parse_dimension(&value),
         "padding" => {
-            if let Some(sp) = parse_spacing(&value) {
+            if let Some(sp) = parse_spacing(&value, false) {
                 style.padding = sp;
             }
         }
         "margin" => {
-            if let Some(sp) = parse_spacing(&value) {
+            if let Some(sp) = parse_spacing(&value, true) {
                 style.margin = sp;
+            }
+        }
+        "margin-top" => apply_spacing_side(&mut style.margin, 0, &value, true),
+        "margin-right" => apply_spacing_side(&mut style.margin, 1, &value, true),
+        "margin-bottom" => apply_spacing_side(&mut style.margin, 2, &value, true),
+        "margin-left" => apply_spacing_side(&mut style.margin, 3, &value, true),
+        "padding-top" => apply_spacing_side(&mut style.padding, 0, &value, false),
+        "padding-right" => apply_spacing_side(&mut style.padding, 1, &value, false),
+        "padding-bottom" => apply_spacing_side(&mut style.padding, 2, &value, false),
+        "padding-left" => apply_spacing_side(&mut style.padding, 3, &value, false),
+        "border-radius" => {
+            // Single-value form only for now (first token).
+            if let Some(first) = value.split_whitespace().next() {
+                style.border_radius = parse_length(first);
             }
         }
         "gap" => style.gap = parse_length(&value),
@@ -194,8 +301,20 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             style.visibility_hidden = value == "hidden";
         }
         "font-size" => {
-            if let Some(px) = parse_px(&value) {
+            if let Some(spec) = parse_length(&value) {
+                match spec {
+                    LengthSpec::Px(px) => {
+                        style.font_size_px = Some(px);
+                        style.font_size_spec = None;
+                    }
+                    other => {
+                        style.font_size_spec = Some(other);
+                        style.font_size_px = None;
+                    }
+                }
+            } else if let Some(px) = font_size_keyword_px(&value) {
                 style.font_size_px = Some(px);
+                style.font_size_spec = None;
             }
         }
         "color" => style.color = parse_color(&value),
@@ -214,13 +333,142 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
     }
 }
 
-/// Apply a `prop: value; ...` declaration block to a `ParsedStyle`.
-fn apply_declarations(style: &mut ParsedStyle, raw: &str) {
-    for decl in raw.split(';') {
-        let Some((prop, value)) = decl.split_once(':') else {
-            continue;
-        };
-        apply_declaration(style, prop, value);
+
+/// One `property: value` declaration, with `!important`
+/// already split off the value by the cssparser declaration
+/// parser. Values are raw token text (comments stripped,
+/// escapes decoded by the tokenizer); `apply_declaration`
+/// validates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CssDeclaration {
+    pub property: String,
+    pub value: String,
+    pub important: bool,
+}
+
+/// Parse a declaration list (`prop: value; ...`, the body of
+/// a rule block or an inline `style="..."` attribute) through
+/// cssparser, so inline styles and stylesheet rules share one
+/// declaration parser. Invalid declarations are skipped
+/// (CSS Syntax L3 error recovery); siblings still apply.
+pub fn parse_declaration_list(raw: &str) -> Vec<CssDeclaration> {
+    let mut diag = CssDiagnostics::default();
+    parse_declaration_list_with_diagnostics(raw, &mut diag)
+}
+
+/// [`parse_declaration_list`] recording unsupported/invalid
+/// declarations into bounded `diag` instead of dropping them
+/// silently.
+pub fn parse_declaration_list_with_diagnostics(
+    raw: &str,
+    diag: &mut CssDiagnostics,
+) -> Vec<CssDeclaration> {
+    let mut input = cssparser::Parser::new(raw);
+    let mut out = Vec::new();
+    let mut error_heads = Vec::new();
+    {
+        let mut parser = DeclarationListParser { diag: Some(diag) };
+        for item in cssparser::RuleBodyParser::new(&mut input, &mut parser) {
+            match item {
+                Ok(decl) => out.push(decl),
+                Err((_, slice, _)) => error_heads.push(declaration_head(slice)),
+            }
+        }
+    }
+    for head in error_heads {
+        diag.record(DiagKind::InvalidDeclaration, &head);
+    }
+    out
+}
+
+/// The property-name head of a failed declaration slice, for
+/// diagnostic keys: leading ident characters only, never raw
+/// page content beyond that (the diagnostics buffer also
+/// caps key length).
+fn declaration_head(slice: &str) -> String {
+    let head: String = slice
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if head.is_empty() {
+        "declaration".to_string()
+    } else {
+        head.to_ascii_lowercase()
+    }
+}
+
+/// Whether a declaration is understood, understood-but-invalid,
+/// or not supported at all. Drives diagnostics only; the
+/// cascade applies what it can either way.
+enum DeclarationStatus {
+    Supported,
+    InvalidValue,
+    Unsupported,
+}
+
+fn declaration_status(property: &str, value: &str) -> DeclarationStatus {
+    let value = value.trim().to_ascii_lowercase();
+    let valid = match property {
+        "display" => matches!(
+            value.as_str(),
+            "none" | "block" | "flex" | "inline" | "inline-block" | "inline-flex"
+                | "grid" | "inline-grid" | "contents" | "list-item" | "table"
+                | "table-row" | "table-cell"
+        ),
+        "flex-direction" => matches!(
+            value.as_str(),
+            "row" | "row-reverse" | "column" | "column-reverse"
+        ),
+        "width" | "height" | "min-width" => {
+            value == "auto" || parse_dimension(&value).is_some()
+        }
+        "max-width" => value == "none" || parse_dimension(&value).is_some(),
+        "padding" => parse_spacing(&value, false).is_some(),
+        "margin" => parse_spacing(&value, true).is_some(),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            value == "auto" || parse_length(&value).is_some()
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            parse_length(&value).is_some()
+        }
+        "border-radius" => value
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| parse_length(first).is_some()),
+        "gap" => parse_length(&value).is_some(),
+        "position" => matches!(
+            value.as_str(),
+            "static" | "relative" | "absolute" | "fixed" | "sticky"
+        ),
+        "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
+        "opacity" => value.parse::<f32>().is_ok()
+            || value.strip_suffix('%').is_some_and(|n| n.parse::<f32>().is_ok()),
+        "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse"),
+        "font-size" => parse_length(&value).is_some()
+            || matches!(
+                value.as_str(),
+                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large"
+                    | "xx-large" | "smaller" | "larger"
+            ),
+        "color" | "background-color" => parse_color(&value).is_some(),
+        "background" => parse_color(&value).is_some(),
+        "overflow" | "overflow-x" | "overflow-y" => matches!(
+            value.as_str(),
+            "visible" | "hidden" | "clip" | "scroll" | "auto"
+        ),
+        _ => return DeclarationStatus::Unsupported,
+    };
+    if valid {
+        DeclarationStatus::Supported
+    } else {
+        DeclarationStatus::InvalidValue
+    }
+}
+
+fn apply_declarations(style: &mut ParsedStyle, decls: &[CssDeclaration]) {
+    for decl in decls {
+        apply_declaration(style, &decl.property, &decl.value);
     }
 }
 
@@ -234,88 +482,182 @@ pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
         .unwrap_or(false);
 
     if let Some(raw) = attrs.get("style") {
-        apply_declarations(&mut style, raw);
+        apply_declarations(&mut style, &parse_declaration_list(raw));
     }
     style
 }
 
-/// One simple CSS selector: a tag name, a `.class`, or an `#id`.
-/// Specificity follows the usual weights: tag 1, `.class` 10, `#id` 100.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CssRule {
-    pub selector: CssSelector,
-    pub specificity: u32,
-    pub order: usize,
-    pub declarations: Vec<(String, String)>,
+/// [`parse_style`] recording inline-style diagnostics. The
+/// cascade path deliberately does not record per-element
+/// inline diagnostics (it re-parses per element and would
+/// flood the bounded buffer with duplicates).
+pub fn parse_style_with_diagnostics(
+    attrs: &HashMap<String, String>,
+    diag: &mut CssDiagnostics,
+) -> ParsedStyle {
+    let mut style = ParsedStyle::default();
+    style.aria_hidden = attrs
+        .get("aria-hidden")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if let Some(raw) = attrs.get("style") {
+        apply_declarations(
+            &mut style,
+            &parse_declaration_list_with_diagnostics(raw, diag),
+        );
+    }
+    style
 }
 
-/// A parsed `<style>` stylesheet (or several, concatenated in document
-/// order). Only simple selectors are recognised; complex selectors
-/// (descendant / child / sibling combinators, pseudo-classes, attribute
-/// selectors, compound selectors) and `@`-rules are ignored gracefully
-/// instead of panicking or failing the whole document.
+/// One stylesheet rule: a selector in the unified grammar
+/// plus its declarations. Specificity is the CSS
+/// lexicographic tuple `(ids, classes, tags)` (PR #72).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CssRule {
+    pub selector: CssSelector,
+    pub specificity: (u32, u32, u32),
+    pub order: usize,
+    pub declarations: Vec<CssDeclaration>,
+    /// Enclosing `@media` condition, if any; evaluated
+    /// against the viewport width in `cascaded_style`.
+    pub media: Option<MediaQuery>,
+}
+
+/// A parsed `@media` query list: comma-separated alternatives
+/// (OR), each a conjunction (`and`) of width conditions.
+/// Unknown media types/features make that alternative never
+/// match (recorded as `UnsupportedMediaQuery`), never fatal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaQuery {
+    pub alternatives: Vec<MediaAlternative>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaAlternative {
+    /// `(is_max, px)`: max-width / min-width conditions.
+    pub conditions: Vec<(bool, f32)>,
+    pub never: bool,
+}
+
+impl MediaQuery {
+    pub fn matches(&self, viewport_width: f32) -> bool {
+        self.alternatives.iter().any(|alt| {
+            !alt.never
+                && alt.conditions.iter().all(|(is_max, px)| {
+                    if *is_max {
+                        viewport_width <= *px
+                    } else {
+                        viewport_width >= *px
+                    }
+                })
+        })
+    }
+
+    /// Conjunction of two queries (nested `@media`).
+    fn and(&self, other: &MediaQuery) -> MediaQuery {
+        let mut alternatives = Vec::new();
+        for a in &self.alternatives {
+            for b in &other.alternatives {
+                let mut conditions = a.conditions.clone();
+                conditions.extend_from_slice(&b.conditions);
+                alternatives.push(MediaAlternative {
+                    conditions,
+                    never: a.never || b.never,
+                });
+            }
+        }
+        MediaQuery { alternatives }
+    }
+}
+
+/// Parse an `@media` prelude. Returns the query and the head
+/// of the first unknown term, if any (for diagnostics).
+fn parse_media_query(prelude: &str) -> (MediaQuery, Option<String>) {
+    let mut unknown: Option<String> = None;
+    let mut alternatives = Vec::new();
+    for alt_text in prelude.split(',') {
+        let mut conditions = Vec::new();
+        let mut never = false;
+        let terms: Vec<&str> = alt_text
+            .split(" and ")
+            .flat_map(|part| part.split(" AND "))
+            .collect();
+        if alt_text.trim().is_empty() {
+            never = true;
+            unknown.get_or_insert_with(|| "media".to_string());
+        }
+        for term in terms {
+            let term = term.trim().to_ascii_lowercase();
+            if term.is_empty() {
+                continue;
+            }
+            match term.as_str() {
+                "screen" | "all" => {}
+                "print" | "speech" => never = true,
+                _ => {
+                    let inner = term
+                        .strip_prefix('(')
+                        .and_then(|t| t.strip_suffix(')'))
+                        .map(str::trim);
+                    let parsed = inner.and_then(|inner| {
+                        let (feature, raw) = inner.split_once(':')?;
+                        let is_max = match feature.trim() {
+                            "max-width" => true,
+                            "min-width" => false,
+                            _ => return None,
+                        };
+                        let px = match parse_length(raw.trim())? {
+                            LengthSpec::Px(px) => px,
+                            LengthSpec::Em(em) | LengthSpec::Rem(em) => {
+                                em * DEFAULT_FONT_SIZE_PX
+                            }
+                            _ => return None,
+                        };
+                        Some((is_max, px))
+                    });
+                    match parsed {
+                        Some(cond) => conditions.push(cond),
+                        None => {
+                            never = true;
+                            let head: String = term
+                                .trim_matches(|c| c == '(' || c == ')')
+                                .chars()
+                                .take_while(|c| {
+                                    c.is_ascii_alphanumeric() || *c == '-'
+                                })
+                                .collect();
+                            unknown.get_or_insert(if head.is_empty() {
+                                "media".to_string()
+                            } else {
+                                head
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        alternatives.push(MediaAlternative { conditions, never });
+    }
+    if alternatives.is_empty() {
+        alternatives.push(MediaAlternative {
+            conditions: Vec::new(),
+            never: true,
+        });
+    }
+    (MediaQuery { alternatives }, unknown)
+}
+
+/// A parsed `<style>` stylesheet (or several, concatenated in
+/// document order). Only the unified selector grammar is
+/// recognised; complex selectors (combinators, pseudo-classes,
+/// attribute selectors) are skipped per-selector — valid
+/// siblings in the same selector list still apply (a
+/// deliberate deviation from CSS L3, which drops the whole
+/// list; see ADR-0064). Unsupported at-rules are skipped
+/// whole. Nothing here panics or fails the document.
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<CssRule>,
-}
-
-fn strip_css_comments(css: &str) -> String {
-    let bytes = css.as_bytes();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            // Unterminated comment: drop everything that follows.
-            match css[i + 2..].find("*/") {
-                Some(rel) => i += 2 + rel + 2,
-                None => break,
-            }
-        } else {
-            // Copy one UTF-8 char at a time so multi-byte text survives.
-            let ch_len = css[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            out.push_str(&css[i..i + ch_len]);
-            i += ch_len;
-        }
-    }
-    out
-}
-
-fn parse_declarations(raw: &str) -> Vec<(String, String)> {
-    raw.split(';')
-        .filter_map(|decl| {
-            let (prop, value) = decl.split_once(':')?;
-            let prop = prop.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if prop.is_empty() || value.is_empty() {
-                None
-            } else {
-                Some((prop, value))
-            }
-        })
-        .collect()
-}
-
-/// Find the first `;` or `{` in `text` that is not inside a single- or
-/// double-quoted string, returning its byte index and which one it is.
-/// A backslash escapes the next character inside a string.
-fn first_unquoted_terminator(text: &str) -> Option<(usize, u8)> {
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (idx, byte) in text.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, byte) {
-            (Some(_), b'\\') => escaped = true,
-            (Some(q), b) if b == q => quote = None,
-            (None, b'"') | (None, b'\'') => quote = Some(byte),
-            (None, b';') => return Some((idx, b';')),
-            (None, b'{') => return Some((idx, b'{')),
-            _ => {}
-        }
-    }
-    None
 }
 
 impl Stylesheet {
@@ -324,76 +666,73 @@ impl Stylesheet {
         Self::parse_all(std::slice::from_ref(&css.to_string()))
     }
 
-    /// Parse several `<style>` bodies in document order; later sheets
-    /// get later `order` values, so their rules win specificity ties.
+    /// Parse several `<style>` bodies in document order; later
+    /// sheets get later `order` values, so their rules win
+    /// specificity ties.
     pub fn parse_all(sheets: &[String]) -> Self {
+        let mut diag = CssDiagnostics::default();
+        Self::parse_all_with_diagnostics(sheets, DomEpoch(0), &mut diag)
+    }
+
+    /// [`Stylesheet::parse`] recording into bounded `diag`
+    /// (reset first when `epoch` is a new `DomEpoch`).
+    pub fn parse_with_diagnostics(
+        css: &str,
+        epoch: DomEpoch,
+        diag: &mut CssDiagnostics,
+    ) -> Self {
+        Self::parse_all_with_diagnostics(
+            std::slice::from_ref(&css.to_string()),
+            epoch,
+            diag,
+        )
+    }
+
+    /// [`Stylesheet::parse_all`] with bounded diagnostics and
+    /// hostile-input caps: a sheet over
+    /// [`MAX_STYLESHEET_BYTES`] is rejected whole, sheets past
+    /// [`MAX_STYLESHEETS_AGGREGATE_BYTES`] in total are
+    /// rejected, and rule emission stops at [`MAX_CSS_RULES`].
+    /// Every rejection records `Truncated`; parsing itself
+    /// never fails.
+    pub fn parse_all_with_diagnostics(
+        sheets: &[String],
+        epoch: DomEpoch,
+        diag: &mut CssDiagnostics,
+    ) -> Self {
+        diag.reset_for_epoch(epoch);
+        let mut parser = SheetParser {
+            order: 0,
+            rules_emitted: 0,
+            media_stack: Vec::new(),
+            diag,
+        };
         let mut rules = Vec::new();
-        let mut order = 0usize;
+        let mut aggregate = 0usize;
         for sheet in sheets {
-            let cleaned = strip_css_comments(sheet);
-            let mut rest = cleaned.as_str();
-            loop {
-                // Consume unsupported statement-form at-rules
-                // (`@charset "utf-8";`, `@import "...";`) separately:
-                // without this, the text up to the next `{` is treated as
-                // one selector, so a valid rule following the at-rule is
-                // discarded with it. A `@`-rule whose prelude ends at `{`
-                // first is block-form (e.g. `@media { ... }`) and is left
-                // for the brace-matching skip below.
-                let trimmed = rest.trim_start();
-                if trimmed.starts_with('@') {
-                    if let Some((term_idx, b';')) = first_unquoted_terminator(trimmed) {
-                        rest = &trimmed[term_idx + 1..];
-                        continue;
+            if sheet.len() > MAX_STYLESHEET_BYTES {
+                parser.diag.record(DiagKind::Truncated, "stylesheet");
+                continue;
+            }
+            aggregate = aggregate.saturating_add(sheet.len());
+            if aggregate > MAX_STYLESHEETS_AGGREGATE_BYTES {
+                parser
+                    .diag
+                    .record(DiagKind::Truncated, "stylesheets-aggregate");
+                continue;
+            }
+            let mut input = cssparser::Parser::new(sheet);
+            let mut error_heads = Vec::new();
+            for item in cssparser::StyleSheetParser::new(&mut input, &mut parser) {
+                match item {
+                    Ok(mut parsed) => rules.append(&mut parsed),
+                    Err((_, slice, _)) => {
+                        error_heads.push(declaration_head(slice));
                     }
                 }
-                let Some(open) = rest.find('{') else {
-                    break;
-                };
-                let selector_text = &rest[..open];
-                // Find the matching close brace, counting nested braces
-                // so an `@`-rule block (e.g. `@media { ... }`) is
-                // skipped whole instead of leaking its inner rules.
-                let mut depth = 0usize;
-                let mut close = None;
-                for (idx, ch) in rest[open..].char_indices() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(open + idx);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(close) = close else {
-                    // Unterminated block: nothing more can be parsed.
-                    break;
-                };
-                let declarations_text = &rest[open + 1..close];
-                rest = &rest[close + 1..];
-                if selector_text.trim().starts_with('@') {
-                    continue;
-                }
-                let declarations = parse_declarations(declarations_text);
-                if declarations.is_empty() {
-                    continue;
-                }
-                for raw_sel in selector_text.split(',') {
-                    if let Some(selector) = CssSelector::parse(raw_sel) {
-                        let specificity = selector.specificity();
-                        rules.push(CssRule {
-                            selector,
-                            specificity,
-                            order,
-                            declarations: declarations.clone(),
-                        });
-                        order += 1;
-                    }
-                }
+            }
+            for head in error_heads {
+                parser.diag.record(DiagKind::InvalidSelector, &head);
             }
         }
         Self { rules }
@@ -405,14 +744,28 @@ pub fn parse_stylesheets(sheets: &[String]) -> Stylesheet {
     Stylesheet::parse_all(sheets)
 }
 
-/// Merge stylesheet rules with an element's inline `style="..."` into one
-/// `ParsedStyle`: matched rules apply in ascending `(specificity,
-/// source_order)` order, then inline declarations apply last (highest
-/// precedence). `tag` is the element's lowercase tag name.
+/// [`parse_stylesheets`] with bounded per-epoch diagnostics.
+pub fn parse_stylesheets_with_diagnostics(
+    sheets: &[String],
+    epoch: DomEpoch,
+    diag: &mut CssDiagnostics,
+) -> Stylesheet {
+    Stylesheet::parse_all_with_diagnostics(sheets, epoch, diag)
+}
+
+/// Merge stylesheet rules with an element's inline
+/// `style="..."` into one `ParsedStyle`. Precedence tiers,
+/// lowest to highest: normal stylesheet declarations (by
+/// specificity, then source order), normal inline, `!important`
+/// stylesheet (by specificity, then source order), `!important`
+/// inline. `tag` is the element's lowercase tag name;
+/// `viewport_width` (CSS px) evaluates `@media` conditions —
+/// an explicit parameter, never a global.
 pub fn cascaded_style(
     tag: &str,
     attrs: &HashMap<String, String>,
     stylesheet: &Stylesheet,
+    viewport_width: f32,
 ) -> ParsedStyle {
     let mut style = ParsedStyle::default();
     style.aria_hidden = attrs
@@ -426,33 +779,565 @@ pub fn cascaded_style(
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
-    let mut matched: Vec<(u32, usize, &(String, String))> = Vec::new();
+    // (tier, specificity, order, declaration); inline tiers use
+    // a dummy specificity and their position in the attribute.
+    let mut matched: Vec<(u8, (u32, u32, u32), usize, &CssDeclaration)> = Vec::new();
     for rule in &stylesheet.rules {
-        if rule.selector.matches(tag, &classes, id) {
+        if rule
+            .media
+            .as_ref()
+            .is_some_and(|media| !media.matches(viewport_width))
+        {
+            continue;
+        }
+        if rule
+            .selector
+            .matches_element(tag, &classes, id, attrs.contains_key("href"))
+        {
             for decl in &rule.declarations {
-                matched.push((rule.specificity, rule.order, decl));
+                let tier = if decl.important { 2 } else { 0 };
+                matched.push((tier, rule.specificity, rule.order, decl));
             }
         }
     }
-    matched.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (_, _, (prop, value)) in matched {
-        apply_declaration(&mut style, prop, value);
+    let inline = attrs
+        .get("style")
+        .map(|raw| parse_declaration_list(raw))
+        .unwrap_or_default();
+    for (idx, decl) in inline.iter().enumerate() {
+        let tier = if decl.important { 3 } else { 1 };
+        matched.push((tier, (0, 0, 0), idx, decl));
     }
-
-    if let Some(raw) = attrs.get("style") {
-        apply_declarations(&mut style, raw);
+    matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    for (_, _, _, decl) in matched {
+        apply_declaration(&mut style, &decl.property, &decl.value);
     }
     style
 }
 
+// --- cssparser integration (PR #72) ---
+//
+// cssparser owns tokenization and rule/declaration structure;
+// we own selectors, values, and the cascade. Declaration
+// values are reconstructed from tokens (comments dropped,
+// whitespace normalised to single spaces, function/block
+// contents recursed into), which is what makes braces inside
+// strings, comments inside declarations, and escapes behave
+// per CSS Syntax L3 instead of per ad-hoc scanner.
+
+/// Collect a declaration value from tokens until the
+/// delimited parser is exhausted, splitting off a trailing
+/// `!important`. `Err(())` for a bad string/url token or a
+/// malformed `!` tail (the declaration is then skipped).
+fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
+    collect_value_depth(input, 0)
+}
+
+fn collect_value_depth(
+    input: &mut cssparser::Parser,
+    depth: usize,
+) -> Result<(String, bool), ()> {
+    if depth > MAX_VALUE_NESTING_DEPTH {
+        return Err(());
+    }
+    let mut out = String::new();
+    loop {
+        let token = match input.next_including_whitespace_and_comments() {
+            Ok(t) => t.clone(),
+            Err(_) => return Ok((out.trim().to_string(), false)),
+        };
+        match token {
+            cssparser::Token::WhiteSpace(_) | cssparser::Token::Comment(_) => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            cssparser::Token::Delim('!') => {
+                // Only `! important` may follow; anything else
+                // invalidates the declaration.
+                input.skip_whitespace();
+                match input.next_including_whitespace_and_comments() {
+                    Ok(cssparser::Token::Ident(name))
+                        if name.eq_ignore_ascii_case("important") => {}
+                    _ => return Err(()),
+                }
+                input.skip_whitespace();
+                if input.next_including_whitespace_and_comments().is_ok() {
+                    return Err(());
+                }
+                return Ok((out.trim().to_string(), true));
+            }
+            cssparser::Token::Function(name) => {
+                out.push_str(&name);
+                out.push('(');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(')');
+            }
+            cssparser::Token::ParenthesisBlock => {
+                out.push('(');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(')');
+            }
+            cssparser::Token::SquareBracketBlock => {
+                out.push('[');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(']');
+            }
+            cssparser::Token::CurlyBracketBlock => {
+                out.push('{');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push('}');
+            }
+            cssparser::Token::BadString(_) | cssparser::Token::BadUrl(_) => {
+                return Err(());
+            }
+            other => {
+                use cssparser::ToCss;
+                out.push_str(&other.to_css_string());
+            }
+        }
+    }
+}
+
+/// Declaration-list parser shared by rule blocks and inline
+/// styles. At-rules and nested qualified rules inside a
+/// declaration list are rejected (default trait impls), which
+/// is the error-recovery behaviour we want.
+struct DeclarationListParser<'d> {
+    diag: Option<&'d mut CssDiagnostics>,
+}
+
+impl<'i> cssparser::DeclarationParser<'i> for DeclarationListParser<'_> {
+    type Declaration = CssDeclaration;
+    type Error = ();
+
+    fn parse_value(
+        &mut self,
+        name: cssparser::CowRcStr<'i>,
+        input: &mut cssparser::Parser<'i>,
+        _start: &cssparser::ParserState,
+    ) -> Result<CssDeclaration, cssparser::ParseError<()>> {
+        let (value, important) =
+            collect_value(input).map_err(|_| cssparser::ParseError::unexpected_token())?;
+        if value.is_empty() {
+            return Err(cssparser::ParseError::unexpected_token());
+        }
+        let property = name.to_ascii_lowercase();
+        if let Some(diag) = self.diag.as_deref_mut() {
+            match declaration_status(&property, &value) {
+                DeclarationStatus::Supported => {}
+                DeclarationStatus::InvalidValue => {
+                    diag.record(DiagKind::InvalidDeclaration, &property);
+                }
+                DeclarationStatus::Unsupported => {
+                    diag.record(DiagKind::UnsupportedProperty, &property);
+                }
+            }
+        }
+        Ok(CssDeclaration {
+            property,
+            value,
+            important,
+        })
+    }
+}
+
+impl<'i> cssparser::AtRuleParser<'i> for DeclarationListParser<'_> {
+    type Prelude = ();
+    type AtRule = CssDeclaration;
+    type Error = ();
+}
+
+impl<'i> cssparser::QualifiedRuleParser<'i> for DeclarationListParser<'_> {
+    type Prelude = ();
+    type QualifiedRule = CssDeclaration;
+    type Error = ();
+}
+
+impl<'i> cssparser::RuleBodyItemParser<'i, CssDeclaration, ()> for DeclarationListParser<'_> {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+    fn parse_qualified(&self) -> bool {
+        false
+    }
+}
+
+/// One selector-list item from a rule prelude: either a parsed
+/// selector or the invalid head text (for diagnostics).
+enum SelectorItem {
+    Valid(CssSelector),
+    Invalid(String),
+}
+
+/// Build one selector from its prelude tokens. Interior
+/// whitespace means a combinator, which the unified grammar
+/// does not support yet; comments are ignored. Ident token
+/// values arrive escape-decoded from the tokenizer, so
+/// `.a\:b` and `.\63 afe` match the literal class names.
+fn selector_from_tokens(tokens: &[cssparser::Token]) -> SelectorItem {
+    let head = tokens
+        .iter()
+        .find_map(|t| match t {
+            cssparser::Token::Ident(name) => Some(name.to_string()),
+            cssparser::Token::IDHash(name) | cssparser::Token::Hash(name) => {
+                Some(format!("#{name}"))
+            }
+            cssparser::Token::Delim('.') => Some(".".to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let invalid = || SelectorItem::Invalid(head.clone());
+    // Trim leading/trailing whitespace; interior whitespace is
+    // a combinator (unsupported).
+    let mut toks: Vec<&cssparser::Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, cssparser::Token::Comment(_)))
+        .collect();
+    while matches!(toks.first(), Some(cssparser::Token::WhiteSpace(_))) {
+        toks.remove(0);
+    }
+    while matches!(toks.last(), Some(cssparser::Token::WhiteSpace(_))) {
+        toks.pop();
+    }
+    if toks
+        .iter()
+        .any(|t| matches!(t, cssparser::Token::WhiteSpace(_)))
+    {
+        return invalid();
+    }
+    let mut i = 0usize;
+    let mut tag: Option<String> = None;
+    let mut classes: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut link = false;
+    let mut visited = false;
+    if let Some(cssparser::Token::Ident(name)) = toks.first() {
+        tag = Some(name.to_ascii_lowercase());
+        i = 1;
+    }
+    while i < toks.len() {
+        match toks[i] {
+            cssparser::Token::Delim('.') => match toks.get(i + 1) {
+                Some(cssparser::Token::Ident(name)) => {
+                    classes.push(name.to_string());
+                    i += 2;
+                }
+                _ => return invalid(),
+            },
+            cssparser::Token::IDHash(name) | cssparser::Token::Hash(name) => {
+                ids.push(name.to_string());
+                i += 1;
+            }
+            cssparser::Token::Colon => match toks.get(i + 1) {
+                Some(cssparser::Token::Ident(name))
+                    if name.eq_ignore_ascii_case("link") =>
+                {
+                    link = true;
+                    i += 2;
+                }
+                Some(cssparser::Token::Ident(name))
+                    if name.eq_ignore_ascii_case("visited") =>
+                {
+                    visited = true;
+                    i += 2;
+                }
+                _ => return invalid(),
+            },
+            _ => return invalid(),
+        }
+    }
+    match CssSelector::from_parts(tag, classes, ids, link, visited) {
+        Some(sel) => SelectorItem::Valid(sel),
+        None => invalid(),
+    }
+}
+
+/// Collect a qualified-rule prelude (selector list) as token
+/// groups split on top-level commas. Function/block tokens in
+/// the prelude (e.g. `:not(...)`) have their contents skipped
+/// by the tokenizer; the selector then fails to parse and is
+/// reported invalid, siblings unaffected.
+fn collect_selector_list(input: &mut cssparser::Parser) -> Vec<SelectorItem> {
+    let mut groups: Vec<Vec<cssparser::Token>> = vec![Vec::new()];
+    loop {
+        match input.next_including_whitespace_and_comments() {
+            Ok(cssparser::Token::Comma) => groups.push(Vec::new()),
+            Ok(token) => groups
+                .last_mut()
+                .expect("at least one group")
+                .push(token.clone()),
+            Err(_) => break,
+        }
+    }
+    groups.iter().map(|g| selector_from_tokens(g)).collect()
+}
+
+/// Collect an at-rule prelude as normalised text (for
+/// `@media` query parsing and diagnostic keys).
+fn collect_prelude_text(input: &mut cssparser::Parser) -> String {
+    collect_value(input).map(|(text, _)| text).unwrap_or_default()
+}
+
+enum AtPrelude {
+    /// `@charset`: silently ignored (the net layer owns
+    /// charset handling).
+    Charset,
+    /// `@media <query>`: inner rules carry the condition.
+    Media(String),
+    /// Any other at-rule: skipped whole.
+    Unsupported(String),
+}
+
+/// Stylesheet rule parser: qualified rules become `CssRule`s
+/// (one per valid selector in the list); `@media` blocks
+/// recurse with the condition attached; other at-rules are
+/// skipped whole and recorded.
+struct SheetParser<'d> {
+    order: usize,
+    rules_emitted: usize,
+    media_stack: Vec<MediaQuery>,
+    diag: &'d mut CssDiagnostics,
+}
+
+impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser<'_> {
+    type Prelude = Vec<SelectorItem>;
+    type QualifiedRule = Vec<CssRule>;
+    type Error = ();
+
+    fn parse_prelude(
+        &mut self,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<SelectorItem>, cssparser::ParseError<()>> {
+        Ok(collect_selector_list(input))
+    }
+
+    fn parse_block(
+        &mut self,
+        prelude: Vec<SelectorItem>,
+        _start: &cssparser::ParserState,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
+        let mut declarations = Vec::new();
+        let mut error_heads = Vec::new();
+        let mut declarations_truncated = 0u32;
+        {
+            let mut decl_parser = DeclarationListParser {
+                diag: Some(&mut *self.diag),
+            };
+            for item in cssparser::RuleBodyParser::new(input, &mut decl_parser) {
+                match item {
+                    Ok(decl) => {
+                        if declarations.len() >= MAX_DECLARATIONS_PER_RULE {
+                            declarations_truncated += 1;
+                        } else {
+                            declarations.push(decl);
+                        }
+                    }
+                    Err((_, slice, _)) => {
+                        error_heads.push(declaration_head(slice));
+                    }
+                }
+            }
+        }
+        for head in error_heads {
+            self.diag.record(DiagKind::InvalidDeclaration, &head);
+        }
+        for _ in 0..declarations_truncated {
+            self.diag.record(DiagKind::Truncated, "declarations");
+        }
+        let mut rules = Vec::new();
+        for item in prelude {
+            // Invalid selectors are skipped and recorded; valid
+            // siblings in the list still apply.
+            if let SelectorItem::Invalid(head) = &item {
+                self.diag.record(DiagKind::InvalidSelector, head);
+                continue;
+            }
+            if let SelectorItem::Valid(selector) = item {
+                if self.rules_emitted >= MAX_CSS_RULES {
+                    self.diag.record(DiagKind::Truncated, "rules");
+                    continue;
+                }
+                self.rules_emitted += 1;
+                let specificity = selector.specificity();
+                let media = self
+                    .media_stack
+                    .iter()
+                    .fold(None::<MediaQuery>, |acc, query| {
+                        Some(match acc {
+                            None => query.clone(),
+                            Some(prev) => prev.and(query),
+                        })
+                    });
+                rules.push(CssRule {
+                    selector,
+                    specificity,
+                    order: self.order,
+                    declarations: declarations.clone(),
+                    media,
+                });
+                self.order += 1;
+            }
+        }
+        Ok(rules)
+    }
+}
+
+impl<'i> cssparser::AtRuleParser<'i> for SheetParser<'_> {
+    type Prelude = AtPrelude;
+    type AtRule = Vec<CssRule>;
+    type Error = ();
+
+    fn parse_prelude(
+        &mut self,
+        name: cssparser::CowRcStr<'i>,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<AtPrelude, cssparser::ParseError<()>> {
+        let prelude_text = collect_prelude_text(input);
+        if name.eq_ignore_ascii_case("charset") {
+            Ok(AtPrelude::Charset)
+        } else if name.eq_ignore_ascii_case("media") {
+            Ok(AtPrelude::Media(prelude_text))
+        } else {
+            Ok(AtPrelude::Unsupported(name.to_ascii_lowercase()))
+        }
+    }
+
+    fn rule_without_block(
+        &mut self,
+        prelude: AtPrelude,
+        _start: &cssparser::ParserState,
+    ) -> Result<Vec<CssRule>, ()> {
+        // `@charset` silent; other statement at-rules are
+        // skipped and recorded (no `@import` fetching: network
+        // stays in net + policy).
+        match prelude {
+            AtPrelude::Charset => {}
+            AtPrelude::Media(query_text) => {
+                // `@media ...;` without a block: nothing to
+                // apply, but an unknown query is still recorded.
+                let (_, unknown) = parse_media_query(&query_text);
+                if let Some(head) = unknown {
+                    self.diag.record(DiagKind::UnsupportedMediaQuery, &head);
+                }
+            }
+            AtPrelude::Unsupported(name) => {
+                self.diag.record(DiagKind::UnsupportedAtRule, &name);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn parse_block(
+        &mut self,
+        prelude: AtPrelude,
+        _start: &cssparser::ParserState,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
+        match prelude {
+            AtPrelude::Charset => Ok(Vec::new()),
+            AtPrelude::Media(query_text) => {
+                if self.media_stack.len() >= MAX_MEDIA_DEPTH {
+                    self.diag.record(DiagKind::Truncated, "media-depth");
+                    return Ok(Vec::new());
+                }
+                let (query, unknown) = parse_media_query(&query_text);
+                if let Some(head) = unknown {
+                    self.diag.record(DiagKind::UnsupportedMediaQuery, &head);
+                }
+                self.media_stack.push(query);
+                let mut rules = Vec::new();
+                let mut error_heads = Vec::new();
+                for item in cssparser::StyleSheetParser::new(input, &mut *self) {
+                    match item {
+                        Ok(mut parsed) => rules.append(&mut parsed),
+                        Err((_, slice, _)) => {
+                            error_heads.push(declaration_head(slice));
+                        }
+                    }
+                }
+                self.media_stack.pop();
+                for head in error_heads {
+                    self.diag.record(DiagKind::InvalidSelector, &head);
+                }
+                Ok(rules)
+            }
+            AtPrelude::Unsupported(name) => {
+                // Skipped whole (the delimited parser discards
+                // the unconsumed remainder) and recorded.
+                self.diag.record(DiagKind::UnsupportedAtRule, &name);
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
 /// Resolve inherited properties against the nearest resolved ancestor.
-pub fn resolve_style(parsed: ParsedStyle, parent: Option<&ResolvedStyle>) -> ResolvedStyle {
+pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) -> ResolvedStyle {
     let parent_opacity = parent.map(|p| p.effective_opacity).unwrap_or(1.0);
     let effective_opacity = parent_opacity * parsed.opacity.unwrap_or(1.0);
-    let font_size_px = parsed
-        .font_size_px
-        .or_else(|| parent.map(|p| p.font_size_px))
-        .unwrap_or(DEFAULT_FONT_SIZE_PX);
+    let parent_font = parent.map(|p| p.font_size_px).unwrap_or(DEFAULT_FONT_SIZE_PX);
+    // `font-size` in em/% is relative to the parent, rem to
+    // the root default; every other em length below is
+    // relative to this element's own resolved font size.
+    let font_size_px = match parsed.font_size_spec {
+        Some(LengthSpec::Em(em)) => parent_font * em,
+        Some(LengthSpec::Percent(frac)) => parent_font * frac,
+        Some(LengthSpec::Rem(rem)) => DEFAULT_FONT_SIZE_PX * rem,
+        Some(LengthSpec::Px(px)) => px,
+        _ => parsed.font_size_px.unwrap_or(parent_font),
+    };
+    let resolve_len = |len: LengthSpec| match len {
+        LengthSpec::Em(em) => LengthSpec::Px(font_size_px * em),
+        LengthSpec::Rem(rem) => LengthSpec::Px(DEFAULT_FONT_SIZE_PX * rem),
+        other => other,
+    };
+    let resolve_dim = |dim: Option<DimensionSpec>| {
+        dim.map(|dim| match dim {
+            DimensionSpec::Em(em) => DimensionSpec::Length(font_size_px * em),
+            DimensionSpec::Rem(rem) => {
+                DimensionSpec::Length(DEFAULT_FONT_SIZE_PX * rem)
+            }
+            other => other,
+        })
+    };
+    parsed.padding = parsed.padding.map(resolve_len);
+    parsed.margin = parsed.margin.map(resolve_len);
+    parsed.gap = parsed.gap.map(resolve_len);
+    parsed.border_radius = parsed.border_radius.map(resolve_len);
+    parsed.width = resolve_dim(parsed.width);
+    parsed.height = resolve_dim(parsed.height);
+    parsed.max_width = resolve_dim(parsed.max_width);
+    parsed.min_width = resolve_dim(parsed.min_width);
     let text_color = parsed
         .color
         .or_else(|| parent.map(|p| p.text_color))
@@ -490,7 +1375,20 @@ pub fn parse_length(value: &str) -> Option<LengthSpec> {
     let v = value.trim();
     if let Some(pct) = v.strip_suffix('%') {
         let n: f32 = pct.parse().ok()?;
+        if n < 0.0 {
+            return None;
+        }
         Some(LengthSpec::Percent((n / 100.0).clamp(0.0, 10.0)))
+    } else if let Some(rem) = v.strip_suffix("rem") {
+        rem.parse::<f32>()
+            .ok()
+            .filter(|n| *n >= 0.0)
+            .map(LengthSpec::Rem)
+    } else if let Some(em) = v.strip_suffix("em") {
+        em.parse::<f32>()
+            .ok()
+            .filter(|n| *n >= 0.0)
+            .map(LengthSpec::Em)
     } else {
         parse_px(v).map(LengthSpec::Px)
     }
@@ -504,14 +1402,27 @@ pub fn parse_dimension(value: &str) -> Option<DimensionSpec> {
     match parse_length(v) {
         Some(LengthSpec::Px(n)) => Some(DimensionSpec::Length(n)),
         Some(LengthSpec::Percent(p)) => Some(DimensionSpec::Percent(p)),
-        None => None,
+        Some(LengthSpec::Em(em)) => Some(DimensionSpec::Em(em)),
+        Some(LengthSpec::Rem(rem)) => Some(DimensionSpec::Rem(rem)),
+        _ => None,
     }
 }
 
 /// CSS 1-4 value shorthand: `a` | `a b` | `a b c` | `a b c d`.
-fn parse_spacing(value: &str) -> Option<Spacing> {
+/// `auto` components are accepted only when `allow_auto`
+/// (margins); padding `auto` invalidates the declaration.
+fn parse_spacing(value: &str, allow_auto: bool) -> Option<Spacing> {
     let parts: Vec<&str> = value.split_whitespace().collect();
-    let vals: Option<Vec<LengthSpec>> = parts.iter().map(|p| parse_length(p)).collect();
+    let vals: Option<Vec<LengthSpec>> = parts
+        .iter()
+        .map(|p| {
+            if allow_auto && *p == "auto" {
+                Some(LengthSpec::Auto)
+            } else {
+                parse_length(p)
+            }
+        })
+        .collect();
     let vals = vals?;
     Some(match vals.len() {
         1 => [vals[0]; 4],

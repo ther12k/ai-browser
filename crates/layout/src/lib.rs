@@ -188,10 +188,20 @@ mod tests {
         assert_eq!(sheet.rules.len(), 1, "the span rule must survive, got {:?}", sheet.rules);
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("span".to_string()));
 
-        // A block-form at-rule is still skipped whole, and the rule after
-        // it is still parsed.
+        // A block-form at-rule's inner rules are parsed with
+        // their condition attached (PR #72 @media), and the
+        // rule after it is still parsed. An unsupported
+        // block at-rule is still skipped whole.
         let sheet = Stylesheet::parse(
             "@media screen { div { color: #0000ff; } } p { color: #00ff00; }",
+        );
+        assert_eq!(sheet.rules.len(), 2, "media rule + p rule, got {:?}", sheet.rules);
+        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("div".to_string()));
+        assert!(sheet.rules[0].media.is_some(), "div rule carries the @media condition");
+        assert_eq!(sheet.rules[1].selector, CssSelector::Tag("p".to_string()));
+        assert!(sheet.rules[1].media.is_none());
+        let sheet = Stylesheet::parse(
+            "@font-face { font-family: x; } p { color: #00ff00; }",
         );
         assert_eq!(sheet.rules.len(), 1, "only the p rule must survive, got {:?}", sheet.rules);
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
@@ -379,6 +389,29 @@ mod tests {
         assert_eq!(
             history.diff_since(DomEpoch(1)),
             Err(DiffError::EpochExpired { oldest_available: DomEpoch(2) })
+        );
+    }
+
+    #[test]
+    fn margin_auto_max_width_card_centers_in_viewport() {
+        // example.com card shape: max-width + margin auto must
+        // centre horizontally via taffy, not hug the left edge.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<html><head><style>div { max-width: 600px; margin: 20px auto; padding: 20px; }</style></head>\
+             <body><div id=\"card\">Card</div></body></html>",
+        );
+        let card = doc.get_element_by_id("card").expect("card node");
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        // Boxes are emitted in arena order (id == arena index).
+        let card_box = &tree.boxes[card.0];
+        let vp = viewport();
+        let left_gap = card_box.border_box.x;
+        let right_gap = vp.width - (card_box.border_box.x + card_box.border_box.width);
+        assert!(
+            (left_gap - right_gap).abs() < 2.0 && left_gap > 100.0,
+            "card must centre: left_gap={left_gap} right_gap={right_gap} box={:?}",
+            card_box.border_box
         );
     }
 

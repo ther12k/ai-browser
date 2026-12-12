@@ -5,6 +5,7 @@
 //! `DomNodeId`, `NodeKind` re-exported at the crate root).
 
 mod arena;
+pub mod diagnostics;
 mod element;
 mod html_parser;
 mod semantic;
@@ -13,6 +14,7 @@ pub mod style_parser;
 mod traversal;
 
 pub use arena::{Document, DomNode, DomNodeId, NodeKind};
+pub use diagnostics::{CssDiagnostics, Diag, DiagKind};
 pub use selector::CssSelector;
 pub use style_parser::Rgba;
 

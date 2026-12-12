@@ -219,7 +219,8 @@ fn get_element_by_id_ignores_detached_nodes_and_query_selector_finds_connected()
     );
 
     // Empty and unsupported complex selectors return None cleanly.
-    for bad in ["", "#", ".", "div.card", "div p", "div > p", "p.note", "[id=card]", "p:first-child", "*"] {
+    // (Compound `div.card` / `p.note` became supported in PR #72.)
+    for bad in ["", "#", ".", "div p", "div > p", "[id=card]", "p:first-child", "*"] {
         assert_eq!(
             doc.query_selector(bad),
             None,
@@ -735,4 +736,568 @@ fn selector_unicode_id_class_query_matches_and_cascade_parse() {
     assert_eq!(sheet.rules.len(), 1);
     // ASCII punctuation still rejected.
     assert!(crate::CssSelector::parse("#a$b").is_none());
+}
+
+#[test]
+fn selector_compound_tag_class_matches_only_both() {
+    let sel = crate::CssSelector::parse("div.card").expect("compound parses");
+    assert!(sel.matches("div", &["card", "wide"], None));
+    assert!(!sel.matches("span", &["card"], None), "tag must match");
+    assert!(!sel.matches("div", &["wide"], None), "class must match");
+    let sel = crate::CssSelector::parse("div#hero.card").expect("compound parses");
+    assert!(sel.matches("DIV", &["card"], Some("hero")));
+    assert!(!sel.matches("div", &["card"], Some("other")));
+    assert_eq!(sel.specificity(), (1, 1, 1));
+    // Eleven classes must not beat one id (tuple, not 1/10/100).
+    let many = crate::CssSelector::parse(".a.b.c.d.e.f.g.h.i.j.k").expect("classes parse");
+    assert!(many.specificity() < crate::CssSelector::parse("#x").unwrap().specificity());
+    assert!(crate::CssSelector::parse("div .card").is_none(), "combinators deferred");
+    assert!(crate::CssSelector::parse("a:hover").is_none(), "other pseudo-classes unsupported");
+}
+
+#[test]
+fn cascade_id_beats_class_beats_tag_regardless_of_order() {
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    // Highest specificity first in source order: order must not rescue tag/class.
+    let sheet = Stylesheet::parse(
+        "#cta { width: 160px; } .primary { width: 120px; } button { width: 80px; }",
+    );
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("class".to_string(), "primary".to_string());
+    let style = cascaded_style("button", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(160.0)));
+    attrs.remove("id");
+    let style = cascaded_style("button", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(120.0)));
+    attrs.remove("class");
+    let style = cascaded_style("button", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(crate::style_parser::DimensionSpec::Length(80.0)));
+}
+
+#[test]
+fn cascade_equal_specificity_later_rule_wins() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(".a { width: 10px; } .b { width: 20px; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("class".to_string(), "a b".to_string());
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(20.0))
+    );
+}
+
+#[test]
+fn cascade_inline_style_beats_stylesheet_id() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("#cta { width: 160px; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("style".to_string(), "width: 42px".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(42.0))
+    );
+}
+
+#[test]
+fn query_selector_and_cascade_share_selector_grammar() {
+    // Regression for the unification: a compound selector must
+    // behave identically in querySelector and in the cascade.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div class=\"card\">a</div><span class=\"card\">b</span>",
+    );
+    let div = doc.query_selector("div.card").expect("compound query matches div");
+    assert!(doc.matches_selector(div, "div.card"));
+    assert_eq!(doc.query_selector("span.card").map(|n| n != div), Some(true));
+    let sheet = crate::style_parser::Stylesheet::parse("div.card { width: 33px; }");
+    assert_eq!(sheet.rules.len(), 1);
+    assert!(sheet.rules[0].selector.matches("div", &["card"], None));
+    assert!(!sheet.rules[0].selector.matches("span", &["card"], None));
+}
+
+#[test]
+fn stylesheet_brace_inside_string_does_not_end_rule() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    // A `}` inside a quoted string must not close the block:
+    // the width after it still applies, and the next rule parses.
+    let sheet = Stylesheet::parse(
+        "div { content: \"} ; {\"; width: 44px; } p { width: 55px; }",
+    );
+    let attrs = HashMap::new();
+    assert_eq!(cascaded_style("div", &attrs, &sheet, 1280.0).width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(cascaded_style("p", &attrs, &sheet, 1280.0).width, Some(DimensionSpec::Length(55.0)));
+}
+
+#[test]
+fn stylesheet_comment_inside_declaration_is_ignored() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { width: /* wide */ 44px /* px */; /* height: 1px; */ height: 22px; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+}
+
+#[test]
+fn stylesheet_escaped_char_in_ident_is_decoded() {
+    // `.a\:b` is the class literally named `a:b`; `.\63 afe`
+    // is class `cafe`. Both must match via the cascade and
+    // via querySelector's string grammar.
+    let sheet = crate::style_parser::Stylesheet::parse(
+        r".a\:b { width: 11px; } .\63 afe { width: 22px; }",
+    );
+    assert_eq!(sheet.rules.len(), 2, "rules: {:?}", sheet.rules);
+    assert!(sheet.rules[0].selector.matches("div", &["a:b"], None));
+    assert!(sheet.rules[1].selector.matches("div", &["cafe"], None));
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div class=\"a:b\">x</div>",
+    );
+    assert!(doc.query_selector(r".a\:b").is_some());
+}
+
+#[test]
+fn stylesheet_unclosed_block_recovers_at_eof() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { width: 44px; height: 22px;");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+}
+
+#[test]
+fn stylesheet_invalid_declaration_skipped_siblings_apply() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: ; height: 22px; bogus; color: #ff0000; }",
+    );
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.width, None);
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+    assert_eq!(style.color.map(|c| c.r), Some(255));
+}
+
+#[test]
+fn cascade_important_declaration_beats_inline_normal() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("#cta { width: 160px !important; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("style".to_string(), "width: 42px".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(160.0)),
+        "stylesheet !important beats normal inline"
+    );
+    attrs.insert("style".to_string(), "width: 42px !important".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(42.0)),
+        "inline !important beats stylesheet !important"
+    );
+}
+
+#[test]
+fn selector_list_one_invalid_keeps_valid_siblings() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    // Deliberate deviation from CSS L3 (whole list dropped):
+    // `a:hover` is outside the grammar, `a` still applies.
+    let sheet = Stylesheet::parse("a:hover, a { width: 33px; }");
+    assert_eq!(sheet.rules.len(), 1);
+    assert_eq!(
+        cascaded_style("a", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(33.0))
+    );
+}
+
+#[test]
+fn diagnostics_unknown_property_recorded_not_fatal() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use ipc_proto::types::DomEpoch;
+    use std::collections::HashMap;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(
+        "div { frobnicate: yes; width: banana; width: 44px; } @import \"x.css\"; @font-face { font-family: x; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    // Parsing and cascade still work; nothing was fatal.
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(44.0))
+    );
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "frobnicate"), 1);
+    assert_eq!(diag.count_of(DiagKind::InvalidDeclaration, "width"), 1);
+    assert_eq!(diag.count_of(DiagKind::UnsupportedAtRule, "import"), 1);
+    assert_eq!(diag.count_of(DiagKind::UnsupportedAtRule, "font-face"), 1);
+    // @charset is silent.
+    let mut diag2 = CssDiagnostics::new(DomEpoch(1));
+    let _ = Stylesheet::parse_with_diagnostics(
+        "@charset \"utf-8\"; div { width: 1px; }",
+        DomEpoch(1),
+        &mut diag2,
+    );
+    diag2.assert_no_diagnostics();
+}
+
+#[test]
+fn diagnostics_cap_256_unique_keys_then_truncated_counter() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind, MAX_DIAGNOSTIC_ENTRIES};
+    use ipc_proto::types::DomEpoch;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    for i in 0..300 {
+        diag.record(DiagKind::UnsupportedProperty, &format!("prop-{i}"));
+    }
+    // Duplicates bump count, not entries.
+    diag.record(DiagKind::UnsupportedProperty, "prop-0");
+    assert_eq!(diag.entries().len(), MAX_DIAGNOSTIC_ENTRIES);
+    assert_eq!(diag.dropped(), 44);
+    assert!(diag.is_truncated());
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "prop-0"), 2);
+    // Keys are capped at 64 bytes.
+    let mut diag2 = CssDiagnostics::new(DomEpoch(1));
+    diag2.record(DiagKind::UnsupportedProperty, &"x".repeat(500));
+    assert!(diag2.entries()[0].key.len() <= 64);
+}
+
+#[test]
+fn diagnostics_reset_on_new_epoch() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::Stylesheet;
+    use ipc_proto::types::DomEpoch;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let _ = Stylesheet::parse_with_diagnostics(
+        "div { frobnicate: yes; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert!(!diag.is_empty());
+    // Same epoch accumulates.
+    let _ = Stylesheet::parse_with_diagnostics(
+        "p { frobnicate: yes; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert_eq!(diag.count_of(DiagKind::UnsupportedProperty, "frobnicate"), 2);
+    // New epoch resets: diagnostics do not cross navigation.
+    let _ = Stylesheet::parse_with_diagnostics(
+        "div { width: 1px; }",
+        DomEpoch(2),
+        &mut diag,
+    );
+    diag.assert_no_diagnostics();
+    assert_eq!(diag.epoch(), DomEpoch(2));
+}
+
+#[test]
+fn stylesheet_oversized_input_rejected_whole_with_diagnostic() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{Stylesheet, MAX_CSS_RULES, MAX_STYLESHEET_BYTES};
+    use ipc_proto::types::DomEpoch;
+    // Hostile: one sheet past the byte cap (rejected whole,
+    // not prefix-parsed) plus 100k tiny rules in a second
+    // sheet (rule cap stops emission). Bounded throughout.
+    let oversized = format!("div {{ width: 1px; }} /* {} */", "x".repeat(MAX_STYLESHEET_BYTES));
+    let mut many_rules = String::new();
+    for i in 0..100_000 {
+        many_rules.push_str(&format!(".c{i} {{ width: 1px; }}"));
+    }
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_all_with_diagnostics(
+        &[oversized, many_rules],
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert!(
+        sheet.rules.len() <= MAX_CSS_RULES,
+        "rules capped, got {}",
+        sheet.rules.len()
+    );
+    assert!(
+        !sheet.rules.iter().any(|r| r.selector == crate::CssSelector::Tag("div".into())),
+        "oversized sheet rejected whole: its div rule must not appear"
+    );
+    assert!(diag.has_kind(DiagKind::Truncated));
+    assert!(diag.entries().len() <= 256);
+}
+
+#[test]
+fn media_max_width_matches_below_viewport_only() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; } \
+         @media (max-width: 600px) { div { width: 50px; } } \
+         @media (min-width: 601px) and (max-width: 900px) { div { height: 10px; } }",
+    );
+    let attrs = HashMap::new();
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 500.0).width,
+        Some(DimensionSpec::Length(50.0)),
+        "max-width rule applies below the breakpoint"
+    );
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "max-width rule does not apply above the breakpoint"
+    );
+    assert_eq!(
+        cascaded_style("div", &attrs, &sheet, 800.0).height,
+        Some(DimensionSpec::Length(10.0)),
+        "and-combined range matches inside it"
+    );
+    assert_eq!(cascaded_style("div", &attrs, &sheet, 1280.0).height, None);
+    assert_eq!(cascaded_style("div", &attrs, &sheet, 500.0).height, None);
+}
+
+#[test]
+fn media_unknown_query_never_matches_and_reports_diagnostic() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use ipc_proto::types::DomEpoch;
+    use std::collections::HashMap;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(
+        "@media (hover: hover) { div { width: 50px; } } div { width: 100px; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 500.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "unknown media feature never matches"
+    );
+    assert_eq!(diag.count_of(DiagKind::UnsupportedMediaQuery, "hover"), 1);
+}
+
+#[test]
+fn margin_auto_horizontal_centers_via_spacing_auto() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { margin: 20px auto; max-width: 600px; } p { margin-left: auto; margin-right: auto; }",
+    );
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(
+        style.margin,
+        [LengthSpec::Px(20.0), LengthSpec::Auto, LengthSpec::Px(20.0), LengthSpec::Auto]
+    );
+    assert_eq!(
+        style.max_width,
+        Some(crate::style_parser::DimensionSpec::Length(600.0))
+    );
+    let style = cascaded_style("p", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.margin[1], LengthSpec::Auto);
+    assert_eq!(style.margin[3], LengthSpec::Auto);
+    // Padding auto is invalid and must not become Auto.
+    let sheet = Stylesheet::parse("div { padding: auto; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.padding, [LengthSpec::Px(0.0); 4]);
+}
+
+#[test]
+fn length_em_resolves_against_parent_font_size() {
+    use crate::style_parser::{parse_style, resolve_style, LengthSpec};
+    use std::collections::HashMap;
+    let mut parent_attrs = HashMap::new();
+    parent_attrs.insert("style".to_string(), "font-size: 20px".to_string());
+    let parent = resolve_style(parse_style(&parent_attrs), None);
+    assert_eq!(parent.font_size_px, 20.0);
+    // Inherited font size: margin 2em = 40px.
+    let mut attrs = HashMap::new();
+    attrs.insert("style".to_string(), "margin: 2em; width: 10rem".to_string());
+    let child = resolve_style(parse_style(&attrs), Some(&parent));
+    assert_eq!(child.parsed.margin, [LengthSpec::Px(40.0); 4]);
+    assert_eq!(
+        child.parsed.width,
+        Some(crate::style_parser::DimensionSpec::Length(160.0)),
+        "rem resolves against the 16px root"
+    );
+    // font-size em is relative to the parent; other em
+    // lengths then use the element's own font size.
+    let mut attrs = HashMap::new();
+    attrs.insert(
+        "style".to_string(),
+        "font-size: 1.5em; margin: 1em".to_string(),
+    );
+    let child = resolve_style(parse_style(&attrs), Some(&parent));
+    assert_eq!(child.font_size_px, 30.0);
+    assert_eq!(child.parsed.margin, [LengthSpec::Px(30.0); 4]);
+}
+
+#[test]
+fn border_radius_parsed_and_cascaded() {
+    use crate::style_parser::{cascaded_style, LengthSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { border-radius: 8px; } .card { border-radius: 0.5em; }",
+    );
+    let mut attrs = HashMap::new();
+    attrs.insert("class".to_string(), "card".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.border_radius, Some(LengthSpec::Em(0.5)));
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.border_radius, Some(LengthSpec::Px(8.0)));
+}
+
+#[test]
+fn stylesheet_deeply_nested_media_capped_without_stack_overflow() {
+    use crate::diagnostics::{CssDiagnostics, DiagKind};
+    use crate::style_parser::{Stylesheet, MAX_MEDIA_DEPTH};
+    use ipc_proto::types::DomEpoch;
+    let depth = MAX_MEDIA_DEPTH + 40;
+    let mut css = String::new();
+    for _ in 0..depth {
+        css.push_str("@media screen { ");
+    }
+    css.push_str("div { width: 1px; }");
+    for _ in 0..depth {
+        css.push_str(" }");
+    }
+    css.push_str(" p { width: 2px; }");
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(&css, DomEpoch(1), &mut diag);
+    assert!(diag.has_kind(DiagKind::Truncated), "depth cap recorded");
+    assert!(
+        sheet.rules.iter().any(|r| r.selector == crate::CssSelector::Tag("p".into())),
+        "rule after the nested block still parses"
+    );
+    assert!(
+        !sheet.rules.iter().any(|r| r.selector == crate::CssSelector::Tag("div".into())),
+        "rule past the depth cap is skipped"
+    );
+}
+
+#[test]
+fn selector_link_visited_example_com_rule_zero_diagnostics() {
+    // Mailbox prep-#72 refinement: example.com literally uses
+    // `a:link, a:visited { color: #38488f; }`. :link must
+    // style <a href>, :visited is recognised but never
+    // matches, and neither emits a diagnostic (the #73 golden
+    // fixture gate is zero diagnostics).
+    use crate::diagnostics::CssDiagnostics;
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use ipc_proto::types::DomEpoch;
+    use std::collections::HashMap;
+    let mut diag = CssDiagnostics::new(DomEpoch(1));
+    let sheet = Stylesheet::parse_with_diagnostics(
+        "a:link, a:visited { color: #38488f; }",
+        DomEpoch(1),
+        &mut diag,
+    );
+    diag.assert_no_diagnostics();
+    assert_eq!(sheet.rules.len(), 2);
+    let mut attrs = HashMap::new();
+    attrs.insert("href".to_string(), "https://example.test/".to_string());
+    let style = cascaded_style("a", &attrs, &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| (c.r, c.g, c.b)), Some((0x38, 0x48, 0x8f)));
+    // No href: :link does not match, :visited never does.
+    let style = cascaded_style("a", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color, None);
+    // querySelector shares the grammar.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<a href=\"/x\">link</a><a>plain</a>",
+    );
+    assert!(doc.query_selector("a:link").is_some());
+    assert!(doc.query_selector("a:visited").is_none());
+}
+
+#[test]
+fn cascade_invalid_declaration_preserves_valid_fallback() {
+    // Dot PR #72 P2: invalid values are dropped, not applied
+    // as resets — in stylesheet and inline paths alike.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; max-width: 480px; color: #ff0000; } \
+         .x { width: banana; max-width: banana; color: banana; }",
+    );
+    let mut attrs = HashMap::new();
+    attrs.insert("class".to_string(), "x".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(100.0)));
+    assert_eq!(style.max_width, Some(DimensionSpec::Length(480.0)));
+    assert_eq!(style.color.map(|c| c.r), Some(255));
+    // Inline invalid does not erase the stylesheet winner.
+    attrs.insert("style".to_string(), "width: banana".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(100.0)));
+    // Valid resets still reset.
+    attrs.insert(
+        "style".to_string(),
+        "width: auto; max-width: none".to_string(),
+    );
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, None);
+    assert_eq!(style.max_width, None);
+}
+
+#[test]
+fn selector_standalone_link_pseudo_matches_anchor_with_href() {
+    // Dot PR #72 P2: `:link` alone is a valid compound.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sel = crate::CssSelector::parse(":link").expect("standalone :link parses");
+    assert!(sel.matches_element("a", &[], None, true));
+    assert!(!sel.matches_element("a", &[], None, false));
+    assert!(!sel.matches_element("div", &[], None, true));
+    let visited = crate::CssSelector::parse(":visited").expect(":visited parses");
+    assert!(!visited.matches_element("a", &[], None, true));
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<a href=\"/x\">link</a><a>plain</a>",
+    );
+    let found = doc.query_selector(":link").expect("querySelector :link");
+    assert_eq!(doc.inner_text(found), "link");
+    assert!(doc.query_selector(":visited").is_none());
+    let sheet = Stylesheet::parse(":link { color: #38488f; }");
+    assert_eq!(sheet.rules.len(), 1);
+    let mut attrs = HashMap::new();
+    attrs.insert("href".to_string(), "/x".to_string());
+    let style = cascaded_style("a", &attrs, &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| (c.r, c.g, c.b)), Some((0x38, 0x48, 0x8f)));
+    let style = cascaded_style("a", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color, None);
+}
+
+#[test]
+fn stylesheet_deeply_nested_value_rejected_siblings_apply() {
+    // Dot PR #72 re-review P2: value reconstruction recursion
+    // is explicitly bounded; over-limit input is rejected
+    // cleanly and subsequent declarations/rules still apply.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let deep = format!("{}1px{}", "f(".repeat(1000), ")".repeat(1000));
+    let css = format!(
+        "div {{ width: {deep}; height: 22px; }} p {{ width: 33px; }}"
+    );
+    let sheet = Stylesheet::parse(&css);
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.width, None, "over-limit nested value rejected");
+    assert_eq!(
+        style.height,
+        Some(DimensionSpec::Length(22.0)),
+        "sibling declaration still applies"
+    );
+    assert_eq!(
+        cascaded_style("p", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(33.0)),
+        "subsequent rule still applies"
+    );
+    // Reasonable nesting (rgb()) is unaffected.
+    let sheet = Stylesheet::parse("div { color: rgb(255, 0, 0); }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| c.r), Some(255));
 }

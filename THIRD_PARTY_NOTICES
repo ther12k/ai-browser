@@ -1,0 +1,21 @@
+Third-party notices for A Browser.
+
+This file records dependencies whose licenses require or
+deserve explicit notice beyond the workspace MIT OR
+Apache-2.0 license. Ordinary MIT/Apache-2.0 crates are not
+listed exhaustively; see Cargo.lock for the full graph.
+
+cssparser 0.38.0 (crates/dom_css only, PR #72)
+  License: MPL-2.0 (Mozilla Public License 2.0)
+  Source: https://github.com/servo/rust-cssparser
+  Used unmodified as a dependency (tokenizer/parser).
+  MPL-2.0 is file-level copyleft; no cssparser source files
+  are modified or vendored in this repository.
+
+cssparser-macros 0.7.1, dtoa-short 0.3.5 (transitive via cssparser)
+  License: MPL-2.0
+  Used unmodified as transitive dependencies.
+
+html5ever 0.40 (crates/dom_css only, PR #71)
+  License: MIT OR Apache-2.0
+  Source: https://github.com/servo/html5ever

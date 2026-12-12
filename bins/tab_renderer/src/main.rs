@@ -4,7 +4,7 @@ use std::env;
 use std::path::PathBuf;
 
 use compositor::shm::ShmFrameStore;
-use dom_css::Document;
+use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, IpcEnvelope, MouseButton, RendererToShell,
@@ -154,6 +154,9 @@ struct RendererState {
     viewport: Rect,
     scroll_offset: (f32, f32),
     epoch: DomEpoch,
+    /// Bounded per-epoch CSS diagnostics (local telemetry,
+    /// never sent over IPC).
+    css_diagnostics: CssDiagnostics,
 }
 
 /// Resolve a clicked `href` against the current document URL. Only
@@ -176,7 +179,13 @@ impl RendererState {
             "about:blank",
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
         );
-        let layout_tree = SemanticExtractor::layout_document(&doc, viewport);
+        let mut css_diagnostics = CssDiagnostics::new(DomEpoch(1));
+        let layout_tree = SemanticExtractor::layout_document_with_diagnostics(
+            &doc,
+            viewport,
+            DomEpoch(1),
+            &mut css_diagnostics,
+        );
         let extractor = SemanticExtractor::new(TaintFilterConfig::default());
         let mut history = SemanticHistory::new(32);
         let initial_snap = extractor.extract(
@@ -203,12 +212,18 @@ impl RendererState {
             viewport,
             scroll_offset: (0.0, 0.0),
             epoch: DomEpoch(1),
+            css_diagnostics,
         }
     }
 
     fn relayout_and_commit(&mut self) -> (DomEpoch, bool) {
         self.epoch = DomEpoch(self.epoch.0 + 1);
-        self.layout_tree = SemanticExtractor::layout_document(&self.doc, self.viewport);
+        self.layout_tree = SemanticExtractor::layout_document_with_diagnostics(
+            &self.doc,
+            self.viewport,
+            self.epoch,
+            &mut self.css_diagnostics,
+        );
         let snap = self.extractor.extract(
             &self.layout_tree,
             self.epoch,
