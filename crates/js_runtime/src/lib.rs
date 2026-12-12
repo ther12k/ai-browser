@@ -1298,7 +1298,9 @@ fn build_event_object(
 /// plus `insertAdjacentElement` / `hasAttributes` (Task 41),
 /// plus the live read-only `isConnected` / `nodeType` /
 /// `nodeName` accessors (Task 42),
-/// plus `focus` / `blur` (Task 43).
+/// plus `focus` / `blur` (Task 43),
+/// plus the live read-only `classList` accessor with
+/// `add` / `remove` / `toggle` / `contains` (Task 44).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1862,6 +1864,140 @@ fn build_element_object(
         }),
     )
     .name(js_string!("get nodeName"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `classList` getter (Task 44) is built here with the
+    // other live read-only accessors for the same reason: it
+    // needs `context.realm()` before the `ObjectInitializer`
+    // borrows `context` mutably. Each access builds a FRESH
+    // classList object (no identity is promised across accesses),
+    // but every method on it closes over the same `(bridge,
+    // element id)` and reads the live arena at call time, so the
+    // object behaves like the standard live `DOMTokenList` for
+    // our purposes. The methods use the exact closure mechanism
+    // as the element methods: `NativeFunction::from_copy_closure`
+    // with a `move` closure capturing `bridge` (a `*const
+    // HostBridge`) and `id` (a `DomNodeId`) — both `Copy`, so the
+    // closure itself is `Copy` — and the `ObjectInitializer`
+    // inside the getter builds the four methods with `ctx`, the
+    // `&mut Context` the getter receives. No new handle type is
+    // needed: the classList object is a plain JS object whose
+    // methods capture the element id directly.
+    let get_class_list = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let mut init = ObjectInitializer::new(ctx);
+            init.function(
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // `classList.add(class)` (Task 44): a
+                    // non-string, missing, or empty argument is
+                    // a safe no-op returning `undefined` (the
+                    // helper also rejects invalid tokens). The
+                    // DOM is marked dirty only when the class
+                    // attribute actually changed on a connected
+                    // element.
+                    let Some(token) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    // `bridge` is the `&HostBridge` captured from
+                    // the `classList` getter scope above (dereferenced
+                    // once from the raw pointer there); no second
+                    // deref is needed here.
+                    if let Some(doc) = bridge.active_doc() {
+                        let changed = unsafe { (*doc).class_list_add(id, &token) };
+                        if changed && unsafe { (*doc).is_connected(id) } {
+                            bridge.mutated.set(true);
+                        }
+                    }
+                    Ok(JsValue::undefined())
+                }),
+                js_string!("add"),
+                1,
+            );
+            init.function(
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // `classList.remove(class)` (Task 44): same
+                    // shape as `add`, delegating to
+                    // `class_list_remove`.
+                    let Some(token) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    // `bridge` is the `&HostBridge` captured from
+                    // the `classList` getter scope above (dereferenced
+                    // once from the raw pointer there); no second
+                    // deref is needed here.
+                    if let Some(doc) = bridge.active_doc() {
+                        let changed = unsafe { (*doc).class_list_remove(id, &token) };
+                        if changed && unsafe { (*doc).is_connected(id) } {
+                            bridge.mutated.set(true);
+                        }
+                    }
+                    Ok(JsValue::undefined())
+                }),
+                js_string!("remove"),
+                1,
+            );
+            init.function(
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // `classList.toggle(class)` (Task 44): returns
+                    // a JS boolean `present_after` (`false` for
+                    // an invalid token or no active document).
+                    // The DOM is marked dirty only when the class
+                    // attribute actually changed on a connected
+                    // element.
+                    let Some(token) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::from(false));
+                    };
+                    // `bridge` is the `&HostBridge` captured from
+                    // the `classList` getter scope above (dereferenced
+                    // once from the raw pointer there); no second
+                    // deref is needed here.
+                    let present_after = match bridge.active_doc() {
+                        Some(doc) => {
+                            let (present_after, mutated) =
+                                unsafe { (*doc).class_list_toggle(id, &token) };
+                            if mutated && unsafe { (*doc).is_connected(id) } {
+                                bridge.mutated.set(true);
+                            }
+                            present_after
+                        }
+                        None => false,
+                    };
+                    Ok(JsValue::from(present_after))
+                }),
+                js_string!("toggle"),
+                1,
+            );
+            init.function(
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // `classList.contains(class)` (Task 44):
+                    // read-only, never marks the DOM dirty; a
+                    // non-string or missing argument reads as
+                    // `false`, like the helper for an invalid
+                    // token.
+                    let Some(token) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::from(false));
+                    };
+                    // `bridge` is the `&HostBridge` captured from
+                    // the `classList` getter scope above (dereferenced
+                    // once from the raw pointer there); no second
+                    // deref is needed here.
+                    let found = match bridge.active_doc() {
+                        Some(doc) => unsafe { (*doc).class_list_contains(id, &token) },
+                        None => false,
+                    };
+                    Ok(JsValue::from(found))
+                }),
+                js_string!("contains"),
+                1,
+            );
+            Ok(init.build().into())
+        }),
+    )
+    .name(js_string!("get classList"))
     .length(0)
     .constructor(false)
     .build();
@@ -2946,6 +3082,16 @@ fn build_element_object(
     init.accessor(
         js_string!("nodeName"),
         Some(get_node_name),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read-only `classList` accessor (Task 44): the getter
+    // builds a fresh classList object per access; each of its
+    // four methods reads the live arena at call time, so the
+    // object behaves like the standard live `DOMTokenList`.
+    init.accessor(
+        js_string!("classList"),
+        Some(get_class_list),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
@@ -6689,6 +6835,117 @@ mod tests {
             mutated,
             "focus() + remove() on a connected element must mark dom_mutated"
         );
+    }
+
+
+    #[test]
+    fn element_class_list_add_remove_toggle_contains_work_accurately() {
+        let mut doc = doc_with("<div id=\"box\" class=\"a b\"><span id=\"kid\">Kid</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // `classList` reads the live `class` attribute, and
+        // `add` / `remove` / `toggle` rewrite it as
+        // single-space-joined tokens (appended at the end, so
+        // order is deterministic — but the assertions compare
+        // sorted tokens anyway, as the brief suggests). The
+        // mutations land on a connected element, so the eval
+        // is dirty (Task 44).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box = document.getElementById('box'); \
+                 if (box.classList.contains('a') !== true) { throw new Error('box must contain a'); } \
+                 if (box.classList.contains('b') !== true) { throw new Error('box must contain b'); } \
+                 if (box.classList.contains('c') !== false) { throw new Error('box must not contain c yet'); } \
+                 box.classList.add('c'); \
+                 if (box.classList.contains('c') !== true) { throw new Error('box must contain c after add'); } \
+                 if (box.getAttribute('class').split(' ').sort().join(',') !== 'a,b,c') { throw new Error('class must hold tokens a, b, c after add'); } \
+                 box.classList.add('a'); \
+                 if (box.getAttribute('class').split(' ').sort().join(',') !== 'a,b,c') { throw new Error('re-adding a must not change the class string'); } \
+                 box.classList.remove('b'); \
+                 if (box.classList.contains('b') !== false) { throw new Error('box must not contain b after remove'); } \
+                 if (box.getAttribute('class').split(' ').sort().join(',') !== 'a,c') { throw new Error('class must hold tokens a, c after remove'); } \
+                 if (box.classList.toggle('d') !== true) { throw new Error('first toggle of d must return true (now present)'); } \
+                 if (box.classList.contains('d') !== true) { throw new Error('box must contain d after first toggle'); } \
+                 if (box.classList.toggle('d') !== false) { throw new Error('second toggle of d must return false (now absent)'); } \
+                 if (box.classList.contains('d') !== false) { throw new Error('box must not contain d after second toggle'); } \
+                 if (box.getAttribute('class').split(' ').sort().join(',') !== 'a,c') { throw new Error('class must hold tokens a, c after toggling d twice'); }",
+            )
+            .expect("classList accuracy script must run");
+        assert!(
+            mutated,
+            "classList mutations on a connected element must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_class_list_enforces_guards_and_detached_behavior() {
+        let mut doc = doc_with("<div id=\"wrap\"><div id=\"box\" class=\"a b\"></div></div>");
+        let mut js = JsRuntime::new(100_000);
+        // Invalid tokens (empty, or containing ASCII
+        // whitespace) and non-string arguments are safe no-ops:
+        // `toggle` returns false, `contains` returns false, the
+        // `class` attribute stays exactly 'a b', and the DOM
+        // stays clean (Task 44).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const box = document.getElementById('box'); \
+                 box.classList.add(''); \
+                 box.classList.add('x y'); \
+                 box.classList.add(123); \
+                 box.classList.remove(''); \
+                 if (box.classList.toggle('') !== false) { throw new Error('toggle of empty token must return false'); } \
+                 if (box.classList.toggle('x y') !== false) { throw new Error('toggle of whitespace token must return false'); } \
+                 if (box.classList.contains('') !== false) { throw new Error('contains of empty token must return false'); } \
+                 if (box.classList.contains(123) !== false) { throw new Error('contains of a non-string must return false'); } \
+                 if (box.getAttribute('class') !== 'a b') { throw new Error('invalid-token no-ops must leave class exactly a b'); }",
+            )
+            .expect("classList guard script must run");
+        assert!(
+            !mutated,
+            "classList invalid-token no-ops must not mark dom_mutated"
+        );
+        // A detached ghost div (with an id and class g1) is
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern).
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             ghost.setAttribute('class', 'g1'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        // `classList` works inside the detached subtree — `add`
+        // really adds the token — but because ghost is not
+        // connected, nothing marks the DOM dirty.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.classList.contains('g1') !== true) { throw new Error('detached ghost must contain g1'); } \
+                 ghost2.classList.add('g2'); \
+                 if (ghost2.classList.contains('g2') !== true) { throw new Error('detached add must make ghost contain g2'); } \
+                 if (ghost2.getAttribute('class').split(' ').sort().join(',') !== 'g1,g2') { throw new Error('detached class must hold tokens g1, g2'); }",
+            )
+            .expect("detached ghost classList script must run");
+        assert!(
+            !mutated,
+            "classList mutations on a detached element must not mark dom_mutated"
+        );
+        // The detached `add` really mutated the ghost: attach
+        // it to the connected wrap (Task 39/40 way) and read
+        // its class back. That eval is dirty by construction
+        // (connected append), so only the class is asserted.
+        js.eval_script(
+            &mut doc,
+            "const wrap2 = document.getElementById('wrap'); \
+             const ghost3 = globalThis.__ghost; \
+             wrap2.appendChild(ghost3); \
+             if (ghost3.getAttribute('class').split(' ').sort().join(',') !== 'g1,g2') { throw new Error('attached ghost class must still hold tokens g1, g2'); }",
+        )
+        .expect("attach ghost script must run");
     }
 
 }

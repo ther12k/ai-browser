@@ -828,6 +828,96 @@ impl Document {
         }
     }
 
+    /// A class-list token is valid when it is non-empty and contains
+    /// no ASCII whitespace (Task 44). This is stricter than the
+    /// Task 18 helpers' `trim()`: a token with leading/trailing
+    /// whitespace is invalid here, not trimmed into a valid token.
+    fn valid_class_token(class: &str) -> bool {
+        !class.is_empty() && !class.chars().any(|c| c.is_ascii_whitespace())
+    }
+
+    /// Whether element `id`'s `class` attribute contains the exact
+    /// token `class` (Task 44, `classList.contains`). `false` for
+    /// out-of-range ids, non-elements, and invalid tokens — never
+    /// a panic.
+    pub fn class_list_contains(&self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_whitespace().any(|t| t == class))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Adds token `class` to element `id`'s `class` attribute
+    /// (Task 44, `classList.add`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// out-of-range ids, non-elements, invalid tokens, or a token
+    /// that is already present. Delegates the token manipulation
+    /// to the Task 18 `add_class` — exact, because a strictly
+    /// valid token has no whitespace for `trim()` to remove.
+    pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        if self.class_list_contains(id, class) {
+            return false;
+        }
+        self.add_class(id, class);
+        true
+    }
+
+    /// Removes token `class` from element `id`'s `class` attribute
+    /// (Task 44, `classList.remove`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// invalid tokens, or when the token is absent — the
+    /// `class_list_contains` check also covers out-of-range ids
+    /// and non-elements. Delegates to the Task 18 `remove_class`,
+    /// which drops the attribute entirely when no tokens remain.
+    pub fn class_list_remove(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) {
+            return false;
+        }
+        if !self.class_list_contains(id, class) {
+            return false;
+        }
+        self.remove_class(id, class);
+        true
+    }
+
+    /// Toggles token `class` on element `id` (Task 44,
+    /// `classList.toggle`), following the `toggle_attribute`
+    /// pattern (Task 37): returns `(present_after, mutated)`.
+    /// An invalid token returns `(false, false)` without mutation.
+    /// Unlike the Task 18 `toggle_class`, this does its own
+    /// element check first: `toggle_class` returns `true` without
+    /// mutating for a non-element (it reads `present == false`
+    /// and then `add_class` no-ops), which would lie about the
+    /// mutation here. Delegates the token manipulation to the
+    /// Task 18 `add_class` / `remove_class`.
+    pub fn class_list_toggle(&mut self, id: DomNodeId, class: &str) -> (bool, bool) {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return (false, false);
+        }
+        if self.class_list_contains(id, class) {
+            self.remove_class(id, class);
+            (false, true)
+        } else {
+            self.add_class(id, class);
+            (true, true)
+        }
+    }
+
     /// Returns the value of attribute `name` on element `id`, if present.
     pub fn get_attribute(&self, id: DomNodeId, name: &str) -> Option<String> {
         match &self.nodes[id.0].kind {
