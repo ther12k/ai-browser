@@ -808,7 +808,8 @@ fn build_js_array(
 }
 
 /// Minimal `document` host object backed by the bridge's active
-/// document: `getElementById`, `createElement`, `querySelector`,
+/// document: `getElementById`, `createElement`, `createTextNode`
+/// (Task 46), `querySelector`,
 /// `querySelectorAll` (Task 25), `getElementsByTagName` /
 /// `getElementsByClassName` (Task 36), `setTitle` / `getTitle`,
 /// plus the live read-only `documentElement` / `body` accessors
@@ -984,6 +985,32 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             Ok(build_element_object(ctx, bridge, node_id).into())
         }),
         js_string!("createElement"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // `document.createTextNode` (Task 46): a non-string
+            // or missing argument is a safe no-op returning
+            // `null` without creating a node — never `ToString`
+            // coercion (`arg_string_strict`). An empty string is
+            // a valid argument and creates an empty text node.
+            let Some(text) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let node_id = unsafe { (*doc).create_text_node(&text) };
+            // Same dirty rule as `document.createElement`
+            // (Task 17), verified in code: `bridge.mutated` is
+            // marked unconditionally, even though the new node
+            // is detached.
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, node_id).into())
+        }),
+        js_string!("createTextNode"),
         1,
     );
     init.function(
@@ -7187,6 +7214,91 @@ mod tests {
         assert!(
             !mutated,
             "reading firstChild/lastChild on an empty element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn document_create_text_node_creates_detached_text_nodes() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\"><span id=\"kid\">Kid</span></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // `document.createTextNode` creates a detached text node:
+        // `nodeType` 3, `nodeName` '' (Task 45: not '#text'),
+        // `isConnected` false. Creating a node marks the DOM
+        // dirty unconditionally (same rule as `createElement`,
+        // Task 17, verified in code), so this eval asserts
+        // `dom_mutated == true`, never `false`.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const t = document.createTextNode('Hello'); \
+                 if (t === null) { throw new Error('createTextNode must return a handle'); } \
+                 if (t.nodeType !== 3) { throw new Error('text node.nodeType must be 3'); } \
+                 if (t.nodeName !== '') { throw new Error('text node.nodeName must be empty'); } \
+                 if (t.isConnected !== false) { throw new Error('new text node must be detached'); }",
+            )
+            .expect("createTextNode script must run");
+        assert!(
+            mutated,
+            "document.createTextNode must mark dom_mutated (same rule as createElement)"
+        );
+        // An empty string is a valid argument: it creates an
+        // empty text node (nodeType 3), not `null`.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const empty = document.createTextNode(''); \
+                 if (empty === null) { throw new Error('createTextNode(\"\") must return a handle'); } \
+                 if (empty.nodeType !== 3) { throw new Error('empty text node.nodeType must be 3'); }",
+            )
+            .expect("createTextNode('') script must run");
+        assert!(
+            mutated,
+            "document.createTextNode('') must mark dom_mutated"
+        );
+        // Appending the new text node to the connected #wrap
+        // attaches it: `isConnected` becomes true, and
+        // `wrap.textContent` gains the new text — `inner_text`
+        // (Task 32) joins sibling text with a single space, so
+        // the result is 'Kid World', not 'KidWorld' (verified
+        // in `collect_text` before writing the assertion).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const t2 = document.createTextNode('World'); \
+                 const wrap = document.getElementById('wrap'); \
+                 wrap.appendChild(t2); \
+                 if (t2.isConnected !== true) { throw new Error('appended text node must be connected'); } \
+                 if (wrap.textContent !== 'Kid World') { throw new Error('wrap.textContent must be Kid World, got ' + wrap.textContent); }",
+            )
+            .expect("append text node script must run");
+        assert!(
+            mutated,
+            "appending a text node to a connected element must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn document_create_text_node_rejects_non_string_arguments() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\">Hi</div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Non-string and missing arguments are safe no-ops
+        // returning `null` without creating a node — and this
+        // eval creates nothing, so the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.createTextNode(123) !== null) { throw new Error('createTextNode(123) must be null'); } \
+                 if (document.createTextNode(null) !== null) { throw new Error('createTextNode(null) must be null'); } \
+                 if (document.createTextNode() !== null) { throw new Error('createTextNode() must be null'); }",
+            )
+            .expect("createTextNode invalid args script must run");
+        assert!(
+            !mutated,
+            "createTextNode with non-string/missing args must not mark dom_mutated"
         );
     }
 

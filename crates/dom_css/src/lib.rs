@@ -1348,6 +1348,34 @@ impl Document {
         id
     }
 
+    /// Allocates a new text node that is not attached to any parent:
+    /// it lives only in the arena until `append_child` (or
+    /// `insert_before` / `prepend` / `append`) attaches it. Follows
+    /// the `create_detached_element` allocation pattern (arena
+    /// push, fresh `DomNodeId`, `focused: false`) — but a text node
+    /// has no tag to infer a semantic role from and no parent to
+    /// condition a role on (contrast `append_text`, which assigns
+    /// `SemanticRole::Text` only when the parent has no role and
+    /// the text is non-empty), so it carries no `agent_id` and no
+    /// `role`: it contributes to snapshots through its ancestors'
+    /// `inner_text`, not as a standalone `SemanticNode`. Detached
+    /// nodes never reuse an id.
+    pub fn create_text_node(&mut self, text: &str) -> DomNodeId {
+        let id = DomNodeId(self.nodes.len());
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Text(text.to_string()),
+            agent_id: None,
+            role: None,
+            value: None,
+            checked: None,
+            focused: false,
+        });
+        id
+    }
+
     /// Attaches `child` under `parent`, detaching it from any previous
     /// parent first (a move, not a copy). Attaching the root, or a node
     /// to itself, is a safe no-op, as are out-of-range ids.
