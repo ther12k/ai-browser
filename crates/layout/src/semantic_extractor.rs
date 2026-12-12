@@ -201,7 +201,33 @@ impl SemanticExtractor {
         );
 
         // 4. Convert taffy layouts (parent-relative) to document-space boxes.
+        // Absolute origins must accumulate parent-first: arena order is
+        // NOT parent-first (an older node reparented under a
+        // later-created container precedes its parent in the arena and
+        // would read the parent's still-zero origin, rendering at the
+        // wrong coordinates). Walk the connected tree from the root
+        // first, like style resolution above; orphaned arena nodes keep
+        // the zero origin. Boxes are still emitted in arena order below
+        // so `LayoutBoxId == arena index` is preserved.
         let mut abs_origin: Vec<(f32, f32)> = vec![(0.0, 0.0); doc.nodes.len()];
+        let mut origin_done: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut stack = vec![doc.root];
+        while let Some(id) = stack.pop() {
+            if origin_done[id.0] {
+                continue;
+            }
+            origin_done[id.0] = true;
+            let node = doc.get(id);
+            let layout = dom_to_taffy
+                .get(&id)
+                .and_then(|tid| taffy.layout(*tid).ok().copied())
+                .unwrap_or_default();
+            let (px, py) = node.parent.map(|p| abs_origin[p.0]).unwrap_or((0.0, 0.0));
+            abs_origin[id.0] = (px + layout.location.x, py + layout.location.y);
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
         let mut boxes: Vec<LayoutBox> = Vec::with_capacity(doc.nodes.len());
         for node in &doc.nodes {
             let layout_id = LayoutBoxId(boxes.len());
@@ -215,10 +241,7 @@ impl SemanticExtractor {
                 .get(&node.id)
                 .and_then(|tid| taffy.layout(*tid).ok().copied())
                 .unwrap_or_default();
-            let (px, py) = node.parent.map(|p| abs_origin[p.0]).unwrap_or((0.0, 0.0));
-            let abs_x = px + layout.location.x;
-            let abs_y = py + layout.location.y;
-            abs_origin[node.id.0] = (abs_x, abs_y);
+            let (abs_x, abs_y) = abs_origin[node.id.0];
 
             let (raw_name, raw_href, interactive, disabled, in_top_layer) = match &node.kind {
                 NodeKind::Document => (String::new(), None, false, false, false),
