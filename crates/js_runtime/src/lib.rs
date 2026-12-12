@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
-use boa_engine::property::Attribute;
+use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
     js_string, Context, JsArgs, JsNativeError, JsNativeErrorKind, JsObject, JsResult, JsString,
     JsValue, NativeFunction, Source,
@@ -2239,17 +2239,31 @@ fn build_element_object(
                 2,
             );
             handler.function(
-                NativeFunction::from_copy_closure(move |_, _, ctx| {
+                NativeFunction::from_copy_closure(move |_, args, ctx| {
                     // `ownKeys` trap: `Object.keys(dataset)`
                     // lists the live data properties (sorted,
-                    // the `attribute_names` determinism pattern).
-                    let keys: Vec<JsValue> = match bridge.active_doc() {
+                    // the `attribute_names` determinism
+                    // pattern), followed by the target's own
+                    // symbol keys so symbol properties stored
+                    // through this proxy appear in
+                    // `Reflect.ownKeys` and spread exactly like
+                    // a plain object's (PR #57 review P2).
+                    // String keys on the target cannot exist:
+                    // string writes always land in attributes.
+                    let mut keys: Vec<JsValue> = match bridge.active_doc() {
                         Some(doc) => unsafe { (*doc).dataset_entries(id) }
                             .into_iter()
                             .map(|(prop, _)| JsValue::from(JsString::from(prop)))
                             .collect(),
                         None => Vec::new(),
                     };
+                    if let Some(target) = args.first().and_then(|v| v.as_object()) {
+                        for key in target.own_property_keys(ctx)? {
+                            if let PropertyKey::Symbol(symbol) = key {
+                                keys.push(JsValue::from(symbol));
+                            }
+                        }
+                    }
                     Ok(JsValue::from(JsArray::from_iter(keys, ctx)))
                 }),
                 js_string!("ownKeys"),
@@ -7992,6 +8006,10 @@ mod tests {
                  ds5[sym] = 'kept'; \
                  if (ds5[sym] !== 'kept') { throw new Error('symbol prop must pass through'); } \
                  if (Object.keys(ds5).join(',') !== 'state') { throw new Error('symbol props must not appear in Object.keys'); } \
+                 const own = Reflect.ownKeys(ds5); \
+                 if (own.length !== 2 || own[0] !== 'state' || own[1] !== sym) { throw new Error('Reflect.ownKeys must list data keys plus target symbols'); } \
+                 const spread5 = { ...ds5 }; \
+                 if (spread5[sym] !== 'kept' || spread5.state !== 'on') { throw new Error('spread must copy symbol and data props'); } \
                  if (box5.getAttribute('data-state') !== 'on') { throw new Error('data-state must stay on'); }",
             )
             .expect("dataset no-op script must run");
