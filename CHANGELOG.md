@@ -6,6 +6,10 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #33 follow-up review P2: editing a detached `<title>`
+  element no longer changes the active document's title state —
+  `set_text_content` syncs title metadata only for the document's
+  current title element. Workspace 137 tests, 0 warnings.
 - PR #33 review P2: clearing the live `<title>` element's text no
   longer resurrects the cached `Document::title` value —
   `document_title` falls back to the parsed-title field only until
