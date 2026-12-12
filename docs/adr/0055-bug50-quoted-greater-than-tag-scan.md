@@ -18,10 +18,11 @@ inside the quoted value and lost the following `id`.
   processing instructions, and closing tags keep the plain
   first-`>` scan (a quote inside a comment must not swallow
   the document).
-- PR #67 review P2: a quote only opens quote mode at the
-  start of an attribute value (previous non-whitespace byte
-  is `=`); an apostrophe inside an unquoted value
-  (`title=O'Reilly`) stays part of the value.
+- PR #67 reviews: explicit attribute-value state machine
+  (InTag / BeforeValue / Quoted / Unquoted); a quote only
+  opens a quoted value as the first byte after `=`, and
+  quotes/`=` inside an unquoted value (`title=O'Reilly`,
+  `title=a='b`) stay part of the value.
 
 ## Tests
 
