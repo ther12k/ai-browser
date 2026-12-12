@@ -8,22 +8,41 @@ pub use dom_css::style_parser::*;
 
 /// Map a parsed style onto a taffy style. Callers override `size` for the
 /// document root, text leaves, and sized interactive leaves.
+///
+/// Every field is set explicitly from the CSS computed style
+/// (PR2 / ADR-0066): taffy's own defaults differ from CSS
+/// (notably `box_sizing: BorderBox` vs the CSS initial
+/// `content-box`), so relying on `Style::DEFAULT` for any
+/// property we parse would silently change the box model.
+/// Inline-level display values map to `Display::Block` on the
+/// node itself (taffy has no inline formatting context); the
+/// extractor's anonymous line containers provide the
+/// inline-level placement in the parent.
 pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
     use taffy::{
-        Dimension, Display, FlexDirection, LengthPercentage, LengthPercentageAuto, Overflow,
-        Position, Rect, Size,
+        AlignContent, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+        LengthPercentage, LengthPercentageAuto, Overflow, Position, Rect, Size,
     };
     let mut s = taffy::Style::DEFAULT;
     s.display = match parsed.display {
         DisplayValue::None => Display::None,
-        DisplayValue::Flex => Display::Flex,
-        _ => Display::Block,
+        DisplayValue::Flex | DisplayValue::InlineFlex => Display::Flex,
+        DisplayValue::Block | DisplayValue::Inline | DisplayValue::InlineBlock => Display::Block,
+    };
+    s.box_sizing = match parsed.box_sizing {
+        BoxSizingValue::ContentBox => BoxSizing::ContentBox,
+        BoxSizingValue::BorderBox => BoxSizing::BorderBox,
     };
     s.flex_direction = match parsed.flex_direction {
         FlexDirectionValue::Row => FlexDirection::Row,
         FlexDirectionValue::RowReverse => FlexDirection::RowReverse,
         FlexDirectionValue::Column => FlexDirection::Column,
         FlexDirectionValue::ColumnReverse => FlexDirection::ColumnReverse,
+    };
+    s.flex_wrap = match parsed.flex_wrap {
+        FlexWrapValue::NoWrap => FlexWrap::NoWrap,
+        FlexWrapValue::Wrap => FlexWrap::Wrap,
+        FlexWrapValue::WrapReverse => FlexWrap::WrapReverse,
     };
     s.position = match parsed.position {
         PositionValue::Static | PositionValue::Sticky => Position::Relative,
@@ -46,19 +65,19 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
     };
     s.max_size = Size {
         width: dim(parsed.max_width),
-        height: Dimension::Auto,
+        height: dim(parsed.max_height),
     };
     s.min_size = Size {
         width: dim(parsed.min_width),
-        height: Dimension::Auto,
+        height: dim(parsed.min_height),
     };
     let lp = |l: LengthSpec| match l {
         LengthSpec::Px(n) => LengthPercentage::Length(n),
         LengthSpec::Percent(p) => LengthPercentage::Percent(p),
         LengthSpec::Em(em) => LengthPercentage::Length(em * 16.0),
         LengthSpec::Rem(rem) => LengthPercentage::Length(rem * 16.0),
-        // Padding `auto` is invalid and never reaches here;
-        // treat as zero rather than panicking.
+        // Padding/border `auto` is invalid and never reaches
+        // here; treat as zero rather than panicking.
         LengthSpec::Auto => LengthPercentage::Length(0.0),
     };
     let lpa = |l: LengthSpec| match l {
@@ -68,13 +87,17 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         LengthSpec::Rem(rem) => LengthPercentageAuto::Length(rem * 16.0),
         LengthSpec::Auto => LengthPercentageAuto::Auto,
     };
-    let [pt, pr, pb, pl] = parsed.padding;
-    s.padding = Rect {
-        top: lp(pt),
-        right: lp(pr),
-        bottom: lp(pb),
-        left: lp(pl),
+    let rect_lp = |spacing: Spacing| {
+        let [top, right, bottom, left] = spacing;
+        Rect {
+            top: lp(top),
+            right: lp(right),
+            bottom: lp(bottom),
+            left: lp(left),
+        }
     };
+    s.padding = rect_lp(parsed.padding);
+    s.border = rect_lp(parsed.border_width);
     let [mt, mr, mb, ml] = parsed.margin;
     s.margin = Rect {
         top: lpa(mt),
@@ -82,12 +105,63 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         bottom: lpa(mb),
         left: lpa(ml),
     };
-    if let Some(g) = parsed.gap {
-        s.gap = Size {
-            width: lp(g),
-            height: lp(g),
-        };
-    }
+    // gap axes: taffy Size width = column gap (between
+    // columns), height = row gap (between rows).
+    s.gap = Size {
+        width: parsed
+            .column_gap
+            .map(lp)
+            .unwrap_or(LengthPercentage::Length(0.0)),
+        height: parsed
+            .row_gap
+            .map(lp)
+            .unwrap_or(LengthPercentage::Length(0.0)),
+    };
+    let align_items = |v: Option<AlignValue>| {
+        v.map(|v| match v {
+            AlignValue::Stretch => AlignItems::Stretch,
+            AlignValue::FlexStart => AlignItems::FlexStart,
+            AlignValue::FlexEnd => AlignItems::FlexEnd,
+            AlignValue::Center => AlignItems::Center,
+            AlignValue::Baseline => AlignItems::Baseline,
+            AlignValue::Start => AlignItems::Start,
+            AlignValue::End => AlignItems::End,
+            // Distribution keywords are rejected for item
+            // alignment at parse time; defensive fallback.
+            AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => {
+                AlignItems::FlexStart
+            }
+        })
+    };
+    let align_content = |v: Option<AlignValue>| {
+        v.map(|v| match v {
+            AlignValue::Stretch => AlignContent::Stretch,
+            AlignValue::FlexStart => AlignContent::FlexStart,
+            AlignValue::FlexEnd => AlignContent::FlexEnd,
+            AlignValue::Center => AlignContent::Center,
+            AlignValue::SpaceBetween => AlignContent::SpaceBetween,
+            AlignValue::SpaceAround => AlignContent::SpaceAround,
+            AlignValue::SpaceEvenly => AlignContent::SpaceEvenly,
+            AlignValue::Start => AlignContent::Start,
+            AlignValue::End => AlignContent::End,
+            // taffy has no baseline content distribution.
+            AlignValue::Baseline => AlignContent::FlexStart,
+        })
+    };
+    s.justify_content = align_content(parsed.justify_content);
+    s.align_content = align_content(parsed.align_content);
+    s.align_items = align_items(parsed.align_items);
+    s.align_self = align_items(parsed.align_self);
+    s.flex_grow = parsed.flex_grow;
+    s.flex_shrink = parsed.flex_shrink;
+    s.flex_basis = match parsed.flex_basis {
+        FlexBasisValue::Auto => Dimension::Auto,
+        // taffy 0.7 has no pure `content` basis; Auto sizes
+        // from content when width/height are auto, which is
+        // the common case (deviation recorded in ADR-0066).
+        FlexBasisValue::Content => Dimension::Auto,
+        FlexBasisValue::Dimension(d) => dim(Some(d)),
+    };
     if parsed.overflow_hidden {
         s.overflow = taffy::geometry::Point {
             x: Overflow::Hidden,

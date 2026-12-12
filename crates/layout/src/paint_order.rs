@@ -11,6 +11,8 @@ use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
 #[derive(Debug, Clone, Copy)]
 pub struct PaintStyle {
     pub background_color: Option<Rgba>,
+    /// CSS `border-color`; `None` = `currentColor` at paint.
+    pub border_color: Option<Rgba>,
     pub border_radius_px: f32,
     pub text_align: TextAlignValue,
     pub bold: bool,
@@ -22,6 +24,7 @@ impl Default for PaintStyle {
     fn default() -> Self {
         Self {
             background_color: None,
+            border_color: None,
             border_radius_px: 0.0,
             text_align: TextAlignValue::Left,
             bold: false,
@@ -62,6 +65,19 @@ pub struct LayoutBox {
 
     /// Document-space border box before scroll/clip adjustment.
     pub border_box: Rect,
+    /// Document-space padding box (border box inset by the
+    /// resolved border widths).
+    pub padding_box: Rect,
+    /// Document-space content box (padding box inset by the
+    /// resolved padding).
+    pub content_box: Rect,
+    /// Resolved border widths `[top, right, bottom, left]`
+    /// in px, as laid out by taffy.
+    pub border_widths: [f32; 4],
+    /// Preorder index in the connected tree (document order);
+    /// orphaned arena nodes continue after the connected
+    /// tree. Deterministic tie-break for paint order (PR3).
+    pub doc_order: usize,
     /// True if `overflow: hidden | clip | scroll` clips descendants to `border_box`.
     pub clips_children: bool,
     pub position: PositionKind,

@@ -61,6 +61,10 @@ mod tests {
             focused: false,
             checked: None,
             border_box: rect,
+            padding_box: rect,
+            content_box: rect,
+            border_widths: [0.0; 4],
+            doc_order: id,
             clips_children: false,
             position: PositionKind::Static,
             z_index: None,
@@ -575,5 +579,120 @@ mod tests {
             text_box.border_box,
             late_box.border_box
         );
+    }
+
+    // --- PR2 taffy bridge geometry (ADR-0066) ---
+
+    fn box_by_id<'a>(doc: &dom_css::Document, tree: &'a LayoutTree, id: &str) -> &'a LayoutBox {
+        let node = doc.get_element_by_id(id).expect("element by id");
+        &tree.boxes[node.0]
+    }
+
+    fn layout_html(html: &str) -> (dom_css::Document, LayoutTree) {
+        let doc = dom_css::Document::parse_simple_html("https://example.test", html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        (doc, tree)
+    }
+
+    #[test]
+    fn box_model_content_box_width_excludes_padding_and_border() {
+        // CSS initial box-sizing: width is the content width;
+        // padding and border add on top (200 + 40 + 10).
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"width:200px;height:50px;padding:20px;             border:5px solid black\"></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a");
+        assert_eq!(a.border_box.width, 250.0, "{:?}", a.border_box);
+        assert_eq!(a.border_box.height, 100.0, "{:?}", a.border_box);
+        assert_eq!(a.content_box.width, 200.0, "{:?}", a.content_box);
+        assert_eq!(a.padding_box.width, 240.0, "{:?}", a.padding_box);
+        assert_eq!(a.border_widths, [5.0; 4]);
+    }
+
+    #[test]
+    fn box_model_border_box_width_includes_padding_and_border() {
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"box-sizing:border-box;width:200px;height:50px;             padding:20px;border:5px solid black\"></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a");
+        assert_eq!(a.border_box.width, 200.0, "{:?}", a.border_box);
+        assert_eq!(a.content_box.width, 150.0, "{:?}", a.content_box);
+        assert_eq!(a.content_box.height, 0.0, "{:?}", a.content_box);
+    }
+
+    #[test]
+    fn box_model_max_height_clamps_tall_block() {
+        let (doc, tree) = layout_html(
+            "<div id=\"a\" style=\"max-height:100px;width:200px\">             <div style=\"height:300px\"></div></div>             <div id=\"b\" style=\"min-height:80px;width:200px\"></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.height, 100.0);
+        assert_eq!(box_by_id(&doc, &tree, "b").border_box.height, 80.0);
+    }
+
+    #[test]
+    fn flex_row_justify_space_between_spreads_items_to_edges() {
+        let (doc, tree) = layout_html(
+            "<div id=\"row\" style=\"display:flex;width:500px;             justify-content:space-between\">             <div id=\"a\" style=\"width:100px;height:40px\"></div>             <div id=\"b\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let row = box_by_id(&doc, &tree, "row").border_box;
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert_eq!(a.x, row.x);
+        assert_eq!(b.x + b.width, row.x + row.width);
+        assert_eq!(a.y, b.y);
+    }
+
+    #[test]
+    fn flex_row_wrap_moves_overflow_item_to_next_line() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;flex-wrap:wrap;width:300px\">             <div id=\"a\" style=\"width:140px;height:40px\"></div>             <div id=\"b\" style=\"width:140px;height:40px\"></div>             <div id=\"c\" style=\"width:140px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        let c = box_by_id(&doc, &tree, "c").border_box;
+        assert_eq!(a.y, b.y, "first two share a line");
+        assert_eq!(c.y, a.y + 40.0, "third wraps below: {c:?}");
+        assert_eq!(c.x, a.x, "wrapped item starts at the left edge");
+    }
+
+    #[test]
+    fn flex_column_align_center_centers_items_cross_axis() {
+        let (doc, tree) = layout_html(
+            "<div id=\"col\" style=\"display:flex;flex-direction:column;             align-items:center;width:300px\">             <div id=\"a\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let col = box_by_id(&doc, &tree, "col").border_box;
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        assert_eq!(a.x, col.x + 100.0, "100px item centred in 300px: {a:?}");
+    }
+
+    #[test]
+    fn flex_grow_distributes_free_space_proportionally() {
+        // Container 600, bases 100+100, free 400 split 1:2.
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:600px\">             <div id=\"a\" style=\"flex:1 1 100px;height:40px\"></div>             <div id=\"b\" style=\"flex:2 1 100px;height:40px\"></div></div>",
+        );
+        let a = box_by_id(&doc, &tree, "a").border_box;
+        let b = box_by_id(&doc, &tree, "b").border_box;
+        assert!((a.width - 233.33).abs() < 1.0, "a width {}", a.width);
+        assert!((b.width - 366.67).abs() < 1.0, "b width {}", b.width);
+    }
+
+    #[test]
+    fn flex_shrink_below_basis_respects_min_width() {
+        // Bases 200+200 in 300 must shrink, but min-width
+        // 180 stops each item (overflow is the CSS result).
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:300px\">             <div id=\"a\" style=\"flex:0 1 200px;min-width:180px;height:40px\"></div>             <div id=\"b\" style=\"flex:0 1 200px;min-width:180px;height:40px\"></div></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.width, 180.0);
+        assert_eq!(box_by_id(&doc, &tree, "b").border_box.width, 180.0);
+    }
+
+    #[test]
+    fn flex_basis_percent_resolves_against_container() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">             <div id=\"a\" style=\"flex:0 0 25%;height:40px\"></div></div>",
+        );
+        assert_eq!(box_by_id(&doc, &tree, "a").border_box.width, 100.0);
     }
 }

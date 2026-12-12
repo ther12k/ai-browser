@@ -202,9 +202,6 @@ pub struct ParsedStyle {
     pub flex_basis: FlexBasisValue,
     pub row_gap: Option<LengthSpec>,
     pub column_gap: Option<LengthSpec>,
-    /// Legacy single-value gap, kept only until the layout
-    /// mapping switches to row/column gap in the next commit.
-    pub gap: Option<LengthSpec>,
     pub position: PositionValue,
     pub z_index: Option<i32>,
     pub opacity: Option<f32>,
@@ -262,7 +259,6 @@ impl Default for ParsedStyle {
             flex_basis: FlexBasisValue::Auto,
             row_gap: None,
             column_gap: None,
-            gap: None,
             position: PositionValue::Static,
             z_index: None,
             opacity: None,
@@ -727,7 +723,6 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             if let Some((row, column)) = parse_gap(&value) {
                 style.row_gap = row;
                 style.column_gap = column;
-                style.gap = row;
             }
         }
         "row-gap" => {
@@ -736,7 +731,6 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
             } else {
                 parse_length(&value)
             };
-            style.gap = style.row_gap;
         }
         "column-gap" => {
             style.column_gap = if value == "normal" {
@@ -2057,7 +2051,6 @@ pub fn resolve_style(mut parsed: ParsedStyle, parent: Option<&ResolvedStyle>) ->
     parsed.padding = parsed.padding.map(resolve_len);
     parsed.margin = parsed.margin.map(resolve_len);
     parsed.border_width = parsed.border_width.map(resolve_len);
-    parsed.gap = parsed.gap.map(resolve_len);
     parsed.row_gap = parsed.row_gap.map(resolve_len);
     parsed.column_gap = parsed.column_gap.map(resolve_len);
     parsed.border_radius = parsed.border_radius.map(resolve_len);

@@ -283,12 +283,16 @@ impl SemanticExtractor {
         // so `LayoutBoxId == arena index` is preserved.
         let mut abs_origin: Vec<(f32, f32)> = vec![(0.0, 0.0); doc.nodes.len()];
         let mut origin_done: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut doc_order: Vec<usize> = vec![usize::MAX; doc.nodes.len()];
+        let mut next_doc_order = 0usize;
         let mut stack = vec![doc.root];
         while let Some(id) = stack.pop() {
             if origin_done[id.0] {
                 continue;
             }
             origin_done[id.0] = true;
+            doc_order[id.0] = next_doc_order;
+            next_doc_order += 1;
             let node = doc.get(id);
             let layout = dom_to_taffy
                 .get(&id)
@@ -298,6 +302,14 @@ impl SemanticExtractor {
             abs_origin[id.0] = (px + layout.location.x, py + layout.location.y);
             for &child in node.children.iter().rev() {
                 stack.push(child);
+            }
+        }
+        // Orphans (unreachable from the root) keep a stable
+        // doc_order after the connected tree, in arena order.
+        for order in doc_order.iter_mut() {
+            if *order == usize::MAX {
+                *order = next_doc_order;
+                next_doc_order += 1;
             }
         }
         let mut boxes: Vec<LayoutBox> = Vec::with_capacity(doc.nodes.len());
@@ -390,6 +402,7 @@ impl SemanticExtractor {
             // said otherwise.
             let paint = PaintStyle {
                 background_color: res.parsed.background_color,
+                border_color: res.parsed.border_color,
                 border_radius_px: match res.parsed.border_radius {
                     Some(crate::style_parser::LengthSpec::Px(px)) => px,
                     Some(crate::style_parser::LengthSpec::Percent(frac)) => {
@@ -411,6 +424,35 @@ impl SemanticExtractor {
                     .unwrap_or(matches!(node.role, Some(SemanticRole::Link))),
                 line_height_mult: res.parsed.line_height.unwrap_or(1.25),
             };
+            // Padding/content boxes from taffy's resolved
+            // border/padding rects (percentages already
+            // resolved against the containing block there).
+            let border_widths = [
+                layout.border.top,
+                layout.border.right,
+                layout.border.bottom,
+                layout.border.left,
+            ];
+            let inset_rect = |rect: Rect, top: f32, right: f32, bottom: f32, left: f32| Rect {
+                x: rect.x + left,
+                y: rect.y + top,
+                width: (rect.width - left - right).max(0.0),
+                height: (rect.height - top - bottom).max(0.0),
+            };
+            let padding_box = inset_rect(
+                border_box,
+                border_widths[0],
+                border_widths[1],
+                border_widths[2],
+                border_widths[3],
+            );
+            let content_box = inset_rect(
+                padding_box,
+                layout.padding.top,
+                layout.padding.right,
+                layout.padding.bottom,
+                layout.padding.left,
+            );
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -425,6 +467,10 @@ impl SemanticExtractor {
                 focused: node.focused,
                 checked: node.checked,
                 border_box,
+                padding_box,
+                content_box,
+                border_widths,
+                doc_order: doc_order[node.id.0],
                 clips_children: res.parsed.overflow_hidden,
                 position,
                 z_index: res.parsed.z_index,
