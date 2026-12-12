@@ -24,6 +24,10 @@ use tokio::net::TcpStream;
 /// standard browser behaviour when navigating after going back).
 struct NavHistory {
     entries: Vec<String>,
+    /// Saved scroll offset per entry (bug #54): new navigations
+    /// start at (0, 0); history traversal restores the offset
+    /// the entry had when it was left.
+    scrolls: Vec<(f32, f32)>,
     cursor: usize,
 }
 
@@ -31,14 +35,40 @@ impl NavHistory {
     fn new() -> Self {
         Self {
             entries: vec!["about:blank".to_string()],
+            scrolls: vec![(0.0, 0.0)],
             cursor: 0,
         }
     }
 
     fn push(&mut self, url: String) {
         self.entries.truncate(self.cursor + 1);
+        self.scrolls.truncate(self.cursor + 1);
         self.entries.push(url);
+        self.scrolls.push((0.0, 0.0));
         self.cursor = self.entries.len() - 1;
+    }
+
+    /// Record the live scroll offset on the current entry
+    /// before leaving it (bug #54).
+    fn save_current_scroll(&mut self, offset: (f32, f32)) {
+        if let Some(slot) = self.scrolls.get_mut(self.cursor) {
+            *slot = offset;
+        }
+    }
+
+    fn peek_back_scroll(&self) -> (f32, f32) {
+        if self.cursor == 0 {
+            (0.0, 0.0)
+        } else {
+            self.scrolls.get(self.cursor - 1).copied().unwrap_or((0.0, 0.0))
+        }
+    }
+
+    fn peek_forward_scroll(&self) -> (f32, f32) {
+        self.scrolls
+            .get(self.cursor + 1)
+            .copied()
+            .unwrap_or((0.0, 0.0))
     }
 
     fn go_back(&mut self) -> Option<&str> {
@@ -92,10 +122,13 @@ impl NavHistory {
 /// for Navigate / link clicks / form submits) or replays an existing
 /// entry (`Traverse`, for GoBack / GoForward / Reload) so traversing
 /// or reloading never corrupts the history stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum HistoryMode {
     Push,
-    Traverse,
+    /// Replay an existing entry, restoring its saved scroll
+    /// offset (bug #54). Reload passes the live offset, so a
+    /// reload keeps the reader's place.
+    Traverse { restore_scroll: (f32, f32) },
 }
 
 /// True when `url` is an absolute http/https URL (the only schemes
@@ -219,9 +252,20 @@ impl RendererState {
             )
             .await;
         }
+        // Save the leaving page's scroll on its history entry,
+        // then start the new document at the top (Push) or at
+        // the entry's saved offset (Traverse) — never inherit
+        // the previous page's offset by accident (bug #54).
+        self.nav_history.save_current_scroll(self.scroll_offset);
         self.doc = Document::parse_simple_html(resp.final_url.clone(), &resp.body);
-        if mode == HistoryMode::Push {
-            self.nav_history.push(resp.final_url.clone());
+        match mode {
+            HistoryMode::Push => {
+                self.nav_history.push(resp.final_url.clone());
+                self.scroll_offset = (0.0, 0.0);
+            }
+            HistoryMode::Traverse { restore_scroll } => {
+                self.scroll_offset = restore_scroll;
+            }
         }
         // Fresh document, fresh JS state: no globals from the
         // previous page may leak across this navigation.
@@ -266,7 +310,10 @@ impl RendererState {
         &mut self,
         stream: &mut TcpStream,
         response_id: Option<RequestId>,
+        restore_scroll: (f32, f32),
     ) -> DomEpoch {
+        self.nav_history.save_current_scroll(self.scroll_offset);
+        self.scroll_offset = restore_scroll;
         self.doc = Document::parse_simple_html(
             "about:blank",
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
@@ -877,8 +924,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match state.nav_history.peek_back() {
                     Some(target) if is_http_url(target) => {
                         let target = target.to_string();
+                        let restore_scroll = state.nav_history.peek_back_scroll();
                         if state
-                            .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
+                            .navigate_to(
+                                &mut stream,
+                                &target,
+                                req_id,
+                                HistoryMode::Traverse { restore_scroll },
+                            )
                             .await
                             .is_some()
                         {
@@ -896,7 +949,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Some(target) if target == "about:blank" => {
-                        state.restore_about_blank(&mut stream, req_id).await;
+                        let restore_scroll = state.nav_history.peek_back_scroll();
+                        state
+                            .restore_about_blank(&mut stream, req_id, restore_scroll)
+                            .await;
                         let moved = state.nav_history.go_back();
                         debug_assert_eq!(moved, Some("about:blank"));
                     }
@@ -917,8 +973,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match state.nav_history.peek_forward() {
                     Some(target) if is_http_url(target) => {
                         let target = target.to_string();
+                        let restore_scroll = state.nav_history.peek_forward_scroll();
                         if state
-                            .navigate_to(&mut stream, &target, req_id, HistoryMode::Traverse)
+                            .navigate_to(
+                                &mut stream,
+                                &target,
+                                req_id,
+                                HistoryMode::Traverse { restore_scroll },
+                            )
                             .await
                             .is_some()
                         {
@@ -931,7 +993,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Some(target) if target == "about:blank" => {
-                        state.restore_about_blank(&mut stream, req_id).await;
+                        let restore_scroll = state.nav_history.peek_forward_scroll();
+                        state
+                            .restore_about_blank(&mut stream, req_id, restore_scroll)
+                            .await;
                         let moved = state.nav_history.go_forward();
                         debug_assert_eq!(moved, Some("about:blank"));
                     }
@@ -957,7 +1022,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let current_url = state.nav_history.current().to_string();
                 if is_http_url(&current_url) {
                     if state
-                        .navigate_to(&mut stream, &current_url, req_id, HistoryMode::Traverse)
+                        .navigate_to(
+                            &mut stream,
+                            &current_url,
+                            req_id,
+                            HistoryMode::Traverse {
+                                restore_scroll: state.scroll_offset,
+                            },
+                        )
                         .await
                         .is_none()
                     {
