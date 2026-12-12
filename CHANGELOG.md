@@ -6,6 +6,22 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- PR #71 (ADR-0063): html5ever 0.40 TreeSink parser into the
+  arena `Document` (spec tree construction: implicit
+  html/head/body, void elements, full character references,
+  foster parenting, adoption agency; script/style/title
+  diversion and trimmed-text semantics preserved; hostile-
+  input caps MAX_HTML_DEPTH 512 / attached 200k / arena
+  250k with chunked-feed truncation past caps) and CSS
+  ownership unified in `dom_css` (`style_parser` + `Rgba`
+  moved from `layout`, which re-exports and keeps only the
+  taffy adapter; duplicate selector parsers unified into
+  `dom_css::selector::CssSelector`; `dom_css` lib.rs split
+  into arena/traversal/element/html_parser/selector/
+  semantic modules). 11 new Tier 1 HTML5 quirk/DoS tests;
+  workspace 223 -> 234 tests, 0 warnings. Two tests that
+  encoded hand-parser structure adapted (implicit-head
+  element count 7 -> 8; moved-text lookup by arena id).
 - PR #70 amendment (Gemini Neon High adoption, 87/100): host-owned
   boundary codified in `js_runtime` module docs (host sole authority
   for PolicyEngine / TaintFilterConfig / DomEpoch / AgentNodeId ref
