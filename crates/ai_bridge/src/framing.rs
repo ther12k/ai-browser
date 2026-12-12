@@ -47,12 +47,30 @@ impl NonceFramer {
     /// One node's compact line, shared by `frame_snapshot` and
     /// `frame_diff` so both observations render a node identically.
     fn node_line(&self, node: &SemanticNode) -> String {
+        // Actionability metadata is ours, not page data
+        // (PR4): `actionable` for interactive nodes and
+        // `occluded_by=#id` carry no page text — the
+        // blocker's name would be untrusted content and
+        // must never ride along outside the TaintedText
+        // path. The id alone lets the model reason about
+        // what to dismiss or scroll past.
+        let actionable = if node.interactive {
+            format!(" actionable={}", node.actionable)
+        } else {
+            String::new()
+        };
+        let occluded_by = node
+            .occluded_by
+            .map(|id| format!(" occluded_by=#{}", id.0))
+            .unwrap_or_default();
         format!(
-            "[#{}] role={:?} vis={:?} interactive={} name=\"{}\"{}{}",
+            "[#{}] role={:?} vis={:?} interactive={}{}{} name=\"{}\"{}{}",
             node.id.0,
             node.role,
             node.visibility,
             node.interactive,
+            actionable,
+            occluded_by,
             self.scrub_tainted(&node.name),
             node.value
                 .as_ref()
