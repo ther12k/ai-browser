@@ -460,12 +460,69 @@ impl JsRuntime {
                         }
                     }
                 }
-                // The checked flip is the click's default action
-                // too: a listener that called `preventDefault()`
-                // cancels it, so a canceled checkbox click leaves
-                // `checked` unchanged (Review 1/3 P1, PR #6).
+                // The checked change is the click's default
+                // action too: a listener that called
+                // `preventDefault()` cancels it, so a canceled
+                // click leaves `checked` unchanged (Review 1/3
+                // P1, PR #6). Checkbox toggles; radio selects
+                // exclusively within its form/name group and
+                // clicking the selected radio keeps it checked
+                // (issue #62). Radios without a name form their
+                // own group; group scope is the enclosing form
+                // (or the whole document when formless).
                 if !self.bridge.default_prevented.get() {
-                    if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
+                    let input_type = doc
+                        .get_attribute(dom_id, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if input_type == "radio" {
+                        let name = doc.get_attribute(dom_id, "name");
+                        let form_of = |doc: &Document, mut cur: DomNodeId| {
+                            for _ in 0..=doc.nodes.len() {
+                                match doc.get(cur).parent {
+                                    Some(parent) => {
+                                        if matches!(
+                                            &doc.get(parent).kind,
+                                            dom_css::NodeKind::Element { tag, .. }
+                                                if tag == "form"
+                                        ) {
+                                            return Some(parent);
+                                        }
+                                        cur = parent;
+                                    }
+                                    None => return None,
+                                }
+                            }
+                            None
+                        };
+                        let group_form = form_of(doc, dom_id);
+                        if let Some(name) = name.filter(|n| !n.is_empty()) {
+                            let peers: Vec<DomNodeId> = doc
+                                .nodes
+                                .iter()
+                                .filter(|node| {
+                                    node.id != dom_id
+                                        && node.checked.is_some()
+                                        && matches!(
+                                            &node.kind,
+                                            dom_css::NodeKind::Element { tag, attrs }
+                                                if tag == "input"
+                                                    && attrs.get("type").is_some_and(|t| {
+                                                        t.eq_ignore_ascii_case("radio")
+                                                    })
+                                                    && attrs.get("name") == Some(&name)
+                                        )
+                                        && form_of(doc, node.id) == group_form
+                                })
+                                .map(|node| node.id)
+                                .collect();
+                            for peer in peers {
+                                doc.get_mut(peer).checked = Some(false);
+                            }
+                        }
+                        doc.get_mut(dom_id).checked = Some(true);
+                        report.dom_mutated = true;
+                    } else if let Some(checked) = doc.get_mut(dom_id).checked.as_mut() {
                         *checked = !*checked;
                         report.dom_mutated = true;
                     }
@@ -5027,6 +5084,76 @@ mod tests {
             "a second uncanceled click must uncheck the checkbox, got {:?}",
             doc.get(box_id).checked
         );
+    }
+
+    #[test]
+    fn radio_click_selects_exclusively_within_form_name_group() {
+        // Bug #62: radios are not checkboxes. Selecting one
+        // checks it and clears same form/name peers; clicking
+        // the selected one keeps it checked; a canceled click
+        // changes nothing; another form's group is untouched.
+        let mut doc = doc_with(
+            "<html><body>\
+             <form id=\"f1\">\
+             <input type=\"radio\" id=\"r1\" name=\"size\" value=\"s\">\
+             <input type=\"radio\" id=\"r2\" name=\"size\" value=\"m\" checked>\
+             </form>\
+             <form id=\"f2\">\
+             <input type=\"radio\" id=\"r3\" name=\"size\" value=\"s\" checked>\
+             </form></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let ids: Vec<_> = ["r1", "r2", "r3"]
+            .iter()
+            .map(|id| doc.get_element_by_id(id).expect("radio exists"))
+            .collect();
+        let targets: Vec<_> = ids
+            .iter()
+            .map(|id| doc.get(*id).agent_id.expect("radio has agent id"))
+            .collect();
+        assert_eq!(doc.get(ids[1]).checked, Some(true), "r2 starts checked");
+
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[0] },
+        )
+        .expect("click r1");
+        assert_eq!(doc.get(ids[0]).checked, Some(true), "r1 selected");
+        assert_eq!(
+            doc.get(ids[1]).checked,
+            Some(false),
+            "r2 peer in same form/name group must clear"
+        );
+        assert_eq!(
+            doc.get(ids[2]).checked,
+            Some(true),
+            "r3 in another form must stay checked"
+        );
+
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[0] },
+        )
+        .expect("click selected r1 again");
+        assert_eq!(
+            doc.get(ids[0]).checked,
+            Some(true),
+            "clicking the selected radio must not clear it"
+        );
+
+        // Canceled click: selection unchanged.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('r2').addEventListener('click', function(e) { e.preventDefault(); });",
+        )
+        .expect("register cancel listener");
+        js.dispatch_synthetic_event(
+            &mut doc,
+            SyntheticEvent::Click { target: targets[1] },
+        )
+        .expect("canceled click r2");
+        assert_eq!(doc.get(ids[0]).checked, Some(true), "cancel keeps r1");
+        assert_eq!(doc.get(ids[1]).checked, Some(false), "cancel keeps r2 off");
     }
 
     #[test]
