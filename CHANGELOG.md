@@ -6,6 +6,34 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Task 36: tag & class collection queries —
+  `document.getElementsByTagName(name)` /
+  `document.getElementsByClassName(names)` plus subtree-scoped
+  element versions in js_runtime over new dom_css helpers
+  (`get_elements_by_tag_name`, `get_elements_by_class_name`,
+  bounded `collect_within_bounded`); static `JsArray` snapshots,
+  strict string arguments. Workspace 135 tests, 0 warnings.
+- Task 35: document metadata accessors — live read-only
+  `document.head` and live read/write `document.title` in
+  js_runtime over new dom_css helpers (`head_element`,
+  `document_title`, `set_document_title`); title setter creates a
+  missing `<title>` element, dirty marking only on real change.
+  Workspace 132 tests, 0 warnings.
+- Task 34: document root accessors & child count — live read-only
+  `document.documentElement` / `document.body` and
+  `element.childElementCount` in js_runtime over new dom_css
+  helpers (`document_element`, `body_element`,
+  `child_element_count`). Workspace 129 tests, 0 warnings.
+- Task 33: form control property accessors — live read/write
+  `element.value` / `element.checked` in js_runtime over new
+  range-checked dom_css helpers (`node_value`, `set_node_value`,
+  `node_checked`, `set_node_checked`); same-value writes never
+  mark the DOM dirty. Workspace 126 tests, 0 warnings.
+- Task 32: standard element property accessors — live read/write
+  `element.id` / `element.className` / `element.textContent` in
+  js_runtime; strict string arguments, same-value writes are
+  no-ops, dirty marking only for connected elements. Workspace
+  123 tests, 0 warnings.
 - Task 31: DOM containment & boundary traversal —
   `element.contains(other)` plus live read-only
   `firstElementChild` / `lastElementChild` accessors in js_runtime
