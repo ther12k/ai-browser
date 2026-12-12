@@ -62,5 +62,5 @@
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Negative z\" 79.0,79.0 220.0x19.0\n2 Text \"In-flow block\" 179.0,129.0 220.0x19.0\n3 Text \"Positive z\" 299.0,99.0 220.0x19.0\n4 Text \"Opacity trap\" 36.0,418.0 240.0x19.0\n5 Text \"Trapped z 999\" 420.0,420.0 180.0x19.0\n6 Text \"Outside z 1\" 500.0,450.0 180.0x19.0"
+  "snapshot": "1 Text \"Negative z\" 79.0,79.0 220.0x19.0 actionable=false occluded_by=-\n2 Text \"In-flow block\" 179.0,129.0 220.0x19.0 actionable=false occluded_by=-\n3 Text \"Positive z\" 299.0,99.0 220.0x19.0 actionable=false occluded_by=-\n4 Text \"Opacity trap\" 36.0,418.0 240.0x19.0 actionable=false occluded_by=-\n5 Text \"Trapped z 999\" 420.0,420.0 180.0x19.0 actionable=false occluded_by=-\n6 Text \"Outside z 1\" 500.0,450.0 180.0x19.0 actionable=false occluded_by=-"
 }

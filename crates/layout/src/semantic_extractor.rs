@@ -1,6 +1,9 @@
+use crate::actionability::{
+    check_actionability_budgeted, Actionability, ActionabilityWorkBudget, HitTestIndex,
+};
 use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
-    PositionKind,
+    PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
 };
 use crate::style_parser::{
     cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
@@ -883,9 +886,17 @@ impl SemanticExtractor {
                 .unwrap_or_default();
             let (abs_x, abs_y) = abs_origin[node.id.0];
 
-            let (raw_name, raw_href, interactive, disabled, in_top_layer) = match &node.kind {
-                NodeKind::Document => (String::new(), None, false, false, false),
-                NodeKind::Text(t) => (t.clone(), None, false, false, false),
+            let (
+                raw_name,
+                raw_href,
+                interactive,
+                disabled,
+                in_top_layer,
+                has_default_fill,
+                is_replaced,
+            ) = match &node.kind {
+                NodeKind::Document => (String::new(), None, false, false, false, false, false),
+                NodeKind::Text(t) => (t.clone(), None, false, false, false, false, false),
                 NodeKind::Element { tag, attrs } => {
                     let name = attrs
                         .get("aria-label")
@@ -908,7 +919,31 @@ impl SemanticExtractor {
                     );
                     let is_disabled = attrs.contains_key("disabled");
                     let top = tag == "dialog" && attrs.contains_key("open");
-                    (name, href, is_interactive, is_disabled, top)
+                    // Controls the display list paints with a
+                    // default opaque fill (keep in step with
+                    // `display_list`): a link has no fill, so
+                    // it is not an opaque surface by itself.
+                    let default_fill = matches!(
+                        node.role,
+                        Some(
+                            SemanticRole::Button
+                                | SemanticRole::TextInput { .. }
+                                | SemanticRole::TextArea
+                                | SemanticRole::Checkbox
+                                | SemanticRole::Radio
+                                | SemanticRole::Select
+                        )
+                    );
+                    let replaced = matches!(tag.as_str(), "img" | "canvas" | "video");
+                    (
+                        name,
+                        href,
+                        is_interactive,
+                        is_disabled,
+                        top,
+                        default_fill,
+                        replaced,
+                    )
                 }
             };
 
@@ -1069,8 +1104,29 @@ impl SemanticExtractor {
                 z_index: stack_level,
                 creates_stacking_context,
                 in_top_layer,
-                paints_opaque_surface: interactive || in_top_layer,
-                blocks_pointer_events: interactive || in_top_layer,
+                // PR4 (SPEC G12): visual occlusion and
+                // pointer blocking are separate facts. A
+                // plain overlay div with an opaque
+                // background occludes; a transparent one
+                // still blocks the click. Text alone is
+                // not opaque (glyphs do not cover the box).
+                paints_opaque_surface: {
+                    // An authored background replaces the
+                    // default control fill at paint time, so
+                    // its alpha is the surface alpha; only a
+                    // missing/transparent background falls
+                    // back to the default-filled/replaced/
+                    // top-layer surface.
+                    let surface_alpha = match res.parsed.background_color {
+                        Some(bg) if bg.a > 0.0 => bg.a,
+                        _ if has_default_fill || is_replaced || in_top_layer => 1.0,
+                        _ => 0.0,
+                    };
+                    surface_alpha * res.effective_opacity >= OPAQUE_SURFACE_MIN_ALPHA
+                },
+                blocks_pointer_events: !res.pointer_events_none
+                    && !res.visibility_hidden
+                    && !display_none[node.id.0],
                 style,
                 paint,
                 is_text: matches!(node.kind, NodeKind::Text(_)),
@@ -1115,6 +1171,24 @@ impl SemanticExtractor {
         scroll_offset: (f32, f32),
         opts: ExtractOptions,
     ) -> SemanticSnapshot {
+        self.extract_impl(tree, epoch, url, raw_title, viewport, scroll_offset, opts)
+            .0
+    }
+
+    /// [`SemanticExtractor::extract`] also returning the
+    /// actionability work budget it spent, so tests can
+    /// assert the bound directly instead of timing.
+    #[allow(clippy::too_many_arguments)] // snapshot inputs are one extraction context
+    fn extract_impl(
+        &self,
+        tree: &LayoutTree,
+        epoch: DomEpoch,
+        url: String,
+        raw_title: &str,
+        viewport: Rect,
+        scroll_offset: (f32, f32),
+        opts: ExtractOptions,
+    ) -> (SemanticSnapshot, ActionabilityWorkBudget) {
         let paint_list = build_paint_list(tree, viewport, scroll_offset);
 
         let mut paint_index_by_box: HashMap<LayoutBoxId, usize> =
@@ -1126,6 +1200,14 @@ impl SemanticExtractor {
         let mut kept_nodes: Vec<SemanticNode> = Vec::new();
         let mut kept_agent_by_box: HashMap<LayoutBoxId, AgentNodeId> = HashMap::new();
         let mut has_opaque_canvas_or_webgl = false;
+        // Interactive kept nodes awaiting budgeted
+        // actionability verification after the traversal
+        // (ADR-0068): (kept index, box, paint index,
+        // opaque blocker id from visibility classification).
+        // They start non-actionable and only a verified
+        // check below may flip them.
+        let mut pending_actionability: Vec<(usize, LayoutBoxId, usize, Option<AgentNodeId>)> =
+            Vec::new();
 
         let mut stack = vec![tree.root];
         while let Some(box_id) = stack.pop() {
@@ -1201,6 +1283,14 @@ impl SemanticExtractor {
             let semantic_parent = nearest_kept_ancestor(tree, b.parent, &kept_agent_by_box);
             kept_agent_by_box.insert(box_id, agent_id);
 
+            if b.interactive {
+                pending_actionability.push((
+                    kept_nodes.len(),
+                    box_id,
+                    paint_idx,
+                    occlusion.occluded_by,
+                ));
+            }
             kept_nodes.push(SemanticNode {
                 id: agent_id,
                 parent: semantic_parent,
@@ -1214,22 +1304,94 @@ impl SemanticExtractor {
                 disabled: b.disabled,
                 focused: b.focused,
                 checked: b.checked,
+                // Placeholder until the budgeted
+                // verification below: unverified entries
+                // are non-actionable, never optimistic.
+                actionable: false,
+                occluded_by: None,
             });
+        }
+
+        // Actionability at the snapshot epoch (PR4),
+        // bounded work (ADR-0068): `max_nodes` caps the
+        // snapshot output, so it also caps this analysis —
+        // the budget is derived from it, hit tests reuse
+        // one spatial index over the paint list instead of
+        // scanning it per interactive node, and targets
+        // are verified in the order truncation values
+        // them (visible, then partially occluded, then the
+        // rest; document order within a tier) so an
+        // offscreen tail cannot starve visible controls.
+        // When the budget is exhausted the remaining
+        // entries stay at their non-actionable placeholder
+        // with no claimed blocker. A snapshot epoch that
+        // does not match the layout epoch likewise fails
+        // closed for every entry. `occluded_by` carries an
+        // id only, never page text.
+        let mut budget = ActionabilityWorkBudget::for_snapshot(opts.max_nodes);
+        // No index or verification at all when nothing can
+        // be verified: no interactive entries, a zero
+        // budget, or a stale epoch (every entry then stays
+        // at its non-actionable placeholder).
+        let can_verify =
+            !pending_actionability.is_empty() && budget.remaining() > 0 && epoch == tree.epoch;
+        let hit_index = HitTestIndex::build(if can_verify { &paint_list } else { &[] }, viewport);
+        let mut tiers: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (pending_idx, &(kept_idx, _, _, _)) in pending_actionability.iter().enumerate() {
+            let node = &kept_nodes[kept_idx];
+            let tier = match (node.disabled, node.visibility) {
+                (false, VisibilityState::Visible) => 0,
+                (false, VisibilityState::PartiallyOccluded) => 1,
+                _ => 2,
+            };
+            tiers[tier].push(pending_idx);
+        }
+        for pending_idx in tiers.into_iter().flatten() {
+            if !can_verify || budget.remaining() == 0 {
+                break;
+            }
+            let (kept_idx, box_id, paint_idx, opaque_occluder) = pending_actionability[pending_idx];
+            match check_actionability_budgeted(
+                tree,
+                &paint_list,
+                &hit_index,
+                &mut budget,
+                epoch,
+                box_id,
+                paint_idx,
+                viewport,
+            ) {
+                Actionability::Actionable { .. } => {
+                    // Partially covered but clickable:
+                    // still name the opaque blocker, by
+                    // id, so policy/framing can show why
+                    // confirmation is required.
+                    kept_nodes[kept_idx].actionable = true;
+                    kept_nodes[kept_idx].occluded_by = opaque_occluder;
+                }
+                Actionability::Occluded { by } => {
+                    kept_nodes[kept_idx].occluded_by = by;
+                }
+                _ => {}
+            }
         }
 
         if kept_nodes.len() > opts.max_nodes {
             truncate_preserving_interactive(&mut kept_nodes, opts.max_nodes);
         }
 
-        SemanticSnapshot {
-            epoch,
-            url,
-            title: TaintedText::from_untrusted(raw_title.chars().take(256).collect()),
-            viewport,
-            scroll_offset,
-            nodes: kept_nodes,
-            has_opaque_canvas_or_webgl,
-        }
+        (
+            SemanticSnapshot {
+                epoch,
+                url,
+                title: TaintedText::from_untrusted(raw_title.chars().take(256).collect()),
+                viewport,
+                scroll_offset,
+                nodes: kept_nodes,
+                has_opaque_canvas_or_webgl,
+            },
+            budget,
+        )
     }
 }
 
@@ -1252,11 +1414,16 @@ fn truncate_preserving_interactive(nodes: &mut Vec<SemanticNode>, max_nodes: usi
         .iter()
         .enumerate()
         .map(|(idx, n)| {
-            let tier = match (n.interactive, n.visibility) {
-                (true, VisibilityState::Visible) => 0,
-                (true, VisibilityState::PartiallyOccluded) => 1,
-                (false, VisibilityState::Visible) => 2,
-                (true, _) => 3,
+            // Actionable interactive nodes survive
+            // truncation first (PR4): a visible but
+            // non-actionable target (transparent overlay)
+            // is worth less snapshot budget than readable
+            // text, because the agent cannot act on it.
+            let tier = match (n.interactive, n.actionable, n.visibility) {
+                (true, true, VisibilityState::Visible) => 0,
+                (true, true, VisibilityState::PartiallyOccluded) => 1,
+                (false, _, VisibilityState::Visible) => 2,
+                (true, _, _) => 3,
                 _ => 4,
             };
             (tier, idx)
@@ -1280,4 +1447,140 @@ fn truncate_preserving_interactive(nodes: &mut Vec<SemanticNode>, max_nodes: usi
         }
     }
     *nodes = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::taint_filter::TaintFilterConfig;
+
+    fn viewport() -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 800.0,
+        }
+    }
+
+    /// Extract a snapshot and also return the tree and
+    /// the actionability budget spent, so work bounds are
+    /// asserted on the counter, never on timing.
+    fn extract_html(
+        html: &str,
+        max_nodes: usize,
+    ) -> (SemanticSnapshot, ActionabilityWorkBudget, LayoutTree) {
+        let doc = dom_css::Document::parse_simple_html("https://example.test", html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let (snapshot, budget) = extractor.extract_impl(
+            &tree,
+            DomEpoch(0),
+            "https://example.test".to_string(),
+            "test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions {
+                viewport_only: false,
+                max_nodes,
+            },
+        );
+        (snapshot, budget, tree)
+    }
+
+    #[test]
+    fn snapshot_actionability_large_document_work_stays_within_budget() {
+        // Ordinary large document: 800 stacked buttons,
+        // far more interactive nodes than the snapshot may
+        // output. Before the budget/index, actionability
+        // scanned the paint list per interactive node
+        // before truncation, so `max_nodes` did not bound
+        // the analysis at all.
+        let mut html = String::new();
+        for i in 0..800 {
+            html.push_str(&format!(
+                "<button style=\"display:block; width:200px; height:40px\">Item {i}</button>"
+            ));
+        }
+        let (snapshot, budget, tree) = extract_html(&html, 64);
+
+        assert_eq!(snapshot.nodes.len(), 64, "output still capped by max_nodes");
+        assert_eq!(
+            budget.limit(),
+            64 * crate::actionability::ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE,
+            "budget is derived from max_nodes"
+        );
+        assert!(
+            budget.spent() <= budget.limit(),
+            "spent {} exceeds limit {}",
+            budget.spent(),
+            budget.limit()
+        );
+        // The old per-node paint scan would have examined
+        // on the order of interactive x paint items; the
+        // indexed, budgeted analysis must stay far below
+        // that product on an ordinary document.
+        let paint_len = build_paint_list(&tree, viewport(), (0.0, 0.0)).len();
+        let interactive = tree.boxes.iter().filter(|b| b.interactive).count();
+        assert_eq!(interactive, 800);
+        assert!(
+            budget.spent() * 20 < interactive * paint_len,
+            "spent {} is not far below interactive x paint ({} x {})",
+            budget.spent(),
+            interactive,
+            paint_len
+        );
+        // Visible controls still verify and survive
+        // truncation first: bounding the work must not
+        // degrade an ordinary page to unverified.
+        let actionable: Vec<_> = snapshot.nodes.iter().filter(|n| n.actionable).collect();
+        assert!(
+            actionable.len() >= 10,
+            "visible buttons stay actionable, got {}",
+            actionable.len()
+        );
+        assert!(
+            actionable
+                .iter()
+                .all(|n| n.visibility == VisibilityState::Visible),
+            "only visible targets are actionable"
+        );
+    }
+
+    #[test]
+    fn snapshot_actionability_budget_exhausted_entries_stay_non_actionable() {
+        // 600 tiny visible buttons packed into one index
+        // cell (a 128px-wide container): verifying even the first one would examine
+        // more paint items than a 2-node snapshot budget
+        // allows. The entries that survive truncation are
+        // unverified and must stay non-actionable with no
+        // claimed blocker.
+        let mut html = String::from("<div style=\"width:128px\">");
+        for i in 0..600 {
+            html.push_str(&format!(
+                "<button aria-label=\"B{i}\" style=\"width:4px; height:4px\"></button>"
+            ));
+        }
+        html.push_str("</div>");
+        let (snapshot, budget, _tree) = extract_html(&html, 2);
+
+        assert_eq!(
+            budget.spent(),
+            budget.limit(),
+            "budget fully spent, never over"
+        );
+        assert_eq!(snapshot.nodes.len(), 2);
+        assert!(
+            snapshot.nodes.iter().all(|n| n.interactive),
+            "kept entries are the interactive targets: {:?}",
+            snapshot.nodes.iter().map(|n| n.role).collect::<Vec<_>>()
+        );
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .all(|n| !n.actionable && n.occluded_by.is_none()),
+            "unverified entries are non-actionable with no claimed blocker"
+        );
+    }
 }

@@ -183,6 +183,15 @@ pub enum ActionError {
         occluded_by: Option<AgentNodeId>,
     },
     NodeOffscreen(AgentNodeId),
+    /// Target is display/visibility/aria-hidden or below
+    /// the taint opacity floor at dispatch time (PR4
+    /// actionability, renderer defense-in-depth).
+    NodeHidden(AgentNodeId),
+    /// Target is disabled at dispatch time.
+    NodeDisabled(AgentNodeId),
+    /// An overflow ancestor clips the target to nothing
+    /// at dispatch time.
+    NodeClipped(AgentNodeId),
     SensitiveFieldBlocked(AgentNodeId),
     /// SelectOption value is not among the dropdown's options (issue #60).
     InvalidOption(AgentNodeId),

@@ -117,15 +117,24 @@ pub fn render_fixture(html: &str, viewport_width: u32, viewport_height: u32) -> 
             width: node.bounds.width,
             height: node.bounds.height,
         });
+        // Actionability rides in the snapshot gate (PR4):
+        // a regression that makes an occluded target
+        // actionable (or vice versa) must fail golden, not
+        // just change geometry. `occluded_by` is an id
+        // only, matching the IPC contract.
         lines.push(format!(
-            "{} {} {:?} {:.1},{:.1} {:.1}x{:.1}",
+            "{} {} {:?} {:.1},{:.1} {:.1}x{:.1} actionable={} occluded_by={}",
             node.id.0,
             role,
             name,
             node.bounds.x,
             node.bounds.y,
             node.bounds.width,
-            node.bounds.height
+            node.bounds.height,
+            node.actionable,
+            node.occluded_by
+                .map(|id| format!("#{}", id.0))
+                .unwrap_or_else(|| "-".to_string())
         ));
     }
     let display_list = build_display_list(&tree, viewport, (0.0, 0.0));

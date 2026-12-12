@@ -252,6 +252,20 @@ impl PolicyEngine {
         {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
         }
+        // PR4: occlusion-aware actionability from the
+        // snapshot. A target a human could not click at
+        // the observed epoch — transparent overlay,
+        // clipped, offscreen, hidden — is hard-denied for
+        // every action that acts on it, Focus included.
+        // ScrollToNode is exempt: its purpose is to make
+        // the node visible (password/unknown/disabled/
+        // fully-occluded denials above still apply). A
+        // partially occluded but actionable target keeps
+        // the confirmation path below; nothing here
+        // loosens an existing denial.
+        if !node.actionable && !matches!(action, AgentAction::ScrollToNode { .. }) {
+            return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
+        }
 
         if matches!(
             action,
@@ -427,4 +441,150 @@ fn passes_luhn(digits: &[u32]) -> bool {
         })
         .sum();
     sum.is_multiple_of(10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipc_proto::messages::MouseButton;
+    use ipc_proto::types::{Rect, TaintedText};
+
+    fn node(actionable: bool, visibility: VisibilityState) -> SemanticNode {
+        SemanticNode {
+            id: AgentNodeId(1),
+            parent: None,
+            role: SemanticRole::Button,
+            name: TaintedText::from_untrusted("Continue".to_string()),
+            value: None,
+            href: None,
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 40.0,
+            },
+            visibility,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            checked: None,
+            actionable,
+            occluded_by: if actionable {
+                None
+            } else {
+                Some(AgentNodeId(2))
+            },
+        }
+    }
+
+    fn snapshot(node: SemanticNode) -> SemanticSnapshot {
+        SemanticSnapshot {
+            epoch: DomEpoch(1),
+            url: "https://example.test/".to_string(),
+            title: TaintedText::from_untrusted("Example".to_string()),
+            viewport: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 800.0,
+            },
+            scroll_offset: (0.0, 0.0),
+            nodes: vec![node],
+            has_opaque_canvas_or_webgl: false,
+        }
+    }
+
+    #[test]
+    fn policy_non_actionable_click_hard_denied_before_ipc() {
+        // Visible but covered by a transparent overlay:
+        // every action that acts on the node is denied at
+        // policy time, before any IPC is sent.
+        let snap = snapshot(node(false, VisibilityState::Visible));
+        for action in [
+            AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            AgentAction::TypeText {
+                node_id: AgentNodeId(1),
+                text: "hello".to_string(),
+                clear_first: false,
+                press_enter: false,
+            },
+            AgentAction::SelectOption {
+                node_id: AgentNodeId(1),
+                option_value: "a".to_string(),
+            },
+            AgentAction::Focus {
+                node_id: AgentNodeId(1),
+            },
+        ] {
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            assert_eq!(
+                engine.evaluate_action(DomEpoch(1), &action, &snap),
+                PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1)),
+                "{action:?} on a non-actionable target must hard-deny"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_partially_occluded_actionable_still_requires_confirmation() {
+        let snap = snapshot(node(true, VisibilityState::PartiallyOccluded));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        let decision = engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &snap,
+        );
+        match decision {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(
+                    req.reasons.contains(&RiskReason::PartiallyOccludedTarget),
+                    "partial occlusion keeps its confirmation reason, got {:?}",
+                    req.reasons
+                );
+            }
+            other => panic!("expected confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_scroll_to_occluded_node_still_allowed() {
+        // Scrolling is how the agent makes an occluded or
+        // offscreen node visible; it stays allowed even
+        // when the node is not actionable.
+        let snap = snapshot(node(false, VisibilityState::Visible));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::ScrollToNode {
+                    node_id: AgentNodeId(1)
+                },
+                &snap,
+            ),
+            PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_actionable_click_auto_allowed() {
+        let snap = snapshot(node(true, VisibilityState::Visible));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &snap,
+            ),
+            PolicyDecision::AutoAllow
+        );
+    }
 }

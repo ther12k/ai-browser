@@ -62,5 +62,5 @@
       "height": 18.0
     }
   ],
-  "snapshot": "1 Heading { level: 2 } \"Agenda\" 52.0,52.0 180.0x25.0\n2 Text \"Three topics today.\" 52.0,85.0 180.0x18.0\n3 Heading { level: 2 } \"Blockers\" 288.0,52.0 180.0x25.0\n4 Text \"None reported.\" 288.0,85.0 180.0x18.0\n5 Heading { level: 2 } \"Actions\" 524.0,52.0 180.0x25.0\n6 Text \"Ship the capture gate.\" 524.0,85.0 180.0x18.0"
+  "snapshot": "1 Heading { level: 2 } \"Agenda\" 52.0,52.0 180.0x25.0 actionable=false occluded_by=-\n2 Text \"Three topics today.\" 52.0,85.0 180.0x18.0 actionable=false occluded_by=-\n3 Heading { level: 2 } \"Blockers\" 288.0,52.0 180.0x25.0 actionable=false occluded_by=-\n4 Text \"None reported.\" 288.0,85.0 180.0x18.0 actionable=false occluded_by=-\n5 Heading { level: 2 } \"Actions\" 524.0,52.0 180.0x25.0 actionable=false occluded_by=-\n6 Text \"Ship the capture gate.\" 524.0,85.0 180.0x18.0 actionable=false occluded_by=-"
 }

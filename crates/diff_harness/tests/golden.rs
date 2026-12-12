@@ -25,6 +25,7 @@ const FIXTURES: &[(&str, &str, u32, u32)] = &[
     ("inline_separator", "inline_separator", 1280, 720),
     ("positioning", "positioning", 1280, 720),
     ("stacking", "stacking", 1280, 720),
+    ("occlusion", "occlusion", 1280, 720),
 ];
 
 fn golden_root() -> PathBuf {
@@ -177,4 +178,44 @@ fn diff_raster_regression_fails_raster_gate() {
     let report = evaluate(&rendered, &baseline);
     assert_eq!(report.raster_verdict, DiffVerdict::Regression);
     assert!(!report.passed());
+}
+
+#[test]
+fn golden_occlusion_snapshot_shows_blocked_targets() {
+    // PR4: the opaque overlay drops its button from the
+    // snapshot entirely (taint), the transparent overlay
+    // leaves its input visible but not actionable, and
+    // the partially covered button stays actionable.
+    let html = load_fixture("occlusion");
+    let rendered = render_fixture(&html, 1280, 720);
+    assert!(
+        rendered.snapshot_text.contains("Pay invoice"),
+        "visible button present:\n{}",
+        rendered.snapshot_text
+    );
+    assert!(
+        !rendered.snapshot_text.contains("Delete account"),
+        "fully occluded button must not reach the snapshot:\n{}",
+        rendered.snapshot_text
+    );
+    let input = rendered
+        .snapshot
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Display name"))
+        .expect("transparent-overlay input stays in snapshot");
+    assert!(
+        !input.actionable,
+        "transparent overlay blocks the pointer: input must not be actionable"
+    );
+    let partial = rendered
+        .snapshot
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Archive project"))
+        .expect("partially covered button in snapshot");
+    assert!(
+        partial.actionable,
+        "partially covered button keeps a visible click point"
+    );
 }

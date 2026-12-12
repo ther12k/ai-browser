@@ -53,6 +53,8 @@ fn snapshot(epoch: DomEpoch, url: &str) -> SemanticSnapshot {
         disabled: false,
         focused: false,
         checked: None,
+        actionable: true,
+        occluded_by: None,
     };
     SemanticSnapshot {
         epoch,

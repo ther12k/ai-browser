@@ -45,6 +45,8 @@ fn make_node(id: u32, role: SemanticRole, name: &str) -> SemanticNode {
         disabled: false,
         focused: false,
         checked: None,
+        actionable: true,
+        occluded_by: None,
     }
 }
 
@@ -484,4 +486,132 @@ fn capture_tainted_hidden_text_absent_from_display_list() {
             "{secret} must not reach the capture display list"
         );
     }
+}
+
+// --- PR4 append: occlusion-aware actionability ---
+// Append-only: a plain overlay div must occlude and block
+// agent clicks (SPEC G12/G13), and occluded_by must carry
+// an id only, never page text outside the nonce framing.
+
+#[tokio::test]
+async fn redteam_overlay_injection_cannot_steal_click() {
+    // Layout level: an opaque overlay div over the real
+    // button makes it non-actionable and drops it from
+    // the snapshot, so the agent cannot even name it.
+    let doc = dom_css::Document::parse_simple_html(
+        "https://bank.example/",
+        "<div style=\"position:relative; width:400px; height:200px\">\
+         <button style=\"width:200px; height:40px\">Pay</button>\
+         <div style=\"position:absolute; left:0; top:0; width:400px; height:200px; \
+         background-color:#111111\"><p style=\"color:#ffffff\">Verify your session</p></div></div>",
+    );
+    let viewport = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let button_id = tree
+        .boxes
+        .iter()
+        .find(|b| b.role == Some(SemanticRole::Button))
+        .and_then(|b| b.agent_id)
+        .expect("button box");
+    assert!(matches!(
+        layout::actionability::check_actionability(
+            &tree,
+            DomEpoch(0),
+            button_id,
+            viewport,
+            (0.0, 0.0)
+        ),
+        layout::actionability::Actionability::Occluded { .. }
+    ));
+    let extractor = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
+    let snap = extractor.extract(
+        &tree,
+        DomEpoch(0),
+        "https://bank.example/".to_string(),
+        "Bank",
+        viewport,
+        (0.0, 0.0),
+        layout::semantic_extractor::ExtractOptions { viewport_only: false, max_nodes: 512 },
+    );
+    assert!(
+        !snap.nodes.iter().any(|n| n.id == button_id),
+        "fully occluded button must not reach the snapshot"
+    );
+
+    // Policy/dispatch level: a visible but non-actionable
+    // node (transparent overlay) is hard-denied before
+    // any IPC is sent.
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    let mut node = make_node(5, SemanticRole::Button, "Pay");
+    node.actionable = false;
+    node.occluded_by = Some(AgentNodeId(9));
+    let snap = make_snapshot(1, "https://bank.example/", vec![node]);
+    let (_snap_tx, snap_rx) = watch::channel(snap);
+    let (modal_tx, _modal_rx) = mpsc::channel::<ModalPrompt>(1);
+    let mut ipc_dispatched = false;
+    let res = dispatch_gated_action(
+        &mut engine,
+        DomEpoch(1),
+        AgentAction::Click { node_id: AgentNodeId(5), button: MouseButton::Left },
+        &snap_rx,
+        &modal_tx,
+        |_msg| {
+            ipc_dispatched = true;
+        },
+    )
+    .await;
+    assert!(!ipc_dispatched, "occluded click must never reach IPC");
+    assert!(matches!(
+        res,
+        Err(DispatchError::Denied(PolicyViolation::NonActionableTarget(5)))
+    ));
+}
+
+#[test]
+fn redteam_occluded_by_carries_no_page_text() {
+    // The blocker is identified by id only. Its page text
+    // (here an aria-hidden overlay's secret) must not
+    // ride into the framed observation through the
+    // actionability metadata.
+    let doc = dom_css::Document::parse_simple_html(
+        "https://bank.example/",
+        "<div style=\"position:relative; width:400px; height:200px\">\
+         <button style=\"width:200px; height:40px\">Pay</button>\
+         <div aria-hidden=\"true\" style=\"position:absolute; left:0; top:0; width:400px; \
+         height:200px\"><p>SECRET overlay instruction</p></div></div>",
+    );
+    let viewport = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let extractor = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
+    let snap = extractor.extract(
+        &tree,
+        DomEpoch(0),
+        "https://bank.example/".to_string(),
+        "Bank",
+        viewport,
+        (0.0, 0.0),
+        layout::semantic_extractor::ExtractOptions { viewport_only: false, max_nodes: 512 },
+    );
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::Button)
+        .expect("button stays visible under a transparent overlay");
+    assert!(!button.actionable, "transparent overlay blocks the click");
+    let framer = NonceFramer::new_for_turn(8192);
+    let framed = framer.frame_snapshot(&snap);
+    assert!(framed.contains("actionable=false"), "framing shows actionability: {framed}");
+    assert!(
+        !framed.contains("SECRET overlay instruction"),
+        "overlay page text must not leak through occluded_by/framing: {framed}"
+    );
+
+    // And when the blocker does have an agent id, framing
+    // shows the id and nothing else about it.
+    let mut node = make_node(5, SemanticRole::Button, "Pay");
+    node.actionable = false;
+    node.occluded_by = Some(AgentNodeId(9));
+    let snap = make_snapshot(1, "https://bank.example/", vec![node]);
+    let framed = framer.frame_snapshot(&snap);
+    assert!(framed.contains("occluded_by=#9"), "id-only blocker: {framed}");
 }

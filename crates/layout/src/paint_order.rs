@@ -2,6 +2,14 @@ use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticRole, VisibilityState};
 
+/// Minimum composited alpha for a painted surface to count
+/// as visually opaque (PR4): `background alpha *
+/// effective opacity >= 0.95` occludes what is beneath;
+/// below it the surface is translucent — it does not hide
+/// the target from the snapshot, but it still blocks
+/// pointer events like a real browser overlay.
+pub const OPAQUE_SURFACE_MIN_ALPHA: f32 = 0.95;
+
 /// Paint-only style resolved from CSS for the display-list
 /// builder (PR #73): own background (not the effective/
 /// inherited one), corner radius, and inherited text
@@ -113,8 +121,23 @@ pub struct LayoutBox {
     pub creates_stacking_context: bool,
     /// True for `<dialog>::showModal()`, popovers, or fullscreen top-layer elements.
     pub in_top_layer: bool,
-    /// True if the box paints an opaque fill/border/image or intercepts clicks.
+    /// True if the box paints a surface that visually
+    /// covers what is beneath it (PR4): an opaque
+    /// background (`alpha * effective opacity >=
+    /// OPAQUE_SURFACE_MIN_ALPHA`), a default-filled
+    /// control, a replaced element (img/canvas/video), or
+    /// a top-layer box. Text alone is not opaque: glyphs
+    /// do not cover the box. Drives `classify_visibility`.
     pub paints_opaque_surface: bool,
+    /// True if hit-testing lands on this box (PR4): every
+    /// painted box with `pointer-events` not `none` and
+    /// not `visibility: hidden`, whatever its colour — a
+    /// transparent overlay still swallows the click, and
+    /// so does an `opacity: 0` one, exactly as in a real
+    /// browser. Drives `hit_test_topmost`/actionability.
+    /// Deliberately separate from `paints_opaque_surface`:
+    /// blocking the pointer and hiding the pixels are
+    /// different facts (SPEC G12).
     pub blocks_pointer_events: bool,
     pub style: ComputedVisualStyle,
     pub paint: PaintStyle,
@@ -131,6 +154,11 @@ pub struct PaintItem {
     pub agent_id: Option<AgentNodeId>,
     /// Viewport-space rectangle after scroll offset and ancestor clip intersection.
     pub clipped_viewport_rect: Rect,
+    /// Viewport-space rectangle after scroll/sticky offset
+    /// but before ancestor clip. Actionability compares
+    /// the two to tell `Clipped` (an overflow ancestor
+    /// emptied the rect) from `Offscreen`/`ZeroArea`.
+    pub viewport_rect: Rect,
     pub paints_opaque_surface: bool,
     pub blocks_pointer_events: bool,
     pub is_visible_paint: bool,
@@ -638,6 +666,7 @@ fn emit_box(
         box_id: id,
         agent_id: b.agent_id,
         clipped_viewport_rect: clipped,
+        viewport_rect: vp_rect,
         paints_opaque_surface: b.paints_opaque_surface,
         blocks_pointer_events: b.blocks_pointer_events,
         is_visible_paint: !b.style.visibility_hidden && b.style.effective_opacity >= 0.05,
@@ -729,13 +758,43 @@ pub fn classify_visibility(
     }
 }
 
-/// Front-to-back point hit test used by both `classify_visibility` and `PerformAction::Click`.
-pub fn hit_test_point(paint_list: &[PaintItem], x: f32, y: f32) -> Option<PaintItem> {
-    paint_list.iter().rev().copied().find(|item| {
-        item.is_visible_paint
-            && item.blocks_pointer_events
-            && rect_contains(item.clipped_viewport_rect, x, y)
-    })
+/// Front-to-back point hit test (PR4): the topmost box
+/// that blocks pointer events at `(x, y)`, following the
+/// actual paint order. This is the one hit-test semantics
+/// for agent actionability and human clicks alike; the
+/// old centre-only, interactive-only test let clicks pass
+/// through plain overlay divs (SPEC G12/G13).
+///
+/// `is_visible_paint` is deliberately not required: an
+/// `opacity: 0` overlay still swallows clicks in a real
+/// browser. `visibility: hidden` and `pointer-events:
+/// none` are already encoded in `blocks_pointer_events`
+/// by the extractor, and `display: none` boxes never
+/// reach the paint list.
+pub fn hit_test_topmost(paint_list: &[PaintItem], x: f32, y: f32) -> Option<PaintItem> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    paint_list
+        .iter()
+        .rev()
+        .copied()
+        .find(|item| item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y))
+}
+
+/// Nearest interactive ancestor-or-self of a hit box, for
+/// human clicks: clicking the span/text inside a button
+/// activates the button, as in a browser. `None` when the
+/// hit lands on non-interactive surface (an overlay
+/// swallowing the click) — the click then does nothing.
+pub fn interactive_ancestor(tree: &LayoutTree, mut box_id: LayoutBoxId) -> Option<&LayoutBox> {
+    loop {
+        let b = tree.get(box_id);
+        if b.interactive && b.agent_id.is_some() {
+            return Some(b);
+        }
+        box_id = b.parent?;
+    }
 }
 
 fn find_occluder_at_point(
@@ -750,13 +809,24 @@ fn find_occluder_at_point(
         if !item.is_visible_paint {
             continue;
         }
-        if !(item.paints_opaque_surface || item.blocks_pointer_events) {
+        // Visual occlusion only: a transparent (or
+        // translucent) overlay blocks the pointer but does
+        // not hide the target, so it must not mark the
+        // target occluded here — actionability rejects the
+        // click instead (PR4, SPEC G12/G13).
+        if !item.paints_opaque_surface {
             continue;
         }
         if !rect_contains(item.clipped_viewport_rect, x, y) {
             continue;
         }
         if tree.is_ancestor_or_self(target_box, item.box_id) {
+            continue;
+        }
+        // An ancestor's own surface never occludes its
+        // descendant (a modal dialog does not hide the
+        // button inside it), whatever the paint order.
+        if tree.is_ancestor_or_self(item.box_id, target_box) {
             continue;
         }
         return Some(*item);
@@ -794,7 +864,7 @@ pub fn intersect_rect(a: Rect, b: Rect) -> Rect {
 }
 
 #[inline]
-fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+pub(crate) fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
     r.width > 0.0
         && r.height > 0.0
         && x >= r.x

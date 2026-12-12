@@ -238,6 +238,8 @@ fn snapshot_with_node_name(name: &str) -> SemanticSnapshot {
             disabled: false,
             focused: false,
             checked: None,
+            actionable: true,
+            occluded_by: None,
         }],
         has_opaque_canvas_or_webgl: false,
     }
