@@ -188,6 +188,57 @@ pub fn build_display_list(
             });
         }
 
+        // CSS border (PR2): uniform width strokes the border
+        // box; non-uniform widths paint per-side fills.
+        // border-color defaults to currentColor. A CSS border
+        // replaces the default control outline below.
+        let css_border = b.border_widths.iter().any(|w| *w > 0.0);
+        if css_border {
+            let color = to_rgba8(b.paint.border_color.unwrap_or(b.style.text_color), opacity);
+            let [top, right, bottom, left] = b.border_widths;
+            if top == right && right == bottom && bottom == left {
+                ops.push(DisplayOp::StrokeRect {
+                    rect: rect_f(rect),
+                    color,
+                    width: top,
+                    radius,
+                });
+            } else {
+                let side = |x: f32, y: f32, width: f32, height: f32| DisplayOp::FillRect {
+                    rect: RectF {
+                        x,
+                        y,
+                        width: width.max(0.0),
+                        height: height.max(0.0),
+                    },
+                    color,
+                    radius: 0.0,
+                };
+                if top > 0.0 {
+                    ops.push(side(rect.x, rect.y, rect.width, top));
+                }
+                if bottom > 0.0 {
+                    ops.push(side(
+                        rect.x,
+                        rect.y + rect.height - bottom,
+                        rect.width,
+                        bottom,
+                    ));
+                }
+                if left > 0.0 {
+                    ops.push(side(rect.x, rect.y + top, left, rect.height - top - bottom));
+                }
+                if right > 0.0 {
+                    ops.push(side(
+                        rect.x + rect.width - right,
+                        rect.y + top,
+                        right,
+                        rect.height - top - bottom,
+                    ));
+                }
+            }
+        }
+
         // Control border (links are text, not boxed
         // controls; top-layer boxes keep their outline).
         let is_control = matches!(
@@ -201,7 +252,9 @@ pub fn build_display_list(
                     | SemanticRole::Radio
             )
         );
-        if is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))) {
+        if !css_border
+            && (is_control || (b.in_top_layer && !matches!(b.role, Some(SemanticRole::Link))))
+        {
             let border_radius = if matches!(b.role, Some(SemanticRole::Radio)) {
                 rect.width.min(rect.height) / 2.0
             } else if radius > 0.0 {
@@ -494,5 +547,69 @@ mod tests {
         let texts = text_ops(&list).join(" | ");
         assert!(texts.contains("Example Domain"), "{texts}");
         assert!(texts.contains("Card body text"), "{texts}");
+    }
+
+    #[test]
+    fn css_border_uniform_paints_stroke_rect_with_color() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border:4px solid #ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::StrokeRect { width, color, .. }
+                    if *width == 4.0 && color.r == 255 && color.g == 0
+            )),
+            "uniform CSS border strokes 4px red: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_top_only_paints_single_side_fill() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border-top:6px solid #0000ff\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::FillRect { rect, color, .. }
+                    if rect.height == 6.0 && rect.width == 200.0 && color.b == 255
+            )),
+            "top border paints one 6px side fill: {:?}",
+            list.ops
+        );
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "non-uniform border must not stroke: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn css_border_none_style_paints_no_border() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:80px;border:4px none #ff0000\"></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::StrokeRect { .. })),
+            "border:none paints nothing: {:?}",
+            list.ops
+        );
     }
 }
