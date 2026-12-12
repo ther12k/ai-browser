@@ -1,0 +1,39 @@
+{
+  "fixture": "text_wrap",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "d03f321d948acfba7edbfad8ac62842cee9c143b44549051b1afafd2912d3b9a",
+  "rgba_sha256": "500ca602d7c309f38c294e1fdc1d371e81a879703aa42b68799b1151ee9bea4d",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "The quick brown fox jumps over the lazy dog while the meeting companion captures every visible word exactly once and never invents text that was hidden from the human.",
+      "x": 32.0,
+      "y": 32.0,
+      "width": 420.0,
+      "height": 102.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Centered line wraps across the column width for alignment checks.",
+      "x": 32.0,
+      "y": 152.0,
+      "width": 420.0,
+      "height": 52.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Right aligned closing line.",
+      "x": 32.0,
+      "y": 222.0,
+      "width": 420.0,
+      "height": 25.0
+    }
+  ],
+  "snapshot": "1 Text \"The quick brown fox jumps over the lazy dog while the meeting companion captures every visible word exactly once and never invents text that was hidden from the human.\" 32.0,32.0 420.0x102.0\n2 Text \"Centered line wraps across the column width for alignment checks.\" 32.0,152.0 420.0x52.0\n3 Text \"Right aligned closing line.\" 32.0,222.0 420.0x25.0"
+}

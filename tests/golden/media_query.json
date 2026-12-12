@@ -1,0 +1,30 @@
+{
+  "fixture": "media_query",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "19cf35d3f73dbe8197836b4952a0a4d9f2f5804a6a489e043710a5420ef523a0",
+  "rgba_sha256": "a19346f4510f339ba839538c9f7ee7204b54cb66cd4692db55213d3466f43966",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Heading { level: 1 }",
+      "name": "Responsive Card",
+      "x": 348.0,
+      "y": 60.0,
+      "width": 584.0,
+      "height": 38.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Layout switches under the media query breakpoint.",
+      "x": 348.0,
+      "y": 110.0,
+      "width": 584.0,
+      "height": 18.0
+    }
+  ],
+  "snapshot": "1 Heading { level: 1 } \"Responsive Card\" 348.0,60.0 584.0x38.0\n2 Text \"Layout switches under the media query breakpoint.\" 348.0,110.0 584.0x18.0"
+}

@@ -1,0 +1,12 @@
+<!DOCTYPE html><html><head><title>Media Query</title><style>
+body { margin: 0; font-family: sans-serif; }
+.card { width: 640px; margin: 32px auto; padding: 28px; background-color: #e8eef7; border-radius: 12px; text-align: center; }
+h1 { font-size: 30px; margin: 0 0 12px 0; }
+p { font-size: 15px; color: #333333; }
+@media (max-width: 600px) {
+  .card { width: 320px; background-color: #f7e8e8; }
+  h1 { font-size: 22px; }
+}
+</style></head><body>
+<div class="card"><h1>Responsive Card</h1><p>Layout switches under the media query breakpoint.</p></div>
+</body></html>

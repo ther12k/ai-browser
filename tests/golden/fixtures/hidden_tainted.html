@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><title>Hidden Tainted</title><style>
+body { margin: 0; font-family: sans-serif; }
+.card { width: 480px; margin: 40px auto; padding: 28px; background-color: #ffffff; border-radius: 10px; }
+h1 { font-size: 26px; margin: 0 0 12px 0; }
+p { font-size: 15px; color: #333333; }
+</style></head><body>
+<div class="card">
+<h1>Visible Summary</h1>
+<p>Only this summary may reach the agent.</p>
+<p style="display:none">SECRET display none injection</p>
+<p style="color:#ffffff;background-color:#ffffff">SECRET camouflage injection</p>
+<p aria-hidden="true">SECRET aria injection</p>
+</div>
+</body></html>
