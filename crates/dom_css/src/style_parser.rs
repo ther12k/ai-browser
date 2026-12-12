@@ -577,6 +577,48 @@ impl MediaQuery {
     }
 }
 
+/// Split one `@media` alternative into its `and`-conjoined
+/// terms. The keyword is ASCII case-insensitive (issue #74:
+/// `AnD` must work like `and`/`AND`), must stand alone between
+/// whitespace (so idents merely containing `and`, e.g.
+/// `landscape`, never split), and only counts at paren depth
+/// zero. A leading/trailing/doubled `and` is invalid grammar:
+/// the alternative is returned unsplit so it stays an unknown
+/// term that never matches, as before.
+fn split_media_terms(alt_text: &str) -> Vec<&str> {
+    let bytes = alt_text.as_bytes();
+    let mut terms = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && i + 3 <= bytes.len()
+                && bytes[i..i + 3].eq_ignore_ascii_case(b"and")
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && i + 3 < bytes.len()
+                && bytes[i + 3].is_ascii_whitespace() =>
+            {
+                terms.push(&alt_text[start..i]);
+                start = i + 3;
+                i += 3;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    terms.push(&alt_text[start..]);
+    if terms.iter().any(|term| term.trim().is_empty()) {
+        return vec![alt_text];
+    }
+    terms
+}
+
 /// Parse an `@media` prelude. Returns the query and the head
 /// of the first unknown term, if any (for diagnostics).
 fn parse_media_query(prelude: &str) -> (MediaQuery, Option<String>) {
@@ -585,10 +627,7 @@ fn parse_media_query(prelude: &str) -> (MediaQuery, Option<String>) {
     for alt_text in prelude.split(',') {
         let mut conditions = Vec::new();
         let mut never = false;
-        let terms: Vec<&str> = alt_text
-            .split(" and ")
-            .flat_map(|part| part.split(" AND "))
-            .collect();
+        let terms = split_media_terms(alt_text);
         if alt_text.trim().is_empty() {
             never = true;
             unknown.get_or_insert_with(|| "media".to_string());

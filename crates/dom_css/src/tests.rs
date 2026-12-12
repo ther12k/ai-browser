@@ -1329,3 +1329,69 @@ fn z_index_auto_after_numeric_resets_to_none() {
         "invalid z-index keeps the fallback"
     );
 }
+
+#[test]
+fn media_query_mixed_case_and_matches_inside_range() {
+    // Issue #74: the `and` keyword is ASCII case-insensitive;
+    // mixed-case forms must conjoin conditions like `and`/`AND`.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; } \
+         @media (min-width: 601px) AnD (max-width: 900px) { div { width: 50px; } } \
+         @media screen aNd (max-width: 600px) { div { height: 10px; } }",
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 800.0).width,
+        Some(DimensionSpec::Length(50.0)),
+        "AnD-combined range matches inside it"
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "AnD-combined range does not match above it"
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 500.0).height,
+        Some(DimensionSpec::Length(10.0)),
+        "screen aNd (max-width) matches below the breakpoint"
+    );
+    // Every spelling behaves identically on both sides of the
+    // range thresholds.
+    for spelling in ["and", "AND", "AnD", "aNd"] {
+        let css = format!(
+            "div {{ width: 100px; }} \
+             @media (min-width: 601px) {spelling} (max-width: 900px) \
+             {{ div {{ width: 50px; }} }}"
+        );
+        let sheet = Stylesheet::parse(&css);
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 800.0).width,
+            Some(DimensionSpec::Length(50.0)),
+            "{spelling}: matches inside the range"
+        );
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 500.0).width,
+            Some(DimensionSpec::Length(100.0)),
+            "{spelling}: no match below the range"
+        );
+        assert_eq!(
+            cascaded_style("div", &HashMap::new(), &sheet, 1280.0).width,
+            Some(DimensionSpec::Length(100.0)),
+            "{spelling}: no match above the range"
+        );
+    }
+    // Unknown features still never match, mixed-case `and` or not,
+    // and `and` inside a longer ident is not a conjunction.
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; } \
+         @media (hover: hover) AnD (max-width: 600px) { div { width: 50px; } } \
+         @media (orientation: landscape) { div { height: 10px; } }",
+    );
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 500.0).width,
+        Some(DimensionSpec::Length(100.0)),
+        "unknown feature with AnD still never matches"
+    );
+    assert_eq!(cascaded_style("div", &HashMap::new(), &sheet, 500.0).height, None);
+}
