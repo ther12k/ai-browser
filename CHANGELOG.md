@@ -6,6 +6,25 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Headless PNG (ADR-0065): deterministic CPU raster
+  backend trait in `compositor` (fontdue + pinned
+  vendored DejaVu Sans, SHA-256 asserted; no GPU, system
+  fonts, clock, or randomness), metadata-free PNG encoder
+  (no tIME/tEXt/zTXt/iTXt, byte-identical across runs),
+  policy-gated `CaptureFramePng` IPC (current DomEpoch
+  required, viewport/scale caps, taint-gated display list
+  so hidden/camouflaged text and password values cannot
+  leak into a frame), and `browser_shell --headless`
+  capture CLI. Golden suite: 8 fixtures + semantic
+  snapshot baselines; 3-gate differential harness
+  (profile/geometry/raster) with bidirectional failure
+  and forced-drift negative test; Chromium oracle
+  non-blocking when a binary is available. Redteam
+  append: stale-epoch and oversized captures hard-denied
+  before IPC, tainted hidden text absent from display
+  list. Known limits in
+  `docs/FINDINGS-headless-raster.md`; Skia deferred.
+### Added
 - PR #72 (ADR-0064): Servo `cssparser` 0.38 (MPL-2.0,
   `dom_css` only, `THIRD_PARTY_NOTICES` added) replaces the
   ad-hoc CSS scanner — spec tokenization, qualified/at-rule
