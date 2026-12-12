@@ -1311,16 +1311,31 @@ impl Document {
         let Some(node) = self.nodes.get_mut(id.0) else {
             return false;
         };
+        let parent = node.parent;
         match &mut node.kind {
             NodeKind::Text(current) => {
                 if current == text {
                     return false;
                 }
                 *current = text.to_string();
-                true
             }
-            _ => false,
+            _ => return false,
         }
+        // Keep the cached tab/snapshot title in sync when the
+        // edited text node belongs to the document's current
+        // <title> element (PR #45 review P2), mirroring
+        // `set_text_content`: `document.title` reads the element
+        // while `document.getTitle()` reads the cached field, so
+        // both must agree after the edit. Detached or unrelated
+        // text nodes never touch the cache — `title_element`
+        // only returns a connected title.
+        if let Some(parent) = parent {
+            if self.is_current_title_element(parent) {
+                self.title = self.inner_text(parent);
+                self.title_materialized = true;
+            }
+        }
+        true
     }
 
     /// Returns the `checked` status of node `id`, or `false` if the

@@ -7535,4 +7535,38 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn node_value_edit_on_active_title_text_syncs_cached_title() {
+        let mut doc = doc_with(
+            "<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Materialize the title into a text node first (the parsed
+        // title lives only in the cached field until then).
+        js.eval_script(&mut doc, "document.title = 'Materialized';")
+            .expect("materialize title script must run");
+        // Editing the active title's text node through `nodeValue`
+        // must refresh the cached field too, so both readers agree
+        // (PR #45 review P2): `document.title` reads the element,
+        // `document.getTitle()` reads the cached field.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const titleEl = document.getElementsByTagName('title')[0]; \
+                 titleEl.firstChild.nodeValue = 'Edited'; \
+                 if (document.title !== 'Edited') { throw new Error('document.title must be Edited'); } \
+                 if (document.getTitle() !== 'Edited') { throw new Error('getTitle must be Edited after nodeValue edit'); }",
+            )
+            .expect("title nodeValue edit script must run");
+        assert!(mutated, "title text edit must mark dom_mutated");
+        // An unrelated text-node edit must not touch the cache.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('p').firstChild.nodeValue = 'Bye'; \
+             if (document.getTitle() !== 'Edited') { throw new Error('unrelated edit must not change cached title'); }",
+        )
+        .expect("unrelated nodeValue edit script must run");
+    }
+
 }
