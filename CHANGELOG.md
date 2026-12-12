@@ -5,6 +5,30 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+- Taffy layout bridge + CSS box model (PR2, ADR-0066):
+  flexbox longhands/shorthands (`flex-wrap`, `flex-flow`,
+  `justify-content`, `align-items/self/content`,
+  `flex-grow/shrink/basis`, `flex`, row/column `gap`),
+  `box-sizing`, border widths/color + `border` shorthand
+  (painted, per-side when non-uniform), `min/max-height`,
+  and negative margins now parse in `dom_css` and map
+  explicitly onto taffy in `layout`. Minimal UA display
+  defaults (inline `a/span/label`, inline-block
+  `button/input/img`, none `head/title/style/script`);
+  `display:grid/table/contents/list-item` are honest
+  Unsupported diagnostics instead of silent block.
+  Inline-level content flows via anonymous line
+  containers (text + link on one line, inline-block
+  siblings wrap), with origins accumulated through the
+  taffy tree. `LayoutBox` exposes
+  padding/content boxes, border widths, and document
+  order. Golden fixtures `flex_core`, `inline_block`,
+  `box_sizing` added; existing baselines promoted for
+  the content-box correction (width/max-width no longer
+  swallow padding/border). 36 new tests; workspace
+  291 -> 327 tests.
+
 ### Changed
 - Main hygiene + oracle hardening (Gemini Neon review
   86/100 follow-up): combined main verified at 286 tests
