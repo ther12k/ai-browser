@@ -412,11 +412,13 @@ mod tests {
             "test setup: container must sit below the 200px spacer, got {:?}",
             late_box.border_box
         );
-        let text_box = tree
-            .boxes
-            .iter()
-            .find(|b| b.raw_name == "MovedText")
-            .expect("moved text box");
+        // Look the text box up by arena id, not raw_name: since
+        // PR #71 (html5ever) the implicit html/body ancestors
+        // share the same raw_name text, so a name search finds
+        // the <html> box instead of the moved text node.
+        let text_box = &tree.boxes[text.0];
+        assert_eq!(text_box.id, LayoutBoxId(text.0));
+        assert_eq!(text_box.raw_name, "MovedText");
         assert!(
             text_box.border_box.y >= late_box.border_box.y,
             "moved text must render inside its new container: text y={} container y={} (boxes: text {:?}, container {:?})",

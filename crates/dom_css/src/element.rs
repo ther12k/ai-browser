@@ -1,0 +1,697 @@
+//! Element-level accessors: class list, attributes, dataset,
+//! tag name, focus, and form-control value/checked state.
+
+use crate::arena::{Document, DomNodeId, NodeKind};
+
+impl Document {
+    /// Adds `class_name` to the element's whitespace-separated `class`
+    /// attribute (no-op on non-elements, out-of-range ids, or empty /
+    /// whitespace-containing names; never duplicates a token).
+    pub fn add_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            if !tokens.iter().any(|t| t == class_name) {
+                tokens.push(class_name.to_string());
+                attrs.insert("class".to_string(), tokens.join(" "));
+            }
+        }
+    }
+
+    /// Removes `class_name` from the element's `class` attribute
+    /// (no-op when absent; drops the attribute entirely when no
+    /// tokens remain).
+    pub fn remove_class(&mut self, id: DomNodeId, class_name: &str) {
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(class) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = class
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != class_name)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
+    }
+
+    /// Toggles `class_name` on the element: returns `true` if the
+    /// class is now present, `false` if it was removed. Invalid
+    /// names are a no-op returning `false`.
+    pub fn toggle_class(&mut self, id: DomNodeId, class_name: &str) -> bool {
+        let class_name = class_name.trim_matches(|c: char| c.is_ascii_whitespace());
+        if class_name.is_empty()
+            || class_name.chars().any(|c| c.is_ascii_whitespace())
+            || id.0 >= self.nodes.len()
+        {
+            return false;
+        }
+        let present = match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class_name))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if present {
+            self.remove_class(id, class_name);
+            false
+        } else {
+            self.add_class(id, class_name);
+            true
+        }
+    }
+
+    /// A class-list token is valid when it is non-empty and contains
+    /// no ASCII whitespace (Task 44). This is stricter than the
+    /// Task 18 helpers' `trim()`: a token with leading/trailing
+    /// whitespace is invalid here, not trimmed into a valid token.
+    fn valid_class_token(class: &str) -> bool {
+        !class.is_empty() && !class.chars().any(|c| c.is_ascii_whitespace())
+    }
+
+    /// Whether element `id`'s `class` attribute contains the exact
+    /// token `class` (Task 44, `classList.contains`). `false` for
+    /// out-of-range ids, non-elements, and invalid tokens — never
+    /// a panic.
+    pub fn class_list_contains(&self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().any(|t| t == class))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Adds token `class` to element `id`'s `class` attribute
+    /// (Task 44, `classList.add`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// out-of-range ids, non-elements, invalid tokens, or a token
+    /// that is already present. Token splitting uses ASCII
+    /// whitespace only (PR #44 review P2), matching
+    /// `valid_class_token`: a token containing a nonbreaking
+    /// space is one token here, so it round-trips through
+    /// `class_list_contains` / `class_list_remove`. All class
+    /// readers/writers share this ASCII tokenizer (bug #51).
+    pub fn class_list_add(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return false;
+        }
+        if self.class_list_contains(id, class) {
+            return false;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            let mut tokens: Vec<String> = attrs
+                .get("class")
+                .map(|v| v.split_ascii_whitespace().map(String::from).collect())
+                .unwrap_or_default();
+            tokens.push(class.to_string());
+            attrs.insert("class".to_string(), tokens.join(" "));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes token `class` from element `id`'s `class` attribute
+    /// (Task 44, `classList.remove`). Returns `true` only when the
+    /// attribute actually changed. `false` without mutation for
+    /// invalid tokens, or when the token is absent — the
+    /// `class_list_contains` check also covers out-of-range ids
+    /// and non-elements. ASCII-whitespace splitting only (PR #44
+    /// review P2), dropping the attribute entirely when no tokens
+    /// remain.
+    pub fn class_list_remove(&mut self, id: DomNodeId, class: &str) -> bool {
+        if !Self::valid_class_token(class) {
+            return false;
+        }
+        if !self.class_list_contains(id, class) {
+            return false;
+        }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            if let Some(current) = attrs.get("class").cloned() {
+                let tokens: Vec<&str> = current
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != class)
+                    .collect();
+                if tokens.is_empty() {
+                    attrs.remove("class");
+                } else {
+                    attrs.insert("class".to_string(), tokens.join(" "));
+                }
+            }
+        }
+        true
+    }
+
+    /// Toggles token `class` on element `id` (Task 44,
+    /// `classList.toggle`), following the `toggle_attribute`
+    /// pattern (Task 37): returns `(present_after, mutated)`.
+    /// An invalid token returns `(false, false)` without mutation.
+    /// Unlike the Task 18 `toggle_class`, this does its own
+    /// element check first: `toggle_class` returns `true` without
+    /// mutating for a non-element (it reads `present == false`
+    /// and then `add_class` no-ops), which would lie about the
+    /// mutation here. Delegates the token manipulation to the
+    /// Task 18 `add_class` / `remove_class`.
+    pub fn class_list_toggle(&mut self, id: DomNodeId, class: &str) -> (bool, bool) {
+        if !Self::valid_class_token(class) || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return (false, false);
+        }
+        if self.class_list_contains(id, class) {
+            self.class_list_remove(id, class);
+            (false, true)
+        } else {
+            self.class_list_add(id, class);
+            (true, true)
+        }
+    }
+
+    /// Returns the value of attribute `name` on element `id`, if present.
+    pub fn get_attribute(&self, id: DomNodeId, name: &str) -> Option<String> {
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Sets attribute `name` to `value` on element `id` (no-op on non-elements).
+    pub fn set_attribute(&mut self, id: DomNodeId, name: String, value: String) {
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind {
+            attrs.insert(name, value);
+        }
+    }
+
+    /// Returns `true` if element `id` has attribute `name`. Uses the
+    /// same exact-key matching as `get_attribute`; `false` for
+    /// out-of-range ids, non-elements, or an empty name (Task 30).
+    pub fn has_attribute(&self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.contains_key(name),
+            _ => false,
+        }
+    }
+
+    /// Removes attribute `name` from element `id` (same exact-key
+    /// matching as `get_attribute` / `set_attribute`). Returns `true`
+    /// only if the attribute actually existed and was removed;
+    /// `false` for out-of-range ids, non-elements, an empty name, or
+    /// a missing attribute — never a panic (Task 30).
+    pub fn remove_attribute(&mut self, id: DomNodeId, name: &str) -> bool {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.remove(name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Toggles attribute `name` on element `id` (same exact-key
+    /// matching as `has_attribute` / `remove_attribute`). Returns
+    /// `(present_after, mutated)`: `force == Some(true)` adds the
+    /// attribute (empty value) unless already present; `force ==
+    /// Some(false)` removes it unless already absent; `force ==
+    /// None` flips presence. A no-op reports `mutated == false`.
+    /// Returns `(false, false)` without mutation for out-of-range
+    /// ids, non-elements, or an empty name — never a panic
+    /// (Task 37).
+    pub fn toggle_attribute(
+        &mut self,
+        id: DomNodeId,
+        name: &str,
+        force: Option<bool>,
+    ) -> (bool, bool) {
+        if name.is_empty() || id.0 >= self.nodes.len() {
+            return (false, false);
+        }
+        let NodeKind::Element { attrs, .. } = &mut self.nodes[id.0].kind else {
+            return (false, false);
+        };
+        match force {
+            Some(true) => {
+                if attrs.contains_key(name) {
+                    (true, false)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+            Some(false) => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+            None => {
+                if attrs.remove(name).is_some() {
+                    (false, true)
+                } else {
+                    attrs.insert(name.to_string(), String::new());
+                    (true, true)
+                }
+            }
+        }
+    }
+
+    /// Returns the lexicographically sorted list of attribute
+    /// names owned by element `id`, so the order is deterministic
+    /// even though `attrs` is a `HashMap`. Returns an empty list
+    /// for out-of-range ids and non-elements (Task 37).
+    pub fn attribute_names(&self, id: DomNodeId) -> Vec<String> {
+        if id.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                let mut names: Vec<String> = attrs.keys().cloned().collect();
+                names.sort();
+                names
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns `true` if element `id` owns at least one
+    /// attribute. `false` for out-of-range ids and non-elements
+    /// (Task 41).
+    pub fn has_attributes(&self, id: DomNodeId) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => !attrs.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Converts a `dataset` property name to its attribute name
+    /// (Task 48, HTML `DOMStringMap`): `"data-"` plus the name
+    /// with each ASCII uppercase letter replaced by `'-'` and
+    /// its lowercase form; every other character passes through
+    /// unchanged. Returns `None` for an invalid name — one
+    /// containing `'-'` followed by an ASCII lowercase letter,
+    /// which the named setter rejects with a `SyntaxError`
+    /// because it could not round-trip (`"user-id"` would read
+    /// back as `userId`). The empty name maps to `"data-"`,
+    /// matching browsers.
+    fn dataset_attr_name(prop: &str) -> Option<String> {
+        let bytes = prop.as_bytes();
+        for pair in bytes.windows(2) {
+            if pair[0] == b'-' && pair[1].is_ascii_lowercase() {
+                return None;
+            }
+        }
+        let mut name = String::with_capacity(prop.len() + 5);
+        name.push_str("data-");
+        for ch in prop.chars() {
+            if ch.is_ascii_uppercase() {
+                name.push('-');
+                name.push(ch.to_ascii_lowercase());
+            } else {
+                name.push(ch);
+            }
+        }
+        Some(name)
+    }
+
+    /// Converts an attribute name to its `dataset` property name
+    /// (Task 48), or `None` when the attribute is not a data
+    /// attribute. The name must start with `"data-"`; in the
+    /// remainder, each `'-'` followed by an ASCII lowercase
+    /// letter is dropped and the letter uppercased, every other
+    /// character passes through unchanged (so `"data-"` reads
+    /// as the empty property and `"data-x-1"` as `"x-1"`).
+    fn dataset_prop_name(attr: &str) -> Option<String> {
+        let rest = attr.strip_prefix("data-")?;
+        let mut prop = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '-'
+                && chars
+                    .peek()
+                    .is_some_and(|next| next.is_ascii_lowercase())
+            {
+                prop.push(chars.next().unwrap().to_ascii_uppercase());
+            } else {
+                prop.push(ch);
+            }
+        }
+        Some(prop)
+    }
+
+    /// Whether `prop` is a valid `dataset` property name
+    /// (Task 48): no `'-'` followed by an ASCII lowercase
+    /// letter. The JS binding checks this before writing so
+    /// the `SyntaxError` fires even with no active document.
+    pub fn dataset_name_valid(prop: &str) -> bool {
+        Self::dataset_attr_name(prop).is_some()
+    }
+
+    /// Reads `dataset[prop]` on element `id` (Task 48): the
+    /// value of the converted `data-*` attribute, or `None`
+    /// when absent, the name is invalid, or `id` is
+    /// out-of-range / not an element — never a panic. Detached
+    /// elements read normally, like `get_attribute`.
+    pub fn dataset_get(&self, id: DomNodeId, prop: &str) -> Option<String> {
+        if id.0 >= self.nodes.len() {
+            return None;
+        }
+        let attr = Self::dataset_attr_name(prop)?;
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.get(&attr).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Whether `dataset[prop]` exists on element `id` (Task 48,
+    /// the `in` operator). `false` for invalid names,
+    /// out-of-range ids, and non-elements.
+    pub fn dataset_has(&self, id: DomNodeId, prop: &str) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        let Some(attr) = Self::dataset_attr_name(prop) else {
+            return false;
+        };
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.contains_key(&attr),
+            _ => false,
+        }
+    }
+
+    /// Writes `dataset[prop] = value` on element `id` (Task 48).
+    /// `Err(())` for an invalid property name (the JS binding
+    /// throws `SyntaxError`); otherwise `Ok(changed)` where
+    /// `changed` is `false` for a same-value write, an
+    /// out-of-range id, or a non-element, so the binding marks
+    /// the DOM dirty only on a real change. Detached elements
+    /// write normally, like `set_attribute`.
+    pub fn dataset_set(
+        &mut self,
+        id: DomNodeId,
+        prop: &str,
+        value: &str,
+    ) -> Result<bool, ()> {
+        let attr = Self::dataset_attr_name(prop).ok_or(())?;
+        if id.0 >= self.nodes.len() {
+            return Ok(false);
+        }
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                if attrs.get(&attr).is_some_and(|v| v == value) {
+                    Ok(false)
+                } else {
+                    attrs.insert(attr, value.to_string());
+                    Ok(true)
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Deletes `dataset[prop]` from element `id` (Task 48).
+    /// Returns `true` only when the attribute existed and was
+    /// removed; `false` for invalid names, missing attributes,
+    /// out-of-range ids, and non-elements.
+    pub fn dataset_remove(&mut self, id: DomNodeId, prop: &str) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        let Some(attr) = Self::dataset_attr_name(prop) else {
+            return false;
+        };
+        match &mut self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => attrs.remove(&attr).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The live `dataset` entries of element `id` as
+    /// `(property, value)` pairs (Task 48, `Object.keys` /
+    /// ownKeys), sorted by property name so the order is
+    /// deterministic even though `attrs` is a `HashMap` (the
+    /// `attribute_names` pattern, Task 37). Empty for
+    /// out-of-range ids and non-elements.
+    pub fn dataset_entries(&self, id: DomNodeId) -> Vec<(String, String)> {
+        if id.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { attrs, .. } => {
+                let mut entries: Vec<(String, String)> = attrs
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Self::dataset_prop_name(name)
+                            .map(|prop| (prop, value.clone()))
+                    })
+                    .collect();
+                entries.sort();
+                entries
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the tag name of element `id` in ASCII uppercase (e.g.
+    /// "DIV", "BUTTON"), or `None` for out-of-range ids and
+    /// non-elements (Task 30).
+    pub fn tag_name(&self, id: DomNodeId) -> Option<String> {
+        if id.0 >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { tag, .. } => Some(tag.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
+    /// Returns the DOM `Node.nodeType` code for node `id`: 1
+    /// (ELEMENT_NODE) for elements, 3 (TEXT_NODE) for text nodes,
+    /// 9 (DOCUMENT_NODE) for the document root (whose kind is
+    /// `NodeKind::Document`), and 0 for out-of-range ids. Text
+    /// nodes are real arena nodes here (`NodeKind::Text`), so 3
+    /// is reachable. Never a panic (Task 42).
+    pub fn node_type(&self, id: DomNodeId) -> u8 {
+        if id.0 >= self.nodes.len() {
+            return 0;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Document => 9,
+            NodeKind::Element { .. } => 1,
+            NodeKind::Text(_) => 3,
+        }
+    }
+
+    /// Moves focus to element `id` (Task 43): requires
+    /// `is_connected(id)` and an element node; out-of-range,
+    /// detached, or non-element ids return `false` without
+    /// mutation and without panic. An already-focused target is
+    /// a no-op returning `false` — checked before the clear, so
+    /// a re-focus does not clear-and-reset anything. Otherwise
+    /// clears `focused` on every node in the arena and sets it
+    /// on the target, returning `true`.
+    pub fn focus_element(&mut self, id: DomNodeId) -> bool {
+        if !self.is_connected(id) {
+            return false;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return false;
+        }
+        if self.nodes[id.0].focused {
+            return false;
+        }
+        for node in self.nodes.iter_mut() {
+            node.focused = false;
+        }
+        self.nodes[id.0].focused = true;
+        true
+    }
+
+    /// Removes focus from element `id` (Task 43): out-of-range
+    /// ids or a not-focused node return `false` (no-op). No
+    /// `is_connected` check is required here; removal already
+    /// clears focus (bug #48), so blurring a detached node is
+    /// a plain no-op. Never a panic.
+    pub fn blur_element(&mut self, id: DomNodeId) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if !node.focused {
+            return false;
+        }
+        node.focused = false;
+        true
+    }
+
+    /// Clears `focused` on `root` and every descendant (bug
+    /// #48): when a subtree leaves the connected tree, focus
+    /// inside it dies with the removal instead of being
+    /// hidden until reinsertion. Bounded by arena size so a
+    /// corrupted children cycle terminates.
+    pub(crate) fn clear_focus_in_subtree(&mut self, root: DomNodeId) {
+        let mut stack = vec![root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            self.nodes[cur.0].focused = false;
+            stack.extend(self.nodes[cur.0].children.iter().copied());
+        }
+    }
+
+    /// Returns the currently active element (Task 43): the first
+    /// element node in arena order that is connected
+    /// (`is_connected`) and `focused`. When no connected element
+    /// is focused, falls back to the standard DOM default,
+    /// `body_element()` — `None` when there is no `<body>`.
+    /// Removal clears focus (bug #48), so a reinserted element
+    /// is not active again without an explicit focus call.
+    pub fn active_element(&self) -> Option<DomNodeId> {
+        for (i, node) in self.nodes.iter().enumerate() {
+            if matches!(node.kind, NodeKind::Element { .. })
+                && node.focused
+                && self.is_connected(DomNodeId(i))
+            {
+                return Some(DomNodeId(i));
+            }
+        }
+        self.body_element()
+    }
+
+    /// Returns the stored form-control `value` of node `id` as a
+    /// string slice, or `None` if the id is out-of-range or the node
+    /// has no value yet. `value` is `Option<String>` on `DomNode`
+    /// (populated from the `value` attribute by `append_element`),
+    /// so an absent value is `None`, not `""` — the JS side maps
+    /// it to `""` (Task 33).
+    pub fn node_value(&self, id: DomNodeId) -> Option<&str> {
+        self.nodes.get(id.0)?.value.as_deref()
+    }
+
+    /// Sets the form-control `value` of node `id`. Returns `true`
+    /// only if the value actually changed; `false` for
+    /// out-of-range ids or a same-value write (an absent value
+    /// counts as `""`, so writing `""` to a valueless node is a
+    /// no-op). Never a panic (Task 33).
+    pub fn set_node_value(&mut self, id: DomNodeId, value: String) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.value.as_deref().unwrap_or("") == value {
+            return false;
+        }
+        node.value = Some(value);
+        true
+    }
+
+    /// Returns the text of text node `id`, or `None` if the id is
+    /// out-of-range or the node is not a text node (element,
+    /// document, or anything else). This is the DOM `nodeValue`
+    /// read — it is NOT the form-control `value` of `node_value`
+    /// (Task 33), which lives in the separate `DomNode.value`
+    /// field; the two must never be confused. Read-only, never
+    /// a panic (Task 47).
+    pub fn text_node_value(&self, id: DomNodeId) -> Option<String> {
+        match self.nodes.get(id.0)?.kind {
+            NodeKind::Text(ref text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Sets the text of text node `id`. Returns `true` only if
+    /// the node is a text node AND its text actually changed;
+    /// `false` without mutation for out-of-range ids, non-text
+    /// nodes, or a same-value write. No `is_connected` gate is
+    /// required here (consistent with the Task 37/44 mutation
+    /// helpers): the mutation works on detached nodes too, and
+    /// the JS binding decides separately whether that dirties
+    /// the DOM. Never a panic (Task 47).
+    pub fn set_text_node_value(&mut self, id: DomNodeId, text: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        let parent = node.parent;
+        match &mut node.kind {
+            NodeKind::Text(current) => {
+                if current == text {
+                    return false;
+                }
+                *current = text.to_string();
+            }
+            _ => return false,
+        }
+        // Keep the cached tab/snapshot title in sync when the
+        // edited text node belongs to the document's current
+        // <title> element (PR #45 review P2), mirroring
+        // `set_text_content`: `document.title` reads the element
+        // while `document.getTitle()` reads the cached field, so
+        // both must agree after the edit. Detached or unrelated
+        // text nodes never touch the cache — `title_element`
+        // only returns a connected title.
+        if let Some(parent) = parent {
+            if self.is_current_title_element(parent) {
+                self.title = self.inner_text(parent);
+                self.title_materialized = true;
+            }
+        }
+        true
+    }
+
+    /// Returns the `checked` status of node `id`, or `false` if the
+    /// id is out-of-range or the node has no checked state
+    /// (Task 33).
+    pub fn node_checked(&self, id: DomNodeId) -> bool {
+        self.nodes.get(id.0).and_then(|node| node.checked).unwrap_or(false)
+    }
+
+    /// Sets the `checked` status of node `id`. Returns `true` only
+    /// if the status actually changed; `false` for out-of-range
+    /// ids or a same-value write (an absent state counts as
+    /// `false`). Never a panic (Task 33).
+    pub fn set_node_checked(&mut self, id: DomNodeId, checked: bool) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.checked.unwrap_or(false) == checked {
+            return false;
+        }
+        node.checked = Some(checked);
+        true
+    }
+
+}

@@ -2726,9 +2726,12 @@ fn get_elements_by_tag_and_class_resolve_document_and_subtree() {
     let mut js = JsRuntime::new(100_000);
     // Tag queries resolve in document order, case-insensitively
     // ('SPAN' matches the lowercase-stored tag), '*' counts
-    // every element node, and subtree queries never include
-    // the element itself; class queries match all tokens
-    // (Task 36). All reads: the DOM must stay clean.
+    // every element node (8: html, head, body, div#a, span#s1,
+    // span#s2, div#b, p#p1 — the implicit <head> is present
+    // since the PR #71 html5ever parser; the old hand parser
+    // never synthesized it and this count was 7), and subtree
+    // queries never include the element itself; class queries
+    // match all tokens (Task 36). All reads: DOM stays clean.
     let mutated = js
         .eval_script(
             &mut doc,
@@ -2739,7 +2742,7 @@ fn get_elements_by_tag_and_class_resolve_document_and_subtree() {
              if (spans[0].id !== 's1' || spans[1].id !== 's2') { throw new Error('getElementsByTagName(span) must be s1, s2 in order'); } \
              const spansUpper = document.getElementsByTagName('SPAN'); \
              if (spansUpper.length !== 2 || spansUpper[0].id !== 's1' || spansUpper[1].id !== 's2') { throw new Error('getElementsByTagName(SPAN) must match case-insensitively in order s1, s2'); } \
-             if (document.getElementsByTagName('*').length !== 7) { throw new Error('getElementsByTagName(*) must find 7 element nodes'); } \
+             if (document.getElementsByTagName('*').length !== 8) { throw new Error('getElementsByTagName(*) must find 8 element nodes'); } \
              if (a.getElementsByTagName('span').length !== 2) { throw new Error('a.getElementsByTagName(span) must find 2'); } \
              if (b.getElementsByTagName('span').length !== 0) { throw new Error('b.getElementsByTagName(span) must find 0'); } \
              if (a.getElementsByTagName('div').length !== 0) { throw new Error('a.getElementsByTagName(div) must not include a itself'); } \
