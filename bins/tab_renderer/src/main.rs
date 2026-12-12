@@ -520,6 +520,52 @@ impl RendererState {
             }
         }
 
+        // SelectOption must resolve against the dropdown's own
+        // options before mutating anything (issue #60): an
+        // unknown value is rejected and the previous selection
+        // stays. Option value = `value` attribute, else its
+        // text content (HTML rule).
+        if let AgentAction::SelectOption { option_value, .. } = &action {
+            let is_select = matches!(
+                &self.doc.get(dom_id).kind,
+                dom_css::NodeKind::Element { tag, .. } if tag == "select"
+            );
+            let offered = is_select && {
+                let mut stack: Vec<_> =
+                    self.doc.get(dom_id).children.iter().copied().collect();
+                let mut steps = 0usize;
+                let mut found = false;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > self.doc.nodes.len() || cur.0 >= self.doc.nodes.len() {
+                        if steps > self.doc.nodes.len() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let dom_css::NodeKind::Element { tag, attrs } =
+                        &self.doc.get(cur).kind
+                    {
+                        if tag == "option" {
+                            let value = attrs
+                                .get("value")
+                                .cloned()
+                                .unwrap_or_else(|| self.doc.inner_text(cur));
+                            if value == *option_value {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    stack.extend(self.doc.get(cur).children.iter().copied());
+                }
+                found
+            };
+            if !offered {
+                return Err(ActionError::InvalidOption(target_id));
+            }
+        }
+
         // TypeText with press_enter submits the enclosing form after
         // typing (the Submit dispatch below); without it the action is
         // just an Input event.
