@@ -35,6 +35,7 @@ fn resolve_node_style(
     stylesheet: &crate::style_parser::Stylesheet,
     resolved: &[Option<ResolvedStyle>],
     id: DomNodeId,
+    viewport_width: f32,
 ) -> (ResolvedStyle, bool) {
     let node = doc.get(id);
     let parent_resolved =
@@ -42,7 +43,7 @@ fn resolve_node_style(
     let parsed = match &node.kind {
         NodeKind::Document => crate::style_parser::ParsedStyle::default(),
         NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
-        NodeKind::Element { tag, attrs } => cascaded_style(tag, attrs, stylesheet),
+        NodeKind::Element { tag, attrs } => cascaded_style(tag, attrs, stylesheet, viewport_width),
     };
     let hidden_attr = match &node.kind {
         NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
@@ -98,7 +99,7 @@ impl SemanticExtractor {
             if resolved[id.0].is_some() {
                 continue;
             }
-            let (res, hidden) = resolve_node_style(doc, &stylesheet, &resolved, id);
+            let (res, hidden) = resolve_node_style(doc, &stylesheet, &resolved, id, viewport.width);
             display_none[id.0] = hidden;
             resolved[id.0] = Some(res);
             for &child in doc.get(id).children.iter().rev() {
@@ -108,7 +109,7 @@ impl SemanticExtractor {
         for node in &doc.nodes {
             if resolved[node.id.0].is_none() {
                 let (res, hidden) =
-                    resolve_node_style(doc, &stylesheet, &resolved, node.id);
+                    resolve_node_style(doc, &stylesheet, &resolved, node.id, viewport.width);
                 display_none[node.id.0] = hidden;
                 resolved[node.id.0] = Some(res);
             }

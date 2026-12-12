@@ -30,19 +30,40 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         PositionValue::Relative => Position::Relative,
         PositionValue::Absolute | PositionValue::Fixed => Position::Absolute,
     };
+    // em/rem are resolved to px in dom_css::resolve_style
+    // before layout; the *16 arms are a defensive fallback for
+    // unresolved styles, not the normal path.
     let dim = |d: Option<DimensionSpec>| match d {
         Some(DimensionSpec::Length(n)) => Dimension::Length(n),
         Some(DimensionSpec::Percent(p)) => Dimension::Percent(p),
+        Some(DimensionSpec::Em(em)) => Dimension::Length(em * 16.0),
+        Some(DimensionSpec::Rem(rem)) => Dimension::Length(rem * 16.0),
         None => Dimension::Auto,
     };
     s.size = Size { width: dim(parsed.width), height: dim(parsed.height) };
+    s.max_size = Size {
+        width: dim(parsed.max_width),
+        height: Dimension::Auto,
+    };
+    s.min_size = Size {
+        width: dim(parsed.min_width),
+        height: Dimension::Auto,
+    };
     let lp = |l: LengthSpec| match l {
         LengthSpec::Px(n) => LengthPercentage::Length(n),
         LengthSpec::Percent(p) => LengthPercentage::Percent(p),
+        LengthSpec::Em(em) => LengthPercentage::Length(em * 16.0),
+        LengthSpec::Rem(rem) => LengthPercentage::Length(rem * 16.0),
+        // Padding `auto` is invalid and never reaches here;
+        // treat as zero rather than panicking.
+        LengthSpec::Auto => LengthPercentage::Length(0.0),
     };
     let lpa = |l: LengthSpec| match l {
         LengthSpec::Px(n) => LengthPercentageAuto::Length(n),
         LengthSpec::Percent(p) => LengthPercentageAuto::Percent(p),
+        LengthSpec::Em(em) => LengthPercentageAuto::Length(em * 16.0),
+        LengthSpec::Rem(rem) => LengthPercentageAuto::Length(rem * 16.0),
+        LengthSpec::Auto => LengthPercentageAuto::Auto,
     };
     let [pt, pr, pb, pl] = parsed.padding;
     s.padding = Rect { top: lp(pt), right: lp(pr), bottom: lp(pb), left: lp(pl) };
