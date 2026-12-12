@@ -84,6 +84,16 @@ pub fn build_display_list(
 ) -> DisplayList {
     let taint_cfg = TaintFilterConfig::default();
     let paint_list = build_paint_list(tree, viewport, scroll_offset);
+    // Viewport-space rect per box, so button text centres
+    // on the painted button rect under scroll, sticky
+    // clamp, and fixed positioning alike (the stored
+    // border box alone is document or viewport space
+    // depending on the subtree).
+    let paint_rect_by_box: std::collections::HashMap<crate::paint_order::LayoutBoxId, Rect> =
+        paint_list
+            .iter()
+            .map(|item| (item.box_id, item.clipped_viewport_rect))
+            .collect();
     let mut ops: Vec<DisplayOp> = Vec::new();
     // Page background: the root/body background propagates
     // to the whole canvas (CSS Backgrounds: the canvas
@@ -371,7 +381,7 @@ pub fn build_display_list(
                     heading = true;
                 }
                 if matches!(p.role, Some(SemanticRole::Button)) {
-                    button = Some(p.border_box);
+                    button = paint_rect_by_box.get(&pid).copied().or(Some(p.border_box));
                 }
                 parent = p.parent;
             }

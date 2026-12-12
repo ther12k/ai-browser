@@ -143,6 +143,7 @@ impl SemanticExtractor {
         let mut in_fixed_subtree: Vec<bool> = vec![false; doc.nodes.len()];
         let mut is_inline_level_box: Vec<bool> = vec![false; doc.nodes.len()];
         let mut display_none_chain: Vec<bool> = vec![false; doc.nodes.len()];
+        let mut parent_is_flex_box: Vec<bool> = vec![false; doc.nodes.len()];
         let mut connected: Vec<bool> = vec![false; doc.nodes.len()];
         // (id, nearest positioned ancestor, in fixed subtree,
         // parent is flex, display:none on chain)
@@ -155,6 +156,7 @@ impl SemanticExtractor {
                 continue;
             }
             connected[id.0] = true;
+            parent_is_flex_box[id.0] = parent_is_flex;
             let node = doc.get(id);
             let parsed = &resolved[id.0].parsed;
             let top_layer = is_top_layer_node(id);
@@ -951,9 +953,20 @@ impl SemanticExtractor {
                 PositionValue::Fixed => PositionKind::Fixed,
                 PositionValue::Sticky => PositionKind::Sticky,
             };
-            let creates_stacking_context = in_top_layer
+            // Stacking-context creation for the supported
+            // subset (PR3): root/top-layer, fixed/sticky
+            // always, positioned with z-index, flex item
+            // with z-index (even static), opacity < 1, and
+            // isolation: isolate. Transform/filter are not
+            // parsed, so they create no context here; adding
+            // those properties must add rules here too.
+            let creates_stacking_context = node.id == doc.root
+                || in_top_layer
+                || matches!(position, PositionKind::Fixed | PositionKind::Sticky)
+                || (res.parsed.z_index.is_some()
+                    && (position != PositionKind::Static || parent_is_flex_box[node.id.0]))
                 || res.effective_opacity < 1.0
-                || (res.parsed.z_index.is_some() && position != PositionKind::Static);
+                || res.parsed.isolation_isolate;
 
             // Paint defaults a real UA sheet would give:
             // headings bold, links underlined, unless CSS

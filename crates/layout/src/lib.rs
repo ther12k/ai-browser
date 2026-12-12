@@ -1263,4 +1263,272 @@ mod tests {
         let plain = SemanticExtractor::layout_document(&doc, viewport());
         assert_eq!(plain.epoch, DomEpoch(0));
     }
+
+    // --- PR3 stacking + paint order + sticky ---
+
+    fn paint_index(tree: &LayoutTree, id: LayoutBoxId) -> usize {
+        super::paint_order::build_paint_list(tree, viewport(), (0.0, 0.0))
+            .iter()
+            .position(|item| item.box_id == id)
+            .expect("paint item")
+    }
+
+    #[test]
+    fn sticky_top_clamps_at_threshold_within_parent() {
+        let (doc, tree) = layout_html(
+            "<div style=\"height:1000px\">\
+             <div style=\"height:100px\"></div>\
+             <div id=\"bar\" style=\"position:sticky;top:10px;height:40px\"></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        assert_eq!(bar.sticky_top, Some(10.0));
+        assert!(
+            bar.creates_stacking_context,
+            "sticky always creates a context"
+        );
+        // Not yet scrolled to the threshold: natural place.
+        assert_eq!(paint_rect(&tree, bar.id, (0.0, 0.0)).y, 100.0);
+        // Scrolled past: sticks at top:10, child text too.
+        assert_eq!(paint_rect(&tree, bar.id, (0.0, 500.0)).y, 10.0);
+        // Bounded by the parent's bottom edge.
+        assert_eq!(
+            paint_rect(&tree, bar.id, (0.0, 2000.0)).y,
+            -1040.0,
+            "parent bottom (1000) - bar height (40) - scroll (2000)"
+        );
+    }
+
+    #[test]
+    fn sticky_without_top_behaves_like_relative() {
+        let (doc, tree) = layout_html(
+            "<div style=\"height:1000px\">\
+             <div style=\"height:100px\"></div>\
+             <div id=\"bar\" style=\"position:sticky;height:40px\"></div></div>",
+        );
+        let bar = box_by_id(&doc, &tree, "bar");
+        assert_eq!(bar.sticky_top, None);
+        assert_eq!(
+            paint_rect(&tree, bar.id, (0.0, 500.0)).y,
+            -400.0,
+            "no top threshold: scrolls with the document"
+        );
+    }
+
+    #[test]
+    fn stacking_negative_z_paints_below_in_flow_blocks() {
+        let (doc, tree) = layout_html(
+            "<div id=\"card\" style=\"position:relative;z-index:0;width:400px;height:300px\">\
+             <div id=\"neg\" style=\"position:absolute;z-index:-1;left:0;top:0;width:100px;height:100px\"></div>\
+             <div id=\"flow\" style=\"width:100px;height:100px\"></div></div>",
+        );
+        let card = paint_index(&tree, box_by_id(&doc, &tree, "card").id);
+        let neg = paint_index(&tree, box_by_id(&doc, &tree, "neg").id);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        assert!(card < neg, "negative z above context root background");
+        assert!(neg < flow, "negative z below in-flow blocks");
+    }
+
+    #[test]
+    fn stacking_equal_z_falls_back_to_document_order() {
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px\">\
+             <div id=\"hi\" style=\"position:absolute;z-index:5;left:0;top:0;width:50px;height:50px\"></div>\
+             <div id=\"lo\" style=\"position:absolute;z-index:3;left:0;top:0;width:50px;height:50px\"></div>\
+             <div id=\"hi2\" style=\"position:absolute;z-index:5;left:0;top:0;width:50px;height:50px\"></div></div>",
+        );
+        let hi = paint_index(&tree, box_by_id(&doc, &tree, "hi").id);
+        let lo = paint_index(&tree, box_by_id(&doc, &tree, "lo").id);
+        let hi2 = paint_index(&tree, box_by_id(&doc, &tree, "hi2").id);
+        assert!(lo < hi, "lower z paints first regardless of document order");
+        assert!(hi < hi2, "equal z falls back to document order");
+    }
+
+    #[test]
+    fn stacking_flex_item_z_index_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div style=\"display:flex;width:400px\">\
+             <div id=\"a\" style=\"z-index:2;width:100px;height:40px\"></div>\
+             <div id=\"b\" style=\"width:100px;height:40px\"></div></div>\
+             <div id=\"plain\" style=\"z-index:2;width:100px;height:40px\"></div>",
+        );
+        assert!(
+            box_by_id(&doc, &tree, "a").creates_stacking_context,
+            "static flex item with z-index creates a context"
+        );
+        assert!(
+            !box_by_id(&doc, &tree, "plain").creates_stacking_context,
+            "static block with z-index does not"
+        );
+        let a = paint_index(&tree, box_by_id(&doc, &tree, "a").id);
+        let b = paint_index(&tree, box_by_id(&doc, &tree, "b").id);
+        assert!(
+            b < a,
+            "flex item z-index paints above the later in-flow item"
+        );
+    }
+
+    #[test]
+    fn stacking_opacity_context_traps_child_z_index() {
+        let (doc, tree) = layout_html(
+            "<div id=\"fade\" style=\"opacity:0.5;width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:999;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"outer\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "fade").creates_stacking_context);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        assert!(
+            inner < outer,
+            "z-index 999 inside an opacity context still paints below z-index 1 outside"
+        );
+    }
+
+    #[test]
+    fn stacking_isolation_isolate_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div id=\"iso\" style=\"isolation:isolate;width:200px;height:200px\">\
+             <div id=\"inner\" style=\"position:absolute;z-index:999;left:0;top:0;width:50px;height:50px\"></div></div>\
+             <div id=\"outer\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "iso").creates_stacking_context);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        assert!(
+            inner < outer,
+            "isolation traps descendant z-index like opacity"
+        );
+    }
+
+    #[test]
+    fn stacking_fixed_always_creates_context() {
+        let (doc, tree) = layout_html(
+            "<div id=\"flow\" style=\"width:100px;height:100px\"></div>\
+             <div id=\"bar\" style=\"position:fixed;left:0;top:0;width:100px;height:40px\"></div>\
+             <div id=\"over\" style=\"position:absolute;z-index:1;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        assert!(box_by_id(&doc, &tree, "bar").creates_stacking_context);
+        let flow = paint_index(&tree, box_by_id(&doc, &tree, "flow").id);
+        let bar = paint_index(&tree, box_by_id(&doc, &tree, "bar").id);
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        assert!(flow < bar, "fixed z-auto paints in the positioned layer");
+        assert!(bar < over, "positive z-index paints above fixed z-auto");
+    }
+
+    #[test]
+    fn paint_order_inline_paints_above_block_background() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:400px\">\
+             <span id=\"inl\" style=\"display:inline-block;width:100px;height:40px\"></span>\
+             <div id=\"blk\" style=\"width:100px;height:40px\"></div></div>",
+        );
+        let inl = paint_index(&tree, box_by_id(&doc, &tree, "inl").id);
+        let blk = paint_index(&tree, box_by_id(&doc, &tree, "blk").id);
+        assert!(
+            blk < inl,
+            "inline layer paints above block layer despite document order"
+        );
+    }
+
+    #[test]
+    fn paint_order_positioned_pseudo_unit_carries_in_flow_descendants() {
+        let (doc, tree) = layout_html(
+            "<div id=\"rel\" style=\"position:relative;width:200px;height:100px\">\
+             <div id=\"kid\" style=\"width:100px;height:50px\"></div></div>\
+             <div id=\"sib\" style=\"width:200px;height:100px\"></div>",
+        );
+        let rel = paint_index(&tree, box_by_id(&doc, &tree, "rel").id);
+        let kid = paint_index(&tree, box_by_id(&doc, &tree, "kid").id);
+        let sib = paint_index(&tree, box_by_id(&doc, &tree, "sib").id);
+        assert!(
+            sib < rel && rel < kid,
+            "pseudo-unit paints together above in-flow sibling"
+        );
+    }
+
+    #[test]
+    fn paint_order_top_layer_above_max_z_index() {
+        let (doc, tree) = layout_html(
+            "<div id=\"over\" style=\"position:absolute;z-index:9999;left:0;top:0;width:50px;height:50px\"></div>\
+             <dialog id=\"dlg\" open><p>Modal words</p></dialog>",
+        );
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        let dlg = paint_index(&tree, box_by_id(&doc, &tree, "dlg").id);
+        assert!(over < dlg, "top layer paints above any z-index");
+        let dlg_box = box_by_id(&doc, &tree, "dlg");
+        assert_eq!(dlg_box.border_box.width, 420.0, "centred dialog size kept");
+        assert!(dlg_box.in_fixed_subtree);
+        let rect = paint_rect(&tree, dlg_box.id, (0.0, 500.0));
+        assert_eq!(rect.y, 120.0, "top layer does not scroll");
+    }
+
+    #[test]
+    fn paint_order_nested_top_layer_paints_inside_parent() {
+        let (doc, tree) = layout_html(
+            "<dialog id=\"outer\" open><p>Outer modal</p>\
+             <dialog id=\"inner\" open><p>Inner modal</p></dialog></dialog>\
+             <div id=\"over\" style=\"position:absolute;z-index:9999;left:0;top:0;width:50px;height:50px\"></div>",
+        );
+        let over = paint_index(&tree, box_by_id(&doc, &tree, "over").id);
+        let outer = paint_index(&tree, box_by_id(&doc, &tree, "outer").id);
+        let inner = paint_index(&tree, box_by_id(&doc, &tree, "inner").id);
+        assert!(over < outer, "top layer above z-index");
+        assert!(
+            outer < inner,
+            "nested top layer paints inside its parent, not dropped"
+        );
+    }
+
+    #[test]
+    fn paint_order_is_deterministic_across_rebuilds() {
+        let html = "<div style=\"position:relative;z-index:0;width:400px;height:300px\">\
+             <div style=\"position:absolute;z-index:-2;left:0;top:0;width:50px;height:50px\"></div>\
+             <span style=\"display:inline-block;width:80px;height:30px\"></span>\
+             <div style=\"width:100px;height:40px\"></div>\
+             <div style=\"position:relative;left:5px;width:60px;height:30px\">\
+             <div style=\"width:30px;height:20px\"></div></div>\
+             <div style=\"position:absolute;z-index:7;left:0;top:0;width:50px;height:50px\"></div>\
+             <div style=\"opacity:0.5;width:90px;height:90px\">\
+             <div style=\"position:absolute;z-index:99;left:0;top:0;width:20px;height:20px\"></div></div>\
+             </div>";
+        let sequence = |tree: &LayoutTree| {
+            super::paint_order::build_paint_list(tree, viewport(), (0.0, 0.0))
+                .iter()
+                .map(|item| (item.box_id, item.layer, item.doc_order))
+                .collect::<Vec<_>>()
+        };
+        let (_doc1, tree1) = layout_html(html);
+        let (_doc2, tree2) = layout_html(html);
+        assert_eq!(
+            sequence(&tree1),
+            sequence(&tree2),
+            "rebuilds paint identically"
+        );
+        assert_eq!(
+            sequence(&tree1),
+            sequence(&tree1),
+            "same tree paints identically"
+        );
+    }
+
+    #[test]
+    fn paint_order_pseudo_unit_text_paints_above_positioned_fill() {
+        // Regression from visual verification: a badge
+        // (abs z-auto) inside a relative card (z-auto)
+        // must paint its fill before its own text, even
+        // though both are nested pseudo-units.
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px\">\
+             <div id=\"badge\" style=\"position:absolute;right:0;top:0;width:120px;height:36px\">\
+             <p id=\"label\">Badge</p></div></div>",
+        );
+        let badge = paint_index(&tree, box_by_id(&doc, &tree, "badge").id);
+        let label = paint_index(&tree, box_by_id(&doc, &tree, "label").id);
+        assert!(badge < label, "badge fill paints before its label");
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let text = paint
+            .iter()
+            .position(|item| tree.get(item.box_id).is_text)
+            .expect("text paint item");
+        assert!(badge < text, "badge fill paints before its text leaf");
+    }
 }
