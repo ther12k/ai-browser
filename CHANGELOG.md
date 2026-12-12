@@ -6,6 +6,15 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- Issues #50/#64/#51/#53 (Dot audit, medium/low round A):
+  start-tag scanning now finds `>` outside quoted attribute
+  values; HTML character references (named/decimal/hex)
+  decode in text, title, and attributes but not raw
+  script/style; all class readers/writers share the ASCII
+  class tokenizer (NBSP tokens stay whole); scoped
+  `querySelector` stops at the first match instead of
+  materializing the subtree. Workspace 195 tests,
+  0 warnings.
 - Issue #58 (Dot audit): non-navigating agent actions
   (scroll, type, click) now present a fresh frame to the
   desktop shell after the epoch push, instead of leaving
