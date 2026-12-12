@@ -411,10 +411,13 @@ mod oracle_png_tests {
     }
 
     #[test]
-    fn oracle_png_rgb_blank_reports_blank() {
-        // 2x2 all-white RGB: the old chunks_exact(4) stride
-        // misaligned rows and could call this non-blank.
-        let png = encode(2, 2, png::ColorType::Rgb, &[255u8; 12]);
+    fn oracle_png_rgb_solid_color_reports_blank() {
+        // 2x2 solid red RGB: with the old chunks_exact(4)
+        // stride the 3-byte pixels misalign into varying
+        // 4-byte groups, so this fails on the old code and
+        // passes only with color-type-aware stride.
+        let data: Vec<u8> = [255, 0, 0].repeat(4);
+        let png = encode(2, 2, png::ColorType::Rgb, &data);
         assert_eq!(png_is_nonblank(&png), Ok(false));
     }
 

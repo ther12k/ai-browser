@@ -55,8 +55,12 @@ jobs:
           # correctly invalidates the cache
           shared-key: "ci"
 
+      # Format gate excludes the append-only, sha-pinned
+      # redteam file: rustfmt would rewrite its base bytes.
       - name: Check formatting (gate)
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all
+          git diff --exit-code -- . ':!crates/ai_bridge/tests/redteam_security.rs'
 
       - name: Clippy (gate, zero warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
