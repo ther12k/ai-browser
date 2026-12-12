@@ -1271,3 +1271,33 @@ fn selector_standalone_link_pseudo_matches_anchor_with_href() {
     let style = cascaded_style("a", &HashMap::new(), &sheet, 1280.0);
     assert_eq!(style.color, None);
 }
+
+#[test]
+fn stylesheet_deeply_nested_value_rejected_siblings_apply() {
+    // Dot PR #72 re-review P2: value reconstruction recursion
+    // is explicitly bounded; over-limit input is rejected
+    // cleanly and subsequent declarations/rules still apply.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let deep = format!("{}1px{}", "f(".repeat(1000), ")".repeat(1000));
+    let css = format!(
+        "div {{ width: {deep}; height: 22px; }} p {{ width: 33px; }}"
+    );
+    let sheet = Stylesheet::parse(&css);
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.width, None, "over-limit nested value rejected");
+    assert_eq!(
+        style.height,
+        Some(DimensionSpec::Length(22.0)),
+        "sibling declaration still applies"
+    );
+    assert_eq!(
+        cascaded_style("p", &HashMap::new(), &sheet, 1280.0).width,
+        Some(DimensionSpec::Length(33.0)),
+        "subsequent rule still applies"
+    );
+    // Reasonable nesting (rgb()) is unaffected.
+    let sheet = Stylesheet::parse("div { color: rgb(255, 0, 0); }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| c.r), Some(255));
+}

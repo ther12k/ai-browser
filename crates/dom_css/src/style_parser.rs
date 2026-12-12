@@ -43,6 +43,12 @@ pub const MAX_DECLARATIONS_PER_RULE: usize = 512;
 /// Maximum `@media` nesting depth; deeper blocks are skipped
 /// whole with a `Truncated` diagnostic (no stack overflow).
 pub const MAX_MEDIA_DEPTH: usize = 8;
+/// Maximum nesting depth when reconstructing a declaration
+/// value from tokens (`f(g(h(...)))`, parenthesised blocks).
+/// Past it the declaration is rejected cleanly (Dot PR #72
+/// re-review P2) instead of recursing without bound on
+/// hostile CSS; sibling declarations still apply.
+pub const MAX_VALUE_NESTING_DEPTH: usize = 32;
 
 /// An RGBA color as parsed from CSS (`color` /
 /// `background-color`). Owned by `dom_css` since PR #71;
@@ -824,6 +830,16 @@ pub fn cascaded_style(
 /// `!important`. `Err(())` for a bad string/url token or a
 /// malformed `!` tail (the declaration is then skipped).
 fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
+    collect_value_depth(input, 0)
+}
+
+fn collect_value_depth(
+    input: &mut cssparser::Parser,
+    depth: usize,
+) -> Result<(String, bool), ()> {
+    if depth > MAX_VALUE_NESTING_DEPTH {
+        return Err(());
+    }
     let mut out = String::new();
     loop {
         let token = match input.next_including_whitespace_and_comments() {
@@ -856,7 +872,7 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
                 out.push('(');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value(inner).map_err(|_| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
                             cssparser::ParseError::<()>::unexpected_token()
                         })
                     })
@@ -868,7 +884,7 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
                 out.push('(');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value(inner).map_err(|_| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
                             cssparser::ParseError::<()>::unexpected_token()
                         })
                     })
@@ -880,7 +896,7 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
                 out.push('[');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value(inner).map_err(|_| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
                             cssparser::ParseError::<()>::unexpected_token()
                         })
                     })
@@ -892,7 +908,7 @@ fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
                 out.push('{');
                 let inner = input
                     .parse_nested_block(|inner| {
-                        collect_value(inner).map_err(|_| {
+                        collect_value_depth(inner, depth + 1).map_err(|_| {
                             cssparser::ParseError::<()>::unexpected_token()
                         })
                     })

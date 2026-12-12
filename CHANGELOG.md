@@ -27,7 +27,7 @@ move to a release section when merged via PR.
   `em`/`rem` resolution, `border-radius` parse/cascade.
   Hostile caps: sheet 2 MiB rejected whole, aggregate
   8 MiB, 10k rules, 512 declarations/rule, `@media` depth
-  8. 26 new tests; workspace 235 -> 261 tests, 0 warnings.
+  8. 27 new tests; workspace 235 -> 262 tests, 0 warnings.
   One layout test updated from "@media skipped whole" to
   the new evaluated semantics.
 ### Added
