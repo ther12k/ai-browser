@@ -6,6 +6,30 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- PR #72 (ADR-0064): Servo `cssparser` 0.38 (MPL-2.0,
+  `dom_css` only, `THIRD_PARTY_NOTICES` added) replaces the
+  ad-hoc CSS scanner — spec tokenization, qualified/at-rule
+  and declaration parsing with CSS Syntax L3 error recovery;
+  values still validated by the existing parsers, cascade
+  stays ours (no Stylo). Selector grammar unified and
+  extended: compounds (`tag.class`, `tag#id`, `.a.b`),
+  escape decoding, tuple specificity `(ids, classes, tags)`
+  replacing 1/10/100, `!important` four-tier cascade,
+  selector-list invalid siblings skipped (deliberate L3
+  deviation, ADR-0064). Bounded `CssDiagnostics` per
+  `DomEpoch` (256 unique entries, 64-byte keys, dropped
+  counter; non-fatal local telemetry, never IPC/snapshot;
+  `assert_no_diagnostics` strict gate for fixtures) wired
+  through layout + tab_renderer. `@media` width queries
+  evaluated against an explicit viewport-width parameter,
+  `margin: … auto` + per-side spacing, `max/min-width`,
+  `em`/`rem` resolution, `border-radius` parse/cascade.
+  Hostile caps: sheet 2 MiB rejected whole, aggregate
+  8 MiB, 10k rules, 512 declarations/rule, `@media` depth
+  8. 23 new tests; workspace 235 -> 258 tests, 0 warnings.
+  One layout test updated from "@media skipped whole" to
+  the new evaluated semantics.
+### Added
 - PR #71 (ADR-0063): html5ever 0.40 TreeSink parser into the
   arena `Document` (spec tree construction: implicit
   html/head/body, void elements, full character references,
