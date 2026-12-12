@@ -6,6 +6,34 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Positioning + stacking + deterministic paint order
+  (PR3, ADR-0067): `inset` longhands/shorthand and
+  `isolation` parse in `dom_css`; relative offsets shift
+  without moving siblings, absolute boxes anchor to the
+  nearest positioned ancestor's padding box (or the
+  initial containing block), fixed boxes and their whole
+  subtree anchor to the viewport under scroll, and
+  `position: sticky; top: N` clamps at paint time within
+  its parent. Stacking contexts now also come from
+  fixed/sticky, flex-item z-index, and `isolation`;
+  paint order is layered (negative-z, in-flow block,
+  in-flow inline, positioned z-auto/0 pseudo-units,
+  positive-z) with explicit document-order tie-breaks,
+  and nested top-layer boxes paint inside their parent
+  instead of being dropped. `LayoutTree` carries its
+  layout epoch for PR4 actionability. Golden fixtures
+  `positioning` and `stacking` added; existing baselines
+  unchanged. 33 new tests; workspace 338 -> 371 tests.
+
+### Fixed
+- `visibility: hidden` is now inherited: text under a
+  hidden ancestor no longer reaches the semantic
+  snapshot or the capture display list as its own visible
+  box. An explicit `visibility: visible` descendant
+  still shows, per CSS, because it genuinely paints;
+  taint thresholds are unchanged.
+
+### Added
 - Taffy layout bridge + CSS box model (PR2, ADR-0066):
   flexbox longhands/shorthands (`flex-wrap`, `flex-flow`,
   `justify-content`, `align-items/self/content`,
