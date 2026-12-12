@@ -33,6 +33,29 @@ move to a release section when merged via PR.
   Workspace 136 tests, 0 warnings.
 
 ### Added
+- Task 44: class list API — `element.classList`
+  (`add` / `remove` / `toggle` / `contains`) in js_runtime over
+  new dom_css helpers (`valid_class_token`, `class_list_*`);
+  invalid tokens are safe no-ops, dirty marking only on real
+  change to a connected element. Workspace 163 tests,
+  0 warnings.
+- Task 43: focus management — `element.focus()` /
+  `element.blur()` / `document.activeElement` in js_runtime
+  over new dom_css helpers (`focus_element`, `blur_element`,
+  `active_element`); focus requires a connected element,
+  activeElement falls back to body. Workspace 160 tests,
+  0 warnings.
+- Task 42: node identity accessors — `element.isConnected` /
+  `nodeType` / `nodeName` live read-only accessors in
+  js_runtime over the new dom_css `node_type` helper; never
+  mark the DOM dirty. Workspace 157 tests, 0 warnings.
+- Task 41: adjacent insertion & attribute presence —
+  `element.insertAdjacentElement(position, element)` /
+  `element.hasAttributes()` in js_runtime over new dom_css
+  helpers (`insert_adjacent_element`, `has_attributes`)
+  delegating to the Tasks 38-40 insertion guards; dirty
+  marking only when the move affects the live tree.
+  Workspace 154 tests, 0 warnings.
 - Task 40: container mutation ergonomics —
   `element.append(node)` / `element.replaceChildren(node?)` in
   js_runtime over new dom_css helpers (`append_child_node`,
