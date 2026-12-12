@@ -3215,5 +3215,24 @@ mod tests {
             Some(body),
             "direct removal + reinsertion must not restore focus"
         );
+        // Connected -> detached move clears focus too.
+        assert!(doc.focus_element(field));
+        let detached_parent = doc.create_detached_element("div");
+        doc.append_child(detached_parent, field);
+        doc.append_child(body, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "connected-to-detached move must clear focus"
+        );
+        // detach_all_children path (replaceChildren) clears focus.
+        assert!(doc.focus_element(field));
+        assert!(doc.replace_children(body, None));
+        doc.append_child(body, field);
+        assert_eq!(
+            doc.active_element(),
+            Some(body),
+            "replaceChildren detaching the focused element must clear focus"
+        );
     }
 }

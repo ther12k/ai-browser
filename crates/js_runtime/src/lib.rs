@@ -588,7 +588,13 @@ impl JsRuntime {
                                         }
                                         None => (action.clone(), String::new()),
                                     };
-                                    let sep = if base.contains('?') { '&' } else { '?' };
+                                    let sep = if base.ends_with('?') || base.ends_with('&') {
+                                        ""
+                                    } else if base.contains('?') {
+                                        "&"
+                                    } else {
+                                        "?"
+                                    };
                                     format!("{base}{sep}{query}{fragment}")
                                 };
                                 report.requested_navigation = Some(url_with_query);
@@ -3894,6 +3900,7 @@ mod tests {
             ("/results#summary", "/results?q=rust#summary"),
             ("/results?lang=en#summary", "/results?lang=en&q=rust#summary"),
             ("/results?lang=en", "/results?lang=en&q=rust"),
+            ("/results?#summary", "/results?q=rust#summary"),
         ] {
             let mut doc = doc_with(&format!(
                 "<html><body><form action=\"{action}\">\

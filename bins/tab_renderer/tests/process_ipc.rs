@@ -6619,6 +6619,13 @@ async fn navigation_resets_scroll_and_history_traversal_restores_it() {
         "history traversal must restore page1's saved offset, got {:?}",
         snap.scroll_offset
     );
+    let snap = client.reload(false).await.expect("reload page1");
+    assert_eq!(
+        snap.scroll_offset,
+        (0.0, 300.0),
+        "reload must keep the reader's place, got {:?}",
+        snap.scroll_offset
+    );
     let snap = client.go_forward().await.expect("go forward to page2");
     assert_eq!(
         snap.scroll_offset,
