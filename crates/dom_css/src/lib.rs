@@ -32,6 +32,14 @@ pub struct DomNode {
 pub struct Document {
     pub url: String,
     pub title: String,
+    /// Whether the title text has been materialized into the
+    /// `<title>` element by a DOM edit (`set_document_title` or
+    /// `set_text_content` on the title element). Parsed titles live
+    /// only in the `title` field (no text node, like script/style
+    /// bodies), so `document_title` falls back to the field only
+    /// while this is false — an explicitly cleared title must read
+    /// back empty, not resurrect the parsed value (PR #33 P2).
+    title_materialized: bool,
     pub root: DomNodeId,
     pub nodes: Vec<DomNode>,
     /// Inline `<script>` bodies collected during parsing, in document order.
@@ -61,6 +69,7 @@ impl Document {
         Self {
             url: url.into(),
             title: String::new(),
+            title_materialized: false,
             root: DomNodeId(0),
             nodes: vec![root_node],
             scripts: Vec::new(),
@@ -162,6 +171,60 @@ impl Document {
             return Vec::new();
         };
         self.collect_within(root, |n| matches_simple_selector(n, &parsed))
+    }
+
+    /// All descendant element nodes under `root` (not including
+    /// `root` itself, per the DOM standard) in document order
+    /// (depth-first pre-order) whose tag name matches `tag` (ASCII
+    /// case-insensitive; `"*"` matches all element nodes, never
+    /// text nodes). Empty vec when `tag` is empty, `root` is
+    /// out-of-range, or `root` is detached (`!is_connected`,
+    /// Task 27 contract). The walk is bounded by the arena size,
+    /// so a corrupted children cycle can never loop forever
+    /// (Task 36). Tags are stored lowercase by the parser, so the
+    /// comparison is case-insensitive against the caller's tag.
+    pub fn get_elements_by_tag_name(&self, root: DomNodeId, tag: &str) -> Vec<DomNodeId> {
+        if tag.is_empty() || !self.is_connected(root) {
+            return Vec::new();
+        }
+        let wildcard = tag == "*";
+        self.collect_within_bounded(root, |n| match &n.kind {
+            NodeKind::Element { tag: node_tag, .. } => {
+                wildcard || node_tag.eq_ignore_ascii_case(tag)
+            }
+            _ => false,
+        })
+    }
+
+    /// All descendant element nodes under `root` (not including
+    /// `root` itself) in document order whose `"class"` attribute
+    /// contains every class token from whitespace-splitting
+    /// `class_names` (exact, case-sensitive token matching — not
+    /// substring, so `class="item2"` never matches `"item"`).
+    /// Empty vec when `class_names` is empty or only whitespace,
+    /// `root` is out-of-range, or `root` is detached
+    /// (`!is_connected`, Task 27 contract). The walk is bounded
+    /// by the arena size, so a corrupted children cycle can never
+    /// loop forever (Task 36).
+    pub fn get_elements_by_class_name(
+        &self,
+        root: DomNodeId,
+        class_names: &str,
+    ) -> Vec<DomNodeId> {
+        let wanted: Vec<&str> = class_names.split_whitespace().collect();
+        if wanted.is_empty() || !self.is_connected(root) {
+            return Vec::new();
+        }
+        self.collect_within_bounded(root, |n| match &n.kind {
+            NodeKind::Element { attrs, .. } => {
+                let Some(class) = attrs.get("class") else {
+                    return false;
+                };
+                let present: Vec<&str> = class.split_whitespace().collect();
+                wanted.iter().all(|w| present.iter().any(|p| p == w))
+            }
+            _ => false,
+        })
     }
 
     /// Whether connected node `id` matches `selector` in the existing
@@ -360,6 +423,212 @@ impl Document {
             })
     }
 
+    /// First direct child of the document root that is an element
+    /// node (Task 34) — typically the `<html>` element. `None`
+    /// when the root has no element child or is invalid.
+    pub fn document_element(&self) -> Option<DomNodeId> {
+        self.first_element_child(self.root)
+    }
+
+    /// The connected `<body>` element of the document (Task 34):
+    /// first the direct element child tagged `"body"` (ASCII
+    /// case-insensitive) of the document element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no body is found. Every candidate is reachable
+    /// from the root, so a detached subtree can never be returned.
+    pub fn body_element(&self) -> Option<DomNodeId> {
+        if let Some(html) = self.document_element() {
+            for &child in &self.nodes[html.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("body") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("body") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Count of direct element children of `id`, skipping text
+    /// nodes (Task 34). `0` when `id` is out-of-range or detached
+    /// (`!is_connected`, Task 27 contract, consistent with
+    /// `element_children`).
+    pub fn child_element_count(&self, id: DomNodeId) -> usize {
+        self.element_children(id).len()
+    }
+
+    /// The connected `<head>` element of the document (Task 35):
+    /// first the direct element child tagged `"head"` (ASCII
+    /// case-insensitive) of the document element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no head is found. Every candidate is reachable
+    /// from the root, so a detached subtree can never be returned.
+    pub fn head_element(&self) -> Option<DomNodeId> {
+        if let Some(html) = self.document_element() {
+            for &child in &self.nodes[html.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("head") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("head") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// First connected `<title>` element of the document (Task 35),
+    /// preferring a direct child of the head element, then a
+    /// depth-first search from the root bounded by the arena size.
+    /// `None` when no title element exists. Every candidate is
+    /// reachable from the root, so a detached subtree can never be
+    /// returned.
+    fn title_element(&self) -> Option<DomNodeId> {
+        if let Some(head) = self.head_element() {
+            for &child in &self.nodes[head.0].children {
+                if child.0 < self.nodes.len() {
+                    if let NodeKind::Element { tag, .. } = &self.nodes[child.0].kind {
+                        if tag.eq_ignore_ascii_case("title") {
+                            return Some(child);
+                        }
+                    }
+                }
+            }
+        }
+        // Depth-first fallback from the root, bounded by the arena
+        // size so a corrupted children list can never loop forever.
+        let mut stack = vec![self.root];
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                return None;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if let NodeKind::Element { tag, .. } = &self.nodes[cur.0].kind {
+                if tag.eq_ignore_ascii_case("title") {
+                    return Some(cur);
+                }
+            }
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Whether `id` is the document's current `<title>` element
+    /// (the one `document_title` reads). Detached or non-current
+    /// title elements return `false`.
+    pub fn is_current_title_element(&self, id: DomNodeId) -> bool {
+        self.title_element() == Some(id)
+    }
+
+    /// Text of the first connected `<title>` element (Task 35), or
+    /// an empty string when the document has no title element.
+    /// The text is read from the element's text children
+    /// (`inner_text`); while the title has not been materialized
+    /// into the element — `parse_simple_html` stores a parsed
+    /// title's text in the `Document::title` field instead of a
+    /// text node — the field is the fallback, so a parsed title
+    /// still reads back. Once a DOM edit materializes the title
+    /// (`set_document_title`, or `set_text_content` on the title
+    /// element), the element is authoritative: an explicitly
+    /// cleared title reads back empty instead of resurrecting the
+    /// cached field (PR #33 review P2). Both edit paths keep the
+    /// field in sync for the tab/snapshot title.
+    pub fn document_title(&self) -> String {
+        let Some(id) = self.title_element() else {
+            return String::new();
+        };
+        let text = self.inner_text(id);
+        if !text.is_empty() || self.title_materialized {
+            return text;
+        }
+        self.title.clone()
+    }
+
+    /// Updates the document title (Task 35). When a connected
+    /// `<title>` element already exists, its text is replaced via
+    /// `set_text_content` only when it differs from the current
+    /// title (a same-value write is a no-op returning `false`).
+    /// When there is no title yet, a new `<title>` element is
+    /// created via `create_detached_element` — so it gets the same
+    /// inferred role / `AgentNodeId` treatment as any created
+    /// element — and attached under the head element, or the
+    /// document element when there is no head. Returns `false`
+    /// without panicking when neither a head nor a document
+    /// element exists. The `Document::title` field is kept in sync
+    /// on every successful change, so the tab/snapshot title
+    /// (read from the field) tracks `document.title`.
+    pub fn set_document_title(&mut self, title: String) -> bool {
+        if let Some(title_id) = self.title_element() {
+            if self.document_title() == title {
+                return false;
+            }
+            self.set_text_content(title_id, title.clone());
+            self.title = title;
+            self.title_materialized = true;
+            return true;
+        }
+        let Some(parent) = self.head_element().or_else(|| self.document_element()) else {
+            return false;
+        };
+        let title_id = self.create_detached_element("title");
+        self.append_child(parent, title_id);
+        self.set_text_content(title_id, title.clone());
+        self.title = title;
+        self.title_materialized = true;
+        true
+    }
+
     /// Whether `id` is connected to the document tree: the root
     /// itself, or any node whose parent chain reaches the root.
     /// Detached nodes (created but never appended, or removed) have
@@ -424,6 +693,44 @@ impl Document {
             .into_iter()
             .filter(|&id| pred(&self.nodes[id.0]))
             .collect()
+    }
+
+    /// Same as `collect_within`, but the walk is bounded by the
+    /// arena size (Task 36): `walk_from` has no step cap, so a
+    /// corrupted children cycle would loop it forever. A valid
+    /// tree visits each node at most once, so the cap never
+    /// truncates a well-formed walk — it only terminates a
+    /// corrupted one. Out-of-range node ids are skipped, never
+    /// indexed.
+    fn collect_within_bounded<F: Fn(&DomNode) -> bool>(
+        &self,
+        root: DomNodeId,
+        pred: F,
+    ) -> Vec<DomNodeId> {
+        if root.0 >= self.nodes.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<DomNodeId> =
+            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut steps = 0usize;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() {
+                break;
+            }
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if pred(&self.nodes[cur.0]) {
+                out.push(cur);
+            }
+            // Push children reversed so they pop in document order.
+            for &child in self.nodes[cur.0].children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
     }
 
     /// Every node reachable from `starts`, in pre-order (document
@@ -575,6 +882,54 @@ impl Document {
             NodeKind::Element { tag, .. } => Some(tag.to_ascii_uppercase()),
             _ => None,
         }
+    }
+
+    /// Returns the stored form-control `value` of node `id` as a
+    /// string slice, or `None` if the id is out-of-range or the node
+    /// has no value yet. `value` is `Option<String>` on `DomNode`
+    /// (populated from the `value` attribute by `append_element`),
+    /// so an absent value is `None`, not `""` — the JS side maps
+    /// it to `""` (Task 33).
+    pub fn node_value(&self, id: DomNodeId) -> Option<&str> {
+        self.nodes.get(id.0)?.value.as_deref()
+    }
+
+    /// Sets the form-control `value` of node `id`. Returns `true`
+    /// only if the value actually changed; `false` for
+    /// out-of-range ids or a same-value write (an absent value
+    /// counts as `""`, so writing `""` to a valueless node is a
+    /// no-op). Never a panic (Task 33).
+    pub fn set_node_value(&mut self, id: DomNodeId, value: String) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.value.as_deref().unwrap_or("") == value {
+            return false;
+        }
+        node.value = Some(value);
+        true
+    }
+
+    /// Returns the `checked` status of node `id`, or `false` if the
+    /// id is out-of-range or the node has no checked state
+    /// (Task 33).
+    pub fn node_checked(&self, id: DomNodeId) -> bool {
+        self.nodes.get(id.0).and_then(|node| node.checked).unwrap_or(false)
+    }
+
+    /// Sets the `checked` status of node `id`. Returns `true` only
+    /// if the status actually changed; `false` for out-of-range
+    /// ids or a same-value write (an absent state counts as
+    /// `false`). Never a panic (Task 33).
+    pub fn set_node_checked(&mut self, id: DomNodeId, checked: bool) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        if node.checked.unwrap_or(false) == checked {
+            return false;
+        }
+        node.checked = Some(checked);
+        true
     }
 
     /// Allocates a new element that is not attached to any parent: it
@@ -899,7 +1254,17 @@ impl Document {
             .collect();
         self.nodes[id.0].children = non_text_children;
         if !text.is_empty() {
-            self.append_text(id, text);
+            self.append_text(id, text.clone());
+        }
+        // Keep the cached tab/snapshot title in sync when the
+        // edited element is the document's current <title>
+        // (PR #33 review P2): clearing the title element's text
+        // must clear the cache too. A detached title element must
+        // not touch document-wide title state (PR #33 follow-up
+        // review P2).
+        if self.is_current_title_element(id) {
+            self.title = text;
+            self.title_materialized = true;
         }
     }
 
