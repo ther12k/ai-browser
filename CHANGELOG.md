@@ -6,6 +6,21 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- Issue #56 (Dot audit): Take Over now forwards unconsumed
+  viewport clicks, typing, and wheel input to the renderer
+  (`HumanPointerClick` / `HumanKeyInput` / `HumanScroll` via
+  new `send_human_scroll`); panel-consumed input stays
+  isolated and the Take Over-triggering click never reaches
+  the page. Workspace 188 tests, 0 warnings.
+- Issue #47 (Dot audit): `ScrollToNode` now scrolls the
+  target's layout box into view with a minimal offset change
+  instead of dispatching focus; focus is left untouched.
+  Workspace 182 tests, 0 warnings.
+- Issue #49 (Dot audit): assigning `textContent` now replaces
+  ALL children (nested elements included) and clears removed
+  children's parent links, so saved references report
+  `isConnected === false`; same-text assignment still
+  replaces nested elements. Workspace 181 tests, 0 warnings.
 - PR #57 review P2: `dataset` `ownKeys` now appends the
   target's own symbol keys after the live data-property
   names, so symbol properties stored through a held proxy

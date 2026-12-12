@@ -66,6 +66,9 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0047 | nodeValue edit on active title text syncs cached title (PR #45 review) | Accepted 2026-12-12 (Dot review of PR #45, 87/100; P2 stale title cache) |
 | 0048 | element.dataset as a live Proxy over data-* attributes (Task 48) | Accepted 2026-12-12 (Gemini Neon design review) |
 | 0049 | dataset ownKeys includes target symbol keys (PR #57 review) | Accepted 2026-12-12 (Dot review of PR #57, 89/100; P2 symbol enumeration) |
+| 0050 | textContent assignment replaces all children (issue #49) | Accepted 2026-12-12 (Dot static audit) |
+| 0051 | ScrollToNode scrolls into view without focus (issue #47) | Accepted 2026-12-12 (Dot static audit) |
+| 0052 | Take Over forwards viewport input (issue #56) | Accepted 2026-12-12 (Dot static audit) |
 
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
 in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31). ADRs 0022–0026
@@ -77,8 +80,8 @@ taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
 0041 by the PR #8 review fix, 0042–0044 by the PR #33 review fixes, 0045 by
 the PR #43 review fix, 0046 by the PR #44 review fix, 0047 by
 the PR #45 review fix, 0048 by Task 48 (element.dataset),
-0049 by the PR #57 review fix, so the next free number is
-0050.
+0049 by the PR #57 review fix, 0050-0052 by the high-bug
+fixes (#49/#47/#56), so the next free number is 0053.
 
 ## How it works going forward
 
