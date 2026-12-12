@@ -118,10 +118,19 @@ pub enum JsError {
 
 #[derive(Debug, Clone)]
 pub enum SyntheticEvent {
-    Click { target: AgentNodeId },
-    Input { target: AgentNodeId, new_value: String },
-    Submit { target: AgentNodeId },
-    Focus { target: AgentNodeId },
+    Click {
+        target: AgentNodeId,
+    },
+    Input {
+        target: AgentNodeId,
+        new_value: String,
+    },
+    Submit {
+        target: AgentNodeId,
+    },
+    Focus {
+        target: AgentNodeId,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -364,11 +373,7 @@ impl JsRuntime {
     /// [`JsError::FuelExhausted`]; anything else becomes
     /// [`JsError::ScriptError`]. Shared by `eval_script` and
     /// `eval_inline_handler` so the two paths can never drift apart.
-    fn map_eval_error(
-        context: &mut Context,
-        fuel_limit: u64,
-        err: boa_engine::JsError,
-    ) -> JsError {
+    fn map_eval_error(context: &mut Context, fuel_limit: u64, err: boa_engine::JsError) -> JsError {
         let is_runtime_limit = err
             .try_native(context)
             .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
@@ -483,8 +488,7 @@ impl JsRuntime {
                 // honoured (Review 1/3 P2, PR #6).
                 let mut activation_anchor: Option<DomNodeId> = None;
                 for node in &chain {
-                    if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind
-                    {
+                    if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind {
                         if tag == "a" && attrs.contains_key("href") {
                             activation_anchor = Some(*node);
                             break;
@@ -533,9 +537,7 @@ impl JsRuntime {
                 // fixed as resolved above.
                 if !self.bridge.default_prevented.get() {
                     if let Some(anchor) = activation_anchor {
-                        if let dom_css::NodeKind::Element { attrs, .. } =
-                            &doc.get(anchor).kind
-                        {
+                        if let dom_css::NodeKind::Element { attrs, .. } = &doc.get(anchor).kind {
                             if let Some(href) = attrs.get("href") {
                                 report.requested_navigation = Some(href.clone());
                             }
@@ -691,8 +693,7 @@ impl JsRuntime {
                     // fail the submit dispatch, so its error is
                     // swallowed here, just like onclick.
                     if let Some(onsubmit) = doc.get_attribute(form_id, "onsubmit") {
-                        if let Ok(mutated) = self.eval_inline_handler(doc, form_id, &onsubmit)
-                        {
+                        if let Ok(mutated) = self.eval_inline_handler(doc, form_id, &onsubmit) {
                             report.dom_mutated = report.dom_mutated || mutated;
                         }
                     }
@@ -819,8 +820,7 @@ impl JsRuntime {
         // #52): a nested earlier field serializes before a
         // later direct field. Steps bounded by arena size so
         // a corrupted children cycle terminates.
-        let mut stack: Vec<DomNodeId> =
-            doc.get(form_id).children.iter().rev().copied().collect();
+        let mut stack: Vec<DomNodeId> = doc.get(form_id).children.iter().rev().copied().collect();
         let mut steps = 0usize;
         while let Some(id) = stack.pop() {
             steps += 1;
@@ -867,4 +867,3 @@ impl JsRuntime {
         serializer.finish()
     }
 }
-

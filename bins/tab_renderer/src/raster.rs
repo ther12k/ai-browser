@@ -109,15 +109,7 @@ fn clamp_rect(rect: Rect, width: u32, height: u32) -> (i32, i32, i32, i32) {
 }
 
 /// Draw a 2px outline on the perimeter of `[x0, x1) x [y0, y1)`.
-fn draw_border(
-    rgba: &mut [u8],
-    width: u32,
-    _height: u32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
+fn draw_border(rgba: &mut [u8], width: u32, _height: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
     let set = |rgba: &mut [u8], x: i32, y: i32| {
         let px = &mut rgba[((y as usize) * (width as usize) + (x as usize)) * 4..][..4];
         px.copy_from_slice(&INTERACTIVE_BORDER);

@@ -63,10 +63,14 @@ impl LlmProvider for GeminiProvider {
                     ContentPart::ImagePng { base64 } if self.caps.supports_vision => Some(json!({
                         "inlineData": { "mimeType": "image/png", "data": base64 }
                     })),
-                    ContentPart::ToolCall { name, arguments, .. } => Some(json!({
+                    ContentPart::ToolCall {
+                        name, arguments, ..
+                    } => Some(json!({
                         "functionCall": { "name": name, "args": arguments }
                     })),
-                    ContentPart::ToolResult { call_id, content, .. } => Some(json!({
+                    ContentPart::ToolResult {
+                        call_id, content, ..
+                    } => Some(json!({
                         "functionResponse": {
                             "name": call_id,
                             "response": { "output": content }
@@ -118,7 +122,9 @@ impl LlmProvider for GeminiProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         if status == 429 {
-            return Err(ProviderError::RateLimited { retry_after_ms: Some(1500) });
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: Some(1500),
+            });
         }
         if !(200..300).contains(&status) {
             return Err(ProviderError::HttpStatus { status, body: text });

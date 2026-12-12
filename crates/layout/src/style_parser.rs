@@ -40,7 +40,10 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         Some(DimensionSpec::Rem(rem)) => Dimension::Length(rem * 16.0),
         None => Dimension::Auto,
     };
-    s.size = Size { width: dim(parsed.width), height: dim(parsed.height) };
+    s.size = Size {
+        width: dim(parsed.width),
+        height: dim(parsed.height),
+    };
     s.max_size = Size {
         width: dim(parsed.max_width),
         height: Dimension::Auto,
@@ -66,14 +69,30 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         LengthSpec::Auto => LengthPercentageAuto::Auto,
     };
     let [pt, pr, pb, pl] = parsed.padding;
-    s.padding = Rect { top: lp(pt), right: lp(pr), bottom: lp(pb), left: lp(pl) };
+    s.padding = Rect {
+        top: lp(pt),
+        right: lp(pr),
+        bottom: lp(pb),
+        left: lp(pl),
+    };
     let [mt, mr, mb, ml] = parsed.margin;
-    s.margin = Rect { top: lpa(mt), right: lpa(mr), bottom: lpa(mb), left: lpa(ml) };
+    s.margin = Rect {
+        top: lpa(mt),
+        right: lpa(mr),
+        bottom: lpa(mb),
+        left: lpa(ml),
+    };
     if let Some(g) = parsed.gap {
-        s.gap = Size { width: lp(g), height: lp(g) };
+        s.gap = Size {
+            width: lp(g),
+            height: lp(g),
+        };
     }
     if parsed.overflow_hidden {
-        s.overflow = taffy::geometry::Point { x: Overflow::Hidden, y: Overflow::Hidden };
+        s.overflow = taffy::geometry::Point {
+            x: Overflow::Hidden,
+            y: Overflow::Hidden,
+        };
     }
     s
 }

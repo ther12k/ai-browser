@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
 use ipc_proto::messages::AgentAction;
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, SemanticNode, SemanticRole, SemanticSnapshot, VisibilityState,
 };
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +31,13 @@ pub struct ApprovalKey {
 pub enum RiskReason {
     HighImpactButtonLabel(String),
     FormSubmission,
-    CrossOriginNavigation { from_origin: String, to_origin: String },
-    SuspectedUrlExfiltration { query_len: usize },
+    CrossOriginNavigation {
+        from_origin: String,
+        to_origin: String,
+    },
+    SuspectedUrlExfiltration {
+        query_len: usize,
+    },
     SensitiveTextPayload,
     OpaqueCanvasInteraction,
     PartiallyOccludedTarget,
@@ -77,10 +82,31 @@ impl Default for SessionPolicy {
             max_actions_per_turn: 25,
             max_unconfirmed_query_len: 256,
             high_impact_keywords: [
-                "pay", "purchase", "buy", "checkout", "place order", "confirm order",
-                "transfer", "wire", "delete", "remove", "destroy", "revoke", "grant",
-                "authorize", "approve", "send", "post", "publish", "submit", "upload",
-                "download", "install", "sign in", "log in", "reset password",
+                "pay",
+                "purchase",
+                "buy",
+                "checkout",
+                "place order",
+                "confirm order",
+                "transfer",
+                "wire",
+                "delete",
+                "remove",
+                "destroy",
+                "revoke",
+                "grant",
+                "authorize",
+                "approve",
+                "send",
+                "post",
+                "publish",
+                "submit",
+                "upload",
+                "download",
+                "install",
+                "sign in",
+                "log in",
+                "reset password",
             ]
             .into_iter()
             .map(String::from)
@@ -227,7 +253,10 @@ impl PolicyEngine {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
         }
 
-        if matches!(action, AgentAction::ScrollToNode { .. } | AgentAction::Focus { .. }) {
+        if matches!(
+            action,
+            AgentAction::ScrollToNode { .. } | AgentAction::Focus { .. }
+        ) {
             self.actions_this_turn += 1;
             return PolicyDecision::AutoAllow;
         }
@@ -273,7 +302,9 @@ impl PolicyEngine {
                     }
                 }
             }
-            AgentAction::TypeText { text, press_enter, .. } => {
+            AgentAction::TypeText {
+                text, press_enter, ..
+            } => {
                 if *press_enter {
                     reasons.push(RiskReason::FormSubmission);
                 }
@@ -385,7 +416,11 @@ fn passes_luhn(digits: &[u32]) -> bool {
         .map(|(i, &d)| {
             if i % 2 == 1 {
                 let doubled = d * 2;
-                if doubled > 9 { doubled - 9 } else { doubled }
+                if doubled > 9 {
+                    doubled - 9
+                } else {
+                    doubled
+                }
             } else {
                 d
             }

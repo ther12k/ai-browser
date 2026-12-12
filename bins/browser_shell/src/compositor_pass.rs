@@ -17,10 +17,7 @@ pub struct ViewportRenderArgs<'a> {
 
 /// Executes Pass 1 (scissored web texture) and Pass 2 (GPU Set-of-Mark badges),
 /// leaving the surface ready for Pass 3/4 (`egui-wgpu` chrome, side panel, and modal).
-pub fn encode_viewport_and_som_passes(
-    encoder: &mut CommandEncoder,
-    args: &ViewportRenderArgs<'_>,
-) {
+pub fn encode_viewport_and_som_passes(encoder: &mut CommandEncoder, args: &ViewportRenderArgs<'_>) {
     let (sx, sy, sw, sh) = args.scissor;
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("viewport_and_som_pass"),

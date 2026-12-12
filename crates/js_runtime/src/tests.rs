@@ -10,7 +10,10 @@ fn eval_script_mutates_dom_via_get_element_by_id() {
     let mut doc = doc_with("<html><body><div id=\"status\">Unpaid</div></body></html>");
     let mut js = JsRuntime::new(100_000);
     let mutated = js
-        .eval_script(&mut doc, "document.getElementById(\"status\").setText(\"Paid\");")
+        .eval_script(
+            &mut doc,
+            "document.getElementById(\"status\").setText(\"Paid\");",
+        )
         .expect("script should run");
     assert!(mutated, "setText must report dom_mutated");
     let status = doc.get_element_by_id("status").expect("status node exists");
@@ -185,7 +188,6 @@ fn submit_collects_named_inputs_into_get_query() {
     );
 }
 
-
 #[test]
 fn submit_serializes_nested_fields_in_document_order() {
     // Bug #52: form serialization must be depth-first
@@ -220,7 +222,10 @@ fn submit_puts_query_before_url_fragment() {
     // fragment stays last.
     for (action, expected) in [
         ("/results#summary", "/results?q=rust#summary"),
-        ("/results?lang=en#summary", "/results?lang=en&q=rust#summary"),
+        (
+            "/results?lang=en#summary",
+            "/results?lang=en&q=rust#summary",
+        ),
         ("/results?lang=en", "/results?lang=en&q=rust"),
         ("/results?#summary", "/results?q=rust#summary"),
         ("/forms/inbox&", "/forms/inbox&?q=rust"),
@@ -392,19 +397,13 @@ fn js_create_element_append_child_and_remove_mutates_dom() {
         !doc.get(container).children.contains(&dyn_id),
         "removed <p> must leave #container's children"
     );
-    assert_eq!(
-        doc.get(dyn_id).parent,
-        None,
-        "removed <p> must be detached"
-    );
+    assert_eq!(doc.get(dyn_id).parent, None, "removed <p> must be detached");
 }
-
 
 #[test]
 fn js_append_child_ignores_invalid_argument_without_panicking() {
-    let mut doc = doc_with(
-        "<html><body><div id=\"container\"><p id=\"kid\">Kid</p></div></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><div id=\"container\"><p id=\"kid\">Kid</p></div></body></html>");
     let mut js = JsRuntime::new(100_000);
     let result = js.eval_script(
         &mut doc,
@@ -428,9 +427,7 @@ fn js_append_child_ignores_invalid_argument_without_panicking() {
 
 #[test]
 fn js_query_selector_and_class_toggling_update_dom() {
-    let mut doc = doc_with(
-        "<html><body><div id=\"box\" class=\"card\">Hi</div></body></html>",
-    );
+    let mut doc = doc_with("<html><body><div id=\"box\" class=\"card\">Hi</div></body></html>");
     let mut js = JsRuntime::new(100_000);
     // querySelector by class, id, and tag must all resolve the same
     // element; class helpers must update the class attribute.
@@ -473,12 +470,9 @@ fn js_query_selector_and_class_toggling_update_dom() {
     );
 }
 
-
 #[test]
 fn js_query_selector_returns_null_for_missing_or_detached() {
-    let mut doc = doc_with(
-        "<html><body><p id=\"target\">T</p></body></html>",
-    );
+    let mut doc = doc_with("<html><body><p id=\"target\">T</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     let result = js.eval_script(
         &mut doc,
@@ -528,7 +522,10 @@ fn add_event_listener_click_and_input_fire_multiple_callbacks() {
     let report = js
         .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: btn })
         .expect("click dispatch must succeed");
-    assert!(report.dom_mutated, "click listeners must set report.dom_mutated");
+    assert!(
+        report.dom_mutated,
+        "click listeners must set report.dom_mutated"
+    );
     let log = doc.get_element_by_id("log").expect("log node exists");
     assert_eq!(
         doc.inner_text(log),
@@ -551,7 +548,10 @@ fn add_event_listener_click_and_input_fire_multiple_callbacks() {
             },
         )
         .expect("input dispatch must succeed");
-    assert!(report.dom_mutated, "input listener must set report.dom_mutated");
+    assert!(
+        report.dom_mutated,
+        "input listener must set report.dom_mutated"
+    );
     let seen = doc.get_element_by_id("seen").expect("seen node exists");
     assert_eq!(
         doc.inner_text(seen),
@@ -571,9 +571,8 @@ fn add_event_listener_click_and_input_fire_multiple_callbacks() {
 
 #[test]
 fn add_event_listener_ignores_non_callable_and_resets_on_navigation() {
-    let mut doc = doc_with(
-        "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // Non-callable callbacks and an empty event type are safe
     // no-ops: they must not error, panic, or register anything.
@@ -605,9 +604,8 @@ fn add_event_listener_ignores_non_callable_and_resets_on_navigation() {
     // reset_for_navigation clears all registered listeners: the
     // old listener must no longer fire on the next document.
     js.reset_for_navigation();
-    let mut doc2 = doc_with(
-        "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
-    );
+    let mut doc2 =
+        doc_with("<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>");
     let btn2 = doc2
         .get_element_by_id("btn")
         .and_then(|id| doc2.get(id).agent_id)
@@ -657,7 +655,10 @@ fn add_event_listener_submit_fires_on_target_then_form() {
     let report = js
         .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target: q })
         .expect("submit dispatch must succeed");
-    assert!(report.dom_mutated, "submit listeners must set report.dom_mutated");
+    assert!(
+        report.dom_mutated,
+        "submit listeners must set report.dom_mutated"
+    );
     assert_eq!(
         report.requested_navigation.as_deref(),
         Some("/go?q=x"),
@@ -845,9 +846,8 @@ fn prevent_default_cancels_link_navigation_and_form_submit() {
 
 #[test]
 fn remove_event_listener_stops_callback_and_ignores_unknown() {
-    let mut doc = doc_with(
-        "<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><button id=\"btn\">Go</button><p id=\"out\">Idle</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // A named function, registered once: each click appends one
     // '!' so repeated firings are observable (a plain setText
@@ -1313,9 +1313,7 @@ fn uncanceled_checkbox_click_toggles_checked_state() {
     // Review 1/3 P1 (PR #6): without `preventDefault()`, a
     // click flips `checked` — unchecked -> checked, and a
     // second click flips it back.
-    let mut doc = doc_with(
-        "<html><body><input type=\"checkbox\" id=\"box\"></body></html>",
-    );
+    let mut doc = doc_with("<html><body><input type=\"checkbox\" id=\"box\"></body></html>");
     let mut js = JsRuntime::new(100_000);
     let box_id = doc.get_element_by_id("box").expect("box node exists");
     assert_eq!(
@@ -1375,11 +1373,8 @@ fn radio_click_selects_exclusively_within_form_name_group() {
         .collect();
     assert_eq!(doc.get(ids[1]).checked, Some(true), "r2 starts checked");
 
-    js.dispatch_synthetic_event(
-        &mut doc,
-        SyntheticEvent::Click { target: targets[0] },
-    )
-    .expect("click r1");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: targets[0] })
+        .expect("click r1");
     assert_eq!(doc.get(ids[0]).checked, Some(true), "r1 selected");
     assert_eq!(
         doc.get(ids[1]).checked,
@@ -1392,11 +1387,8 @@ fn radio_click_selects_exclusively_within_form_name_group() {
         "r3 in another form must stay checked"
     );
 
-    js.dispatch_synthetic_event(
-        &mut doc,
-        SyntheticEvent::Click { target: targets[0] },
-    )
-    .expect("click selected r1 again");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: targets[0] })
+        .expect("click selected r1 again");
     assert_eq!(
         doc.get(ids[0]).checked,
         Some(true),
@@ -1409,11 +1401,8 @@ fn radio_click_selects_exclusively_within_form_name_group() {
         "document.getElementById('r2').addEventListener('click', function(e) { e.preventDefault(); });",
     )
     .expect("register cancel listener");
-    js.dispatch_synthetic_event(
-        &mut doc,
-        SyntheticEvent::Click { target: targets[1] },
-    )
-    .expect("canceled click r2");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: targets[1] })
+        .expect("canceled click r2");
     assert_eq!(doc.get(ids[0]).checked, Some(true), "cancel keeps r1");
     assert_eq!(doc.get(ids[1]).checked, Some(false), "cancel keeps r2 off");
 
@@ -1434,11 +1423,8 @@ fn radio_click_selects_exclusively_within_form_name_group() {
     doc.set_attribute(detached, "name".to_string(), "size".to_string());
     doc.set_node_checked(detached, true);
     let r4_target = doc.get(r4).agent_id.expect("r4 agent id");
-    js.dispatch_synthetic_event(
-        &mut doc,
-        SyntheticEvent::Click { target: r4_target },
-    )
-    .expect("click formless r4");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: r4_target })
+        .expect("click formless r4");
     assert_eq!(doc.get(r4).checked, Some(true), "r4 selected");
     assert_eq!(
         doc.get(detached).checked,
@@ -1451,11 +1437,8 @@ fn radio_click_selects_exclusively_within_form_name_group() {
         "formless click must not clear f1 group"
     );
     // Clicking r1 (f1) must clear r5 (form="f1" owner).
-    js.dispatch_synthetic_event(
-        &mut doc,
-        SyntheticEvent::Click { target: targets[0] },
-    )
-    .expect("click r1 again");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target: targets[0] })
+        .expect("click r1 again");
     assert_eq!(
         doc.get(r5).checked,
         Some(false),
@@ -1471,9 +1454,8 @@ fn removed_later_listener_does_not_run_during_dispatch() {
     // listener in the same dispatch must not run. A callback
     // added during dispatch must not run in that dispatch
     // either (snapshot semantics are kept).
-    let mut doc = doc_with(
-        "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
@@ -1513,9 +1495,8 @@ fn removed_then_reregistered_callback_skips_current_dispatch_but_runs_later() {
     // is a top-level `let`, which persists in the shared global
     // lexical environment, so the first listener re-registers
     // only on the first dispatch.
-    let mut doc = doc_with(
-        "<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><button id=\"btn\">Go</button><p id=\"log\">Idle</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
@@ -1587,9 +1568,8 @@ fn click_inside_link_without_href_requests_no_navigation() {
     // yield no navigation when the activation anchor has no
     // href. (An <a> without href has no agent id, so the click
     // targets the button nested inside it, as in Task 24.)
-    let mut doc = doc_with(
-        "<html><body><a id=\"lnk\"><button id=\"btn\">Go</button></a></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><a id=\"lnk\"><button id=\"btn\">Go</button></a></body></html>");
     let mut js = JsRuntime::new(100_000);
     let btn = doc
         .get_element_by_id("btn")
@@ -1643,7 +1623,6 @@ fn query_selector_all_returns_matching_connected_elements_in_order() {
     );
 }
 
-
 #[test]
 fn element_query_selector_and_all_scope_to_descendants_only() {
     let mut doc = doc_with(
@@ -1676,7 +1655,6 @@ fn element_query_selector_and_all_scope_to_descendants_only() {
     );
 }
 
-
 #[test]
 fn element_matches_and_closest_resolve_self_and_ancestors() {
     let mut doc = doc_with(
@@ -1708,7 +1686,6 @@ fn element_matches_and_closest_resolve_self_and_ancestors() {
     );
 }
 
-
 #[test]
 fn element_matches_and_closest_return_false_or_null_when_detached() {
     let mut doc = doc_with("<html><body><div id=\"root\"></div></body></html>");
@@ -1728,7 +1705,6 @@ fn element_matches_and_closest_return_false_or_null_when_detached() {
         "detached matches/closest must be false/null, got {result:?}"
     );
 }
-
 
 #[test]
 fn element_traversal_resolves_parent_children_and_siblings() {
@@ -1777,7 +1753,6 @@ fn element_traversal_resolves_parent_children_and_siblings() {
     }
 }
 
-
 #[test]
 fn element_traversal_returns_null_or_empty_when_detached() {
     let mut doc = doc_with("<html><body><div id=\"root\"></div></body></html>");
@@ -1807,7 +1782,6 @@ fn element_traversal_returns_null_or_empty_when_detached() {
         "detached traversal must return null/empty without error, got {result:?}"
     );
 }
-
 
 #[test]
 fn element_insert_before_and_remove_update_child_order() {
@@ -1863,7 +1837,6 @@ fn element_insert_before_and_remove_update_child_order() {
     );
 }
 
-
 #[test]
 fn element_insert_before_and_remove_handle_invalid_and_cycle_guards() {
     let mut doc = doc_with(
@@ -1906,7 +1879,6 @@ fn element_insert_before_and_remove_handle_invalid_and_cycle_guards() {
         "list must still have exactly one child after the failed inserts"
     );
 }
-
 
 #[test]
 fn element_clone_node_and_replace_child_update_dom_structure() {
@@ -1964,8 +1936,7 @@ fn element_clone_node_and_replace_child_update_dom_structure() {
     let clones: Vec<DomNodeId> = (0..doc.nodes.len())
         .map(DomNodeId)
         .filter(|&id| {
-            doc.get(id).parent.is_none()
-                && doc.get_attribute(id, "id").as_deref() == Some("orig")
+            doc.get(id).parent.is_none() && doc.get_attribute(id, "id").as_deref() == Some("orig")
         })
         .collect();
     assert_eq!(
@@ -2021,15 +1992,21 @@ fn element_clone_node_and_replace_child_update_dom_structure() {
     // the original #orig is detached. `get_element_by_id("orig")`
     // now resolves to the connected deep copy (same id attribute).
     let deep_copy = doc.get_element_by_id("orig").expect("deep copy exists");
-    assert_ne!(deep_copy, orig, "deep copy must be a different node than #orig");
+    assert_ne!(
+        deep_copy, orig,
+        "deep copy must be a different node than #orig"
+    );
     assert_eq!(
         doc.get(list).children,
         vec![first, deep_copy, last],
         "final child order must be first, deep copy, last"
     );
-    assert_eq!(doc.get(orig).parent, None, "original #orig must be detached");
+    assert_eq!(
+        doc.get(orig).parent,
+        None,
+        "original #orig must be detached"
+    );
 }
-
 
 #[test]
 fn element_replace_child_and_clone_node_enforce_guards() {
@@ -2094,7 +2071,6 @@ fn element_replace_child_and_clone_node_enforce_guards() {
     );
 }
 
-
 #[test]
 fn element_has_remove_attribute_and_tag_name_work_accurately() {
     let mut doc = doc_with(
@@ -2147,7 +2123,6 @@ fn element_has_remove_attribute_and_tag_name_work_accurately() {
         "data-role must be removed from #btn"
     );
 }
-
 
 #[test]
 fn element_attribute_helpers_handle_invalid_args_and_detached_nodes() {
@@ -2206,7 +2181,6 @@ fn element_attribute_helpers_handle_invalid_args_and_detached_nodes() {
     );
 }
 
-
 #[test]
 fn element_contains_and_boundary_children_resolve_correctly() {
     let mut doc = doc_with(
@@ -2234,7 +2208,6 @@ fn element_contains_and_boundary_children_resolve_correctly() {
     )
     .expect("contains/boundary children script must run");
 }
-
 
 #[test]
 fn element_contains_and_boundary_children_handle_invalid_and_detached() {
@@ -2276,7 +2249,6 @@ fn element_contains_and_boundary_children_handle_invalid_and_detached() {
     )
     .expect("detached contains script must run");
 }
-
 
 #[test]
 fn deep_clone_preserves_sibling_order_with_nested_content() {
@@ -2362,7 +2334,6 @@ fn structural_noop_insert_and_replace_do_not_mark_dom_dirty() {
     assert!(real, "a real insertBefore move must report dom_mutated");
 }
 
-
 #[test]
 fn element_id_classname_and_textcontent_read_and_write_live() {
     let mut doc = doc_with(
@@ -2413,7 +2384,6 @@ fn element_id_classname_and_textcontent_read_and_write_live() {
     assert!(!mutated, "same-value writes must not mark dom_mutated");
 }
 
-
 #[test]
 fn element_property_accessors_handle_invalid_and_detached_mutations() {
     let mut doc = doc_with(
@@ -2435,10 +2405,7 @@ fn element_property_accessors_handle_invalid_and_detached_mutations() {
              if (msg.textContent !== 'Initial') { throw new Error('msg.textContent must stay Initial'); }",
         )
         .expect("invalid accessor script must run");
-    assert!(
-        !mutated,
-        "non-string writes must not mark dom_mutated"
-    );
+    assert!(!mutated, "non-string writes must not mark dom_mutated");
     // Accessors work on detached elements too, but mutations
     // there never mark the DOM dirty (Task 32). The creation
     // and the writes run in separate evals: `createElement`
@@ -2467,12 +2434,8 @@ fn element_property_accessors_handle_invalid_and_detached_mutations() {
              if (ghost2.textContent !== 'Shadow') { throw new Error('ghost.textContent must be Shadow'); }",
         )
         .expect("detached accessor script must run");
-    assert!(
-        !mutated,
-        "detached writes must not mark dom_mutated"
-    );
+    assert!(!mutated, "detached writes must not mark dom_mutated");
 }
-
 
 #[test]
 fn element_value_and_checked_read_and_write_live() {
@@ -2513,7 +2476,6 @@ fn element_value_and_checked_read_and_write_live() {
     assert!(!mutated, "same-value writes must not mark dom_mutated");
 }
 
-
 #[test]
 fn element_value_and_checked_handle_invalid_and_detached_mutations() {
     let mut doc = doc_with(
@@ -2536,10 +2498,7 @@ fn element_value_and_checked_handle_invalid_and_detached_mutations() {
              if (agree.checked !== false) { throw new Error('agree.checked must stay false'); }",
         )
         .expect("invalid accessor script must run");
-    assert!(
-        !mutated,
-        "invalid writes must not mark dom_mutated"
-    );
+    assert!(!mutated, "invalid writes must not mark dom_mutated");
     // Accessors work on detached elements too, but mutations
     // there never mark the DOM dirty (Task 33). The creation
     // and the writes run in separate evals: `createElement`
@@ -2566,12 +2525,8 @@ fn element_value_and_checked_handle_invalid_and_detached_mutations() {
              if (ghost2.checked !== true) { throw new Error('ghost.checked must be true'); }",
         )
         .expect("detached accessor script must run");
-    assert!(
-        !mutated,
-        "detached writes must not mark dom_mutated"
-    );
+    assert!(!mutated, "detached writes must not mark dom_mutated");
 }
-
 
 #[test]
 fn document_root_accessors_and_child_element_count_resolve_live() {
@@ -2603,12 +2558,9 @@ fn document_root_accessors_and_child_element_count_resolve_live() {
     .expect("document root accessors script must run");
 }
 
-
 #[test]
 fn element_child_element_count_returns_zero_when_detached_or_empty() {
-    let mut doc = doc_with(
-        "<html><body><p id=\"empty\">Just text</p></body></html>",
-    );
+    let mut doc = doc_with("<html><body><p id=\"empty\">Just text</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // A connected element with only a text node has no element
     // children, and merely reading the document root accessors
@@ -2641,12 +2593,10 @@ fn element_child_element_count_returns_zero_when_detached_or_empty() {
     .expect("detached childElementCount script must run");
 }
 
-
 #[test]
 fn document_head_and_title_read_and_write_live() {
-    let mut doc = doc_with(
-        "<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // `head` is the <head> element and `title` reads the
     // <title> text; writing `title` updates it live and marks
@@ -2669,18 +2619,12 @@ fn document_head_and_title_read_and_write_live() {
     let mutated = js
         .eval_script(&mut doc, "document.title = 'Updated';")
         .expect("same-value title write must run");
-    assert!(
-        !mutated,
-        "same-value title write must not mark dom_mutated"
-    );
+    assert!(!mutated, "same-value title write must not mark dom_mutated");
 }
-
 
 #[test]
 fn document_title_creates_missing_title_and_ignores_invalid_args() {
-    let mut doc = doc_with(
-        "<html><head></head><body><p>Body</p></body></html>",
-    );
+    let mut doc = doc_with("<html><head></head><body><p>Body</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // No <title> yet: the title reads empty, the head has no
     // element children, and non-string writes are safe no-ops
@@ -2696,10 +2640,7 @@ fn document_title_creates_missing_title_and_ignores_invalid_args() {
              if (document.head.childElementCount !== 0) { throw new Error('invalid title writes must not create a title element'); }",
         )
         .expect("invalid title writes script must run");
-    assert!(
-        !mutated,
-        "invalid title writes must not mark dom_mutated"
-    );
+    assert!(!mutated, "invalid title writes must not mark dom_mutated");
     // In the next eval, a valid write creates a <title> under
     // <head>: the title reads back and the head gains one
     // element child (Task 35).
@@ -2716,7 +2657,6 @@ fn document_title_creates_missing_title_and_ignores_invalid_args() {
         "creating the missing title must report dom_mutated"
     );
 }
-
 
 #[test]
 fn get_elements_by_tag_and_class_resolve_document_and_subtree() {
@@ -2754,12 +2694,8 @@ fn get_elements_by_tag_and_class_resolve_document_and_subtree() {
              if (boxes.length !== 2 || boxes[0].id !== 'a' || boxes[1].id !== 'b') { throw new Error('getElementsByClassName(box) must be a, b in order'); }",
         )
         .expect("tag/class query script must run");
-    assert!(
-        !mutated,
-        "tag/class queries must not mark dom_mutated"
-    );
+    assert!(!mutated, "tag/class queries must not mark dom_mutated");
 }
-
 
 #[test]
 fn get_elements_by_tag_and_class_handle_invalid_and_detached() {
@@ -2805,22 +2741,16 @@ fn get_elements_by_tag_and_class_handle_invalid_and_detached() {
              if (ghost2.getElementsByClassName('item').length !== 0) { throw new Error('detached ghost.getElementsByClassName(item) must be empty'); }",
         )
         .expect("detached ghost query script must run");
-    assert!(
-        !mutated,
-        "detached ghost queries must not mark dom_mutated"
-    );
+    assert!(!mutated, "detached ghost queries must not mark dom_mutated");
 }
-
-
 
 #[test]
 fn document_title_cleared_via_text_content_does_not_resurrect_old_title() {
     // PR #33 review P2: clearing the live <title> element's
     // text must clear `document.title` too — the cached
     // `Document::title` field must not resurrect the old value.
-    let mut doc = doc_with(
-        "<html><head><title>Initial</title></head><body><p>Hi</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><head><title>Initial</title></head><body><p>Hi</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
@@ -2838,17 +2768,12 @@ fn document_title_cleared_via_text_content_does_not_resurrect_old_title() {
     .expect("cleared title script must run");
 }
 
-
-
-
 #[test]
 fn detached_title_edit_does_not_change_document_title() {
     // PR #33 follow-up review P2: editing a detached <title>
     // element must not overwrite the active document's title
     // state or suppress the parsed-title fallback.
-    let mut doc = doc_with(
-        "<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>",
-    );
+    let mut doc = doc_with("<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
@@ -2864,9 +2789,6 @@ fn detached_title_edit_does_not_change_document_title() {
     .expect("detached title script must run");
 }
 
-
-
-
 #[test]
 fn parsed_title_cleared_directly_via_text_content() {
     // PR #33 follow-up review 2 P2: clearing the untouched
@@ -2874,9 +2796,7 @@ fn parsed_title_cleared_directly_via_text_content() {
     // document.title — the setter's no-op check must compare
     // against the effective title, not the (empty) inner_text
     // of a not-yet-materialized parsed title.
-    let mut doc = doc_with(
-        "<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>",
-    );
+    let mut doc = doc_with("<html><head><title>Parsed</title></head><body><p>Hi</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     let mutated = js
         .eval_script(
@@ -2890,8 +2810,6 @@ fn parsed_title_cleared_directly_via_text_content() {
         .expect("parsed title clear script must run");
     assert!(mutated, "clearing the parsed title must mark dom_mutated");
 }
-
-
 
 #[test]
 fn element_toggle_attribute_and_get_attribute_names_work_accurately() {
@@ -2908,10 +2826,7 @@ fn element_toggle_attribute_and_get_attribute_names_work_accurately() {
              if (names.length !== 2 || names[0] !== 'data-open' || names[1] !== 'id') { throw new Error('getAttributeNames() must be [data-open, id] in order, got ' + names.join(',')); }",
         )
         .expect("getAttributeNames read script must run");
-    assert!(
-        !mutated,
-        "getAttributeNames read must not mark dom_mutated"
-    );
+    assert!(!mutated, "getAttributeNames read must not mark dom_mutated");
     // Toggle without force flips presence: 'data-open' is
     // removed, 'hidden' is added with the empty value; the
     // name list follows the change and the DOM is dirty.
@@ -2944,10 +2859,7 @@ fn element_toggle_attribute_and_get_attribute_names_work_accurately() {
              if (card2.toggleAttribute('data-open', false) !== false) { throw new Error('forcing absent data-open off must return false'); }",
         )
         .expect("force no-op script must run");
-    assert!(
-        !mutated,
-        "force no-op toggles must not mark dom_mutated"
-    );
+    assert!(!mutated, "force no-op toggles must not mark dom_mutated");
     // Forcing 'hidden' off removes it and marks the DOM
     // dirty again.
     let mutated = js
@@ -2958,12 +2870,8 @@ fn element_toggle_attribute_and_get_attribute_names_work_accurately() {
              if (card3.hasAttribute('hidden') !== false) { throw new Error('hidden must be gone after forcing it off'); }",
         )
         .expect("force removal script must run");
-    assert!(
-        mutated,
-        "forcing hidden off must mark dom_mutated"
-    );
+    assert!(mutated, "forcing hidden off must mark dom_mutated");
 }
-
 
 #[test]
 fn element_toggle_attribute_handles_invalid_args_and_detached_nodes() {
@@ -3012,7 +2920,6 @@ fn element_toggle_attribute_handles_invalid_args_and_detached_nodes() {
     );
 }
 
-
 #[test]
 fn element_before_and_after_insert_and_move_siblings() {
     let mut doc = doc_with("<div id=\"list\"><span id=\"mid\">Mid</span></div>");
@@ -3057,12 +2964,8 @@ fn element_before_and_after_insert_and_move_siblings() {
              if (kids3.length !== 3 || kids3[0].getAttribute('id') !== 'last' || kids3[1].getAttribute('id') !== 'first' || kids3[2].getAttribute('id') !== 'mid') { throw new Error('first.before(last) must move last to [last, first, mid]'); }",
         )
         .expect("before move script must run");
-    assert!(
-        mutated,
-        "moving a sibling must mark dom_mutated"
-    );
+    assert!(mutated, "moving a sibling must mark dom_mutated");
 }
-
 
 #[test]
 fn element_before_and_after_enforce_guards_and_detached_noop() {
@@ -3119,7 +3022,6 @@ fn element_before_and_after_enforce_guards_and_detached_noop() {
         "before/after on a detached element must not mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_prepend_and_replace_with_update_dom_order() {
@@ -3178,7 +3080,6 @@ fn element_prepend_and_replace_with_update_dom_order() {
         "prepend/replaceWith no-ops must not mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_prepend_and_replace_with_enforce_guards_and_detached_noop() {
@@ -3256,7 +3157,6 @@ fn element_prepend_and_replace_with_enforce_guards_and_detached_noop() {
         "attaching the ghost to the connected list must mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_append_and_replace_children_update_dom_order() {
@@ -3347,7 +3247,6 @@ fn element_append_and_replace_children_update_dom_order() {
     );
 }
 
-
 #[test]
 fn element_append_and_replace_children_enforce_guards_and_detached_noop() {
     let mut doc = doc_with("<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>");
@@ -3427,7 +3326,6 @@ fn element_append_and_replace_children_enforce_guards_and_detached_noop() {
     );
 }
 
-
 #[test]
 fn moving_connected_node_into_detached_subtree_marks_dom_dirty() {
     // PR #43 review P2: the modern mutation bindings checked
@@ -3476,9 +3374,8 @@ fn moving_connected_node_into_detached_subtree_marks_dom_dirty() {
         ),
     ];
     for (setup, mv) in cases {
-        let mut doc = doc_with(
-            "<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>",
-        );
+        let mut doc =
+            doc_with("<div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div>");
         let mut js = JsRuntime::new(100_000);
         js.eval_script(&mut doc, setup)
             .expect("detached setup script must run");
@@ -3521,10 +3418,10 @@ fn moving_connected_node_into_detached_subtree_marks_dom_dirty() {
     );
 }
 
-
 #[test]
 fn element_insert_adjacent_element_and_has_attributes_work_accurately() {
-    let mut doc = doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
+    let mut doc =
+        doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
     let mut js = JsRuntime::new(100_000);
     // `hasAttributes()` reflects attribute presence on
     // connected and detached elements, and the four
@@ -3573,10 +3470,10 @@ fn element_insert_adjacent_element_and_has_attributes_work_accurately() {
     );
 }
 
-
 #[test]
 fn element_insert_adjacent_element_enforces_guards_and_detached_behavior() {
-    let mut doc = doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
+    let mut doc =
+        doc_with("<div id=\"wrap\"><div id=\"box\"><span id=\"mid\">Mid</span></div></div>");
     let mut js = JsRuntime::new(100_000);
     // The guard eval must not create anything itself:
     // `createElement` marks the DOM dirty unconditionally
@@ -3675,7 +3572,6 @@ fn element_insert_adjacent_element_enforces_guards_and_detached_behavior() {
     );
 }
 
-
 #[test]
 fn element_is_connected_node_type_and_node_name_track_lifecycle() {
     let mut doc = doc_with("<div id=\"wrap\"><button id=\"btn\">Go</button></div>");
@@ -3730,7 +3626,6 @@ fn element_is_connected_node_type_and_node_name_track_lifecycle() {
     );
 }
 
-
 #[test]
 fn element_identity_accessors_are_read_only_and_work_on_detached() {
     let mut doc = doc_with("<div id=\"wrap\"><button id=\"btn\">Go</button></div>");
@@ -3771,7 +3666,6 @@ fn element_identity_accessors_are_read_only_and_work_on_detached() {
     );
 }
 
-
 #[test]
 fn element_focus_blur_and_document_active_element_track_state() {
     let mut doc =
@@ -3801,10 +3695,7 @@ fn element_focus_blur_and_document_active_element_track_state() {
              if (document.activeElement.id !== 'first') { throw new Error('activeElement must be first after first.focus()'); }",
         )
         .expect("first.focus() script must run");
-    assert!(
-        mutated,
-        "first.focus() must mark dom_mutated"
-    );
+    assert!(mutated, "first.focus() must mark dom_mutated");
     // Re-focusing the already-focused element in a separate
     // eval is a no-op: focus does not move and the DOM stays
     // clean (Task 43).
@@ -3830,10 +3721,7 @@ fn element_focus_blur_and_document_active_element_track_state() {
              if (document.activeElement.id !== 'second') { throw new Error('activeElement must be second after second.focus()'); }",
         )
         .expect("second.focus() script must run");
-    assert!(
-        mutated,
-        "second.focus() must mark dom_mutated"
-    );
+    assert!(mutated, "second.focus() must mark dom_mutated");
     // `second.blur()` drops focus: `activeElement` falls
     // back to <body> and the DOM is dirty.
     let mutated = js
@@ -3844,10 +3732,7 @@ fn element_focus_blur_and_document_active_element_track_state() {
              if (document.activeElement.tagName !== 'BODY') { throw new Error('activeElement must fall back to BODY after second.blur()'); }",
         )
         .expect("second.blur() script must run");
-    assert!(
-        mutated,
-        "second.blur() must mark dom_mutated"
-    );
+    assert!(mutated, "second.blur() must mark dom_mutated");
     // Blurring the already-blurred element in a separate
     // eval is a no-op: nothing changes and the DOM stays
     // clean (Task 43).
@@ -3864,7 +3749,6 @@ fn element_focus_blur_and_document_active_element_track_state() {
         "re-blurring an unfocused element must not mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_focus_and_blur_ignore_detached_and_non_focused_nodes() {
@@ -3918,7 +3802,6 @@ fn element_focus_and_blur_ignore_detached_and_non_focused_nodes() {
     );
 }
 
-
 #[test]
 fn element_class_list_add_remove_toggle_contains_work_accurately() {
     let mut doc = doc_with("<div id=\"box\" class=\"a b\"><span id=\"kid\">Kid</span></div>");
@@ -3957,7 +3840,6 @@ fn element_class_list_add_remove_toggle_contains_work_accurately() {
         "classList mutations on a connected element must mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_class_list_enforces_guards_and_detached_behavior() {
@@ -4029,7 +3911,6 @@ fn element_class_list_enforces_guards_and_detached_behavior() {
     .expect("attach ghost script must run");
 }
 
-
 #[test]
 fn element_class_list_nonbreaking_space_token_round_trips() {
     // PR #44 review P2: a token containing a nonbreaking
@@ -4051,8 +3932,6 @@ fn element_class_list_nonbreaking_space_token_round_trips() {
         .expect("NBSP classList script must run");
     assert!(mutated, "classList NBSP mutations must mark dom_mutated");
 }
-
-
 
 #[test]
 fn element_first_child_last_child_next_sibling_previous_sibling_include_text_nodes() {
@@ -4097,7 +3976,6 @@ fn element_first_child_last_child_next_sibling_previous_sibling_include_text_nod
         "reading firstChild/lastChild/nextSibling/previousSibling must not mark dom_mutated"
     );
 }
-
 
 #[test]
 fn element_sibling_and_child_accessors_ignore_detached_nodes() {
@@ -4148,7 +4026,6 @@ fn element_sibling_and_child_accessors_ignore_detached_nodes() {
     );
 }
 
-
 #[test]
 fn document_create_text_node_creates_detached_text_nodes() {
     let mut doc =
@@ -4184,10 +4061,7 @@ fn document_create_text_node_creates_detached_text_nodes() {
              if (empty.nodeType !== 3) { throw new Error('empty text node.nodeType must be 3'); }",
         )
         .expect("createTextNode('') script must run");
-    assert!(
-        mutated,
-        "document.createTextNode('') must mark dom_mutated"
-    );
+    assert!(mutated, "document.createTextNode('') must mark dom_mutated");
     // Appending the new text node to the connected #wrap
     // attaches it: `isConnected` becomes true, and
     // `wrap.textContent` gains the new text — `inner_text`
@@ -4210,11 +4084,9 @@ fn document_create_text_node_creates_detached_text_nodes() {
     );
 }
 
-
 #[test]
 fn document_create_text_node_rejects_non_string_arguments() {
-    let mut doc =
-        doc_with("<html><body><div id=\"wrap\">Hi</div></body></html>");
+    let mut doc = doc_with("<html><body><div id=\"wrap\">Hi</div></body></html>");
     let mut js = JsRuntime::new(100_000);
     // Non-string and missing arguments are safe no-ops
     // returning `null` without creating a node — and this
@@ -4232,7 +4104,6 @@ fn document_create_text_node_rejects_non_string_arguments() {
         "createTextNode with non-string/missing args must not mark dom_mutated"
     );
 }
-
 
 #[test]
 fn node_value_reads_and_writes_text_nodes_only() {
@@ -4257,10 +4128,7 @@ fn node_value_reads_and_writes_text_nodes_only() {
              if (wrap.textContent !== 'Hello A') { throw new Error('wrap.textContent must be Hello A, got ' + wrap.textContent); }",
         )
         .expect("nodeValue read script must run");
-    assert!(
-        !mutated,
-        "reading nodeValue must not mark dom_mutated"
-    );
+    assert!(!mutated, "reading nodeValue must not mark dom_mutated");
     // Writing a new value to the connected text node changes
     // the text and marks the DOM dirty; `textContent` tracks
     // the change ('Hi A').
@@ -4309,7 +4177,6 @@ fn node_value_reads_and_writes_text_nodes_only() {
     );
 }
 
-
 #[test]
 fn node_value_ignores_non_string_and_detached_nodes() {
     let mut doc =
@@ -4348,10 +4215,7 @@ fn node_value_ignores_non_string_and_detached_nodes() {
              if (ghost.nodeValue !== 'Ghost') { throw new Error('detached text node nodeValue must be Ghost'); }",
         )
         .expect("create detached text node script must run");
-    assert!(
-        mutated,
-        "document.createTextNode must mark dom_mutated"
-    );
+    assert!(mutated, "document.createTextNode must mark dom_mutated");
     let mutated = js
         .eval_script(
             &mut doc,
@@ -4384,12 +4248,10 @@ fn node_value_ignores_non_string_and_detached_nodes() {
     );
 }
 
-
 #[test]
 fn node_value_edit_on_active_title_text_syncs_cached_title() {
-    let mut doc = doc_with(
-        "<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>");
     let mut js = JsRuntime::new(100_000);
     // Materialize the title into a text node first (the parsed
     // title lives only in the cached field until then).
@@ -4420,9 +4282,7 @@ fn node_value_edit_on_active_title_text_syncs_cached_title() {
 
 #[test]
 fn dataset_reads_and_writes_data_attributes_live() {
-    let mut doc = doc_with(
-        "<div id=\"box\" data-user-id=\"42\" data-role=\"admin\"></div>",
-    );
+    let mut doc = doc_with("<div id=\"box\" data-user-id=\"42\" data-role=\"admin\"></div>");
     let mut js = JsRuntime::new(100_000);
     // Parsed `data-*` attributes read back camelCased;
     // writing a camelCase property creates the kebab-case
@@ -4453,9 +4313,8 @@ fn dataset_reads_and_writes_data_attributes_live() {
 
 #[test]
 fn dataset_keys_in_delete_and_descriptor_reflect_live_attributes() {
-    let mut doc = doc_with(
-        "<div id=\"box\" data-user-id=\"42\" data-role=\"admin\" title=\"t\"></div>",
-    );
+    let mut doc =
+        doc_with("<div id=\"box\" data-user-id=\"42\" data-role=\"admin\" title=\"t\"></div>");
     let mut js = JsRuntime::new(100_000);
     // `Object.keys` lists only data properties (sorted),
     // `in` probes presence, the descriptor is writable /
@@ -4507,10 +4366,7 @@ fn dataset_invalid_name_throws_syntax_error_without_mutating() {
              if (box3.dataset['x-1'] !== 'digit') { throw new Error('dash-digit name must read back'); }",
         )
         .expect("dataset invalid-name script must run");
-    assert!(
-        mutated,
-        "the valid dash-digit write must mark dom_mutated"
-    );
+    assert!(mutated, "the valid dash-digit write must mark dom_mutated");
     // The rejected write alone must not dirty the DOM.
     let mutated = js
         .eval_script(
@@ -4592,9 +4448,8 @@ fn textcontent_assignment_with_nested_element_replaces_all_children() {
     // children — nested elements included — and clear the
     // parent link of every removed child, so saved references
     // report `isConnected === false`.
-    let mut doc = doc_with(
-        "<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>");
     let mut js = JsRuntime::new(100_000);
     let mutated = js
         .eval_script(
@@ -4618,9 +4473,8 @@ fn textcontent_same_text_with_nested_element_still_replaces_children() {
     // Issue #49 follow-through: the setter's same-value
     // no-op must not leave nested element children behind
     // when the assigned text equals the current inner text.
-    let mut doc = doc_with(
-        "<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>");
     let mut js = JsRuntime::new(100_000);
     let mutated = js
         .eval_script(
@@ -4716,9 +4570,8 @@ fn enqueue_microtask_over_total_bytes_cap_rejected() {
 
 #[test]
 fn add_event_listener_over_total_cap_registrations_dropped() {
-    let mut doc = doc_with(
-        "<html><body><button id=\"btn\">Go</button><div id=\"out\">0</div></body></html>",
-    );
+    let mut doc =
+        doc_with("<html><body><button id=\"btn\">Go</button><div id=\"out\">0</div></body></html>");
     let mut js = JsRuntime::new(100_000);
     let over = MAX_LISTENERS + 100;
     js.eval_script(

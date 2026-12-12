@@ -73,7 +73,11 @@ impl LlmProvider for OpenAiCompatProvider {
                         .parts
                         .iter()
                         .filter_map(|p| match p {
-                            ContentPart::ToolCall { id, name, arguments } => Some(json!({
+                            ContentPart::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            } => Some(json!({
                                 "id": id,
                                 "type": "function",
                                 "function": { "name": name, "arguments": arguments.to_string() }
@@ -92,7 +96,10 @@ impl LlmProvider for OpenAiCompatProvider {
                 }
                 MessageRole::Tool => {
                     for p in &msg.parts {
-                        if let ContentPart::ToolResult { call_id, content, .. } = p {
+                        if let ContentPart::ToolResult {
+                            call_id, content, ..
+                        } = p
+                        {
                             messages.push(json!({
                                 "role": "tool",
                                 "tool_call_id": call_id,
@@ -154,7 +161,9 @@ impl LlmProvider for OpenAiCompatProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         if status == 429 {
-            return Err(ProviderError::RateLimited { retry_after_ms: Some(1500) });
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: Some(1500),
+            });
         }
         if !(200..300).contains(&status) {
             return Err(ProviderError::HttpStatus { status, body: text });
@@ -177,9 +186,12 @@ impl LlmProvider for OpenAiCompatProvider {
                     .ok_or_else(|| ProviderError::InvalidToolCall("missing tool name".into()))?
                     .to_string();
                 let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
-                let arguments: Value = serde_json::from_str(raw_args)
-                    .unwrap_or_else(|_| json!({}));
-                parts.push(ContentPart::ToolCall { id, name, arguments });
+                let arguments: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                parts.push(ContentPart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
             }
         }
 

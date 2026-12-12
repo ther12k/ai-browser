@@ -13,9 +13,7 @@ impl Document {
     /// the old arena scan still found removed nodes).
     pub fn get_element_by_id(&self, id: &str) -> Option<DomNodeId> {
         self.find_connected(|n| match &n.kind {
-            NodeKind::Element { attrs, .. } => {
-                attrs.get("id").map(|v| v.as_str()) == Some(id)
-            }
+            NodeKind::Element { attrs, .. } => attrs.get("id").map(|v| v.as_str()) == Some(id),
             _ => false,
         })
     }
@@ -65,11 +63,7 @@ impl Document {
     /// order. The root itself is never matched (subtree-scoped
     /// `element.querySelector`, Task 25). Returns `None` for an
     /// out-of-range root, empty/invalid selectors, and no match.
-    pub fn query_selector_within(
-        &self,
-        root: DomNodeId,
-        selector: &str,
-    ) -> Option<DomNodeId> {
+    pub fn query_selector_within(&self, root: DomNodeId, selector: &str) -> Option<DomNodeId> {
         let parsed = CssSelector::parse(selector)?;
         self.find_within(root, |n| parsed.matches_node(n))
     }
@@ -77,11 +71,7 @@ impl Document {
     /// All descendants of `root` matching `selector`, in document
     /// order (the root itself excluded). Empty vec for out-of-range
     /// roots, empty/invalid selectors, and no match (Task 25).
-    pub fn query_selector_all_within(
-        &self,
-        root: DomNodeId,
-        selector: &str,
-    ) -> Vec<DomNodeId> {
+    pub fn query_selector_all_within(&self, root: DomNodeId, selector: &str) -> Vec<DomNodeId> {
         let Some(parsed) = CssSelector::parse(selector) else {
             return Vec::new();
         };
@@ -121,11 +111,7 @@ impl Document {
     /// (`!is_connected`, Task 27 contract). The walk is bounded
     /// by the arena size, so a corrupted children cycle can never
     /// loop forever (Task 36).
-    pub fn get_elements_by_class_name(
-        &self,
-        root: DomNodeId,
-        class_names: &str,
-    ) -> Vec<DomNodeId> {
+    pub fn get_elements_by_class_name(&self, root: DomNodeId, class_names: &str) -> Vec<DomNodeId> {
         let wanted: Vec<&str> = class_names.split_ascii_whitespace().collect();
         if wanted.is_empty() || !self.is_connected(root) {
             return Vec::new();
@@ -687,16 +673,11 @@ impl Document {
     /// the rest of the subtree (bug #53); steps are bounded by
     /// the arena size so a corrupted children cycle terminates,
     /// matching `collect_within_bounded`.
-    fn find_within<F: Fn(&DomNode) -> bool>(
-        &self,
-        root: DomNodeId,
-        pred: F,
-    ) -> Option<DomNodeId> {
+    fn find_within<F: Fn(&DomNode) -> bool>(&self, root: DomNodeId, pred: F) -> Option<DomNodeId> {
         if root.0 >= self.nodes.len() {
             return None;
         }
-        let mut stack: Vec<DomNodeId> =
-            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut stack: Vec<DomNodeId> = self.nodes[root.0].children.iter().rev().copied().collect();
         let mut steps = 0usize;
         while let Some(cur) = stack.pop() {
             steps += 1;
@@ -720,11 +701,7 @@ impl Document {
     /// All descendants of `root` matching `pred`, in document order
     /// (the root itself excluded). Empty vec for an out-of-range root
     /// and when nothing matches.
-    fn collect_within<F: Fn(&DomNode) -> bool>(
-        &self,
-        root: DomNodeId,
-        pred: F,
-    ) -> Vec<DomNodeId> {
+    fn collect_within<F: Fn(&DomNode) -> bool>(&self, root: DomNodeId, pred: F) -> Vec<DomNodeId> {
         if root.0 >= self.nodes.len() {
             return Vec::new();
         }
@@ -750,8 +727,7 @@ impl Document {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut stack: Vec<DomNodeId> =
-            self.nodes[root.0].children.iter().rev().copied().collect();
+        let mut stack: Vec<DomNodeId> = self.nodes[root.0].children.iter().rev().copied().collect();
         let mut steps = 0usize;
         while let Some(cur) = stack.pop() {
             steps += 1;
@@ -813,5 +789,4 @@ impl Document {
             }
         }
     }
-
 }

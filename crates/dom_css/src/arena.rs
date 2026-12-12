@@ -1,11 +1,10 @@
 //! Arena-backed DOM storage: node types, the `Document` arena,
 //! and tree mutation (create/append/remove/clone/replace).
 
-use std::collections::HashMap;
 use ipc_proto::types::{AgentNodeId, SemanticRole};
+use std::collections::HashMap;
 
 use crate::semantic::infer_semantic_role;
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DomNodeId(pub usize);
@@ -263,9 +262,7 @@ impl Document {
         // connected-to-connected move keeps it (bug #48).
         let leaves_connected = self.is_connected(child) && !self.is_connected(parent);
         if let Some(old_parent) = self.nodes[child.0].parent {
-            self.nodes[old_parent.0]
-                .children
-                .retain(|c| *c != child);
+            self.nodes[old_parent.0].children.retain(|c| *c != child);
         }
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
@@ -322,9 +319,7 @@ impl Document {
         new_child: DomNodeId,
         ref_child: Option<DomNodeId>,
     ) -> bool {
-        if parent.0 >= self.nodes.len()
-            || new_child.0 >= self.nodes.len()
-            || new_child == self.root
+        if parent.0 >= self.nodes.len() || new_child.0 >= self.nodes.len() || new_child == self.root
         {
             return false;
         }
@@ -352,8 +347,7 @@ impl Document {
                 return true;
             }
         }
-        let leaves_connected =
-            self.is_connected(new_child) && !self.is_connected(parent);
+        let leaves_connected = self.is_connected(new_child) && !self.is_connected(parent);
         if let Some(old_parent) = self.nodes[new_child.0].parent {
             if old_parent.0 < self.nodes.len() {
                 self.nodes[old_parent.0]
@@ -384,11 +378,7 @@ impl Document {
     /// `insert_before`, whose before-itself path returns `true`).
     /// Otherwise delegates to `insert_before`, so the valid-index,
     /// non-root, cycle, and move guards all apply. (Task 38.)
-    pub fn insert_before_sibling(
-        &mut self,
-        target: DomNodeId,
-        new_node: DomNodeId,
-    ) -> bool {
+    pub fn insert_before_sibling(&mut self, target: DomNodeId, new_node: DomNodeId) -> bool {
         if target.0 >= self.nodes.len() || new_node == target {
             return false;
         }
@@ -407,11 +397,7 @@ impl Document {
     /// which makes `insert_before` append at the end), and the
     /// call delegates to `insert_before`, so all its guards and
     /// move semantics apply. (Task 38.)
-    pub fn insert_after_sibling(
-        &mut self,
-        target: DomNodeId,
-        new_node: DomNodeId,
-    ) -> bool {
+    pub fn insert_after_sibling(&mut self, target: DomNodeId, new_node: DomNodeId) -> bool {
         if target.0 >= self.nodes.len() || new_node == target {
             return false;
         }
@@ -780,10 +766,9 @@ impl Document {
     /// text may live only in the title cache.
     pub fn has_no_element_children(&self, id: DomNodeId) -> bool {
         id.0 < self.nodes.len()
-            && self.nodes[id.0]
-                .children
-                .iter()
-                .all(|c| c.0 < self.nodes.len() && matches!(self.nodes[c.0].kind, NodeKind::Text(_)))
+            && self.nodes[id.0].children.iter().all(|c| {
+                c.0 < self.nodes.len() && matches!(self.nodes[c.0].kind, NodeKind::Text(_))
+            })
     }
 
     /// Replaces the element's text content: detaches ALL
@@ -880,5 +865,4 @@ impl Document {
         self.nodes[parent.0].children.push(id);
         id
     }
-
 }

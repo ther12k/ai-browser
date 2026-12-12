@@ -1,16 +1,14 @@
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
 use ipc_proto::messages::{AgentAction, DiffError};
 use ipc_proto::types::{DomEpoch, SemanticDiff, SemanticSnapshot, TabId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use crate::framing::NonceFramer;
 use crate::policy::{PolicyEngine, SessionPolicy};
-use crate::provider::{
-    ChatMessage, ContentPart, MessageRole, ModelTier, ReasoningEffort,
-};
+use crate::provider::{ChatMessage, ContentPart, MessageRole, ModelTier, ReasoningEffort};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileIsolation {
@@ -43,13 +41,33 @@ pub enum HandoffState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SubagentProgressEvent {
-    Started { task_id: String, tab_id: TabId, goal: String },
-    StepStarted { step: u32, tier: ModelTier, summary: String },
-    WaitingForUserApproval { step: u32, action_summary: String },
-    PausedForHumanTakeover { reason: String },
-    ResumedFromHumanTakeover { new_epoch: DomEpoch },
-    VisionEscalation { step: u32, reason: String },
-    Completed { status: SubagentStatus },
+    Started {
+        task_id: String,
+        tab_id: TabId,
+        goal: String,
+    },
+    StepStarted {
+        step: u32,
+        tier: ModelTier,
+        summary: String,
+    },
+    WaitingForUserApproval {
+        step: u32,
+        action_summary: String,
+    },
+    PausedForHumanTakeover {
+        reason: String,
+    },
+    ResumedFromHumanTakeover {
+        new_epoch: DomEpoch,
+    },
+    VisionEscalation {
+        step: u32,
+        reason: String,
+    },
+    Completed {
+        status: SubagentStatus,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +105,15 @@ pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
     async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
-    async fn diff_since(&self, since_epoch: DomEpoch) -> Result<Result<SemanticDiff, DiffError>, String>;
-    async fn navigate(&self, policy: &mut PolicyEngine, url: &str) -> Result<SemanticSnapshot, String>;
+    async fn diff_since(
+        &self,
+        since_epoch: DomEpoch,
+    ) -> Result<Result<SemanticDiff, DiffError>, String>;
+    async fn navigate(
+        &self,
+        policy: &mut PolicyEngine,
+        url: &str,
+    ) -> Result<SemanticSnapshot, String>;
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
@@ -114,7 +139,9 @@ impl BrowserSubagent {
     ) -> Self {
         let mut scoped = base_policy;
         scoped.max_actions_per_turn = task.max_steps;
-        scoped.blocked_origins.extend(task.denied_domains.iter().cloned());
+        scoped
+            .blocked_origins
+            .extend(task.denied_domains.iter().cloned());
         for origin in &task.allowed_domains {
             if !scoped.blocked_origins.contains(origin) {
                 scoped.allowed_origins.insert(origin.clone());
@@ -215,7 +242,9 @@ impl BrowserSubagent {
                 );
             }
 
-            if let Err(cancelled_status) = self.await_if_user_taken_over(tab, &mut current_snap).await {
+            if let Err(cancelled_status) =
+                self.await_if_user_taken_over(tab, &mut current_snap).await
+            {
                 return self.finish_artifact(
                     cancelled_status,
                     current_snap.url,
@@ -543,9 +572,11 @@ impl BrowserSubagent {
 
 fn first_tool_call(parts: &[ContentPart]) -> Option<(String, String, Value)> {
     parts.iter().find_map(|p| match p {
-        ContentPart::ToolCall { id, name, arguments } => {
-            Some((id.clone(), name.clone(), arguments.clone()))
-        }
+        ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+        } => Some((id.clone(), name.clone(), arguments.clone())),
         _ => None,
     })
 }
@@ -656,7 +687,8 @@ mod tests {
         // responses were drained.
         assert!(
             matches!(&history[1].parts[0], ContentPart::Text(t) if t == "obs 2"),
-            "oldest kept message must be obs 2, got: {:?}", history[1]
+            "oldest kept message must be obs 2, got: {:?}",
+            history[1]
         );
     }
 

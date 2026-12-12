@@ -112,7 +112,10 @@ pub fn parse_agent_action(tool_name: &str, args: &Value) -> Result<AgentAction, 
                 "middle" => MouseButton::Middle,
                 _ => MouseButton::Left,
             };
-            Ok(AgentAction::Click { node_id: id, button })
+            Ok(AgentAction::Click {
+                node_id: id,
+                button,
+            })
         }
         "type_text" => {
             let id = required_node_id(args)?;

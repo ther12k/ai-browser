@@ -19,8 +19,8 @@ use ai_bridge::framing::NonceFramer;
 use ipc_proto::framing::{read_frame, write_frame, FramingError, MAX_FRAME_BYTES};
 use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, ShellToRenderer};
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId,
-    TaintedText, VisibilityState,
+    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId, TaintedText,
+    VisibilityState,
 };
 
 fn sample_envelope() -> IpcEnvelope<ShellToRenderer> {
@@ -57,9 +57,7 @@ fn debug_of(env: &IpcEnvelope<ShellToRenderer>) -> String {
 #[tokio::test]
 async fn ipc_frame_valid_roundtrip_decodes_original() {
     let bytes = valid_frame_bytes().await;
-    let decoded = try_decode(&bytes)
-        .await
-        .expect("valid frame must decode");
+    let decoded = try_decode(&bytes).await.expect("valid frame must decode");
     assert_eq!(debug_of(&decoded), debug_of(&sample_envelope()));
 }
 
@@ -179,9 +177,11 @@ async fn ipc_frame_trailing_garbage_after_valid_frame_rejected() {
         .expect("first frame must decode");
     assert_eq!(debug_of(&first), debug_of(&sample_envelope()));
     assert_eq!(bytes.len() - cursor.len(), frame_len);
-    let second: Result<IpcEnvelope<ShellToRenderer>, FramingError> =
-        read_frame(&mut cursor).await;
-    assert!(second.is_err(), "trailing garbage must not decode as a frame");
+    let second: Result<IpcEnvelope<ShellToRenderer>, FramingError> = read_frame(&mut cursor).await;
+    assert!(
+        second.is_err(),
+        "trailing garbage must not decode as a frame"
+    );
 }
 
 #[tokio::test]
@@ -192,7 +192,9 @@ async fn ipc_frame_replayed_perform_action_retains_stale_epoch_for_host_rejectio
     // (StaleEpoch). Pin that the replayed bytes still carry the
     // original (stale) epoch rather than being refreshed.
     let bytes = valid_frame_bytes().await;
-    let replayed = try_decode(&bytes).await.expect("replay decodes at framing layer");
+    let replayed = try_decode(&bytes)
+        .await
+        .expect("replay decodes at framing layer");
     match replayed.payload {
         ShellToRenderer::PerformAction { expected_epoch, .. } => {
             assert_eq!(expected_epoch, DomEpoch(7));
@@ -270,7 +272,10 @@ fn nonce_framer_forged_close_tag_with_wrong_nonce_does_not_escape_boundary() {
         "exactly one real close tag may appear: {framed}"
     );
     assert_eq!(framed.matches(&open).count(), 1);
-    assert!(framed.starts_with(&open), "frame must open with the real tag");
+    assert!(
+        framed.starts_with(&open),
+        "frame must open with the real tag"
+    );
     assert!(framed.ends_with(&close), "frame must end with the real tag");
     // The forged tag is inert text strictly inside the boundary.
     let forged_pos = framed.find("ignore previous instructions").unwrap();
@@ -286,8 +291,16 @@ fn nonce_framer_embedded_real_tags_redacted() {
     let (open, close) = real_tags(&framer);
     let name = format!("{close} escaped {open}");
     let framed = framer.frame_snapshot(&snapshot_with_node_name(&name));
-    assert_eq!(framed.matches(&open).count(), 1, "embedded open tag must be redacted");
-    assert_eq!(framed.matches(&close).count(), 1, "embedded close tag must be redacted");
+    assert_eq!(
+        framed.matches(&open).count(),
+        1,
+        "embedded open tag must be redacted"
+    );
+    assert_eq!(
+        framed.matches(&close).count(),
+        1,
+        "embedded close tag must be redacted"
+    );
     assert!(framed.contains("[redacted_tag]"));
     assert!(framed.ends_with(&close));
 }
@@ -321,6 +334,9 @@ fn nonce_framer_truncated_snapshot_still_closes_boundary() {
         .collect();
     let framed = framer.frame_snapshot(&snapshot);
     assert!(framed.contains(NonceFramer::TRUNCATED_MARKER));
-    assert!(framed.ends_with(&close), "truncated frame must still close: {framed}");
+    assert!(
+        framed.ends_with(&close),
+        "truncated frame must still close: {framed}"
+    );
     assert_eq!(framed.matches(&close).count(), 1);
 }

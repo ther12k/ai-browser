@@ -61,7 +61,10 @@ impl NavHistory {
         if self.cursor == 0 {
             (0.0, 0.0)
         } else {
-            self.scrolls.get(self.cursor - 1).copied().unwrap_or((0.0, 0.0))
+            self.scrolls
+                .get(self.cursor - 1)
+                .copied()
+                .unwrap_or((0.0, 0.0))
         }
     }
 
@@ -129,7 +132,9 @@ enum HistoryMode {
     /// Replay an existing entry, restoring its saved scroll
     /// offset (bug #54). Reload passes the live offset, so a
     /// reload keeps the reader's place.
-    Traverse { restore_scroll: (f32, f32) },
+    Traverse {
+        restore_scroll: (f32, f32),
+    },
 }
 
 /// True when `url` is an absolute http/https URL (the only schemes
@@ -174,7 +179,12 @@ fn resolve_href(base_url: &str, href: &str) -> Option<String> {
 
 impl RendererState {
     fn new(tab_id: TabId, shm_dir: PathBuf) -> Self {
-        let viewport = Rect { x: 0.0, y: 0.0, width: 920.0, height: 760.0 };
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 920.0,
+            height: 760.0,
+        };
         let doc = Document::parse_simple_html(
             "about:blank",
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
@@ -195,7 +205,10 @@ impl RendererState {
             &doc.title,
             viewport,
             (0.0, 0.0),
-            ExtractOptions { viewport_only: false, max_nodes: 512 },
+            ExtractOptions {
+                viewport_only: false,
+                max_nodes: 512,
+            },
         );
         history.commit(initial_snap);
 
@@ -231,7 +244,10 @@ impl RendererState {
             &self.doc.title,
             self.viewport,
             self.scroll_offset,
-            ExtractOptions { viewport_only: false, max_nodes: 512 },
+            ExtractOptions {
+                viewport_only: false,
+                max_nodes: 512,
+            },
         );
         let report = self.history.commit(snap);
         (report.epoch, report.interactive_nodes_changed)
@@ -448,13 +464,9 @@ impl RendererState {
         };
         let mut diag = CssDiagnostics::new(self.epoch);
         let tree = SemanticExtractor::layout_document_with_diagnostics(
-            &self.doc,
-            viewport,
-            self.epoch,
-            &mut diag,
+            &self.doc, viewport, self.epoch, &mut diag,
         );
-        let list =
-            layout::display_list::build_display_list(&tree, viewport, self.scroll_offset);
+        let list = layout::display_list::build_display_list(&tree, viewport, self.scroll_offset);
         let mut backend = compositor::raster::CpuRasterBackend::new()
             .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
         let frame = compositor::raster::RasterBackend::rasterize(
@@ -468,7 +480,10 @@ impl RendererState {
         )
         .map_err(|err| match err {
             compositor::raster::RasterError::TargetOutOfBounds(w, h, _) => {
-                CaptureError::ViewportOutOfBounds { width: w, height: h }
+                CaptureError::ViewportOutOfBounds {
+                    width: w,
+                    height: h,
+                }
             }
             other => CaptureError::RasterFailed(other.to_string()),
         })?;
@@ -595,13 +610,18 @@ impl RendererState {
                 .copied()
                 .ok_or(ActionError::NodeNotFound(target_id))?;
 
-            let cx = target_item.clipped_viewport_rect.x + target_item.clipped_viewport_rect.width * 0.5;
-            let cy = target_item.clipped_viewport_rect.y + target_item.clipped_viewport_rect.height * 0.5;
+            let cx =
+                target_item.clipped_viewport_rect.x + target_item.clipped_viewport_rect.width * 0.5;
+            let cy = target_item.clipped_viewport_rect.y
+                + target_item.clipped_viewport_rect.height * 0.5;
             if target_item.clipped_viewport_rect.width < 1.0 {
                 return Err(ActionError::NodeOffscreen(target_id));
             }
             if let Some(hit) = hit_test_point(&paint_list, cx, cy) {
-                if !self.layout_tree.is_ancestor_or_self(target_item.box_id, hit.box_id) {
+                if !self
+                    .layout_tree
+                    .is_ancestor_or_self(target_item.box_id, hit.box_id)
+                {
                     return Err(ActionError::NodeOccluded {
                         target: target_id,
                         occluded_by: hit.agent_id,
@@ -621,8 +641,7 @@ impl RendererState {
                 dom_css::NodeKind::Element { tag, .. } if tag == "select"
             );
             let offered = is_select && {
-                let mut stack: Vec<_> =
-                    self.doc.get(dom_id).children.iter().copied().collect();
+                let mut stack: Vec<_> = self.doc.get(dom_id).children.iter().copied().collect();
                 let mut steps = 0usize;
                 let mut found = false;
                 while let Some(cur) = stack.pop() {
@@ -633,9 +652,7 @@ impl RendererState {
                         }
                         continue;
                     }
-                    if let dom_css::NodeKind::Element { tag, attrs } =
-                        &self.doc.get(cur).kind
-                    {
+                    if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(cur).kind {
                         if tag == "option" {
                             let value = attrs
                                 .get("value")
@@ -659,7 +676,13 @@ impl RendererState {
         // TypeText with press_enter submits the enclosing form after
         // typing (the Submit dispatch below); without it the action is
         // just an Input event.
-        let press_enter = matches!(&action, AgentAction::TypeText { press_enter: true, .. });
+        let press_enter = matches!(
+            &action,
+            AgentAction::TypeText {
+                press_enter: true,
+                ..
+            }
+        );
 
         let synthetic = match action {
             AgentAction::Click { node_id, .. } => SyntheticEvent::Click { target: node_id },
@@ -682,7 +705,10 @@ impl RendererState {
                     new_value: next_value,
                 }
             }
-            AgentAction::SelectOption { node_id, option_value } => SyntheticEvent::Input {
+            AgentAction::SelectOption {
+                node_id,
+                option_value,
+            } => SyntheticEvent::Input {
                 target: node_id,
                 new_value: option_value,
             },
@@ -718,7 +744,10 @@ impl RendererState {
         // returned outcome carries the post-navigation epoch.
         if let Some(href) = report.requested_navigation {
             if let Some(url) = resolve_href(&self.doc.url, &href) {
-                if let Some(new_epoch) = self.navigate_to(stream, &url, None, HistoryMode::Push).await {
+                if let Some(new_epoch) = self
+                    .navigate_to(stream, &url, None, HistoryMode::Push)
+                    .await
+                {
                     return Ok(ActionOutcome {
                         new_epoch,
                         triggered_navigation: true,
@@ -790,9 +819,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             }
             ShellToRenderer::Navigate { url } => {
-                let _ = state.navigate_to(&mut stream, &url, req_id, HistoryMode::Push).await;
+                let _ = state
+                    .navigate_to(&mut stream, &url, req_id, HistoryMode::Push)
+                    .await;
             }
-            ShellToRenderer::GetSemanticTree { viewport_only, max_nodes } => {
+            ShellToRenderer::GetSemanticTree {
+                viewport_only,
+                max_nodes,
+            } => {
                 let snap = state.extractor.extract(
                     &state.layout_tree,
                     state.epoch,
@@ -865,12 +899,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 viewport_height,
                 scale,
             } => {
-                let result = state.capture_frame_png(
-                    expected_epoch,
-                    viewport_width,
-                    viewport_height,
-                    scale,
-                );
+                let result =
+                    state.capture_frame_png(expected_epoch, viewport_width, viewport_height, scale);
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -881,7 +911,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             }
-            ShellToRenderer::WaitForNetworkIdle { quiet_window_ms, timeout_ms } => {
+            ShellToRenderer::WaitForNetworkIdle {
+                quiet_window_ms,
+                timeout_ms,
+            } => {
                 let (timed_out, in_flight_requests) =
                     state.net.wait_for_idle(quiet_window_ms, timeout_ms).await;
                 write_frame(
@@ -897,13 +930,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             }
-            ShellToRenderer::PerformAction { expected_epoch, action } => {
+            ShellToRenderer::PerformAction {
+                expected_epoch,
+                action,
+            } => {
                 let result = state
                     .execute_action(&mut stream, expected_epoch, action)
                     .await;
-                let outcome = result.as_ref().ok().map(|o| {
-                    (o.new_epoch, o.triggered_navigation)
-                });
+                let outcome = result
+                    .as_ref()
+                    .ok()
+                    .map(|o| (o.new_epoch, o.triggered_navigation));
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -1012,12 +1049,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Some(href) = report.requested_navigation {
                                     if let Some(url) = resolve_href(&state.doc.url, &href) {
                                         navigated = state
-                                            .navigate_to(
-                                                &mut stream,
-                                                &url,
-                                                None,
-                                                HistoryMode::Push,
-                                            )
+                                            .navigate_to(&mut stream, &url, None, HistoryMode::Push)
                                             .await
                                             .is_some();
                                     }
@@ -1030,8 +1062,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         "Backspace" => {
-                            let mut value =
-                                state.doc.get(dom_id).value.clone().unwrap_or_default();
+                            let mut value = state.doc.get(dom_id).value.clone().unwrap_or_default();
                             value.pop();
                             if state
                                 .js
@@ -1050,8 +1081,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         _ if key.chars().count() == 1 => {
-                            let mut value =
-                                state.doc.get(dom_id).value.clone().unwrap_or_default();
+                            let mut value = state.doc.get(dom_id).value.clone().unwrap_or_default();
                             value.push_str(&key);
                             if state
                                 .js

@@ -34,9 +34,19 @@ pub struct CanonicalToolDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContentPart {
     Text(String),
-    ImagePng { base64: String },
-    ToolCall { id: String, name: String, arguments: Value },
-    ToolResult { call_id: String, content: String, is_error: bool },
+    ImagePng {
+        base64: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        content: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

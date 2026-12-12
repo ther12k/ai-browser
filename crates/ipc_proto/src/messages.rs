@@ -1,8 +1,8 @@
-use serde::{Deserialize, Serialize};
 use crate::types::{
     AgentNodeId, DomEpoch, Rect, RequestId, SemanticDiff, SemanticSnapshot, ShmFrameDescriptor,
     TabId, TaintedText,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcEnvelope<P> {
@@ -15,18 +15,39 @@ pub struct IpcEnvelope<P> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ShellToRenderer {
     // --- Lifecycle & Navigation ---
-    Navigate { url: String },
-    Reload { bypass_cache: bool },
+    Navigate {
+        url: String,
+    },
+    Reload {
+        bypass_cache: bool,
+    },
     GoBack,
     GoForward,
-    ResizeViewport { width: u32, height: u32, scale_factor: f32 },
+    ResizeViewport {
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    },
     Shutdown,
 
     // --- Human Input Passthrough ---
-    HumanPointerMove { x: f32, y: f32 },
-    HumanPointerClick { x: f32, y: f32, button: MouseButton },
-    HumanKeyInput { key: String, modifiers: u8 },
-    HumanScroll { delta_x: f32, delta_y: f32 },
+    HumanPointerMove {
+        x: f32,
+        y: f32,
+    },
+    HumanPointerClick {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    HumanKeyInput {
+        key: String,
+        modifiers: u8,
+    },
+    HumanScroll {
+        delta_x: f32,
+        delta_y: f32,
+    },
 
     // --- AI Observation ---
     GetSemanticTree {
@@ -151,10 +172,16 @@ pub struct ActionOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionError {
     /// Page mutated between observation and action; AI must re-fetch or diff the tree.
-    StaleEpoch { expected: DomEpoch, actual: DomEpoch },
+    StaleEpoch {
+        expected: DomEpoch,
+        actual: DomEpoch,
+    },
     NodeNotFound(AgentNodeId),
     NodeNotInteractive(AgentNodeId),
-    NodeOccluded { target: AgentNodeId, occluded_by: Option<AgentNodeId> },
+    NodeOccluded {
+        target: AgentNodeId,
+        occluded_by: Option<AgentNodeId>,
+    },
     NodeOffscreen(AgentNodeId),
     SensitiveFieldBlocked(AgentNodeId),
     /// SelectOption value is not among the dropdown's options (issue #60).
@@ -169,7 +196,6 @@ pub enum DiffError {
     /// Requested epoch was evicted from the renderer's ring buffer; caller must do full snapshot.
     EpochExpired { oldest_available: DomEpoch },
 }
-
 
 /// A deterministic PNG capture reply (PR #73).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,7 +212,10 @@ pub struct CapturedFramePng {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureError {
     /// Page mutated between observation and capture.
-    StaleEpoch { expected: DomEpoch, actual: DomEpoch },
+    StaleEpoch {
+        expected: DomEpoch,
+        actual: DomEpoch,
+    },
     /// Viewport/scale outside the raster caps.
     ViewportOutOfBounds { width: u32, height: u32 },
     /// Raster/PNG failure inside the renderer.

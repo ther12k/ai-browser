@@ -378,4 +378,3 @@ pub(crate) fn build_document_object(context: &mut Context, bridge: *const HostBr
     );
     init.build()
 }
-

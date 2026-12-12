@@ -1,6 +1,6 @@
-use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
 use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
+use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
 
 /// Paint-only style resolved from CSS for the display-list
 /// builder (PR #73): own background (not the effective/
@@ -332,8 +332,14 @@ pub fn classify_visibility(
     let samples = [
         (cx, cy),
         (visible_rect.x + dx, visible_rect.y + dy),
-        (visible_rect.x + visible_rect.width - dx, visible_rect.y + dy),
-        (visible_rect.x + dx, visible_rect.y + visible_rect.height - dy),
+        (
+            visible_rect.x + visible_rect.width - dx,
+            visible_rect.y + dy,
+        ),
+        (
+            visible_rect.x + dx,
+            visible_rect.y + visible_rect.height - dy,
+        ),
         (
             visible_rect.x + visible_rect.width - dx,
             visible_rect.y + visible_rect.height - dy,

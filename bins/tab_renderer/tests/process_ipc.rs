@@ -38,8 +38,7 @@ use common::*;
 
 #[tokio::test]
 async fn process_ipc_spawns_real_tab_renderer() {
-    let shm_dir =
-        std::env::temp_dir().join(format!("ai_browser_test_shm_{}", std::process::id()));
+    let shm_dir = std::env::temp_dir().join(format!("ai_browser_test_shm_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shm_dir);
     std::fs::create_dir_all(&shm_dir).expect("create test shm dir");
 
@@ -76,7 +75,10 @@ async fn process_ipc_spawns_real_tab_renderer() {
         "initial snapshot epoch must be >= 1, got {}",
         snap.epoch.0
     );
-    assert_eq!(snap.url, "about:blank", "initial document must be about:blank");
+    assert_eq!(
+        snap.url, "about:blank",
+        "initial document must be about:blank"
+    );
     assert_eq!(
         snap.title.as_untrusted_str(),
         "New Tab",
@@ -323,10 +325,8 @@ async fn full_stack_subagent_navigates_and_clicks_real_js_page() {
 /// immediately instead of waiting out the 10s default RPC timeout.
 #[tokio::test]
 async fn renderer_crash_fails_subsequent_rpcs_fast() {
-    let shm_dir = std::env::temp_dir().join(format!(
-        "ai_browser_test_shm_crash_{}",
-        std::process::id()
-    ));
+    let shm_dir =
+        std::env::temp_dir().join(format!("ai_browser_test_shm_crash_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&shm_dir);
     std::fs::create_dir_all(&shm_dir).expect("create test shm dir");
 
@@ -379,9 +379,7 @@ async fn renderer_crash_fails_subsequent_rpcs_fast() {
         "snapshot after crash must fail fast, took {elapsed:?}"
     );
     assert!(
-        err.contains("disconnected")
-            || err.contains("closed")
-            || err.contains("ipc write failed"),
+        err.contains("disconnected") || err.contains("closed") || err.contains("ipc write failed"),
         "crash error must name the disconnect, got: {err}"
     );
     assert!(
@@ -665,10 +663,7 @@ async fn human_key_input_types_into_focused_input_and_submits_form() {
         .await
         .expect("send human click to focus input");
     for key in ["r", "u", "s", "t", "Enter"] {
-        client
-            .send_human_key(key, 0)
-            .await
-            .expect("send human key");
+        client.send_human_key(key, 0).await.expect("send human key");
     }
 
     // 6. Await the NavigationCommitted push for the form submission —
@@ -725,7 +720,6 @@ async fn human_key_input_types_into_focused_input_and_submits_form() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
-
 
 /// Tier 3: AI `TypeText` with `clear_first: false` appends to the
 /// existing value ("ai" + "browser" = "aibrowser"), and `press_enter:
@@ -784,10 +778,7 @@ async fn ai_type_text_append_and_press_enter_gates_form_submission() {
         let mut approved = 0;
         while let Some(prompt) = modal_rx.recv().await {
             assert!(
-                prompt
-                    .request
-                    .reasons
-                    .contains(&RiskReason::FormSubmission),
+                prompt.request.reasons.contains(&RiskReason::FormSubmission),
                 "form-submission modal must carry RiskReason::FormSubmission, got {:?}",
                 prompt.request.reasons
             );
@@ -2385,9 +2376,7 @@ async fn click_on_nested_button_inside_anchor_navigates_in_real_renderer() {
                     .map(|n| (
                         n.name.as_untrusted_str().to_string(),
                         n.parent,
-                        n.href
-                            .as_ref()
-                            .map(|h| h.as_untrusted_str().to_string())
+                        n.href.as_ref().map(|h| h.as_untrusted_str().to_string())
                     ))
                     .collect::<Vec<_>>()
             )
@@ -4235,7 +4224,9 @@ async fn element_toggle_attribute_updates_dom_in_real_renderer() {
         .map(|n| n.name.as_untrusted_str().to_string())
         .collect();
     assert!(
-        names.iter().any(|n| n.contains("Active:true:data-active,id")),
+        names
+            .iter()
+            .any(|n| n.contains("Active:true:data-active,id")),
         "snapshot must contain Active:true:data-active,id after the click, got {names:?}"
     );
     assert!(
@@ -5949,10 +5940,7 @@ async fn scroll_to_node_below_viewport_brings_target_into_view_without_focus() {
         button.bounds,
         snap.viewport.height
     );
-    assert!(
-        !button.focused,
-        "ScrollToNode must not change focus"
-    );
+    assert!(!button.focused, "ScrollToNode must not change focus");
     assert!(
         modal_rx.try_recv().is_err(),
         "no modal prompt expected for ScrollToNode"
@@ -6009,9 +5997,7 @@ async fn human_scroll_presents_new_frame_to_shell() {
     let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match push_rx.recv().await {
-                Some(RendererToShell::FramePresented { epoch, .. })
-                    if epoch.0 > epoch_before.0 =>
-                {
+                Some(RendererToShell::FramePresented { epoch, .. }) if epoch.0 > epoch_before.0 => {
                     break epoch;
                 }
                 Some(_) => continue,

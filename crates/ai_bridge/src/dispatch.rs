@@ -37,7 +37,10 @@ pub async fn dispatch_gated_action(
 
     match initial_decision {
         PolicyDecision::AutoAllow => {
-            ipc_send(ShellToRenderer::PerformAction { expected_epoch, action });
+            ipc_send(ShellToRenderer::PerformAction {
+                expected_epoch,
+                action,
+            });
             Ok(())
         }
         PolicyDecision::HardDeny(violation) => Err(DispatchError::Denied(violation)),
@@ -45,7 +48,10 @@ pub async fn dispatch_gated_action(
             let approval_key = req.approval_key.clone();
             let (tx, rx) = oneshot::channel();
             modal_tx
-                .send(ModalPrompt { request: req, responder: tx })
+                .send(ModalPrompt {
+                    request: req,
+                    responder: tx,
+                })
                 .await
                 .map_err(|_| DispatchError::UiUnavailable)?;
 
@@ -63,7 +69,10 @@ pub async fn dispatch_gated_action(
 
             match live_decision {
                 PolicyDecision::AutoAllow => {
-                    ipc_send(ShellToRenderer::PerformAction { expected_epoch, action });
+                    ipc_send(ShellToRenderer::PerformAction {
+                        expected_epoch,
+                        action,
+                    });
                     Ok(())
                 }
                 PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
@@ -96,7 +105,10 @@ pub async fn dispatch_gated_navigate(
             let approval_key = req.approval_key.clone();
             let (tx, rx) = oneshot::channel();
             modal_tx
-                .send(ModalPrompt { request: req, responder: tx })
+                .send(ModalPrompt {
+                    request: req,
+                    responder: tx,
+                })
                 .await
                 .map_err(|_| DispatchError::UiUnavailable)?;
 
@@ -121,7 +133,6 @@ pub async fn dispatch_gated_navigate(
         }
     }
 }
-
 
 /// Evaluates a `CaptureFramePng` against the live snapshot
 /// (same zero-TOCTOU pattern as actions): policy must allow

@@ -204,9 +204,7 @@ mod tests {
             socket.flush().await.expect("flush rest");
         });
 
-        let client = Arc::new(
-            TabNetworkClient::new("AiBrowser-Test/0.1").expect("client"),
-        );
+        let client = Arc::new(TabNetworkClient::new("AiBrowser-Test/0.1").expect("client"));
         let fetch_client = Arc::clone(&client);
         let fetch = tokio::spawn(async move {
             fetch_client

@@ -47,8 +47,18 @@ pub struct Rgba8 {
 }
 
 impl Rgba8 {
-    pub const WHITE: Rgba8 = Rgba8 { r: 255, g: 255, b: 255, a: 255 };
-    pub const BLACK: Rgba8 = Rgba8 { r: 0, g: 0, b: 0, a: 255 };
+    pub const WHITE: Rgba8 = Rgba8 {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    pub const BLACK: Rgba8 = Rgba8 {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -229,7 +239,13 @@ impl CpuRasterBackend {
     /// Greedy word wrap at `max_width` (device px). Long
     /// words break by character. Deterministic: same metrics
     /// every run.
-    fn break_long_word(&self, word: &str, px: f32, max_width: f32, lines: &mut Vec<String>) -> String {
+    fn break_long_word(
+        &self,
+        word: &str,
+        px: f32,
+        max_width: f32,
+        lines: &mut Vec<String>,
+    ) -> String {
         let mut chunk = String::new();
         for ch in word.chars() {
             let next = format!("{chunk}{ch}");
@@ -294,7 +310,11 @@ impl RasterBackend for CpuRasterBackend {
         };
         for op in &list.ops {
             match op {
-                DisplayOp::FillRect { rect, color, radius } => {
+                DisplayOp::FillRect {
+                    rect,
+                    color,
+                    radius,
+                } => {
                     fill_rounded_rect(&mut frame, scale_rect(*rect, scale), *color, radius * scale);
                 }
                 DisplayOp::StrokeRect {
@@ -341,17 +361,9 @@ impl RasterBackend for CpuRasterBackend {
                             TextAlign::Center => x * scale + ((max_w - line_w) / 2.0).max(0.0),
                             TextAlign::Right => x * scale + (max_w - line_w).max(0.0),
                         };
-                        let baseline =
-                            y * scale + ascent + (i as f32) * line_height * scale;
+                        let baseline = y * scale + ascent + (i as f32) * line_height * scale;
                         draw_text_line(
-                            &mut frame,
-                            &self.font,
-                            line,
-                            start_x,
-                            baseline,
-                            px,
-                            *color,
-                            *bold,
+                            &mut frame, &self.font, line, start_x, baseline, px, *color, *bold,
                         );
                         if *underline {
                             let uy = baseline + (px * 0.12).max(1.0);
@@ -446,13 +458,7 @@ fn fill_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, radius: f
     }
 }
 
-fn stroke_rounded_rect(
-    frame: &mut RgbaFrame,
-    rect: RectF,
-    color: Rgba8,
-    width: f32,
-    radius: f32,
-) {
+fn stroke_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, width: f32, radius: f32) {
     if rect.width <= 0.0 || rect.height <= 0.0 || color.a == 0 || width <= 0.0 {
         return;
     }
@@ -470,8 +476,7 @@ fn stroke_rounded_rect(
     for y in y0..y1 {
         for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            if inside_rounded(rect, radius, px, py)
-                && !inside_rounded(inner, inner_radius, px, py)
+            if inside_rounded(rect, radius, px, py) && !inside_rounded(inner, inner_radius, px, py)
             {
                 blend_pixel(frame, x, y, color, 1.0);
             }
@@ -565,12 +570,8 @@ pub fn png_chunk_types(bytes: &[u8]) -> Vec<String> {
     }
     let mut pos = 8usize;
     while pos + 8 <= bytes.len() {
-        let len = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as usize;
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
         let kind = String::from_utf8_lossy(&bytes[pos + 4..pos + 8]).into_owned();
         chunks.push(kind);
         pos += 8 + len + 4;
@@ -591,8 +592,18 @@ mod tests {
         DisplayList {
             ops: vec![
                 DisplayOp::FillRect {
-                    rect: RectF { x: 10.0, y: 10.0, width: 200.0, height: 100.0 },
-                    color: Rgba8 { r: 238, g: 238, b: 238, a: 255 },
+                    rect: RectF {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 200.0,
+                        height: 100.0,
+                    },
+                    color: Rgba8 {
+                        r: 238,
+                        g: 238,
+                        b: 238,
+                        a: 255,
+                    },
                     radius: 8.0,
                 },
                 DisplayOp::Text {
@@ -618,13 +629,17 @@ mod tests {
 
     #[test]
     fn raster_same_list_twice_byte_identical_png() {
-        let target = RasterTarget { width: 320, height: 200, scale: 1.0 };
+        let target = RasterTarget {
+            width: 320,
+            height: 200,
+            scale: 1.0,
+        };
         let mut a = CpuRasterBackend::new().expect("backend");
         let mut b = CpuRasterBackend::new().expect("backend");
-        let png_a = encode_png(&a.rasterize(&sample_list(), target).expect("raster a"))
-            .expect("png a");
-        let png_b = encode_png(&b.rasterize(&sample_list(), target).expect("raster b"))
-            .expect("png b");
+        let png_a =
+            encode_png(&a.rasterize(&sample_list(), target).expect("raster a")).expect("png a");
+        let png_b =
+            encode_png(&b.rasterize(&sample_list(), target).expect("raster b")).expect("png b");
         assert_eq!(png_a, png_b, "PNG bytes must be deterministic");
         assert!(!a
             .rasterize(&sample_list(), target)
@@ -634,7 +649,11 @@ mod tests {
 
     #[test]
     fn png_encoder_emits_no_metadata_chunks() {
-        let target = RasterTarget { width: 64, height: 64, scale: 1.0 };
+        let target = RasterTarget {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        };
         let mut backend = CpuRasterBackend::new().expect("backend");
         let frame = backend.rasterize(&sample_list(), target).expect("raster");
         let png = encode_png(&frame).expect("png");
@@ -653,10 +672,26 @@ mod tests {
     fn raster_oversized_target_rejected_without_allocation() {
         let mut backend = CpuRasterBackend::new().expect("backend");
         for target in [
-            RasterTarget { width: 100_000, height: 100_000, scale: 1.0 },
-            RasterTarget { width: 0, height: 100, scale: 1.0 },
-            RasterTarget { width: 100, height: 100, scale: 100.0 },
-            RasterTarget { width: 4096, height: 4096, scale: 4.0 },
+            RasterTarget {
+                width: 100_000,
+                height: 100_000,
+                scale: 1.0,
+            },
+            RasterTarget {
+                width: 0,
+                height: 100,
+                scale: 1.0,
+            },
+            RasterTarget {
+                width: 100,
+                height: 100,
+                scale: 100.0,
+            },
+            RasterTarget {
+                width: 4096,
+                height: 4096,
+                scale: 4.0,
+            },
         ] {
             assert!(
                 backend.rasterize(&sample_list(), target).is_err(),
@@ -683,7 +718,14 @@ mod tests {
         };
         let mut backend = CpuRasterBackend::new().expect("backend");
         let frame = backend
-            .rasterize(&list, RasterTarget { width: 200, height: 200, scale: 1.0 })
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 200,
+                    height: 200,
+                    scale: 1.0,
+                },
+            )
             .expect("raster");
         // Wrapped text paints below the first line.
         let dark_below = frame

@@ -20,15 +20,30 @@ mod tests {
             visibility_hidden: false,
             effective_opacity: 1.0,
             font_size_px: 16.0,
-            text_color: Rgba { r: 15, g: 15, b: 15, a: 1.0 },
-            effective_bg_color: Rgba { r: 255, g: 255, b: 255, a: 1.0 },
+            text_color: Rgba {
+                r: 15,
+                g: 15,
+                b: 15,
+                a: 1.0,
+            },
+            effective_bg_color: Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 1.0,
+            },
             clipped_to_zero: false,
             aria_hidden: false,
         }
     }
 
     fn viewport() -> Rect {
-        Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 }
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 800.0,
+        }
     }
 
     fn base_box(id: usize, parent: Option<usize>, rect: Rect) -> LayoutBox {
@@ -74,8 +89,18 @@ mod tests {
             .collect();
         buttons.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
         assert_eq!(buttons.len(), 2, "expected two buttons, got {buttons:?}");
-        assert!(buttons[1].x >= buttons[0].x + 120.0, "btn2.x={} btn1.x={}", buttons[1].x, buttons[0].x);
-        assert!((buttons[1].y - buttons[0].y).abs() < 0.01, "same row: y {} vs {}", buttons[0].y, buttons[1].y);
+        assert!(
+            buttons[1].x >= buttons[0].x + 120.0,
+            "btn2.x={} btn1.x={}",
+            buttons[1].x,
+            buttons[0].x
+        );
+        assert!(
+            (buttons[1].y - buttons[0].y).abs() < 0.01,
+            "same row: y {} vs {}",
+            buttons[0].y,
+            buttons[1].y
+        );
         assert_eq!(buttons[0].width, 100.0);
         assert_eq!(buttons[0].height, 40.0);
     }
@@ -105,9 +130,20 @@ mod tests {
             "Test",
             viewport(),
             (0.0, 0.0),
-            ExtractOptions { viewport_only: true, max_nodes: 256 },
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
-        assert_eq!(snap.nodes.len(), 1, "only the visible button should survive, got {:?}", snap.nodes.iter().map(|n| (n.id, n.role)).collect::<Vec<_>>());
+        assert_eq!(
+            snap.nodes.len(),
+            1,
+            "only the visible button should survive, got {:?}",
+            snap.nodes
+                .iter()
+                .map(|n| (n.id, n.role))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(snap.nodes[0].id, button_id);
         assert_eq!(snap.nodes[0].visibility, VisibilityState::Visible);
     }
@@ -152,7 +188,10 @@ mod tests {
         );
         let kid = doc.get_element_by_id("kid").expect("kid node");
         let late = doc.get_element_by_id("late").expect("late node");
-        assert!(kid.0 < late.0, "test setup: kid must predate late in the arena");
+        assert!(
+            kid.0 < late.0,
+            "test setup: kid must predate late in the arena"
+        );
         let kid_agent = doc.get(kid).agent_id.expect("kid agent id");
         doc.append_child(late, kid);
         let tree = SemanticExtractor::layout_document(&doc, viewport());
@@ -165,9 +204,18 @@ mod tests {
             kid_box.style.font_size_px, 30.0,
             "kid must inherit its new parent's font-size"
         );
-        assert_eq!(kid_box.style.text_color.r, 255, "kid must inherit red text color");
-        assert_eq!(kid_box.style.text_color.g, 0, "kid must inherit red text color");
-        assert_eq!(kid_box.style.text_color.b, 0, "kid must inherit red text color");
+        assert_eq!(
+            kid_box.style.text_color.r, 255,
+            "kid must inherit red text color"
+        );
+        assert_eq!(
+            kid_box.style.text_color.g, 0,
+            "kid must inherit red text color"
+        );
+        assert_eq!(
+            kid_box.style.text_color.b, 0,
+            "kid must inherit red text color"
+        );
     }
 
     #[test]
@@ -179,34 +227,62 @@ mod tests {
         use super::style_parser::{CssSelector, Stylesheet};
 
         let sheet = Stylesheet::parse("@charset \"utf-8\"; div { color: #ff0000; }");
-        assert_eq!(sheet.rules.len(), 1, "the div rule must survive, got {:?}", sheet.rules);
+        assert_eq!(
+            sheet.rules.len(),
+            1,
+            "the div rule must survive, got {:?}",
+            sheet.rules
+        );
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("div".to_string()));
 
         let sheet = Stylesheet::parse("@import \"reset.css\"; p { color: #00ff00; }");
-        assert_eq!(sheet.rules.len(), 1, "the p rule must survive, got {:?}", sheet.rules);
+        assert_eq!(
+            sheet.rules.len(),
+            1,
+            "the p rule must survive, got {:?}",
+            sheet.rules
+        );
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
 
         // A quoted `;` inside the at-rule must not end it early.
         let sheet = Stylesheet::parse("@charset \"a;b\"; span { color: #0000ff; }");
-        assert_eq!(sheet.rules.len(), 1, "the span rule must survive, got {:?}", sheet.rules);
-        assert_eq!(sheet.rules[0].selector, CssSelector::Tag("span".to_string()));
+        assert_eq!(
+            sheet.rules.len(),
+            1,
+            "the span rule must survive, got {:?}",
+            sheet.rules
+        );
+        assert_eq!(
+            sheet.rules[0].selector,
+            CssSelector::Tag("span".to_string())
+        );
 
         // A block-form at-rule's inner rules are parsed with
         // their condition attached (PR #72 @media), and the
         // rule after it is still parsed. An unsupported
         // block at-rule is still skipped whole.
-        let sheet = Stylesheet::parse(
-            "@media screen { div { color: #0000ff; } } p { color: #00ff00; }",
+        let sheet =
+            Stylesheet::parse("@media screen { div { color: #0000ff; } } p { color: #00ff00; }");
+        assert_eq!(
+            sheet.rules.len(),
+            2,
+            "media rule + p rule, got {:?}",
+            sheet.rules
         );
-        assert_eq!(sheet.rules.len(), 2, "media rule + p rule, got {:?}", sheet.rules);
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("div".to_string()));
-        assert!(sheet.rules[0].media.is_some(), "div rule carries the @media condition");
+        assert!(
+            sheet.rules[0].media.is_some(),
+            "div rule carries the @media condition"
+        );
         assert_eq!(sheet.rules[1].selector, CssSelector::Tag("p".to_string()));
         assert!(sheet.rules[1].media.is_none());
-        let sheet = Stylesheet::parse(
-            "@font-face { font-family: x; } p { color: #00ff00; }",
+        let sheet = Stylesheet::parse("@font-face { font-family: x; } p { color: #00ff00; }");
+        assert_eq!(
+            sheet.rules.len(),
+            1,
+            "only the p rule must survive, got {:?}",
+            sheet.rules
         );
-        assert_eq!(sheet.rules.len(), 1, "only the p rule must survive, got {:?}", sheet.rules);
         assert_eq!(sheet.rules[0].selector, CssSelector::Tag("p".to_string()));
     }
 
@@ -227,7 +303,10 @@ mod tests {
             .iter()
             .find(|b| b.agent_id == Some(para_agent))
             .expect("p box");
-        assert_eq!(p_box.style.text_color.r, 255, "p must be red after @charset");
+        assert_eq!(
+            p_box.style.text_color.r, 255,
+            "p must be red after @charset"
+        );
         assert_eq!(p_box.style.text_color.g, 0, "p must be red after @charset");
         assert_eq!(p_box.style.text_color.b, 0, "p must be red after @charset");
     }
@@ -259,7 +338,10 @@ mod tests {
             "Test",
             viewport(),
             (0.0, 0.0),
-            ExtractOptions { viewport_only: true, max_nodes: 256 },
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
         assert_eq!(
             snap.nodes.len(),
@@ -295,7 +377,10 @@ mod tests {
             "Test",
             viewport(),
             (0.0, 0.0),
-            ExtractOptions { viewport_only: true, max_nodes: 256 },
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
         let names: Vec<String> = snap
             .nodes
@@ -317,7 +402,16 @@ mod tests {
         let mut root = base_box(0, None, viewport());
         root.children = vec![LayoutBoxId(1), LayoutBoxId(3)];
 
-        let mut btn = base_box(1, Some(0), Rect { x: 100.0, y: 100.0, width: 120.0, height: 40.0 });
+        let mut btn = base_box(
+            1,
+            Some(0),
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 120.0,
+                height: 40.0,
+            },
+        );
         btn.agent_id = Some(AgentNodeId(10));
         btn.role = Some(SemanticRole::Button);
         btn.raw_name = "Pay Now".into();
@@ -326,7 +420,16 @@ mod tests {
         btn.blocks_pointer_events = true;
         btn.children = vec![LayoutBoxId(2)];
 
-        let mut inner_span = base_box(2, Some(1), Rect { x: 105.0, y: 105.0, width: 110.0, height: 30.0 });
+        let mut inner_span = base_box(
+            2,
+            Some(1),
+            Rect {
+                x: 105.0,
+                y: 105.0,
+                width: 110.0,
+                height: 30.0,
+            },
+        );
         inner_span.paints_opaque_surface = true;
         inner_span.blocks_pointer_events = true;
 
@@ -352,7 +455,10 @@ mod tests {
             "Shop",
             viewport(),
             (0.0, 0.0),
-            ExtractOptions { viewport_only: true, max_nodes: 256 },
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
         assert_eq!(snap1.nodes.len(), 1);
         assert_eq!(snap1.nodes[0].id, AgentNodeId(10));
@@ -370,7 +476,10 @@ mod tests {
             "Shop",
             viewport(),
             (0.0, 0.0),
-            ExtractOptions { viewport_only: true, max_nodes: 256 },
+            ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
         assert_eq!(snap2.nodes.len(), 1);
         assert_eq!(snap2.nodes[0].id, AgentNodeId(20));
@@ -391,7 +500,9 @@ mod tests {
         history.commit(snap3);
         assert_eq!(
             history.diff_since(DomEpoch(1)),
-            Err(DiffError::EpochExpired { oldest_available: DomEpoch(2) })
+            Err(DiffError::EpochExpired {
+                oldest_available: DomEpoch(2)
+            })
         );
     }
 
@@ -436,7 +547,8 @@ mod tests {
         assert!(
             text.0 < late.0,
             "test setup: text node {} must predate container {} in the arena",
-            text.0, late.0
+            text.0,
+            late.0
         );
         doc.append_child(late, text);
         let tree = SemanticExtractor::layout_document(&doc, viewport());

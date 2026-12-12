@@ -1,9 +1,12 @@
 //! Semantic role inference for elements (agent snapshot roles).
 
-use std::collections::HashMap;
 use ipc_proto::types::SemanticRole;
+use std::collections::HashMap;
 
-pub(crate) fn infer_semantic_role(tag: &str, attrs: &HashMap<String, String>) -> Option<SemanticRole> {
+pub(crate) fn infer_semantic_role(
+    tag: &str,
+    attrs: &HashMap<String, String>,
+) -> Option<SemanticRole> {
     if let Some(aria_role) = attrs.get("role") {
         match aria_role.as_str() {
             "button" => return Some(SemanticRole::Button),
@@ -40,4 +43,3 @@ pub(crate) fn infer_semantic_role(tag: &str, attrs: &HashMap<String, String>) ->
         _ => None,
     }
 }
-

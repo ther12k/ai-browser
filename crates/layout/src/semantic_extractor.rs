@@ -1,9 +1,3 @@
-use std::collections::HashMap;
-use dom_css::{Document, DomNodeId, NodeKind};
-use ipc_proto::types::{
-    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TaintedText,
-    VisibilityState,
-};
 use crate::paint_order::{
     build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
     PositionKind,
@@ -12,10 +6,16 @@ use crate::style_parser::{
     cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
     to_taffy_style, DisplayValue, PositionValue, ResolvedStyle,
 };
-use dom_css::CssDiagnostics;
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
 };
+use dom_css::CssDiagnostics;
+use dom_css::{Document, DomNodeId, NodeKind};
+use ipc_proto::types::{
+    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TaintedText,
+    VisibilityState,
+};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractOptions {
@@ -39,8 +39,10 @@ fn resolve_node_style(
     viewport_width: f32,
 ) -> (ResolvedStyle, bool) {
     let node = doc.get(id);
-    let parent_resolved =
-        node.parent.and_then(|p| resolved.get(p.0)).and_then(|r| r.as_ref());
+    let parent_resolved = node
+        .parent
+        .and_then(|p| resolved.get(p.0))
+        .and_then(|r| r.as_ref());
     let parsed = match &node.kind {
         NodeKind::Document => crate::style_parser::ParsedStyle::default(),
         NodeKind::Text(_) => crate::style_parser::ParsedStyle::default(),
@@ -119,9 +121,11 @@ impl SemanticExtractor {
         // fallback is unreachable but keeps this panic-free.
         let resolved: Vec<ResolvedStyle> = resolved
             .into_iter()
-            .map(|r| r.unwrap_or_else(|| {
-                resolve_style(crate::style_parser::ParsedStyle::default(), None)
-            }))
+            .map(|r| {
+                r.unwrap_or_else(|| {
+                    resolve_style(crate::style_parser::ParsedStyle::default(), None)
+                })
+            })
             .collect();
 
         // 2. Build the taffy tree mirroring the DOM (post-order via recursion).
@@ -232,8 +236,7 @@ impl SemanticExtractor {
                 let Some(ctx) = context else {
                     return taffy::Size::ZERO;
                 };
-                let (text_w, line_h) =
-                    text_size_estimate(&ctx.text, ctx.font_size_px);
+                let (text_w, line_h) = text_size_estimate(&ctx.text, ctx.font_size_px);
                 let line_h = line_h / 1.25 * ctx.line_height_mult;
                 let avail_w = known.width.or(match available.width {
                     taffy::AvailableSpace::Definite(w) => Some(w),
@@ -247,8 +250,7 @@ impl SemanticExtractor {
                         let mut lines = 1.0f32;
                         let mut line_w = 0.0f32;
                         for word in ctx.text.split_whitespace() {
-                            let word_w =
-                                word.chars().count() as f32 * char_w;
+                            let word_w = word.chars().count() as f32 * char_w;
                             let sep = if line_w > 0.0 { char_w } else { 0.0 };
                             if line_w > 0.0 && line_w + sep + word_w > w {
                                 lines += 1.0;
@@ -399,10 +401,10 @@ impl SemanticExtractor {
                     .parsed
                     .text_align
                     .unwrap_or(crate::style_parser::TextAlignValue::Left),
-                bold: res.parsed.font_weight_bold.unwrap_or(matches!(
-                    node.role,
-                    Some(SemanticRole::Heading { .. })
-                )),
+                bold: res
+                    .parsed
+                    .font_weight_bold
+                    .unwrap_or(matches!(node.role, Some(SemanticRole::Heading { .. }))),
                 underline: res
                     .parsed
                     .text_underline

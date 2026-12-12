@@ -75,13 +75,21 @@ impl LlmProvider for AnthropicProvider {
                         "type": "image",
                         "source": { "type": "base64", "media_type": "image/png", "data": base64 }
                     })),
-                    ContentPart::ToolCall { id, name, arguments } => Some(json!({
+                    ContentPart::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => Some(json!({
                         "type": "tool_use",
                         "id": id,
                         "name": name,
                         "input": arguments
                     })),
-                    ContentPart::ToolResult { call_id, content, is_error } => Some(json!({
+                    ContentPart::ToolResult {
+                        call_id,
+                        content,
+                        is_error,
+                    } => Some(json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,
                         "content": content,
@@ -147,7 +155,9 @@ impl LlmProvider for AnthropicProvider {
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
 
         if status == 429 {
-            return Err(ProviderError::RateLimited { retry_after_ms: Some(1500) });
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: Some(1500),
+            });
         }
         if !(200..300).contains(&status) {
             return Err(ProviderError::HttpStatus { status, body: text });
@@ -171,7 +181,11 @@ impl LlmProvider for AnthropicProvider {
                             .ok_or_else(|| ProviderError::InvalidToolCall("missing name".into()))?
                             .to_string();
                         let arguments = blk.get("input").cloned().unwrap_or_else(|| json!({}));
-                        parts.push(ContentPart::ToolCall { id, name, arguments });
+                        parts.push(ContentPart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
                     }
                     _ => {}
                 }

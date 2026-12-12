@@ -21,8 +21,7 @@
 //! promoting a baseline is a deliberate, reviewed commit.
 
 use compositor::raster::{
-    encode_png, sha256_hex, CpuRasterBackend, DisplayList, RasterBackend, RasterTarget,
-    RgbaFrame,
+    encode_png, sha256_hex, CpuRasterBackend, DisplayList, RasterBackend, RasterTarget, RgbaFrame,
 };
 use dom_css::diagnostics::CssDiagnostics;
 use dom_css::Document;
@@ -120,7 +119,12 @@ pub fn render_fixture(html: &str, viewport_width: u32, viewport_height: u32) -> 
         });
         lines.push(format!(
             "{} {} {:?} {:.1},{:.1} {:.1}x{:.1}",
-            node.id.0, role, name, node.bounds.x, node.bounds.y, node.bounds.width,
+            node.id.0,
+            role,
+            name,
+            node.bounds.x,
+            node.bounds.y,
+            node.bounds.width,
             node.bounds.height
         ));
     }
@@ -257,8 +261,8 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     };
 
     let png_sha = sha256_hex(&actual.png);
-    let raster_exact_actual = png_sha == baseline.png_sha256
-        && actual.frame.sha256_hex() == baseline.rgba_sha256;
+    let raster_exact_actual =
+        png_sha == baseline.png_sha256 && actual.frame.sha256_hex() == baseline.rgba_sha256;
     let raster_verdict = if baseline.raster_exact && !raster_exact_actual {
         notes.push(format!(
             "raster gate: PNG sha {png_sha} != baseline {}",
@@ -278,7 +282,8 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     // Semantic identity (id/role/name) is compared exactly;
     // bounds are the geometry gate's job (4px tolerance), so
     // a within-tolerance geometry change must not fail here.
-    let snapshot_ok = snapshot_identity(&actual.snapshot_text) == snapshot_identity(&baseline.snapshot);
+    let snapshot_ok =
+        snapshot_identity(&actual.snapshot_text) == snapshot_identity(&baseline.snapshot);
     if !snapshot_ok {
         notes.push("snapshot gate: semantic identity differs from baseline".to_string());
     }
@@ -309,20 +314,22 @@ pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, S
         .map(std::path::PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| {
-            ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]
-                .iter()
-                .find_map(|name| {
-                    std::env::var_os("PATH").and_then(|paths| {
-                        std::env::split_paths(&paths)
-                            .map(|dir| dir.join(name))
-                            .find(|p| p.exists())
-                    })
+            [
+                "chromium",
+                "chromium-browser",
+                "google-chrome",
+                "google-chrome-stable",
+            ]
+            .iter()
+            .find_map(|name| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join(name))
+                        .find(|p| p.exists())
                 })
+            })
         })?;
-    let out = std::env::temp_dir().join(format!(
-        "ai_browser_oracle_{}.png",
-        std::process::id()
-    ));
+    let out = std::env::temp_dir().join(format!("ai_browser_oracle_{}.png", std::process::id()));
     let status = std::process::Command::new(&bin)
         .args([
             "--headless=new",

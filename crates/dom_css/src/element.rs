@@ -356,11 +356,7 @@ impl Document {
         let mut prop = String::with_capacity(rest.len());
         let mut chars = rest.chars().peekable();
         while let Some(ch) = chars.next() {
-            if ch == '-'
-                && chars
-                    .peek()
-                    .is_some_and(|next| next.is_ascii_lowercase())
-            {
+            if ch == '-' && chars.peek().is_some_and(|next| next.is_ascii_lowercase()) {
                 prop.push(chars.next().unwrap().to_ascii_uppercase());
             } else {
                 prop.push(ch);
@@ -416,12 +412,7 @@ impl Document {
     /// out-of-range id, or a non-element, so the binding marks
     /// the DOM dirty only on a real change. Detached elements
     /// write normally, like `set_attribute`.
-    pub fn dataset_set(
-        &mut self,
-        id: DomNodeId,
-        prop: &str,
-        value: &str,
-    ) -> Result<bool, ()> {
+    pub fn dataset_set(&mut self, id: DomNodeId, prop: &str, value: &str) -> Result<bool, ()> {
         let attr = Self::dataset_attr_name(prop).ok_or(())?;
         if id.0 >= self.nodes.len() {
             return Ok(false);
@@ -471,8 +462,7 @@ impl Document {
                 let mut entries: Vec<(String, String)> = attrs
                     .iter()
                     .filter_map(|(name, value)| {
-                        Self::dataset_prop_name(name)
-                            .map(|prop| (prop, value.clone()))
+                        Self::dataset_prop_name(name).map(|prop| (prop, value.clone()))
                     })
                     .collect();
                 entries.sort();
@@ -676,7 +666,10 @@ impl Document {
     /// id is out-of-range or the node has no checked state
     /// (Task 33).
     pub fn node_checked(&self, id: DomNodeId) -> bool {
-        self.nodes.get(id.0).and_then(|node| node.checked).unwrap_or(false)
+        self.nodes
+            .get(id.0)
+            .and_then(|node| node.checked)
+            .unwrap_or(false)
     }
 
     /// Sets the `checked` status of node `id`. Returns `true` only
@@ -693,5 +686,4 @@ impl Document {
         node.checked = Some(checked);
         true
     }
-
 }

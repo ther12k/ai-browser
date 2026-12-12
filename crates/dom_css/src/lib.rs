@@ -8,8 +8,8 @@ mod arena;
 pub mod diagnostics;
 mod element;
 mod html_parser;
-mod semantic;
 pub mod selector;
+mod semantic;
 pub mod style_parser;
 mod traversal;
 
