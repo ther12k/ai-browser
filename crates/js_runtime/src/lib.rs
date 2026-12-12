@@ -1054,7 +1054,9 @@ fn build_event_object(
 /// `lastElementChild` accessors (Task 31), plus live read-only
 /// `parentElement` / `children` / `nextElementSibling` /
 /// `previousElementSibling` accessors (Task 27), plus
-/// `insertBefore` / `remove` (Task 28).
+/// `insertBefore` / `remove` (Task 28), and the live
+/// read/write `id` / `className` / `textContent` accessors
+/// (Task 32).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1218,6 +1220,199 @@ fn build_element_object(
     )
     .name(js_string!("get lastElementChild"))
     .length(0)
+    .constructor(false)
+    .build();
+    // The `id` / `className` / `textContent` accessors (Task 32)
+    // are built here with the traversal getters for the same
+    // reason: they need `context.realm()` before the
+    // `ObjectInitializer` borrows `context` mutably. Each is a live
+    // read/write accessor: the getter reads the live DOM at access
+    // time (a missing attribute, an out-of-range id, or no active
+    // document reads as `""` per the DOM spec), and the setter
+    // writes through the matching `dom_css` helper only when the
+    // value actually changes, marking the DOM dirty only for
+    // connected elements. All of them work on detached elements,
+    // consistent with `getAttribute` / `setAttribute` / `getText` /
+    // `setText` — only the dirty marking is gated on
+    // connectedness. Every access range-checks the arena index
+    // first, because `get_attribute` / `set_attribute` /
+    // `set_text_content` / `inner_text` index `nodes` directly
+    // (Task 30 noted the same for the attribute helpers).
+    let get_id = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let value = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    if id.0 >= doc.nodes.len() {
+                        String::new()
+                    } else {
+                        doc.get_attribute(id, "id").unwrap_or_default()
+                    }
+                }
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(value)))
+        }),
+    )
+    .name(js_string!("get id"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_id = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.id = val` (Task 32): a non-string value is a
+            // safe no-op (`arg_string_strict`, no `ToString`
+            // coercion). A same-value write is a no-op too, so
+            // assigning the current id never marks the DOM dirty.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            if id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::undefined());
+            }
+            let connected = unsafe { (*doc).is_connected(id) };
+            let previous = unsafe { (*doc).get_attribute(id, "id") };
+            if previous.as_deref() == Some(val.as_str()) {
+                return Ok(JsValue::undefined());
+            }
+            unsafe {
+                (*doc).set_attribute(id, "id".to_string(), val);
+            }
+            if connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set id"))
+    .length(1)
+    .constructor(false)
+    .build();
+    let get_class_name = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let value = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    if id.0 >= doc.nodes.len() {
+                        String::new()
+                    } else {
+                        doc.get_attribute(id, "class").unwrap_or_default()
+                    }
+                }
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(value)))
+        }),
+    )
+    .name(js_string!("get className"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_class_name = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.className = val` (Task 32): same rules as
+            // the `id` setter — non-string is a no-op, a
+            // same-value write is a no-op, and the DOM is marked
+            // dirty only for a real change on a connected element.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            if id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::undefined());
+            }
+            let connected = unsafe { (*doc).is_connected(id) };
+            let previous = unsafe { (*doc).get_attribute(id, "class") };
+            if previous.as_deref() == Some(val.as_str()) {
+                return Ok(JsValue::undefined());
+            }
+            unsafe {
+                (*doc).set_attribute(id, "class".to_string(), val);
+            }
+            if connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set className"))
+    .length(1)
+    .constructor(false)
+    .build();
+    let get_text_content = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let text = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    if id.0 >= doc.nodes.len() {
+                        String::new()
+                    } else {
+                        doc.inner_text(id)
+                    }
+                }
+                None => String::new(),
+            };
+            Ok(JsValue::from(JsString::from(text)))
+        }),
+    )
+    .name(js_string!("get textContent"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_text_content = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.textContent = val` (Task 32): same rules as
+            // the `id` setter, with the current text read through
+            // `inner_text` (the same helper as `getText`) and the
+            // write through `set_text_content`.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            if id.0 >= unsafe { (*doc).nodes.len() } {
+                return Ok(JsValue::undefined());
+            }
+            let connected = unsafe { (*doc).is_connected(id) };
+            let previous = unsafe { (*doc).inner_text(id) };
+            if previous == val {
+                return Ok(JsValue::undefined());
+            }
+            unsafe {
+                (*doc).set_text_content(id, val);
+            }
+            if connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set textContent"))
+    .length(1)
     .constructor(false)
     .build();
     let mut init = ObjectInitializer::new(context);
@@ -1817,6 +2012,27 @@ fn build_element_object(
         Some(get_last_element_child),
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read/write property accessors (Task 32): `id`,
+    // `className`, and `textContent` are writable (no READONLY),
+    // unlike the Task 27/30/31 read-only accessors above.
+    init.accessor(
+        js_string!("id"),
+        Some(get_id),
+        Some(set_id),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("className"),
+        Some(get_class_name),
+        Some(set_class_name),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("textContent"),
+        Some(get_text_content),
+        Some(set_text_content),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
 }
@@ -4005,6 +4221,117 @@ mod tests {
             )
             .expect("real insertBefore script must run");
         assert!(real, "a real insertBefore move must report dom_mutated");
+    }
+
+
+    #[test]
+    fn element_id_classname_and_textcontent_read_and_write_live() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\" class=\"card\"><p id=\"msg\">Initial</p></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Initial reads: a missing attribute reads as "" per the
+        // DOM spec; writes go through the properties and are
+        // visible via `getAttribute` and `getElementById` (Task 32).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let box = document.getElementById('box'); \
+                 let msg = document.getElementById('msg'); \
+                 if (box.id !== 'box') { throw new Error('box.id must be box'); } \
+                 if (box.className !== 'card') { throw new Error('box.className must be card'); } \
+                 if (msg.className !== '') { throw new Error('msg.className must be empty'); } \
+                 if (msg.textContent !== 'Initial') { throw new Error('msg.textContent must be Initial'); } \
+                 box.id = 'panel'; \
+                 box.className = 'card active'; \
+                 msg.textContent = 'Updated'; \
+                 if (box.id !== 'panel') { throw new Error('box.id must re-read as panel'); } \
+                 if (box.className !== 'card active') { throw new Error('box.className must re-read as card active'); } \
+                 if (msg.textContent !== 'Updated') { throw new Error('msg.textContent must re-read as Updated'); } \
+                 if (box.getAttribute('id') !== 'panel') { throw new Error('getAttribute id must be panel'); } \
+                 if (box.getAttribute('class') !== 'card active') { throw new Error('getAttribute class must be card active'); } \
+                 if (document.getElementById('panel') === null) { throw new Error('getElementById(panel) must resolve'); } \
+                 if (document.getElementById('panel').className !== 'card active') { throw new Error('getElementById(panel) must return the renamed box'); } \
+                 if (document.getElementById('box') !== null) { throw new Error('old id box must no longer resolve'); }",
+            )
+            .expect("id/className/textContent script must run");
+        assert!(mutated, "accessor writes must report dom_mutated");
+        // Same-value writes in a separate eval are no-ops and must
+        // not mark the DOM dirty (Task 32). `box2` is re-fetched by
+        // the new id, since `box.id` is now 'panel'; bindings are
+        // renamed because top-level `let` persists across
+        // `eval_script` calls (Tasks 29-31).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let box2 = document.getElementById('panel'); \
+                 let msg2 = document.getElementById('msg'); \
+                 box2.id = 'panel'; \
+                 box2.className = 'card active'; \
+                 msg2.textContent = 'Updated';",
+            )
+            .expect("same-value accessor script must run");
+        assert!(!mutated, "same-value writes must not mark dom_mutated");
+    }
+
+
+    #[test]
+    fn element_property_accessors_handle_invalid_and_detached_mutations() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\" class=\"card\"><p id=\"msg\">Initial</p></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Non-string assignments are safe no-ops: old values stay
+        // intact and the DOM is not marked dirty (Task 32).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let box = document.getElementById('box'); \
+                 let msg = document.getElementById('msg'); \
+                 box.id = 123; \
+                 box.className = null; \
+                 msg.textContent = 456; \
+                 if (box.id !== 'box') { throw new Error('box.id must stay box'); } \
+                 if (box.className !== 'card') { throw new Error('box.className must stay card'); } \
+                 if (msg.textContent !== 'Initial') { throw new Error('msg.textContent must stay Initial'); }",
+            )
+            .expect("invalid accessor script must run");
+        assert!(
+            !mutated,
+            "non-string writes must not mark dom_mutated"
+        );
+        // Accessors work on detached elements too, but mutations
+        // there never mark the DOM dirty (Task 32). The creation
+        // and the writes run in separate evals: `createElement`
+        // marks the DOM dirty unconditionally (pre-existing binding
+        // behaviour, like `setAttribute` in the Task 30 judgement
+        // call), so creating the ghost in the same eval would read
+        // `true` from the creation alone. The ghost is stashed on
+        // `globalThis.__ghost` (Task 29 pattern) and written in
+        // the next eval (`ghost2`, renamed because top-level `let`
+        // bindings persist across `eval_script` calls).
+        js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("create detached ghost script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let ghost2 = globalThis.__ghost; \
+                 ghost2.id = 'ghost'; \
+                 ghost2.className = 'hidden'; \
+                 ghost2.textContent = 'Shadow'; \
+                 if (ghost2.id !== 'ghost') { throw new Error('ghost.id must be ghost'); } \
+                 if (ghost2.className !== 'hidden') { throw new Error('ghost.className must be hidden'); } \
+                 if (ghost2.textContent !== 'Shadow') { throw new Error('ghost.textContent must be Shadow'); }",
+            )
+            .expect("detached accessor script must run");
+        assert!(
+            !mutated,
+            "detached writes must not mark dom_mutated"
+        );
     }
 
 }
