@@ -42,3 +42,8 @@ browser_shell. A human could take over but not interact.
   before and after. Workspace 182 → 188 tests, 0 warnings;
   redteam suite unchanged. Headed shell interaction remains
   unverified (no display in tests).
+- PR #65 review P2: `HumanScroll` in the renderer moved the
+  offset but presented no frame; it now pushes
+  DomEpochAdvanced + FramePresented like human click/key.
+  Tier 3 `human_scroll_presents_new_frame_to_shell` fails
+  pre-fix. Workspace 189 tests.

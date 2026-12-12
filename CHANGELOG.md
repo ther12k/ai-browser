@@ -11,7 +11,8 @@ move to a release section when merged via PR.
   (`HumanPointerClick` / `HumanKeyInput` / `HumanScroll` via
   new `send_human_scroll`); panel-consumed input stays
   isolated and the Take Over-triggering click never reaches
-  the page. Workspace 188 tests, 0 warnings.
+  the page. PR #65 review: human scroll now also presents a
+  new frame to the shell. Workspace 189 tests, 0 warnings.
 - Issue #47 (Dot audit): `ScrollToNode` now scrolls the
   target's layout box into view with a minimal offset change
   instead of dispatching focus; focus is left untouched.
