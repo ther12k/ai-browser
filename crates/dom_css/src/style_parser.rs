@@ -3,7 +3,13 @@
 //! style values. `layout` re-exports this module and keeps
 //! only the taffy adapter (`layout::style_parser::to_taffy_style`).
 //!
-//! Minimal inline-CSS parser for `style="..."` attributes.
+//! Stylesheet and inline-style parsing via Servo `cssparser`
+//! (PR #72): tokenization, qualified rules, at-rules, and
+//! declaration lists are spec-compliant CSS Syntax L3 with
+//! error recovery; declaration *values* stay raw strings that
+//! the existing `parse_length`/`parse_color`/... validators
+//! interpret, so value behaviour did not change in the swap.
+//! The cascade itself stays ours (no Stylo).
 //!
 //! Parses the subset of CSS needed to drive both taffy geometry and
 //! `ComputedVisualStyle`: display / flex-direction / width / height / padding /
@@ -214,13 +220,39 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
     }
 }
 
-/// Apply a `prop: value; ...` declaration block to a `ParsedStyle`.
-fn apply_declarations(style: &mut ParsedStyle, raw: &str) {
-    for decl in raw.split(';') {
-        let Some((prop, value)) = decl.split_once(':') else {
-            continue;
-        };
-        apply_declaration(style, prop, value);
+
+/// One `property: value` declaration, with `!important`
+/// already split off the value by the cssparser declaration
+/// parser. Values are raw token text (comments stripped,
+/// escapes decoded by the tokenizer); `apply_declaration`
+/// validates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CssDeclaration {
+    pub property: String,
+    pub value: String,
+    pub important: bool,
+}
+
+/// Parse a declaration list (`prop: value; ...`, the body of
+/// a rule block or an inline `style="..."` attribute) through
+/// cssparser, so inline styles and stylesheet rules share one
+/// declaration parser. Invalid declarations are skipped
+/// (CSS Syntax L3 error recovery); siblings still apply.
+pub fn parse_declaration_list(raw: &str) -> Vec<CssDeclaration> {
+    let mut input = cssparser::Parser::new(raw);
+    let mut parser = DeclarationListParser;
+    let mut out = Vec::new();
+    for item in cssparser::RuleBodyParser::new(&mut input, &mut parser) {
+        if let Ok(decl) = item {
+            out.push(decl);
+        }
+    }
+    out
+}
+
+fn apply_declarations(style: &mut ParsedStyle, decls: &[CssDeclaration]) {
+    for decl in decls {
+        apply_declaration(style, &decl.property, &decl.value);
     }
 }
 
@@ -234,7 +266,7 @@ pub fn parse_style(attrs: &HashMap<String, String>) -> ParsedStyle {
         .unwrap_or(false);
 
     if let Some(raw) = attrs.get("style") {
-        apply_declarations(&mut style, raw);
+        apply_declarations(&mut style, &parse_declaration_list(raw));
     }
     style
 }
@@ -247,76 +279,20 @@ pub struct CssRule {
     pub selector: CssSelector,
     pub specificity: (u32, u32, u32),
     pub order: usize,
-    pub declarations: Vec<(String, String)>,
+    pub declarations: Vec<CssDeclaration>,
 }
 
-/// A parsed `<style>` stylesheet (or several, concatenated in document
-/// order). Only simple selectors are recognised; complex selectors
-/// (descendant / child / sibling combinators, pseudo-classes, attribute
-/// selectors, compound selectors) and `@`-rules are ignored gracefully
-/// instead of panicking or failing the whole document.
+/// A parsed `<style>` stylesheet (or several, concatenated in
+/// document order). Only the unified selector grammar is
+/// recognised; complex selectors (combinators, pseudo-classes,
+/// attribute selectors) are skipped per-selector — valid
+/// siblings in the same selector list still apply (a
+/// deliberate deviation from CSS L3, which drops the whole
+/// list; see ADR-0064). Unsupported at-rules are skipped
+/// whole. Nothing here panics or fails the document.
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<CssRule>,
-}
-
-fn strip_css_comments(css: &str) -> String {
-    let bytes = css.as_bytes();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            // Unterminated comment: drop everything that follows.
-            match css[i + 2..].find("*/") {
-                Some(rel) => i += 2 + rel + 2,
-                None => break,
-            }
-        } else {
-            // Copy one UTF-8 char at a time so multi-byte text survives.
-            let ch_len = css[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            out.push_str(&css[i..i + ch_len]);
-            i += ch_len;
-        }
-    }
-    out
-}
-
-fn parse_declarations(raw: &str) -> Vec<(String, String)> {
-    raw.split(';')
-        .filter_map(|decl| {
-            let (prop, value) = decl.split_once(':')?;
-            let prop = prop.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if prop.is_empty() || value.is_empty() {
-                None
-            } else {
-                Some((prop, value))
-            }
-        })
-        .collect()
-}
-
-/// Find the first `;` or `{` in `text` that is not inside a single- or
-/// double-quoted string, returning its byte index and which one it is.
-/// A backslash escapes the next character inside a string.
-fn first_unquoted_terminator(text: &str) -> Option<(usize, u8)> {
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (idx, byte) in text.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, byte) {
-            (Some(_), b'\\') => escaped = true,
-            (Some(q), b) if b == q => quote = None,
-            (None, b'"') | (None, b'\'') => quote = Some(byte),
-            (None, b';') => return Some((idx, b';')),
-            (None, b'{') => return Some((idx, b'{')),
-            _ => {}
-        }
-    }
-    None
 }
 
 impl Stylesheet {
@@ -325,75 +301,17 @@ impl Stylesheet {
         Self::parse_all(std::slice::from_ref(&css.to_string()))
     }
 
-    /// Parse several `<style>` bodies in document order; later sheets
-    /// get later `order` values, so their rules win specificity ties.
+    /// Parse several `<style>` bodies in document order; later
+    /// sheets get later `order` values, so their rules win
+    /// specificity ties.
     pub fn parse_all(sheets: &[String]) -> Self {
+        let mut parser = SheetParser { order: 0 };
         let mut rules = Vec::new();
-        let mut order = 0usize;
         for sheet in sheets {
-            let cleaned = strip_css_comments(sheet);
-            let mut rest = cleaned.as_str();
-            loop {
-                // Consume unsupported statement-form at-rules
-                // (`@charset "utf-8";`, `@import "...";`) separately:
-                // without this, the text up to the next `{` is treated as
-                // one selector, so a valid rule following the at-rule is
-                // discarded with it. A `@`-rule whose prelude ends at `{`
-                // first is block-form (e.g. `@media { ... }`) and is left
-                // for the brace-matching skip below.
-                let trimmed = rest.trim_start();
-                if trimmed.starts_with('@') {
-                    if let Some((term_idx, b';')) = first_unquoted_terminator(trimmed) {
-                        rest = &trimmed[term_idx + 1..];
-                        continue;
-                    }
-                }
-                let Some(open) = rest.find('{') else {
-                    break;
-                };
-                let selector_text = &rest[..open];
-                // Find the matching close brace, counting nested braces
-                // so an `@`-rule block (e.g. `@media { ... }`) is
-                // skipped whole instead of leaking its inner rules.
-                let mut depth = 0usize;
-                let mut close = None;
-                for (idx, ch) in rest[open..].char_indices() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(open + idx);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(close) = close else {
-                    // Unterminated block: nothing more can be parsed.
-                    break;
-                };
-                let declarations_text = &rest[open + 1..close];
-                rest = &rest[close + 1..];
-                if selector_text.trim().starts_with('@') {
-                    continue;
-                }
-                let declarations = parse_declarations(declarations_text);
-                if declarations.is_empty() {
-                    continue;
-                }
-                for raw_sel in selector_text.split(',') {
-                    if let Some(selector) = CssSelector::parse(raw_sel) {
-                        let specificity = selector.specificity();
-                        rules.push(CssRule {
-                            selector,
-                            specificity,
-                            order,
-                            declarations: declarations.clone(),
-                        });
-                        order += 1;
-                    }
+            let mut input = cssparser::Parser::new(sheet);
+            for item in cssparser::StyleSheetParser::new(&mut input, &mut parser) {
+                if let Ok(mut parsed) = item {
+                    rules.append(&mut parsed);
                 }
             }
         }
@@ -406,10 +324,12 @@ pub fn parse_stylesheets(sheets: &[String]) -> Stylesheet {
     Stylesheet::parse_all(sheets)
 }
 
-/// Merge stylesheet rules with an element's inline `style="..."` into one
-/// `ParsedStyle`: matched rules apply in ascending `(specificity,
-/// source_order)` order, then inline declarations apply last (highest
-/// precedence). `tag` is the element's lowercase tag name.
+/// Merge stylesheet rules with an element's inline
+/// `style="..."` into one `ParsedStyle`. Precedence tiers,
+/// lowest to highest: normal stylesheet declarations (by
+/// specificity, then source order), normal inline, `!important`
+/// stylesheet (by specificity, then source order), `!important`
+/// inline. `tag` is the element's lowercase tag name.
 pub fn cascaded_style(
     tag: &str,
     attrs: &HashMap<String, String>,
@@ -427,23 +347,387 @@ pub fn cascaded_style(
         .unwrap_or_default();
     let id = attrs.get("id").map(|s| s.as_str());
 
-    let mut matched: Vec<((u32, u32, u32), usize, &(String, String))> = Vec::new();
+    // (tier, specificity, order, declaration); inline tiers use
+    // a dummy specificity and their position in the attribute.
+    let mut matched: Vec<(u8, (u32, u32, u32), usize, &CssDeclaration)> = Vec::new();
     for rule in &stylesheet.rules {
         if rule.selector.matches(tag, &classes, id) {
             for decl in &rule.declarations {
-                matched.push((rule.specificity, rule.order, decl));
+                let tier = if decl.important { 2 } else { 0 };
+                matched.push((tier, rule.specificity, rule.order, decl));
             }
         }
     }
-    matched.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (_, _, (prop, value)) in matched {
-        apply_declaration(&mut style, prop, value);
+    let inline = attrs
+        .get("style")
+        .map(|raw| parse_declaration_list(raw))
+        .unwrap_or_default();
+    for (idx, decl) in inline.iter().enumerate() {
+        let tier = if decl.important { 3 } else { 1 };
+        matched.push((tier, (0, 0, 0), idx, decl));
     }
-
-    if let Some(raw) = attrs.get("style") {
-        apply_declarations(&mut style, raw);
+    matched.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    for (_, _, _, decl) in matched {
+        apply_declaration(&mut style, &decl.property, &decl.value);
     }
     style
+}
+
+// --- cssparser integration (PR #72) ---
+//
+// cssparser owns tokenization and rule/declaration structure;
+// we own selectors, values, and the cascade. Declaration
+// values are reconstructed from tokens (comments dropped,
+// whitespace normalised to single spaces, function/block
+// contents recursed into), which is what makes braces inside
+// strings, comments inside declarations, and escapes behave
+// per CSS Syntax L3 instead of per ad-hoc scanner.
+
+/// Collect a declaration value from tokens until the
+/// delimited parser is exhausted, splitting off a trailing
+/// `!important`. `Err(())` for a bad string/url token or a
+/// malformed `!` tail (the declaration is then skipped).
+fn collect_value(input: &mut cssparser::Parser) -> Result<(String, bool), ()> {
+    let mut out = String::new();
+    loop {
+        let token = match input.next_including_whitespace_and_comments() {
+            Ok(t) => t.clone(),
+            Err(_) => return Ok((out.trim().to_string(), false)),
+        };
+        match token {
+            cssparser::Token::WhiteSpace(_) | cssparser::Token::Comment(_) => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            cssparser::Token::Delim('!') => {
+                // Only `! important` may follow; anything else
+                // invalidates the declaration.
+                input.skip_whitespace();
+                match input.next_including_whitespace_and_comments() {
+                    Ok(cssparser::Token::Ident(name))
+                        if name.eq_ignore_ascii_case("important") => {}
+                    _ => return Err(()),
+                }
+                input.skip_whitespace();
+                if input.next_including_whitespace_and_comments().is_ok() {
+                    return Err(());
+                }
+                return Ok((out.trim().to_string(), true));
+            }
+            cssparser::Token::Function(name) => {
+                out.push_str(&name);
+                out.push('(');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value(inner).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(')');
+            }
+            cssparser::Token::ParenthesisBlock => {
+                out.push('(');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value(inner).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(')');
+            }
+            cssparser::Token::SquareBracketBlock => {
+                out.push('[');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value(inner).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push(']');
+            }
+            cssparser::Token::CurlyBracketBlock => {
+                out.push('{');
+                let inner = input
+                    .parse_nested_block(|inner| {
+                        collect_value(inner).map_err(|_| {
+                            cssparser::ParseError::<()>::unexpected_token()
+                        })
+                    })
+                    .map_err(|_| ())?;
+                out.push_str(&inner.0);
+                out.push('}');
+            }
+            cssparser::Token::BadString(_) | cssparser::Token::BadUrl(_) => {
+                return Err(());
+            }
+            other => {
+                use cssparser::ToCss;
+                out.push_str(&other.to_css_string());
+            }
+        }
+    }
+}
+
+/// Declaration-list parser shared by rule blocks and inline
+/// styles. At-rules and nested qualified rules inside a
+/// declaration list are rejected (default trait impls), which
+/// is the error-recovery behaviour we want.
+struct DeclarationListParser;
+
+impl<'i> cssparser::DeclarationParser<'i> for DeclarationListParser {
+    type Declaration = CssDeclaration;
+    type Error = ();
+
+    fn parse_value(
+        &mut self,
+        name: cssparser::CowRcStr<'i>,
+        input: &mut cssparser::Parser<'i>,
+        _start: &cssparser::ParserState,
+    ) -> Result<CssDeclaration, cssparser::ParseError<()>> {
+        let (value, important) =
+            collect_value(input).map_err(|_| cssparser::ParseError::unexpected_token())?;
+        if value.is_empty() {
+            return Err(cssparser::ParseError::unexpected_token());
+        }
+        Ok(CssDeclaration {
+            property: name.to_ascii_lowercase(),
+            value,
+            important,
+        })
+    }
+}
+
+impl<'i> cssparser::AtRuleParser<'i> for DeclarationListParser {
+    type Prelude = ();
+    type AtRule = CssDeclaration;
+    type Error = ();
+}
+
+impl<'i> cssparser::QualifiedRuleParser<'i> for DeclarationListParser {
+    type Prelude = ();
+    type QualifiedRule = CssDeclaration;
+    type Error = ();
+}
+
+impl<'i> cssparser::RuleBodyItemParser<'i, CssDeclaration, ()> for DeclarationListParser {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+    fn parse_qualified(&self) -> bool {
+        false
+    }
+}
+
+/// One selector-list item from a rule prelude: either a parsed
+/// selector or the invalid head text (for diagnostics).
+enum SelectorItem {
+    Valid(CssSelector),
+    Invalid(String),
+}
+
+/// Build one selector from its prelude tokens. Interior
+/// whitespace means a combinator, which the unified grammar
+/// does not support yet; comments are ignored. Ident token
+/// values arrive escape-decoded from the tokenizer, so
+/// `.a\:b` and `.\63 afe` match the literal class names.
+fn selector_from_tokens(tokens: &[cssparser::Token]) -> SelectorItem {
+    let head = tokens
+        .iter()
+        .find_map(|t| match t {
+            cssparser::Token::Ident(name) => Some(name.to_string()),
+            cssparser::Token::IDHash(name) | cssparser::Token::Hash(name) => {
+                Some(format!("#{name}"))
+            }
+            cssparser::Token::Delim('.') => Some(".".to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let invalid = || SelectorItem::Invalid(head.clone());
+    // Trim leading/trailing whitespace; interior whitespace is
+    // a combinator (unsupported).
+    let mut toks: Vec<&cssparser::Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, cssparser::Token::Comment(_)))
+        .collect();
+    while matches!(toks.first(), Some(cssparser::Token::WhiteSpace(_))) {
+        toks.remove(0);
+    }
+    while matches!(toks.last(), Some(cssparser::Token::WhiteSpace(_))) {
+        toks.pop();
+    }
+    if toks
+        .iter()
+        .any(|t| matches!(t, cssparser::Token::WhiteSpace(_)))
+    {
+        return invalid();
+    }
+    let mut i = 0usize;
+    let mut tag: Option<String> = None;
+    let mut classes: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(cssparser::Token::Ident(name)) = toks.first() {
+        tag = Some(name.to_ascii_lowercase());
+        i = 1;
+    }
+    while i < toks.len() {
+        match toks[i] {
+            cssparser::Token::Delim('.') => match toks.get(i + 1) {
+                Some(cssparser::Token::Ident(name)) => {
+                    classes.push(name.to_string());
+                    i += 2;
+                }
+                _ => return invalid(),
+            },
+            cssparser::Token::IDHash(name) | cssparser::Token::Hash(name) => {
+                ids.push(name.to_string());
+                i += 1;
+            }
+            _ => return invalid(),
+        }
+    }
+    match CssSelector::from_parts(tag, classes, ids) {
+        Some(sel) => SelectorItem::Valid(sel),
+        None => invalid(),
+    }
+}
+
+/// Collect a qualified-rule prelude (selector list) as token
+/// groups split on top-level commas. Function/block tokens in
+/// the prelude (e.g. `:not(...)`) have their contents skipped
+/// by the tokenizer; the selector then fails to parse and is
+/// reported invalid, siblings unaffected.
+fn collect_selector_list(input: &mut cssparser::Parser) -> Vec<SelectorItem> {
+    let mut groups: Vec<Vec<cssparser::Token>> = vec![Vec::new()];
+    loop {
+        match input.next_including_whitespace_and_comments() {
+            Ok(cssparser::Token::Comma) => groups.push(Vec::new()),
+            Ok(token) => groups
+                .last_mut()
+                .expect("at least one group")
+                .push(token.clone()),
+            Err(_) => break,
+        }
+    }
+    groups.iter().map(|g| selector_from_tokens(g)).collect()
+}
+
+/// Collect an at-rule prelude as normalised text (for
+/// `@media` query parsing and diagnostic keys).
+fn collect_prelude_text(input: &mut cssparser::Parser) -> String {
+    collect_value(input).map(|(text, _)| text).unwrap_or_default()
+}
+
+enum AtPrelude {
+    /// `@charset`: silently ignored (the net layer owns
+    /// charset handling).
+    Charset,
+    /// Any other at-rule: skipped whole for now.
+    Unsupported(String),
+}
+
+/// Stylesheet rule parser: qualified rules become `CssRule`s
+/// (one per valid selector in the list); at-rules are skipped
+/// whole in this step.
+struct SheetParser {
+    order: usize,
+}
+
+impl<'i> cssparser::QualifiedRuleParser<'i> for SheetParser {
+    type Prelude = Vec<SelectorItem>;
+    type QualifiedRule = Vec<CssRule>;
+    type Error = ();
+
+    fn parse_prelude(
+        &mut self,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<SelectorItem>, cssparser::ParseError<()>> {
+        Ok(collect_selector_list(input))
+    }
+
+    fn parse_block(
+        &mut self,
+        prelude: Vec<SelectorItem>,
+        _start: &cssparser::ParserState,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
+        let mut decl_parser = DeclarationListParser;
+        let mut declarations = Vec::new();
+        for item in cssparser::RuleBodyParser::new(input, &mut decl_parser) {
+            if let Ok(decl) = item {
+                declarations.push(decl);
+            }
+        }
+        let mut rules = Vec::new();
+        for item in prelude {
+            // Invalid selectors are skipped; valid siblings in
+            // the list still apply (diagnostics land next step).
+            if let SelectorItem::Invalid(_head) = &item {
+                continue;
+            }
+            if let SelectorItem::Valid(selector) = item {
+                let specificity = selector.specificity();
+                rules.push(CssRule {
+                    selector,
+                    specificity,
+                    order: self.order,
+                    declarations: declarations.clone(),
+                });
+                self.order += 1;
+            }
+        }
+        Ok(rules)
+    }
+}
+
+impl<'i> cssparser::AtRuleParser<'i> for SheetParser {
+    type Prelude = AtPrelude;
+    type AtRule = Vec<CssRule>;
+    type Error = ();
+
+    fn parse_prelude(
+        &mut self,
+        name: cssparser::CowRcStr<'i>,
+        input: &mut cssparser::Parser<'i>,
+    ) -> Result<AtPrelude, cssparser::ParseError<()>> {
+        let _prelude_text = collect_prelude_text(input);
+        if name.eq_ignore_ascii_case("charset") {
+            Ok(AtPrelude::Charset)
+        } else {
+            Ok(AtPrelude::Unsupported(name.to_ascii_lowercase()))
+        }
+    }
+
+    fn rule_without_block(
+        &mut self,
+        prelude: AtPrelude,
+        _start: &cssparser::ParserState,
+    ) -> Result<Vec<CssRule>, ()> {
+        // `@charset` silent; other statement at-rules skipped
+        // (diagnostics land next step).
+        let _ = match prelude {
+            AtPrelude::Charset => None,
+            AtPrelude::Unsupported(name) => Some(name),
+        };
+        Ok(Vec::new())
+    }
+
+    fn parse_block(
+        &mut self,
+        _prelude: AtPrelude,
+        _start: &cssparser::ParserState,
+        _input: &mut cssparser::Parser<'i>,
+    ) -> Result<Vec<CssRule>, cssparser::ParseError<()>> {
+        // Unsupported at-rule block: skipped whole (the
+        // delimited parser discards the unconsumed remainder).
+        Ok(Vec::new())
+    }
 }
 
 /// Resolve inherited properties against the nearest resolved ancestor.

@@ -131,6 +131,17 @@ impl CssSelector {
             }
             i = next;
         }
+        CssSelector::from_parts(tag, classes, ids)
+    }
+
+    /// Build a selector from already-decoded components (the
+    /// cssparser prelude path, where ident tokens arrive
+    /// escape-decoded). `None` when there are no components.
+    pub(crate) fn from_parts(
+        tag: Option<String>,
+        classes: Vec<String>,
+        ids: Vec<String>,
+    ) -> Option<CssSelector> {
         let components = tag.is_some() as usize + classes.len() + ids.len();
         if components == 0 {
             return None;

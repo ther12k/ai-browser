@@ -819,3 +819,103 @@ fn query_selector_and_cascade_share_selector_grammar() {
     assert!(sheet.rules[0].selector.matches("div", &["card"], None));
     assert!(!sheet.rules[0].selector.matches("span", &["card"], None));
 }
+
+#[test]
+fn stylesheet_brace_inside_string_does_not_end_rule() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    // A `}` inside a quoted string must not close the block:
+    // the width after it still applies, and the next rule parses.
+    let sheet = Stylesheet::parse(
+        "div { content: \"} ; {\"; width: 44px; } p { width: 55px; }",
+    );
+    let attrs = HashMap::new();
+    assert_eq!(cascaded_style("div", &attrs, &sheet).width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(cascaded_style("p", &attrs, &sheet).width, Some(DimensionSpec::Length(55.0)));
+}
+
+#[test]
+fn stylesheet_comment_inside_declaration_is_ignored() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { width: /* wide */ 44px /* px */; /* height: 1px; */ height: 22px; }");
+    let style = cascaded_style("div", &HashMap::new(), &sheet);
+    assert_eq!(style.width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+}
+
+#[test]
+fn stylesheet_escaped_char_in_ident_is_decoded() {
+    // `.a\:b` is the class literally named `a:b`; `.\63 afe`
+    // is class `cafe`. Both must match via the cascade and
+    // via querySelector's string grammar.
+    let sheet = crate::style_parser::Stylesheet::parse(
+        r".a\:b { width: 11px; } .\63 afe { width: 22px; }",
+    );
+    assert_eq!(sheet.rules.len(), 2, "rules: {:?}", sheet.rules);
+    assert!(sheet.rules[0].selector.matches("div", &["a:b"], None));
+    assert!(sheet.rules[1].selector.matches("div", &["cafe"], None));
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div class=\"a:b\">x</div>",
+    );
+    assert!(doc.query_selector(r".a\:b").is_some());
+}
+
+#[test]
+fn stylesheet_unclosed_block_recovers_at_eof() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("div { width: 44px; height: 22px;");
+    let style = cascaded_style("div", &HashMap::new(), &sheet);
+    assert_eq!(style.width, Some(DimensionSpec::Length(44.0)));
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+}
+
+#[test]
+fn stylesheet_invalid_declaration_skipped_siblings_apply() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: ; height: 22px; bogus; color: #ff0000; }",
+    );
+    let style = cascaded_style("div", &HashMap::new(), &sheet);
+    assert_eq!(style.width, None);
+    assert_eq!(style.height, Some(DimensionSpec::Length(22.0)));
+    assert_eq!(style.color.map(|c| c.r), Some(255));
+}
+
+#[test]
+fn cascade_important_declaration_beats_inline_normal() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse("#cta { width: 160px !important; }");
+    let mut attrs = HashMap::new();
+    attrs.insert("id".to_string(), "cta".to_string());
+    attrs.insert("style".to_string(), "width: 42px".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet).width,
+        Some(DimensionSpec::Length(160.0)),
+        "stylesheet !important beats normal inline"
+    );
+    attrs.insert("style".to_string(), "width: 42px !important".to_string());
+    assert_eq!(
+        cascaded_style("button", &attrs, &sheet).width,
+        Some(DimensionSpec::Length(42.0)),
+        "inline !important beats stylesheet !important"
+    );
+}
+
+#[test]
+fn selector_list_one_invalid_keeps_valid_siblings() {
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    // Deliberate deviation from CSS L3 (whole list dropped):
+    // `a:link` is outside the grammar, `a` still applies.
+    let sheet = Stylesheet::parse("a:link, a { width: 33px; }");
+    assert_eq!(sheet.rules.len(), 1);
+    assert_eq!(
+        cascaded_style("a", &HashMap::new(), &sheet).width,
+        Some(DimensionSpec::Length(33.0))
+    );
+}

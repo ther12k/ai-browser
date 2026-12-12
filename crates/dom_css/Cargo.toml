@@ -8,3 +8,6 @@ license.workspace = true
 ipc_proto.workspace = true
 # WHATWG HTML5 parser (MIT OR Apache-2.0); dom_css only (PR #71).
 html5ever = "0.40"
+# Servo CSS tokenizer/parser (MPL-2.0); dom_css only (PR #72).
+# Tokenization + rule/declaration parsing only, no Stylo cascade.
+cssparser = "0.38"
