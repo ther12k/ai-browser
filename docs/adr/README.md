@@ -43,12 +43,15 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 
 | 0041 | Deep-clone sibling order + structural no-ops do not mark the DOM dirty (PR #8 review) | Accepted 2026-12-12 (Dot review of PR #8, no score; P2 clone order, P3 no-op dirty) |
 
+| 0042 | Cleared document title does not resurrect the cached value (PR #33 review) | Accepted 2026-12-12 (Dot review of PR #33, no score; P2 title cache) |
+
 ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
 in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31). ADRs 0022–0026
 landed in PR 6 (Tasks 32–36). ADRs 0027–0037 are reserved for
 Tasks 37–47 (PRs 7–9); 0038 was
 taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
-0041 by the PR #8 review fix, so the next free number is 0042.
+0041 by the PR #8 review fix, 0042 by the PR #33 review fix,
+so the next free number is 0043.
 
 ## How it works going forward
 

@@ -5,6 +5,16 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+- PR #33 review P2: clearing the live `<title>` element's text no
+  longer resurrects the cached `Document::title` value —
+  `document_title` falls back to the parsed-title field only until
+  a DOM edit materializes the title into the element
+  (`title_materialized` flag; `set_document_title` and
+  `set_text_content` on the title element keep the field in sync;
+  legacy `document.setTitle` routes through `set_document_title`).
+  Workspace 136 tests, 0 warnings.
+
 ### Added
 - Task 36: tag & class collection queries —
   `document.getElementsByTagName(name)` /
