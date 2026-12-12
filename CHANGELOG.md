@@ -6,6 +6,12 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #45 review P2: editing the active `<title>` element's
+  text node through `nodeValue` now refreshes the cached
+  document title, so `document.title` and
+  `document.getTitle()` agree after the edit; detached or
+  unrelated text nodes never touch the cache.
+  Workspace 174 tests, 0 warnings.
 - PR #44 review P2: classList tokens now split on ASCII
   whitespace only, matching token validation — a token
   containing a nonbreaking space round-trips through
@@ -38,6 +44,24 @@ move to a release section when merged via PR.
   Workspace 136 tests, 0 warnings.
 
 ### Added
+- Task 47: node value accessor — `nodeValue` live read/write
+  accessor in js_runtime over new dom_css helpers
+  (`text_node_value`, `set_text_node_value`); a string for
+  text nodes, `null` for elements / the document, writes
+  dirty only on real change to a connected node.
+  Workspace 173 tests, 0 warnings.
+- Task 46: text node creation — `document.createTextNode(text)`
+  in js_runtime over the new dom_css `create_text_node`
+  helper; strict string argument (non-string is a safe
+  no-op returning `null`), detached node with no semantic
+  role. Workspace 170 tests, 0 warnings.
+- Task 45: child/sibling node accessors —
+  `element.firstChild` / `lastChild` / `nextSibling` /
+  `previousSibling` live read-only accessors in js_runtime
+  over new dom_css helpers (`first_child`, `last_child`,
+  `next_sibling`, `previous_sibling`); raw children list, so
+  text nodes are included; detached receivers read `null`.
+  Workspace 167 tests, 0 warnings.
 - Task 44: class list API — `element.classList`
   (`add` / `remove` / `toggle` / `contains`) in js_runtime over
   new dom_css helpers (`valid_class_token`, `class_list_*`);

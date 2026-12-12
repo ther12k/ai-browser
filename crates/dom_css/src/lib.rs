@@ -361,6 +361,66 @@ impl Document {
         None
     }
 
+    /// Next sibling of `id` in the parent's RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `next_element_sibling` (Task 27), which skips text nodes.
+    /// `None` when `id` is out-of-range, not an element,
+    /// disconnected, has no parent, or is already the last child.
+    /// The parent index is range-checked, so a corrupted parent
+    /// link can never panic.
+    pub fn next_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut seen_self = false;
+        for &child in &self.nodes[parent.0].children {
+            if seen_self && child.0 < self.nodes.len() {
+                return Some(child);
+            }
+            if child == id {
+                seen_self = true;
+            }
+        }
+        None
+    }
+
+    /// Previous sibling of `id` in the parent's RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `previous_element_sibling` (Task 27), which skips text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// disconnected, has no parent, or is already the first child.
+    /// The parent index is range-checked, so a corrupted parent
+    /// link can never panic.
+    pub fn previous_sibling(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id.0].parent?;
+        if parent.0 >= self.nodes.len() {
+            return None;
+        }
+        let mut prev = None;
+        for &child in &self.nodes[parent.0].children {
+            if child == id {
+                return prev;
+            }
+            if child.0 < self.nodes.len() {
+                prev = Some(child);
+            }
+        }
+        None
+    }
+
     /// Whether connected node `target` is `ancestor` itself or a
     /// descendant of it (Task 31). `false` when either id is
     /// out-of-range or disconnected, so a detached subtree never
@@ -421,6 +481,49 @@ impl Document {
                 child.0 < self.nodes.len()
                     && matches!(self.nodes[child.0].kind, NodeKind::Element { .. })
             })
+    }
+
+    /// First direct child of `id` in the RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `first_element_child` (Task 31), which skips leading text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// detached (`!is_connected`), or has no child. Child indices
+    /// are range-checked, so a corrupted children list can never
+    /// panic.
+    pub fn first_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| child.0 < self.nodes.len())
+    }
+
+    /// Last direct child of `id` in the RAW children list,
+    /// including text nodes (Task 45) — unlike
+    /// `last_element_child` (Task 31), which skips trailing text
+    /// nodes. `None` when `id` is out-of-range, not an element,
+    /// detached, or has no child. Child indices are
+    /// range-checked, so a corrupted children list can never
+    /// panic.
+    pub fn last_child(&self, id: DomNodeId) -> Option<DomNodeId> {
+        if !self.is_connected(id) {
+            return None;
+        }
+        if !matches!(self.nodes[id.0].kind, NodeKind::Element { .. }) {
+            return None;
+        }
+        self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| child.0 < self.nodes.len())
     }
 
     /// First direct child of the document root that is an element
@@ -1182,6 +1285,59 @@ impl Document {
         true
     }
 
+    /// Returns the text of text node `id`, or `None` if the id is
+    /// out-of-range or the node is not a text node (element,
+    /// document, or anything else). This is the DOM `nodeValue`
+    /// read — it is NOT the form-control `value` of `node_value`
+    /// (Task 33), which lives in the separate `DomNode.value`
+    /// field; the two must never be confused. Read-only, never
+    /// a panic (Task 47).
+    pub fn text_node_value(&self, id: DomNodeId) -> Option<String> {
+        match self.nodes.get(id.0)?.kind {
+            NodeKind::Text(ref text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Sets the text of text node `id`. Returns `true` only if
+    /// the node is a text node AND its text actually changed;
+    /// `false` without mutation for out-of-range ids, non-text
+    /// nodes, or a same-value write. No `is_connected` gate is
+    /// required here (consistent with the Task 37/44 mutation
+    /// helpers): the mutation works on detached nodes too, and
+    /// the JS binding decides separately whether that dirties
+    /// the DOM. Never a panic (Task 47).
+    pub fn set_text_node_value(&mut self, id: DomNodeId, text: &str) -> bool {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return false;
+        };
+        let parent = node.parent;
+        match &mut node.kind {
+            NodeKind::Text(current) => {
+                if current == text {
+                    return false;
+                }
+                *current = text.to_string();
+            }
+            _ => return false,
+        }
+        // Keep the cached tab/snapshot title in sync when the
+        // edited text node belongs to the document's current
+        // <title> element (PR #45 review P2), mirroring
+        // `set_text_content`: `document.title` reads the element
+        // while `document.getTitle()` reads the cached field, so
+        // both must agree after the edit. Detached or unrelated
+        // text nodes never touch the cache — `title_element`
+        // only returns a connected title.
+        if let Some(parent) = parent {
+            if self.is_current_title_element(parent) {
+                self.title = self.inner_text(parent);
+                self.title_materialized = true;
+            }
+        }
+        true
+    }
+
     /// Returns the `checked` status of node `id`, or `false` if the
     /// id is out-of-range or the node has no checked state
     /// (Task 33).
@@ -1240,6 +1396,34 @@ impl Document {
             role,
             value: None,
             checked,
+            focused: false,
+        });
+        id
+    }
+
+    /// Allocates a new text node that is not attached to any parent:
+    /// it lives only in the arena until `append_child` (or
+    /// `insert_before` / `prepend` / `append`) attaches it. Follows
+    /// the `create_detached_element` allocation pattern (arena
+    /// push, fresh `DomNodeId`, `focused: false`) — but a text node
+    /// has no tag to infer a semantic role from and no parent to
+    /// condition a role on (contrast `append_text`, which assigns
+    /// `SemanticRole::Text` only when the parent has no role and
+    /// the text is non-empty), so it carries no `agent_id` and no
+    /// `role`: it contributes to snapshots through its ancestors'
+    /// `inner_text`, not as a standalone `SemanticNode`. Detached
+    /// nodes never reuse an id.
+    pub fn create_text_node(&mut self, text: &str) -> DomNodeId {
+        let id = DomNodeId(self.nodes.len());
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Text(text.to_string()),
+            agent_id: None,
+            role: None,
+            value: None,
+            checked: None,
             focused: false,
         });
         id

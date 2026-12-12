@@ -808,7 +808,8 @@ fn build_js_array(
 }
 
 /// Minimal `document` host object backed by the bridge's active
-/// document: `getElementById`, `createElement`, `querySelector`,
+/// document: `getElementById`, `createElement`, `createTextNode`
+/// (Task 46), `querySelector`,
 /// `querySelectorAll` (Task 25), `getElementsByTagName` /
 /// `getElementsByClassName` (Task 36), `setTitle` / `getTitle`,
 /// plus the live read-only `documentElement` / `body` accessors
@@ -984,6 +985,32 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             Ok(build_element_object(ctx, bridge, node_id).into())
         }),
         js_string!("createElement"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // `document.createTextNode` (Task 46): a non-string
+            // or missing argument is a safe no-op returning
+            // `null` without creating a node — never `ToString`
+            // coercion (`arg_string_strict`). An empty string is
+            // a valid argument and creates an empty text node.
+            let Some(text) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let node_id = unsafe { (*doc).create_text_node(&text) };
+            // Same dirty rule as `document.createElement`
+            // (Task 17), verified in code: `bridge.mutated` is
+            // marked unconditionally, even though the new node
+            // is detached.
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, node_id).into())
+        }),
+        js_string!("createTextNode"),
         1,
     );
     init.function(
@@ -1300,7 +1327,12 @@ fn build_event_object(
 /// `nodeName` accessors (Task 42),
 /// plus `focus` / `blur` (Task 43),
 /// plus the live read-only `classList` accessor with
-/// `add` / `remove` / `toggle` / `contains` (Task 44).
+/// `add` / `remove` / `toggle` / `contains` (Task 44),
+/// plus the live read-only `firstChild` / `lastChild` /
+/// `nextSibling` / `previousSibling` accessors, including text
+/// nodes (Task 45),
+/// plus the live read/write `nodeValue` accessor — a string for
+/// text nodes, `null` for elements / the document (Task 47).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1999,6 +2031,166 @@ fn build_element_object(
     )
     .name(js_string!("get classList"))
     .length(0)
+    .constructor(false)
+    .build();
+    // The `firstChild` / `lastChild` / `nextSibling` /
+    // `previousSibling` getters (Task 45) are built here with the
+    // traversal getters for the same reason: they need
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. Unlike `firstElementChild` /
+    // `lastElementChild` (Task 31) and `nextElementSibling` /
+    // `previousElementSibling` (Task 27), they read the RAW
+    // children list and so return text nodes as well as elements
+    // — a text node reads as a handle built by
+    // `build_element_object`, which is safe for text ids (every
+    // getter range-checks, the dom helpers no-op for
+    // non-elements, `nodeType` is 3, `nodeName` is `""`). Each
+    // reads the live DOM at access time and returns the node, or
+    // `null` with no active document / when there is no such node
+    // / when this element is detached — never a panic.
+    let get_first_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.first_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get firstChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_last_child = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.last_child(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get lastChild"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_next_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.next_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get nextSibling"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_previous_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.previous_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get previousSibling"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // The `nodeValue` accessor (Task 47) is built here with the
+    // Task 32/33 accessors for the same reason: it needs
+    // `context.realm()` before the `ObjectInitializer` borrows
+    // `context` mutably. It is a live read/write accessor (getter
+    // + setter), NOT read-only — following the Task 33
+    // `value` / `checked` pattern, not the Task 42 read-only
+    // pattern. The getter reads the live DOM at access time and
+    // returns the text of a text node, or `null` for elements /
+    // the document / no active document (standard DOM: `nodeValue`
+    // is a string for text nodes and `null` for elements).
+    // The setter writes through the matching `dom_css` helper,
+    // which returns `true` only when the text actually changed,
+    // so a same-value write never marks the DOM dirty; setting
+    // on an element or the document is a safe no-op (the helper
+    // returns `false`). Both work on detached nodes — only the
+    // dirty marking is gated on connectedness. The `dom_css`
+    // helpers range-check the arena index themselves
+    // (`text_node_value` / `set_text_node_value`, plus
+    // `is_connected`), so a stale handle can never panic.
+    let get_node_value = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let value = match bridge.active_doc() {
+                Some(doc) => {
+                    let doc = unsafe { &*doc };
+                    doc.text_node_value(id)
+                }
+                None => None,
+            };
+            match value {
+                Some(text) => Ok(JsValue::from(JsString::from(text))),
+                None => Ok(JsValue::null()),
+            }
+        }),
+    )
+    .name(js_string!("get nodeValue"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_node_value = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `node.nodeValue = val` (Task 47): a non-string value
+            // is a safe no-op (`arg_string_strict`, no `ToString`
+            // coercion). The `dom_css` helper reports whether the
+            // text actually changed, so the DOM is marked dirty
+            // only for a real change on a connected node.
+            let Some(val) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::undefined());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::undefined());
+            };
+            let connected = unsafe { (*doc).is_connected(id) };
+            let changed = unsafe { (*doc).set_text_node_value(id, &val) };
+            if changed && connected {
+                bridge.mutated.set(true);
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set nodeValue"))
+    .length(1)
     .constructor(false)
     .build();
     let mut init = ObjectInitializer::new(context);
@@ -3021,6 +3213,35 @@ fn build_element_object(
         None,
         Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
+    // Live read-only child/sibling accessors (Task 45):
+    // `firstChild` / `lastChild` / `nextSibling` /
+    // `previousSibling` read the RAW children list at access
+    // time, so they return text nodes as well as elements —
+    // unlike the Task 27/31 element-only accessors above.
+    init.accessor(
+        js_string!("firstChild"),
+        Some(get_first_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("lastChild"),
+        Some(get_last_child),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("nextSibling"),
+        Some(get_next_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("previousSibling"),
+        Some(get_previous_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
     // Live read/write property accessors (Task 32): `id`,
     // `className`, and `textContent` are writable (no READONLY),
     // unlike the Task 27/30/31 read-only accessors above.
@@ -3055,6 +3276,17 @@ fn build_element_object(
         js_string!("checked"),
         Some(get_checked),
         Some(set_checked),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Live read/write property accessor (Task 47): `nodeValue`
+    // is writable (no READONLY), like the Task 32/33 accessors
+    // above. It reads and writes text-node values only;
+    // elements and the document read as `null` and ignore
+    // writes (the `dom_css` helper returns `false` for them).
+    init.accessor(
+        js_string!("nodeValue"),
+        Some(get_node_value),
+        Some(set_node_value),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.accessor(
@@ -6971,5 +7203,370 @@ mod tests {
         assert!(mutated, "classList NBSP mutations must mark dom_mutated");
     }
 
+
+
+    #[test]
+    fn element_first_child_last_child_next_sibling_previous_sibling_include_text_nodes() {
+        let mut doc = doc_with("<div id=\"wrap\">Hello<span id=\"a\">A</span>World<b id=\"b\">B</b>!</div><div id=\"box\"><span id=\"s1\">x</span><span id=\"s2\">y</span></div>");
+        let mut js = JsRuntime::new(100_000);
+        // The accessors read the RAW children list, so text
+        // nodes appear as siblings and boundary children
+        // (Task 45) — unlike the Task 27/31 element-only
+        // traversal. The DOM is written with no whitespace
+        // between tags, and `parse_simple_html` drops
+        // whitespace-only text chunks anyway, so no stray
+        // whitespace text nodes can appear. Only `nodeType`
+        // is asserted on text nodes (`nodeName` is `""` for
+        // them, not `"#text"`); `nodeName` is asserted only on
+        // element children. Pure reads, so the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 if (wrap.firstChild.nodeType !== 3) { throw new Error('wrap.firstChild must be a text node (Hello)'); } \
+                 if (wrap.lastChild.nodeType !== 3) { throw new Error('wrap.lastChild must be a text node (!)'); } \
+                 const a = document.getElementById('a'); \
+                 if (a.previousSibling.nodeType !== 3) { throw new Error('a.previousSibling must be a text node (Hello)'); } \
+                 if (a.nextSibling.nodeType !== 3) { throw new Error('a.nextSibling must be a text node (World)'); } \
+                 const b = document.getElementById('b'); \
+                 if (b.previousSibling.nodeType !== 3) { throw new Error('b.previousSibling must be a text node (World)'); } \
+                 if (b.nextSibling.nodeType !== 3) { throw new Error('b.nextSibling must be a text node (!)'); } \
+                 if (a.firstChild.nodeType !== 3) { throw new Error('a.firstChild must be a text node (A)'); } \
+                 const box = document.getElementById('box'); \
+                 if (box.firstChild.nodeType !== 1) { throw new Error('box.firstChild must be an element'); } \
+                 if (box.firstChild.nodeName !== 'SPAN') { throw new Error('box.firstChild must be SPAN'); } \
+                 const s1 = document.getElementById('s1'); \
+                 if (s1.nextSibling.nodeType !== 1) { throw new Error('s1.nextSibling must be an element'); } \
+                 if (s1.nextSibling.nodeName !== 'SPAN') { throw new Error('s1.nextSibling must be SPAN'); } \
+                 const s2 = document.getElementById('s2'); \
+                 if (s1.previousSibling !== null) { throw new Error('s1.previousSibling must be null (first child)'); } \
+                 if (s2.nextSibling !== null) { throw new Error('s2.nextSibling must be null (last child)'); }",
+            )
+            .expect("firstChild/lastChild/nextSibling/previousSibling script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild/nextSibling/previousSibling must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn element_sibling_and_child_accessors_ignore_detached_nodes() {
+        let mut doc = doc_with("<div id=\"wrap\"><div id=\"empty\"></div></div>");
+        let mut js = JsRuntime::new(100_000);
+        // A detached ghost div with a real child span is
+        // created in one eval and stashed on `globalThis`
+        // (Tasks 30/32 split-eval pattern). Its accessors
+        // must all read `null`: the Task 27 contract says a
+        // detached subtree never leaks its tree relations,
+        // even though the child really exists in the arena.
+        js.eval_script(
+            &mut doc,
+            "const ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             const inner = document.createElement('span'); \
+             ghost.appendChild(inner); \
+             globalThis.__ghost = ghost;",
+        )
+        .expect("ghost creation script must run");
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 if (ghost2.firstChild !== null) { throw new Error('detached ghost.firstChild must be null'); } \
+                 if (ghost2.lastChild !== null) { throw new Error('detached ghost.lastChild must be null'); } \
+                 if (ghost2.nextSibling !== null) { throw new Error('detached ghost.nextSibling must be null'); } \
+                 if (ghost2.previousSibling !== null) { throw new Error('detached ghost.previousSibling must be null'); }",
+            )
+            .expect("detached ghost child/sibling script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild/nextSibling/previousSibling on a detached element must not mark dom_mutated"
+        );
+        // An empty connected element has no children at all:
+        // both boundary accessors read `null`, cleanly.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const empty = document.getElementById('empty'); \
+                 if (empty.firstChild !== null) { throw new Error('empty.firstChild must be null'); } \
+                 if (empty.lastChild !== null) { throw new Error('empty.lastChild must be null'); }",
+            )
+            .expect("empty element child script must run");
+        assert!(
+            !mutated,
+            "reading firstChild/lastChild on an empty element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn document_create_text_node_creates_detached_text_nodes() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\"><span id=\"kid\">Kid</span></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // `document.createTextNode` creates a detached text node:
+        // `nodeType` 3, `nodeName` '' (Task 45: not '#text'),
+        // `isConnected` false. Creating a node marks the DOM
+        // dirty unconditionally (same rule as `createElement`,
+        // Task 17, verified in code), so this eval asserts
+        // `dom_mutated == true`, never `false`.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const t = document.createTextNode('Hello'); \
+                 if (t === null) { throw new Error('createTextNode must return a handle'); } \
+                 if (t.nodeType !== 3) { throw new Error('text node.nodeType must be 3'); } \
+                 if (t.nodeName !== '') { throw new Error('text node.nodeName must be empty'); } \
+                 if (t.isConnected !== false) { throw new Error('new text node must be detached'); }",
+            )
+            .expect("createTextNode script must run");
+        assert!(
+            mutated,
+            "document.createTextNode must mark dom_mutated (same rule as createElement)"
+        );
+        // An empty string is a valid argument: it creates an
+        // empty text node (nodeType 3), not `null`.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const empty = document.createTextNode(''); \
+                 if (empty === null) { throw new Error('createTextNode(\"\") must return a handle'); } \
+                 if (empty.nodeType !== 3) { throw new Error('empty text node.nodeType must be 3'); }",
+            )
+            .expect("createTextNode('') script must run");
+        assert!(
+            mutated,
+            "document.createTextNode('') must mark dom_mutated"
+        );
+        // Appending the new text node to the connected #wrap
+        // attaches it: `isConnected` becomes true, and
+        // `wrap.textContent` gains the new text — `inner_text`
+        // (Task 32) joins sibling text with a single space, so
+        // the result is 'Kid World', not 'KidWorld' (verified
+        // in `collect_text` before writing the assertion).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const t2 = document.createTextNode('World'); \
+                 const wrap = document.getElementById('wrap'); \
+                 wrap.appendChild(t2); \
+                 if (t2.isConnected !== true) { throw new Error('appended text node must be connected'); } \
+                 if (wrap.textContent !== 'Kid World') { throw new Error('wrap.textContent must be Kid World, got ' + wrap.textContent); }",
+            )
+            .expect("append text node script must run");
+        assert!(
+            mutated,
+            "appending a text node to a connected element must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn document_create_text_node_rejects_non_string_arguments() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\">Hi</div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Non-string and missing arguments are safe no-ops
+        // returning `null` without creating a node — and this
+        // eval creates nothing, so the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "if (document.createTextNode(123) !== null) { throw new Error('createTextNode(123) must be null'); } \
+                 if (document.createTextNode(null) !== null) { throw new Error('createTextNode(null) must be null'); } \
+                 if (document.createTextNode() !== null) { throw new Error('createTextNode() must be null'); }",
+            )
+            .expect("createTextNode invalid args script must run");
+        assert!(
+            !mutated,
+            "createTextNode with non-string/missing args must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn node_value_reads_and_writes_text_nodes_only() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\">Hello<span id=\"a\">A</span></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Reads only: the text node reads its text, elements read
+        // `null` (standard DOM), and `textContent` joins sibling
+        // text with a single space (`collect_text`, Task 32) —
+        // 'Hello A', not 'HelloA' (verified in code before
+        // writing the assertion). Nothing mutates, so the DOM
+        // stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 const a = document.getElementById('a'); \
+                 if (wrap.firstChild.nodeValue !== 'Hello') { throw new Error('wrap.firstChild.nodeValue must be Hello, got ' + wrap.firstChild.nodeValue); } \
+                 if (wrap.nodeValue !== null) { throw new Error('wrap.nodeValue must be null'); } \
+                 if (a.nodeValue !== null) { throw new Error('a.nodeValue must be null'); } \
+                 if (a.firstChild.nodeValue !== 'A') { throw new Error('a.firstChild.nodeValue must be A'); } \
+                 if (wrap.textContent !== 'Hello A') { throw new Error('wrap.textContent must be Hello A, got ' + wrap.textContent); }",
+            )
+            .expect("nodeValue read script must run");
+        assert!(
+            !mutated,
+            "reading nodeValue must not mark dom_mutated"
+        );
+        // Writing a new value to the connected text node changes
+        // the text and marks the DOM dirty; `textContent` tracks
+        // the change ('Hi A').
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap2 = document.getElementById('wrap'); \
+                 wrap2.firstChild.nodeValue = 'Hi'; \
+                 if (wrap2.firstChild.nodeValue !== 'Hi') { throw new Error('wrap.firstChild.nodeValue must be Hi after the write'); } \
+                 if (wrap2.textContent !== 'Hi A') { throw new Error('wrap.textContent must be Hi A after the write, got ' + wrap2.textContent); }",
+            )
+            .expect("nodeValue write script must run");
+        assert!(
+            mutated,
+            "writing nodeValue on a connected text node must mark dom_mutated"
+        );
+        // Writing the same value again is a no-op (helper returns
+        // `false`), so the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap3 = document.getElementById('wrap'); \
+                 wrap3.firstChild.nodeValue = 'Hi'; \
+                 if (wrap3.firstChild.nodeValue !== 'Hi') { throw new Error('wrap.firstChild.nodeValue must stay Hi'); }",
+            )
+            .expect("nodeValue same-value script must run");
+        assert!(
+            !mutated,
+            "writing the same nodeValue must not mark dom_mutated"
+        );
+        // Setting `nodeValue` on an element is a safe no-op (the
+        // helper returns `false` for non-text nodes): it stays
+        // `null` and the DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap4 = document.getElementById('wrap'); \
+                 wrap4.nodeValue = 'x'; \
+                 if (wrap4.nodeValue !== null) { throw new Error('wrap.nodeValue must stay null after a set on an element'); } \
+                 if (wrap4.textContent !== 'Hi A') { throw new Error('wrap.textContent must stay Hi A, got ' + wrap4.textContent); }",
+            )
+            .expect("nodeValue element-set script must run");
+        assert!(
+            !mutated,
+            "setting nodeValue on an element must not mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn node_value_ignores_non_string_and_detached_nodes() {
+        let mut doc =
+            doc_with("<html><body><div id=\"wrap\">Hello<span id=\"a\">A</span></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // Non-string arguments are safe no-ops (`arg_string_strict`,
+        // no `ToString` coercion): the text keeps its value and the
+        // DOM stays clean.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const wrap = document.getElementById('wrap'); \
+                 const t = wrap.firstChild; \
+                 t.nodeValue = 123; \
+                 if (t.nodeValue !== 'Hello') { throw new Error('nodeValue = 123 must be a safe no-op'); } \
+                 t.nodeValue = null; \
+                 if (t.nodeValue !== 'Hello') { throw new Error('nodeValue = null must be a safe no-op'); }",
+            )
+            .expect("nodeValue non-string script must run");
+        assert!(
+            !mutated,
+            "setting nodeValue to a non-string must not mark dom_mutated"
+        );
+        // A detached text node (split-eval + `globalThis` pattern,
+        // Tasks 30/32/33/42): it reads its text, and writing a new
+        // value sticks in the detached subtree — but the DOM stays
+        // clean, because the dirty marking is gated on
+        // connectedness. Creating the node marks the DOM dirty
+        // unconditionally (same rule as `createElement`, Task 17),
+        // so this eval asserts `dom_mutated == true`.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost = document.createTextNode('Ghost'); \
+                 globalThis.__ghost = ghost; \
+                 if (ghost.nodeValue !== 'Ghost') { throw new Error('detached text node nodeValue must be Ghost'); }",
+            )
+            .expect("create detached text node script must run");
+        assert!(
+            mutated,
+            "document.createTextNode must mark dom_mutated"
+        );
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost2 = globalThis.__ghost; \
+                 ghost2.nodeValue = 'Boo'; \
+                 if (ghost2.nodeValue !== 'Boo') { throw new Error('detached nodeValue write must stick, got ' + ghost2.nodeValue); }",
+            )
+            .expect("detached nodeValue write script must run");
+        assert!(
+            !mutated,
+            "writing nodeValue on a detached text node must not mark dom_mutated"
+        );
+        // Attaching the ghost to the connected #wrap proves the
+        // detached mutation really happened (Task 39/40 pattern):
+        // `textContent` joins sibling text with a single space
+        // (`collect_text`, Task 32), so the result is 'Hello A
+        // Boo' (verified in code before writing the assertion).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const ghost3 = globalThis.__ghost; \
+                 const wrap2 = document.getElementById('wrap'); \
+                 wrap2.appendChild(ghost3); \
+                 if (wrap2.textContent !== 'Hello A Boo') { throw new Error('wrap.textContent must be Hello A Boo after attaching the ghost, got ' + wrap2.textContent); }",
+            )
+            .expect("attach ghost script must run");
+        assert!(
+            mutated,
+            "appending the ghost text node must mark dom_mutated"
+        );
+    }
+
+
+    #[test]
+    fn node_value_edit_on_active_title_text_syncs_cached_title() {
+        let mut doc = doc_with(
+            "<html><head><title>Initial</title></head><body><p id=\"p\">Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Materialize the title into a text node first (the parsed
+        // title lives only in the cached field until then).
+        js.eval_script(&mut doc, "document.title = 'Materialized';")
+            .expect("materialize title script must run");
+        // Editing the active title's text node through `nodeValue`
+        // must refresh the cached field too, so both readers agree
+        // (PR #45 review P2): `document.title` reads the element,
+        // `document.getTitle()` reads the cached field.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "const titleEl = document.getElementsByTagName('title')[0]; \
+                 titleEl.firstChild.nodeValue = 'Edited'; \
+                 if (document.title !== 'Edited') { throw new Error('document.title must be Edited'); } \
+                 if (document.getTitle() !== 'Edited') { throw new Error('getTitle must be Edited after nodeValue edit'); }",
+            )
+            .expect("title nodeValue edit script must run");
+        assert!(mutated, "title text edit must mark dom_mutated");
+        // An unrelated text-node edit must not touch the cache.
+        js.eval_script(
+            &mut doc,
+            "document.getElementById('p').firstChild.nodeValue = 'Bye'; \
+             if (document.getTitle() !== 'Edited') { throw new Error('unrelated edit must not change cached title'); }",
+        )
+        .expect("unrelated nodeValue edit script must run");
+    }
 
 }
