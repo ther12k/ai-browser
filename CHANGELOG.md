@@ -6,6 +6,40 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Occlusion-aware hit-testing bound to DomEpoch (PR4,
+  ADR-0068): `pointer-events` parses in `dom_css`
+  (inherited, explicit `auto` re-enables); opaque
+  surfaces (background alpha × effective opacity ≥
+  0.95, default-filled controls, img/canvas/video,
+  top-layer) are separated from pointer blocking (every
+  painted box not `pointer-events: none` /
+  `visibility: hidden`, transparent and `opacity: 0`
+  overlays included), so a plain overlay div now
+  occludes and blocks agent actions as it blocks a
+  human. New `layout::actionability` check bound to
+  `LayoutTree.epoch` fails closed (stale epoch, missing/
+  NaN/no-hit) and picks a deterministic click point;
+  `SemanticNode` carries `actionable` + id-only
+  `occluded_by`, policy hard-denies non-actionable
+  Click/TypeText/SelectOption/Focus before IPC
+  (ScrollToNode exempt, partial occlusion still
+  confirms), and the renderer re-checks at dispatch
+  with new `NodeHidden`/`NodeDisabled`/`NodeClipped`
+  errors. Human clicks resolve through the topmost box
+  to the nearest interactive ancestor. Golden fixture
+  `occlusion` added; existing baselines promoted only
+  for the snapshot text gaining `actionable`/
+  `occluded_by` (geometry/raster unchanged). 32 new
+  tests; workspace 373 -> 405 tests.
+
+### Fixed
+- Agent clicks no longer pass through overlay divs, and
+  TypeText/SelectOption/Focus get the same occlusion
+  check as Click (SPEC G12/G13). ScrollToNode refuses
+  display-none/hidden targets instead of scrolling to a
+  stale box.
+
+### Added
 - Positioning + stacking + deterministic paint order
   (PR3, ADR-0067): `inset` longhands/shorthand and
   `isolation` parse in `dom_css`; relative offsets shift
