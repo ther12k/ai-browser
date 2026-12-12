@@ -1423,7 +1423,12 @@ fn build_element_object(
             if !inserted {
                 return Ok(JsValue::null());
             }
-            bridge.mutated.set(true);
+            // Inserting a node before itself is a successful no-op
+            // in `insert_before`; it must not mark the DOM dirty or
+            // advance the DomEpoch (PR #8 review).
+            if ref_id != Some(child_id) {
+                bridge.mutated.set(true);
+            }
             Ok(build_element_object(ctx, bridge, child_id).into())
         }),
         js_string!("insertBefore"),
@@ -1727,7 +1732,12 @@ fn build_element_object(
             if !replaced {
                 return Ok(JsValue::null());
             }
-            bridge.mutated.set(true);
+            // Replacing a child with itself is a successful no-op
+            // in `replace_child`; it must not mark the DOM dirty or
+            // advance the DomEpoch (PR #8 review).
+            if new_id != old_id {
+                bridge.mutated.set(true);
+            }
             Ok(build_element_object(ctx, bridge, old_id).into())
         }),
         js_string!("replaceChild"),
@@ -3941,6 +3951,60 @@ mod tests {
              if (copy.getText() !== orig.getText()) { throw new Error('clone text order must match source'); }",
         )
         .expect("deep clone order script must run");
+    }
+
+    #[test]
+    fn structural_noop_insert_and_replace_do_not_mark_dom_dirty() {
+        // PR #8 review (Dot, P3): inserting a node before itself and
+        // replacing a child with itself are successful no-ops in the
+        // dom helpers; the JS bindings must not mark the DOM dirty
+        // for them, so the DomEpoch does not advance. Real mutations
+        // in the same shape still mark dirty.
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"a\">A</span><span id=\"b\">B</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let noop_insert = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let a = document.getElementById('a'); \
+                 let returned = list.insertBefore(a, a); \
+                 if (returned === null) { throw new Error('insertBefore(a, a) must succeed'); } \
+                 if (list.children.length !== 2) { throw new Error('no-op insert must keep 2 children'); } \
+                 if (list.children[0].getAttribute('id') !== 'a') { throw new Error('children[0] must stay a'); }",
+            )
+            .expect("no-op insertBefore script must run");
+        assert!(
+            !noop_insert,
+            "insertBefore(node, node) must not report dom_mutated"
+        );
+        let noop_replace = js
+            .eval_script(
+                &mut doc,
+                "let list2 = document.getElementById('list'); \
+                 let b2 = document.getElementById('b'); \
+                 let replaced = list2.replaceChild(b2, b2); \
+                 if (replaced === null) { throw new Error('replaceChild(b, b) must succeed'); } \
+                 if (list2.children.length !== 2) { throw new Error('no-op replace must keep 2 children'); } \
+                 if (list2.children[1].getAttribute('id') !== 'b') { throw new Error('children[1] must stay b'); }",
+            )
+            .expect("no-op replaceChild script must run");
+        assert!(
+            !noop_replace,
+            "replaceChild(node, node) must not report dom_mutated"
+        );
+        let real = js
+            .eval_script(
+                &mut doc,
+                "let list3 = document.getElementById('list'); \
+                 let a3 = document.getElementById('a'); \
+                 let b3 = document.getElementById('b'); \
+                 list3.insertBefore(b3, a3); \
+                 if (list3.children[0].getAttribute('id') !== 'b') { throw new Error('real move must put b first'); }",
+            )
+            .expect("real insertBefore script must run");
+        assert!(real, "a real insertBefore move must report dom_mutated");
     }
 
 }
