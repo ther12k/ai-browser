@@ -18,3 +18,4 @@ pub use style_parser::Rgba;
 
 #[cfg(test)]
 mod tests;
+pub use html_parser::{MAX_HTML_ARENA_NODES, MAX_HTML_ATTACHED_NODES, MAX_HTML_DEPTH};

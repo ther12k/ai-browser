@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 ipc_proto.workspace = true
+# WHATWG HTML5 parser (MIT OR Apache-2.0); dom_css only (PR #71).
+html5ever = "0.40"

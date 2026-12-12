@@ -97,6 +97,88 @@ impl Document {
         self.agent_index.get(&id).copied()
     }
 
+    /// Allocates a detached element with attributes, for the
+    /// HTML parser's TreeSink (PR #71). Unlike
+    /// `create_detached_element` / `append_element`, the tag is
+    /// stored verbatim: html5ever already lowercases HTML tag
+    /// names, and foreign (SVG/MathML) names keep their spec
+    /// case (e.g. `foreignObject`). Role, `AgentNodeId`, form
+    /// `value`, and `checked` are derived from the attributes
+    /// exactly as in `append_element`.
+    pub(crate) fn create_detached_element_with_attrs(
+        &mut self,
+        tag: String,
+        attrs: HashMap<String, String>,
+    ) -> DomNodeId {
+        let role = infer_semantic_role(&tag, &attrs);
+        let agent_id = role.map(|_| {
+            let aid = AgentNodeId(self.next_agent_id);
+            self.next_agent_id += 1;
+            aid
+        });
+        let value = attrs.get("value").cloned();
+        let checked = if attrs.contains_key("checked") {
+            Some(true)
+        } else if matches!(role, Some(SemanticRole::Checkbox | SemanticRole::Radio)) {
+            Some(false)
+        } else {
+            None
+        };
+
+        let id = DomNodeId(self.nodes.len());
+        if let Some(aid) = agent_id {
+            self.agent_index.insert(aid, id);
+        }
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Element { tag, attrs },
+            agent_id,
+            role,
+            value,
+            checked,
+            focused: false,
+        });
+        id
+    }
+
+    /// Re-derives role / `AgentNodeId` / form `value` /
+    /// `checked` after attributes were merged into an existing
+    /// element (the parser's `add_attrs_if_missing`, e.g. a
+    /// second `<body>` tag). Only fills in what is missing;
+    /// an existing role/agent id is never replaced.
+    pub(crate) fn refresh_element_state(&mut self, id: DomNodeId) {
+        let (tag, attrs) = match &self.nodes[id.0].kind {
+            NodeKind::Element { tag, attrs } => (tag.clone(), attrs.clone()),
+            _ => return,
+        };
+        if self.nodes[id.0].role.is_none() {
+            if let Some(role) = infer_semantic_role(&tag, &attrs) {
+                let aid = AgentNodeId(self.next_agent_id);
+                self.next_agent_id += 1;
+                self.agent_index.insert(aid, id);
+                self.nodes[id.0].role = Some(role);
+                self.nodes[id.0].agent_id = Some(aid);
+            }
+        }
+        if self.nodes[id.0].value.is_none() {
+            self.nodes[id.0].value = attrs.get("value").cloned();
+        }
+        if self.nodes[id.0].checked.is_none() {
+            self.nodes[id.0].checked = if attrs.contains_key("checked") {
+                Some(true)
+            } else if matches!(
+                self.nodes[id.0].role,
+                Some(SemanticRole::Checkbox | SemanticRole::Radio)
+            ) {
+                Some(false)
+            } else {
+                None
+            };
+        }
+    }
+
     /// Allocates a new element that is not attached to any parent: it
     /// lives only in the arena until `append_child` attaches it. The
     /// tag's semantic role is inferred as in `append_element`, and a
