@@ -159,6 +159,13 @@ struct RendererState {
     shm: ShmFrameStore,
     viewport: Rect,
     scroll_offset: (f32, f32),
+    /// Scroll-container offsets by agent id (PR5), owned
+    /// here because layout is recomputed per epoch: after
+    /// each layout the offsets are written back onto the
+    /// matching scrollable boxes (synthetic ids included).
+    /// Cleared on navigation to a different document;
+    /// entries whose box vanished are pruned on relayout.
+    container_scroll: std::collections::HashMap<AgentNodeId, (f32, f32)>,
     epoch: DomEpoch,
     /// Bounded per-epoch CSS diagnostics (local telemetry,
     /// never sent over IPC).
@@ -225,6 +232,7 @@ impl RendererState {
             shm: ShmFrameStore::new(shm_dir).expect("failed to init shm frame store"),
             viewport,
             scroll_offset: (0.0, 0.0),
+            container_scroll: std::collections::HashMap::new(),
             epoch: DomEpoch(1),
             css_diagnostics,
         }
@@ -238,6 +246,19 @@ impl RendererState {
             self.epoch,
             &mut self.css_diagnostics,
         );
+        // Re-apply scroll-container offsets to the fresh
+        // layout and prune entries whose container is gone
+        // or no longer scrollable (PR5).
+        let live: std::collections::HashSet<AgentNodeId> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter(|b| b.is_scroll_container())
+            .filter_map(|b| b.agent_id)
+            .collect();
+        self.container_scroll.retain(|id, _| live.contains(id));
+        self.layout_tree
+            .apply_container_scroll(&self.container_scroll);
         let snap = self.extractor.extract(
             &self.layout_tree,
             self.epoch,
@@ -293,14 +314,23 @@ impl RendererState {
         // the entry's saved offset (Traverse) — never inherit
         // the previous page's offset by accident (bug #54).
         self.nav_history.save_current_scroll(self.scroll_offset);
+        // Scroll-container offsets belong to the leaving
+        // document; only a reload of the same URL keeps
+        // them (agent ids are reallocated identically for
+        // identical markup, and relayout prunes the rest).
+        let same_document = self.doc.url == resp.final_url;
         self.doc = Document::parse_simple_html(resp.final_url.clone(), &resp.body);
         match mode {
             HistoryMode::Push => {
                 self.nav_history.push(resp.final_url.clone());
                 self.scroll_offset = (0.0, 0.0);
+                self.container_scroll.clear();
             }
             HistoryMode::Traverse { restore_scroll } => {
                 self.scroll_offset = restore_scroll;
+                if !same_document {
+                    self.container_scroll.clear();
+                }
             }
         }
         // Fresh document, fresh JS state: no globals from the
@@ -350,6 +380,7 @@ impl RendererState {
     ) -> DomEpoch {
         self.nav_history.save_current_scroll(self.scroll_offset);
         self.scroll_offset = restore_scroll;
+        self.container_scroll.clear();
         self.doc = Document::parse_simple_html(
             "about:blank",
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
@@ -464,9 +495,12 @@ impl RendererState {
             height: viewport_height as f32,
         };
         let mut diag = CssDiagnostics::new(self.epoch);
-        let tree = SemanticExtractor::layout_document_with_diagnostics(
+        let mut tree = SemanticExtractor::layout_document_with_diagnostics(
             &self.doc, viewport, self.epoch, &mut diag,
         );
+        // The capture must show the same scroll state the
+        // snapshot claims (PR5).
+        tree.apply_container_scroll(&self.container_scroll);
         let list = layout::display_list::build_display_list(&tree, viewport, self.scroll_offset);
         let mut backend = compositor::raster::CpuRasterBackend::new()
             .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
@@ -506,6 +540,69 @@ impl RendererState {
         self.shm.write_rgba_frame(&key, w, h, &rgba).ok()
     }
 
+    /// Human Take Over wheel (PR5): scroll chaining from
+    /// the innermost scroll container under the pointer
+    /// outward. Consumption is per axis: a container takes
+    /// only the part of each delta it can still move (a
+    /// horizontal-only scroller takes no vertical delta; a
+    /// scroller reaching its edge mid-event takes only up
+    /// to the edge), and the unconsumed remainder of each
+    /// axis carries to the next eligible ancestor, then to
+    /// the document. Treating any movement by the first
+    /// container as consumption of both deltas dropped the
+    /// rest of a diagonal trackpad scroll (PR #84 review).
+    /// The caller relayouts and presents the new frame.
+    fn apply_human_scroll(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32) {
+        // A non-finite delta must not poison any offset.
+        let mut remaining = (
+            if delta_x.is_finite() { delta_x } else { 0.0 },
+            if delta_y.is_finite() { delta_y } else { 0.0 },
+        );
+        let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+        if let Some(hit) = hit_test_topmost(&paint_list, x, y) {
+            let mut cursor = Some(hit.box_id);
+            while let Some(box_id) = cursor {
+                if remaining == (0.0, 0.0) {
+                    break;
+                }
+                let b = self.layout_tree.get(box_id);
+                if b.is_scroll_container() {
+                    if let Some(agent_id) = b.agent_id {
+                        let current = b.clamped_scroll_offset();
+                        let max = b.max_scroll_offset;
+                        // One axis: move as far toward the
+                        // remaining delta as the clamp allows
+                        // and hand back what is left over. A
+                        // non-scrollable axis, or a poisoned
+                        // max, consumes nothing.
+                        let consume = |offset: f32, delta: f32, max: f32, scrollable: bool| {
+                            if !scrollable || delta == 0.0 {
+                                (offset, delta)
+                            } else {
+                                let bound = if max.is_finite() { max.max(0.0) } else { 0.0 };
+                                let next = (offset + delta).clamp(0.0, bound);
+                                (next, delta - (next - offset))
+                            }
+                        };
+                        let (next_x, rest_x) =
+                            consume(current.0, remaining.0, max.0, b.overflow[0].is_scrollable());
+                        let (next_y, rest_y) =
+                            consume(current.1, remaining.1, max.1, b.overflow[1].is_scrollable());
+                        if (next_x, next_y) != current {
+                            self.container_scroll.insert(agent_id, (next_x, next_y));
+                        }
+                        remaining = (rest_x, rest_y);
+                    }
+                }
+                cursor = b.parent;
+            }
+        }
+        // Whatever no container could take scrolls the
+        // document (clamped at the origin, as ScrollBy).
+        self.scroll_offset.0 = (self.scroll_offset.0 + remaining.0).max(0.0);
+        self.scroll_offset.1 = (self.scroll_offset.1 + remaining.1).max(0.0);
+    }
+
     async fn execute_action(
         &mut self,
         stream: &mut TcpStream,
@@ -520,8 +617,87 @@ impl RendererState {
         }
 
         if let AgentAction::ScrollBy { delta_x, delta_y } = action {
+            // A non-finite delta must not poison the offset.
+            let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
+            let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
             self.scroll_offset.0 = (self.scroll_offset.0 + delta_x).max(0.0);
             self.scroll_offset.1 = (self.scroll_offset.1 + delta_y).max(0.0);
+            let (new_epoch, _) = self.relayout_and_commit();
+            return Ok(ActionOutcome {
+                new_epoch,
+                triggered_navigation: false,
+                focused_node: None,
+            });
+        }
+
+        // ScrollContainer (PR5): move one overflow scroll
+        // container, clamped to its content extent. The
+        // target is resolved in the layout tree, not the
+        // document, because plain containers carry a
+        // synthetic agent id that `dom_css` never allocated.
+        // Defense-in-depth mirrors ScrollToNode: password,
+        // display-none, and hidden targets refuse here even
+        // if policy was bypassed.
+        if let AgentAction::ScrollContainer {
+            node_id,
+            delta_x,
+            delta_y,
+        } = action
+        {
+            if !delta_x.is_finite() || !delta_y.is_finite() {
+                return Err(ActionError::NodeNotScrollable(node_id));
+            }
+            let target_box = self
+                .layout_tree
+                .boxes
+                .iter()
+                .find(|b| b.agent_id == Some(node_id))
+                .ok_or(ActionError::NodeNotFound(node_id))?;
+            if matches!(
+                target_box.role,
+                Some(SemanticRole::TextInput { is_password: true })
+            ) {
+                return Err(ActionError::SensitiveFieldBlocked(node_id));
+            }
+            let mut display_none_chain = target_box.style.display_none;
+            let mut cursor = target_box.parent;
+            while !display_none_chain {
+                match cursor {
+                    Some(parent_id) => {
+                        let parent = self.layout_tree.get(parent_id);
+                        display_none_chain = parent.style.display_none;
+                        cursor = parent.parent;
+                    }
+                    None => break,
+                }
+            }
+            if display_none_chain {
+                return Err(ActionError::NodeNotFound(node_id));
+            }
+            if target_box.style.visibility_hidden
+                || target_box.style.aria_hidden
+                || target_box.style.effective_opacity < TaintFilterConfig::default().min_opacity
+            {
+                return Err(ActionError::NodeHidden(node_id));
+            }
+            if !target_box.is_scroll_container() {
+                return Err(ActionError::NodeNotScrollable(node_id));
+            }
+            let current = target_box.clamped_scroll_offset();
+            let max = target_box.max_scroll_offset;
+            let next = (
+                if target_box.overflow[0].is_scrollable() {
+                    (current.0 + delta_x).clamp(0.0, max.0.max(0.0))
+                } else {
+                    0.0
+                },
+                if target_box.overflow[1].is_scrollable() {
+                    (current.1 + delta_y).clamp(0.0, max.1.max(0.0))
+                } else {
+                    0.0
+                },
+            );
+            self.container_scroll.insert(node_id, next);
             let (new_epoch, _) = self.relayout_and_commit();
             return Ok(ActionOutcome {
                 new_epoch,
@@ -599,16 +775,115 @@ impl RendererState {
                     focused_node: None,
                 });
             }
-            let (mut ox, mut oy) = self.scroll_offset;
-            if border_box.width >= self.viewport.width || border_box.x < ox {
-                ox = border_box.x;
-            } else if border_box.x + border_box.width > ox + self.viewport.width {
-                ox = border_box.x + border_box.width - self.viewport.width;
+            // Reveal through scroll containers first
+            // (PR5): the containers that actually clip this
+            // target are exactly the scrollable owners in
+            // its paint clip stack — an absolute target that
+            // escapes a container is not moved by it, so it
+            // must not be scrolled for it either. Adjust
+            // innermost to outermost, rebuilding the paint
+            // list after each adjustment so nested offsets
+            // and sticky shifts are already accounted in the
+            // geometry, then scroll the document for
+            // whatever remains outside the viewport.
+            let target_box_id = target_box.id;
+            let container_owners: Vec<_> =
+                build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
+                    .iter()
+                    .find(|item| item.box_id == target_box_id)
+                    .map(|item| {
+                        item.clip_stack
+                            .iter()
+                            .rev()
+                            .map(|entry| entry.owner)
+                            .filter(|owner| self.layout_tree.get(*owner).is_scroll_container())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+            for owner in container_owners {
+                let paint_list =
+                    build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+                let Some(item) = paint_list.iter().find(|item| item.box_id == target_box_id) else {
+                    break;
+                };
+                let Some(clip) = item
+                    .clip_stack
+                    .iter()
+                    .find(|entry| entry.owner == owner)
+                    .map(|entry| entry.rect)
+                else {
+                    continue;
+                };
+                let vp = item.viewport_rect;
+                let container = self.layout_tree.get(owner);
+                let Some(agent_id) = container.agent_id else {
+                    continue;
+                };
+                let current = container.clamped_scroll_offset();
+                let max = container.max_scroll_offset;
+                let mut next = current;
+                if container.overflow[0].is_scrollable() {
+                    // Paint shift needed to bring the target
+                    // inside the clip on this axis; scrolling
+                    // by `-shift` applies it.
+                    let shift = if vp.width >= clip.width || vp.x < clip.x {
+                        clip.x - vp.x
+                    } else if vp.x + vp.width > clip.x + clip.width {
+                        clip.x + clip.width - (vp.x + vp.width)
+                    } else {
+                        0.0
+                    };
+                    next.0 = (current.0 - shift).clamp(0.0, max.0.max(0.0));
+                }
+                if container.overflow[1].is_scrollable() {
+                    let shift = if vp.height >= clip.height || vp.y < clip.y {
+                        clip.y - vp.y
+                    } else if vp.y + vp.height > clip.y + clip.height {
+                        clip.y + clip.height - (vp.y + vp.height)
+                    } else {
+                        0.0
+                    };
+                    next.1 = (current.1 - shift).clamp(0.0, max.1.max(0.0));
+                }
+                self.container_scroll.insert(agent_id, next);
+                if let Some(b) = self.layout_tree.boxes.iter_mut().find(|b| b.id == owner) {
+                    b.scroll_offset = next;
+                }
             }
-            if border_box.height >= self.viewport.height || border_box.y < oy {
-                oy = border_box.y;
-            } else if border_box.y + border_box.height > oy + self.viewport.height {
-                oy = border_box.y + border_box.height - self.viewport.height;
+            // Document scroll for the remaining viewport
+            // overflow, from the target's final painted
+            // rect. Without a paint item (detached), fall
+            // back to document coordinates as before.
+            let (mut ox, mut oy) = self.scroll_offset;
+            let final_item = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
+                .into_iter()
+                .find(|item| item.box_id == target_box_id);
+            match &final_item {
+                Some(item) => {
+                    let vp = item.viewport_rect;
+                    if border_box.width >= self.viewport.width || vp.x < 0.0 {
+                        ox += vp.x;
+                    } else if vp.x + border_box.width > self.viewport.width {
+                        ox += vp.x + border_box.width - self.viewport.width;
+                    }
+                    if border_box.height >= self.viewport.height || vp.y < 0.0 {
+                        oy += vp.y;
+                    } else if vp.y + border_box.height > self.viewport.height {
+                        oy += vp.y + border_box.height - self.viewport.height;
+                    }
+                }
+                None => {
+                    if border_box.width >= self.viewport.width || border_box.x < ox {
+                        ox = border_box.x;
+                    } else if border_box.x + border_box.width > ox + self.viewport.width {
+                        ox = border_box.x + border_box.width - self.viewport.width;
+                    }
+                    if border_box.height >= self.viewport.height || border_box.y < oy {
+                        oy = border_box.y;
+                    } else if border_box.y + border_box.height > oy + self.viewport.height {
+                        oy = border_box.y + border_box.height - self.viewport.height;
+                    }
+                }
             }
             self.scroll_offset = (ox.max(0.0), oy.max(0.0));
             let (new_epoch, _) = self.relayout_and_commit();
@@ -624,7 +899,9 @@ impl RendererState {
             | AgentAction::TypeText { node_id, .. }
             | AgentAction::SelectOption { node_id, .. }
             | AgentAction::Focus { node_id } => *node_id,
-            AgentAction::ScrollBy { .. } | AgentAction::ScrollToNode { .. } => unreachable!(),
+            AgentAction::ScrollBy { .. }
+            | AgentAction::ScrollToNode { .. }
+            | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
         let dom_id = self
@@ -821,7 +1098,9 @@ impl RendererState {
                 new_value: option_value,
             },
             AgentAction::Focus { node_id } => SyntheticEvent::Focus { target: node_id },
-            AgentAction::ScrollBy { .. } | AgentAction::ScrollToNode { .. } => unreachable!(),
+            AgentAction::ScrollBy { .. }
+            | AgentAction::ScrollToNode { .. }
+            | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
         let mut report = self
@@ -1129,12 +1408,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::HumanScroll { delta_x, delta_y } => {
-                // Take Over wheel: move the offset AND present
+            ShellToRenderer::HumanScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                // Take Over wheel (PR5): per-axis scroll
+                // chaining from the container under the
+                // pointer outward to the document (see
+                // `apply_human_scroll`). Either way present
                 // the new frame, or the visible page never
                 // updates (PR #65 review P2).
-                state.scroll_offset.0 = (state.scroll_offset.0 + delta_x).max(0.0);
-                state.scroll_offset.1 = (state.scroll_offset.1 + delta_y).max(0.0);
+                state.apply_human_scroll(x, y, delta_x, delta_y);
                 let (new_epoch, _) = state.relayout_and_commit();
                 state.push_epoch_advanced(&mut stream, new_epoch).await;
                 state.push_frame_presented(&mut stream, new_epoch).await;
@@ -1613,6 +1899,195 @@ mod tests {
             )
             .await;
         assert!(result.is_ok(), "visible button click succeeds: {result:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    const SCROLLER_HTML: &str =
+        "<div aria-label=\"Feed\" style=\"width:200px;height:50px;overflow:auto\">\
+         <div style=\"height:100px\"></div>\
+         <button style=\"width:100px;height:40px\">Pay</button></div>";
+
+    fn container_id(state: &RendererState) -> AgentNodeId {
+        state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::GenericInteractive))
+            .and_then(|b| b.agent_id)
+            .expect("scroll container synthetic id")
+    }
+
+    fn container_id_named(state: &RendererState, name: &str) -> AgentNodeId {
+        state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::GenericInteractive) && b.raw_name.contains(name))
+            .and_then(|b| b.agent_id)
+            .expect("named scroll container synthetic id")
+    }
+
+    #[tokio::test]
+    async fn human_wheel_diagonal_splits_axes_across_nested_scrollers() {
+        // PR #84 review P2: a horizontal-only inner scroller
+        // must not swallow the vertical half of a diagonal
+        // trackpad scroll. Inner takes delta_x, the
+        // vertical-only outer ancestor takes delta_y, and
+        // the document does not move.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "wheel_diagonal",
+            "<div aria-label=\"Outer\" style=\"width:200px;height:100px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div aria-label=\"Inner\" style=\"width:200px;height:50px;\
+             overflow-x:auto;overflow-y:hidden\">\
+             <div style=\"width:400px;height:50px\"></div></div>\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let inner = container_id_named(&state, "Inner");
+        let outer = container_id_named(&state, "Outer");
+        state.apply_human_scroll(10.0, 10.0, 30.0, 40.0);
+        assert_eq!(
+            state.container_scroll.get(&inner),
+            Some(&(30.0, 0.0)),
+            "inner scroller consumes only the horizontal delta"
+        );
+        assert_eq!(
+            state.container_scroll.get(&outer),
+            Some(&(0.0, 40.0)),
+            "vertical remainder chains to the outer scroller"
+        );
+        assert_eq!(state.scroll_offset, (0.0, 0.0), "document does not scroll");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn human_wheel_partial_consumption_at_edge_chains_remainder() {
+        // PR #84 review P2: an inner scroller reaching its
+        // edge mid-event consumes only up to the edge; the
+        // remainder chains to the ancestor scroller, and
+        // what that cannot take either scrolls the document.
+        // Inner max = 140 - 50 = 90, outer max =
+        // (50 + 200) - 100 = 150, so delta_y 400 splits
+        // 90 / 150 / 160.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "wheel_partial_edge",
+            "<div aria-label=\"Outer\" style=\"width:200px;height:100px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div aria-label=\"Inner\" style=\"width:200px;height:50px;\
+             overflow-x:hidden;overflow-y:auto\">\
+             <div style=\"height:140px\"></div></div>\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let inner = container_id_named(&state, "Inner");
+        let outer = container_id_named(&state, "Outer");
+        state.apply_human_scroll(10.0, 10.0, 0.0, 400.0);
+        assert_eq!(
+            state.container_scroll.get(&inner),
+            Some(&(0.0, 90.0)),
+            "inner scroller stops at its edge"
+        );
+        assert_eq!(
+            state.container_scroll.get(&outer),
+            Some(&(0.0, 150.0)),
+            "ancestor takes the next slice, also to its edge"
+        );
+        assert_eq!(
+            state.scroll_offset,
+            (0.0, 160.0),
+            "the rest scrolls the document; nothing is dropped"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_container_action_advances_epoch() {
+        let (mut state, mut stream, shm_dir) =
+            state_with_html("scroll_container", SCROLLER_HTML).await;
+        let container = container_id(&state);
+        let epoch = state.epoch;
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::ScrollContainer {
+                    node_id: container,
+                    delta_x: 0.0,
+                    delta_y: 10_000.0,
+                },
+            )
+            .await
+            .expect("scroll container succeeds");
+        assert!(outcome.new_epoch.0 > epoch.0, "scroll advances epoch");
+        // Clamped to content extent: 140 content - 50 box.
+        assert_eq!(state.container_scroll.get(&container), Some(&(0.0, 90.0)));
+        let snap = state.history.latest().expect("snapshot");
+        let button = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str().contains("Pay"))
+            .expect("button in snapshot after scroll");
+        assert!(button.actionable, "scrolled-into-view button actionable");
+        assert_eq!(button.bounds.y, 10.0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_container_non_scrollable_target_is_rejected() {
+        let (mut state, mut stream, shm_dir) =
+            state_with_html("scroll_non_scrollable", SCROLLER_HTML).await;
+        let button = agent_id_named(&state, "Pay");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::ScrollContainer {
+                    node_id: button,
+                    delta_x: 0.0,
+                    delta_y: 100.0,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeNotScrollable(button));
+        assert_eq!(state.epoch, epoch, "refused scroll must not advance epoch");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_to_node_reveals_target_inside_scroll_container() {
+        let (mut state, mut stream, shm_dir) =
+            state_with_html("scroll_to_reveal", SCROLLER_HTML).await;
+        let container = container_id(&state);
+        let button = agent_id_named(&state, "Pay");
+        let epoch = state.epoch;
+        state
+            .execute_action(
+                &mut stream,
+                epoch,
+                AgentAction::ScrollToNode { node_id: button },
+            )
+            .await
+            .expect("scroll to node succeeds");
+        assert_eq!(
+            state.container_scroll.get(&container),
+            Some(&(0.0, 90.0)),
+            "container scrolled minimally to reveal the button"
+        );
+        assert_eq!(state.scroll_offset, (0.0, 0.0), "document did not scroll");
+        let snap = state.history.latest().expect("snapshot");
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == button)
+            .expect("button in snapshot");
+        assert!(node.actionable);
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

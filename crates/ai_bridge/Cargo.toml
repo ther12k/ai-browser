@@ -17,6 +17,8 @@ url.workspace = true
 rand.workspace = true
 tracing.workspace = true
 png.workspace = true
+# Visual-diff hook only: no wgpu in the bridge.
+compositor.workspace = true
 
 [dev-dependencies]
 layout.workspace = true

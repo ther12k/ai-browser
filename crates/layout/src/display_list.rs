@@ -13,10 +13,10 @@
 //! text), and occluded text is covered by later paint ops
 //! in paint order.
 
-use compositor::raster::{DisplayList, DisplayOp, RectF, Rgba8, TextAlign};
+use compositor::raster::{DisplayList, DisplayOp, RectF, Rgba8, TextAlign, MAX_CLIP_DEPTH};
 use ipc_proto::types::{Rect, SemanticRole};
 
-use crate::paint_order::{build_paint_list, LayoutTree};
+use crate::paint_order::{build_paint_list, ClipEntry, LayoutTree};
 use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::{check_visual_honesty, TaintFilterConfig};
 
@@ -75,6 +75,63 @@ const PLACEHOLDER_COLOR: Rgba = Rgba {
     a: 1.0,
 };
 
+/// Collapse a clip stack deeper than the raster cap by
+/// intersecting the outermost entries into one square
+/// clip (PR5). Rect-exact; only the rounded corners of
+/// the merged outer clippers are lost, and only past
+/// `MAX_CLIP_DEPTH` nested clippers.
+fn collapsed_clip_stack(stack: &[ClipEntry]) -> Vec<ClipEntry> {
+    if stack.len() <= MAX_CLIP_DEPTH {
+        return stack.to_vec();
+    }
+    let merge_count = stack.len() - (MAX_CLIP_DEPTH - 1);
+    let mut rect = stack[0].rect;
+    for entry in &stack[1..merge_count] {
+        let x1 = rect.x.max(entry.rect.x);
+        let y1 = rect.y.max(entry.rect.y);
+        let x2 = (rect.x + rect.width).min(entry.rect.x + entry.rect.width);
+        let y2 = (rect.y + rect.height).min(entry.rect.y + entry.rect.height);
+        rect = Rect {
+            x: x1,
+            y: y1,
+            width: (x2 - x1).max(0.0),
+            height: (y2 - y1).max(0.0),
+        };
+    }
+    let mut out = vec![ClipEntry {
+        owner: stack[0].owner,
+        rect,
+        radius: 0.0,
+    }];
+    out.extend_from_slice(&stack[merge_count..]);
+    out
+}
+
+/// Emit the `PopClip`/`PushClip` difference between the
+/// clip stack currently active in `ops` and `target`.
+/// Paint order is layered, so a clipper's subtree is not
+/// contiguous in the paint list; diffing per item (common
+/// prefix stays pushed) keeps the ops balanced without
+/// assuming depth-first order (SPEC §4.6).
+fn sync_clip_stack(ops: &mut Vec<DisplayOp>, active: &mut Vec<ClipEntry>, target: &[ClipEntry]) {
+    let target = collapsed_clip_stack(target);
+    let common = active
+        .iter()
+        .zip(target.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    for _ in common..active.len() {
+        ops.push(DisplayOp::PopClip);
+    }
+    for entry in &target[common..] {
+        ops.push(DisplayOp::PushClip {
+            rect: rect_f(entry.rect),
+            radius: entry.radius,
+        });
+    }
+    *active = target;
+}
+
 /// Build the display list for `tree` at `viewport` with
 /// `scroll_offset`, in back-to-front paint order.
 pub fn build_display_list(
@@ -92,7 +149,7 @@ pub fn build_display_list(
     let paint_rect_by_box: std::collections::HashMap<crate::paint_order::LayoutBoxId, Rect> =
         paint_list
             .iter()
-            .map(|item| (item.box_id, item.clipped_viewport_rect))
+            .map(|item| (item.box_id, item.viewport_rect))
             .collect();
     let mut ops: Vec<DisplayOp> = Vec::new();
     // Page background: the root/body background propagates
@@ -132,14 +189,27 @@ pub fn build_display_list(
         radius: 0.0,
     });
 
+    // Clip stack currently pushed into `ops`; each item's
+    // ops are collected first and only flushed (with the
+    // clip diff) when the item actually paints something,
+    // so empty items never churn push/pop pairs.
+    let mut active_clip: Vec<ClipEntry> = Vec::new();
     for item in &paint_list {
         if !item.is_visible_paint {
             continue;
         }
-        let rect = item.clipped_viewport_rect;
-        if rect.width <= 0.0 || rect.height <= 0.0 {
+        // Geometry is the unclipped viewport rect; the
+        // item's clip stack (PushClip ops) does the
+        // clipping in the rasterizer, for text as well as
+        // fills (PR5 / SPEC G16). The clipped rect still
+        // decides whether anything is visible at all and
+        // feeds the taint honesty check below.
+        let rect = item.viewport_rect;
+        let clipped_rect = item.clipped_viewport_rect;
+        if clipped_rect.width <= 0.0 || clipped_rect.height <= 0.0 {
             continue;
         }
+        let mut item_ops: Vec<DisplayOp> = Vec::new();
         let b = tree.get(item.box_id);
         let opacity = b.style.effective_opacity;
         let radius = b.paint.border_radius_px;
@@ -170,7 +240,7 @@ pub fn build_display_list(
             } else {
                 0.0
             };
-            ops.push(DisplayOp::FillRect {
+            item_ops.push(DisplayOp::FillRect {
                 rect: rect_f(rect),
                 color,
                 radius: fill_radius,
@@ -182,7 +252,7 @@ pub fn build_display_list(
             && b.checked == Some(true)
         {
             let inset = (rect.width.min(rect.height) * 0.22).max(2.0);
-            ops.push(DisplayOp::FillRect {
+            item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
                     x: rect.x + inset,
                     y: rect.y + inset,
@@ -207,7 +277,7 @@ pub fn build_display_list(
             let color = to_rgba8(b.paint.border_color.unwrap_or(b.style.text_color), opacity);
             let [top, right, bottom, left] = b.border_widths;
             if top == right && right == bottom && bottom == left {
-                ops.push(DisplayOp::StrokeRect {
+                item_ops.push(DisplayOp::StrokeRect {
                     rect: rect_f(rect),
                     color,
                     width: top,
@@ -225,10 +295,10 @@ pub fn build_display_list(
                     radius: 0.0,
                 };
                 if top > 0.0 {
-                    ops.push(side(rect.x, rect.y, rect.width, top));
+                    item_ops.push(side(rect.x, rect.y, rect.width, top));
                 }
                 if bottom > 0.0 {
-                    ops.push(side(
+                    item_ops.push(side(
                         rect.x,
                         rect.y + rect.height - bottom,
                         rect.width,
@@ -236,10 +306,10 @@ pub fn build_display_list(
                     ));
                 }
                 if left > 0.0 {
-                    ops.push(side(rect.x, rect.y + top, left, rect.height - top - bottom));
+                    item_ops.push(side(rect.x, rect.y + top, left, rect.height - top - bottom));
                 }
                 if right > 0.0 {
-                    ops.push(side(
+                    item_ops.push(side(
                         rect.x + rect.width - right,
                         rect.y + top,
                         right,
@@ -274,7 +344,7 @@ pub fn build_display_list(
             } else {
                 2.0
             };
-            ops.push(DisplayOp::StrokeRect {
+            item_ops.push(DisplayOp::StrokeRect {
                 rect: rect_f(rect),
                 color: if b.focused {
                     CHECKED_FILL
@@ -291,7 +361,7 @@ pub fn build_display_list(
         if matches!(b.role, Some(SemanticRole::Select)) && rect.width > 24.0 {
             let ax = rect.x + rect.width - 16.0;
             let ay = rect.y + rect.height / 2.0 - 2.0;
-            ops.push(DisplayOp::FillRect {
+            item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
                     x: ax,
                     y: ay,
@@ -301,7 +371,7 @@ pub fn build_display_list(
                 color: CONTROL_BORDER,
                 radius: 0.0,
             });
-            ops.push(DisplayOp::FillRect {
+            item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
                     x: ax + 2.0,
                     y: ay + 2.0,
@@ -347,17 +417,25 @@ pub fn build_display_list(
         };
         let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
+            if !item_ops.is_empty() {
+                sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
+                ops.append(&mut item_ops);
+            }
             continue;
         }
         // Taint gate: identical honesty rules to the snapshot.
         if check_visual_honesty(
             &b.style,
-            rect,
+            clipped_rect,
             ipc_proto::types::VisibilityState::Visible,
             &taint_cfg,
         )
         .is_err()
         {
+            if !item_ops.is_empty() {
+                sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
+                ops.append(&mut item_ops);
+            }
             continue;
         }
         let (is_link_text, link_underline, in_heading, button_rect) = {
@@ -415,12 +493,23 @@ pub fn build_display_list(
             if leaf_fills_parent {
                 rect.width.max(1.0)
             } else {
-                // Viewport-space parent content right edge,
-                // via this box's document->viewport offset.
-                let offset_x = rect.x - b.border_box.x;
-                let parent_right = parent_content
-                    .map(|c| c.x + c.width + offset_x)
-                    .unwrap_or(rect.x + rect.width);
+                // Viewport-space parent content right edge:
+                // the parent's painted rect plus its content
+                // inset. (This box's own document->viewport
+                // offset would wrongly include the parent's
+                // scroll shift when the parent is the scroll
+                // container.)
+                let parent_right = match (b.parent, parent_content) {
+                    (Some(pid), Some(content)) => {
+                        let parent = tree.get(pid);
+                        let parent_vp = paint_rect_by_box
+                            .get(&pid)
+                            .copied()
+                            .unwrap_or(parent.border_box);
+                        parent_vp.x + (content.x - parent.border_box.x) + content.width
+                    }
+                    _ => rect.x + rect.width,
+                };
                 (parent_right - rect.x).max(rect.width).max(1.0)
             }
         } else {
@@ -471,7 +560,7 @@ pub fn build_display_list(
         } else {
             max_width
         };
-        ops.push(DisplayOp::Text {
+        item_ops.push(DisplayOp::Text {
             x: tx,
             y: ty,
             max_width,
@@ -494,7 +583,14 @@ pub fn build_display_list(
             bold: b.paint.bold || in_heading,
             underline,
         });
+        if !item_ops.is_empty() {
+            sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
+            ops.append(&mut item_ops);
+        }
     }
+
+    // Close every clip still active at the end of paint.
+    sync_clip_stack(&mut ops, &mut active_clip, &[]);
 
     DisplayList { ops }
 }
@@ -706,5 +802,105 @@ mod tests {
             "border:none paints nothing: {:?}",
             list.ops
         );
+    }
+
+    #[test]
+    fn display_list_clip_push_pop_balanced_for_nested_clippers() {
+        // Layered paint order makes clipper subtrees
+        // non-contiguous; the builder diffs clip stacks per
+        // item, so pushes and pops always balance and the
+        // rasterizer accepts the list.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:200px;height:200px;overflow:hidden;background-color:#eeeeee\">\
+             <div style=\"width:150px;height:150px;overflow:auto\">\
+             <p>Nested clipped text that is long enough to wrap around</p>\
+             <button style=\"width:100px;height:40px\">Go</button></div>\
+             <p>Outer text</p></div><p>After</p>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let pushes = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::PushClip { .. }))
+            .count();
+        let pops = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::PopClip))
+            .count();
+        assert!(pushes >= 2, "nested clippers push clips: {:?}", list.ops);
+        assert_eq!(pushes, pops, "clip ops balance");
+        let mut depth = 0i32;
+        for op in &list.ops {
+            match op {
+                DisplayOp::PushClip { .. } => depth += 1,
+                DisplayOp::PopClip => depth -= 1,
+                _ => {}
+            }
+            assert!(depth >= 0, "clip depth never negative");
+        }
+        assert_eq!(depth, 0);
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        backend
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 800,
+                    height: 600,
+                    scale: 1.0,
+                },
+            )
+            .expect("balanced clip list rasterizes");
+    }
+
+    #[test]
+    fn overflow_hidden_clips_child_text_to_padding_box() {
+        // SPEC G16: glyphs must stop at the clip edge. The
+        // single-line text op is deliberately wide (glyph
+        // estimate slack); only the PushClip keeps it inside
+        // the 60px container.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:60px;height:40px;overflow:hidden\">\
+             <p style=\"font-size:20px\">WWWWWWWWWW</p></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::PushClip { rect, .. } if rect.width == 60.0)),
+            "clip op for the container: {:?}",
+            list.ops
+        );
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let frame = backend
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 200,
+                    height: 80,
+                    scale: 1.0,
+                },
+            )
+            .expect("raster");
+        let pixel = |x: u32, y: u32| {
+            let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+            frame.pixels[off..off + 4].to_vec()
+        };
+        assert_eq!(
+            pixel(100, 10),
+            vec![255, 255, 255, 255],
+            "no glyph past clip"
+        );
+        assert_eq!(
+            pixel(150, 10),
+            vec![255, 255, 255, 255],
+            "no glyph past clip"
+        );
+        let dark_inside = (0..60).any(|x| (0..40).any(|y| pixel(x, y)[0] < 100));
+        assert!(dark_inside, "text still paints inside the clip");
     }
 }

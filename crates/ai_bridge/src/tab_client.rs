@@ -202,6 +202,31 @@ impl GatedTabClient {
         }
     }
 
+    /// [`GatedTabClient::capture_frame_png`] plus integrity
+    /// verification, yielding a frame the visual-diff hook
+    /// accepts (PR5). The capture still goes through the
+    /// same policy/epoch gate; verification only refuses a
+    /// reply whose sha/dimensions do not check out.
+    pub async fn capture_verified_frame_png(
+        &self,
+        policy: &mut PolicyEngine,
+        expected_epoch: DomEpoch,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> Result<crate::visual_verify::VerifiedFrame, String> {
+        let capture = self
+            .capture_frame_png(
+                policy,
+                expected_epoch,
+                viewport_width,
+                viewport_height,
+                scale,
+            )
+            .await?;
+        crate::visual_verify::VerifiedFrame::from_capture(capture).map_err(|err| err.to_string())
+    }
+
     /// Send `ShellToRenderer::Shutdown` without awaiting a reply: the
     /// renderer exits its IPC loop without responding, so registering a
     /// waiter would hang until the channel closes. Best-effort — returns
@@ -284,14 +309,25 @@ impl GatedTabClient {
     /// reply is registered, and `is_disconnected()` is honored
     /// the same way. Added for issue #56 (Take Over wheel input
     /// forwarding).
-    pub async fn send_human_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), String> {
+    pub async fn send_human_scroll(
+        &self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<(), String> {
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
         let envelope = IpcEnvelope {
             tab_id: self.tab_id,
             request_id: None,
-            payload: ShellToRenderer::HumanScroll { delta_x, delta_y },
+            payload: ShellToRenderer::HumanScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            },
         };
         let mut writer = self.write_half.lock().await;
         write_frame(&mut *writer, &envelope).await.map_err(|err| {

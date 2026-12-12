@@ -20,6 +20,20 @@ use ipc_proto::types::{
 };
 use std::collections::HashMap;
 
+/// Base for synthetic agent ids of plain scroll containers
+/// (PR5): a `<div style="overflow:auto">` has no semantic
+/// role in `dom_css`, so no `AgentNodeId`, yet the agent
+/// needs a stable handle to scroll it and the renderer
+/// needs a state key. The extractor assigns
+/// `BASE + arena index` with role `GenericInteractive`;
+/// arena indices are stable for a document's lifetime and
+/// real ids are allocated from 1 upward, so the ranges
+/// cannot collide in practice. The snapshot name of such a
+/// container is its `aria-label` only — never descendant
+/// text, which would leak clipped content past the taint
+/// gate through the container's name.
+pub const SYNTHETIC_SCROLL_AGENT_ID_BASE: u32 = 0x8000_0000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractOptions {
     pub viewport_only: bool,
@@ -894,9 +908,12 @@ impl SemanticExtractor {
                 in_top_layer,
                 has_default_fill,
                 is_replaced,
+                aria_label,
             ) = match &node.kind {
-                NodeKind::Document => (String::new(), None, false, false, false, false, false),
-                NodeKind::Text(t) => (t.clone(), None, false, false, false, false, false),
+                NodeKind::Document => {
+                    (String::new(), None, false, false, false, false, false, None)
+                }
+                NodeKind::Text(t) => (t.clone(), None, false, false, false, false, false, None),
                 NodeKind::Element { tag, attrs } => {
                     let name = attrs
                         .get("aria-label")
@@ -943,6 +960,7 @@ impl SemanticExtractor {
                         top,
                         default_fill,
                         replaced,
+                        attrs.get("aria-label").cloned(),
                     )
                 }
             };
@@ -1077,12 +1095,29 @@ impl SemanticExtractor {
                 layout.padding.bottom,
                 layout.padding.left,
             );
+            // Plain scroll containers get a synthetic
+            // handle (see SYNTHETIC_SCROLL_AGENT_ID_BASE);
+            // every other box keeps its document identity.
+            let (agent_id, role, raw_name) = if node.role.is_none()
+                && matches!(node.kind, NodeKind::Element { .. })
+                && res.parsed.overflow.iter().any(|axis| axis.is_scrollable())
+            {
+                (
+                    Some(AgentNodeId(
+                        SYNTHETIC_SCROLL_AGENT_ID_BASE + node.id.0 as u32,
+                    )),
+                    Some(SemanticRole::GenericInteractive),
+                    aria_label.unwrap_or_default(),
+                )
+            } else {
+                (node.agent_id, node.role, raw_name)
+            };
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
                 children: node.children.iter().map(|c| LayoutBoxId(c.0)).collect(),
-                agent_id: node.agent_id,
-                role: node.role,
+                agent_id,
+                role,
                 raw_name,
                 raw_value: node.value.clone(),
                 raw_href,
@@ -1095,7 +1130,9 @@ impl SemanticExtractor {
                 content_box,
                 border_widths,
                 doc_order: doc_order[node.id.0],
-                clips_children: res.parsed.overflow_hidden,
+                overflow: res.parsed.overflow,
+                scroll_offset: (0.0, 0.0),
+                max_scroll_offset: (0.0, 0.0),
                 position,
                 containing_block: containing_block[node.id.0].map(LayoutBoxId),
                 in_fixed_subtree: in_fixed_subtree[node.id.0],
@@ -1151,6 +1188,133 @@ impl SemanticExtractor {
                 Some(crate::style_parser::LengthSpec::Rem(rem)) => Some(rem * 16.0),
                 _ => None,
             };
+        }
+
+        // Scrollable-overflow extents (PR5), one bottom-up
+        // pass over the connected tree. `extent[b]` is the
+        // right/bottom edge of everything that contributes
+        // to an ancestor's scrollable overflow through `b`:
+        // a child that clips an axis caps that axis at its
+        // border box; fixed/top-layer children contribute
+        // nothing; an absolute child contributes through
+        // its containing block (registered in `pending`),
+        // not through the intermediate ancestors it escapes
+        // — so a badge anchored outside a scroll container
+        // does not inflate the container's scroll range,
+        // while one anchored inside it does. Max offset is
+        // content extent + end padding - padding box, per
+        // scrollable axis (taffy's `scroll_width` drops the
+        // end padding; the hand-computed extent does not).
+        {
+            let mut extent: Vec<(f32, f32)> = boxes
+                .iter()
+                .map(|b| {
+                    (
+                        b.border_box.x + b.border_box.width,
+                        b.border_box.y + b.border_box.height,
+                    )
+                })
+                .collect();
+            let mut pending: Vec<Vec<(f32, f32)>> = vec![Vec::new(); boxes.len()];
+            let mut order: Vec<usize> = Vec::new();
+            let mut stack = vec![0usize];
+            let mut seen = vec![false; boxes.len()];
+            while let Some(idx) = stack.pop() {
+                if seen[idx] {
+                    continue;
+                }
+                seen[idx] = true;
+                order.push(idx);
+                for child in &boxes[idx].children {
+                    stack.push(child.0);
+                }
+            }
+            for &idx in order.iter().rev() {
+                let b = &boxes[idx];
+                if b.style.display_none {
+                    continue;
+                }
+                let mut content_right = b.content_box.x + b.content_box.width;
+                let mut content_bottom = b.content_box.y + b.content_box.height;
+                for child_id in &b.children {
+                    let child = &boxes[child_id.0];
+                    if child.style.display_none
+                        || child.in_top_layer
+                        || child.position == PositionKind::Fixed
+                    {
+                        continue;
+                    }
+                    // Absolute children contribute via their
+                    // containing block's pending list, unless
+                    // this box is that containing block (then
+                    // the direct contribution below is it).
+                    if child.position == PositionKind::Absolute
+                        && child.containing_block != Some(b.id)
+                    {
+                        continue;
+                    }
+                    let child_extent = extent[child_id.0];
+                    let contrib_x = if child.overflow[0].clips() {
+                        child.border_box.x + child.border_box.width
+                    } else {
+                        child_extent.0
+                    };
+                    let contrib_y = if child.overflow[1].clips() {
+                        child.border_box.y + child.border_box.height
+                    } else {
+                        child_extent.1
+                    };
+                    content_right = content_right.max(contrib_x);
+                    content_bottom = content_bottom.max(contrib_y);
+                }
+                for (right, bottom) in pending[idx].drain(..) {
+                    content_right = content_right.max(right);
+                    content_bottom = content_bottom.max(bottom);
+                }
+                extent[idx].0 = extent[idx].0.max(content_right);
+                extent[idx].1 = extent[idx].1.max(content_bottom);
+                let pad_right = (b.padding_box.x + b.padding_box.width)
+                    - (b.content_box.x + b.content_box.width);
+                let pad_bottom = (b.padding_box.y + b.padding_box.height)
+                    - (b.content_box.y + b.content_box.height);
+                let max_x = if b.overflow[0].is_scrollable() {
+                    (content_right + pad_right - (b.padding_box.x + b.padding_box.width)).max(0.0)
+                } else {
+                    0.0
+                };
+                let max_y = if b.overflow[1].is_scrollable() {
+                    (content_bottom + pad_bottom - (b.padding_box.y + b.padding_box.height))
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let registration = if b.position == PositionKind::Absolute {
+                    b.containing_block
+                        .filter(|cb| cb.0 < boxes.len() && *cb != b.id)
+                        .map(|cb| {
+                            let capped_x = if b.overflow[0].clips() {
+                                b.border_box.x + b.border_box.width
+                            } else {
+                                extent[idx].0
+                            };
+                            let capped_y = if b.overflow[1].clips() {
+                                b.border_box.y + b.border_box.height
+                            } else {
+                                extent[idx].1
+                            };
+                            (cb, capped_x, capped_y)
+                        })
+                } else {
+                    None
+                };
+                boxes[idx].max_scroll_offset = (max_x, max_y);
+                // Register this box's contribution with its
+                // containing block when absolute: capped at
+                // its own border box on axes it clips.
+                if let Some((cb, capped_x, capped_y)) = registration {
+                    pending[cb.0].push((capped_x, capped_y));
+                }
+            }
         }
 
         LayoutTree {
@@ -1223,7 +1387,7 @@ impl SemanticExtractor {
             let Some(&paint_idx) = paint_index_by_box.get(&box_id) else {
                 continue;
             };
-            let paint_item = paint_list[paint_idx];
+            let paint_item = paint_list[paint_idx].clone();
             let occlusion = classify_visibility(tree, &paint_list, paint_idx, viewport);
 
             if matches!(b.role, Some(SemanticRole::Canvas))

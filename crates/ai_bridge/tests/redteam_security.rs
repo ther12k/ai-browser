@@ -615,3 +615,93 @@ fn redteam_occluded_by_carries_no_page_text() {
     let framed = framer.frame_snapshot(&snap);
     assert!(framed.contains("occluded_by=#9"), "id-only blocker: {framed}");
 }
+
+#[test]
+fn redteam_visual_diff_hidden_secret_does_not_change_report() {
+    // PR5: text clipped away by overflow:hidden never
+    // enters the capture frame, so changing the secret
+    // cannot change the visual diff — the report carries
+    // no page text and leaks nothing about the secret.
+    fn verified_capture(secret: &str) -> ai_bridge::visual_verify::VerifiedFrame {
+        let html = format!(
+            "<div style=\"width:200px;height:40px;overflow:hidden\">\
+             <p>Visible summary</p><div style=\"height:60px\"></div>\
+             <p>{secret}</p></div>"
+        );
+        let doc = dom_css::Document::parse_simple_html("https://bank.example/", &html);
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+        let list = layout::display_list::build_display_list(&tree, viewport, (0.0, 0.0));
+        let debug = format!("{list:?}");
+        assert!(
+            !debug.contains(secret),
+            "clipped secret must not reach the display list"
+        );
+        let mut backend = compositor::raster::CpuRasterBackend::new().expect("backend");
+        let frame = compositor::raster::RasterBackend::rasterize(
+            &mut backend,
+            &list,
+            compositor::raster::RasterTarget {
+                width: 400,
+                height: 200,
+                scale: 1.0,
+            },
+        )
+        .expect("raster");
+        let png = compositor::raster::encode_png(&frame).expect("png");
+        ai_bridge::visual_verify::VerifiedFrame::from_capture(
+            ipc_proto::messages::CapturedFramePng {
+                sha256: compositor::raster::sha256_hex(&png),
+                png,
+                width: 400,
+                height: 200,
+                epoch: DomEpoch(1),
+            },
+        )
+        .expect("verified frame")
+    }
+    let a = verified_capture("SECRET alpha instruction");
+    let b = verified_capture("SECRET beta instruction with different length");
+    let diff = ai_bridge::visual_verify::visual_diff_verified(&a, &b).expect("diff");
+    assert!(
+        diff.report.identical,
+        "clipped secret change must not change the frame: {:?}",
+        diff.report
+    );
+    let report_debug = format!("{:?}", diff.report);
+    assert!(!report_debug.contains("SECRET"), "report is metadata only");
+}
+
+#[test]
+fn redteam_visual_diff_stale_epoch_capture_never_reaches_hook() {
+    // PR5: a capture requested at a stale epoch is denied
+    // by policy before any IPC, so no frame from a mutated
+    // page can reach the visual-diff hook as "verified".
+    let snap = make_snapshot(1, "https://bank.example/", vec![]);
+    let (_snap_tx, snap_rx) = watch::channel(snap);
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    let mut ipc_dispatched = false;
+    let res = ai_bridge::dispatch::dispatch_gated_capture(
+        &mut engine,
+        DomEpoch(2),
+        800,
+        600,
+        1.0,
+        &snap_rx,
+        |_msg| {
+            ipc_dispatched = true;
+        },
+    );
+    assert!(!ipc_dispatched, "stale capture must never reach IPC");
+    assert!(matches!(
+        res,
+        Err(DispatchError::Denied(
+            PolicyViolation::StaleSnapshotEpoch { .. }
+        ))
+    ));
+}

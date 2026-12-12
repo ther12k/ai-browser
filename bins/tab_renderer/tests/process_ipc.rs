@@ -5991,7 +5991,7 @@ async fn human_scroll_presents_new_frame_to_shell() {
 
     while push_rx.try_recv().is_ok() {}
     client
-        .send_human_scroll(0.0, 300.0)
+        .send_human_scroll(640.0, 400.0, 0.0, 300.0)
         .await
         .expect("send human scroll");
     let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {

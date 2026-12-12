@@ -2103,3 +2103,83 @@ fn pointer_events_inherits_through_resolve_style_and_explicit_auto_wins() {
     assert_eq!(shown.parsed.pointer_events, Some(PointerEventsValue::Auto));
     assert!(!shown.pointer_events_none);
 }
+
+#[test]
+fn overflow_shorthand_two_values_sets_axes_independently() {
+    use crate::style_parser::{parse_style, OverflowValue};
+    use std::collections::HashMap;
+    let attrs = |css: &str| {
+        let mut m = HashMap::new();
+        m.insert("style".to_string(), css.to_string());
+        m
+    };
+    assert_eq!(
+        parse_style(&attrs("overflow: hidden auto")).overflow,
+        [OverflowValue::Hidden, OverflowValue::Auto]
+    );
+    assert_eq!(
+        parse_style(&attrs("overflow: scroll")).overflow,
+        [OverflowValue::Scroll, OverflowValue::Scroll]
+    );
+    // Longhands are independent: overflow-y can undo what
+    // overflow-x set (the old sticky bool could not).
+    assert_eq!(
+        parse_style(&attrs("overflow-x: hidden; overflow-y: visible")).overflow,
+        [OverflowValue::Hidden, OverflowValue::Visible]
+    );
+    assert_eq!(
+        parse_style(&attrs("overflow: hidden; overflow-y: auto")).overflow,
+        [OverflowValue::Hidden, OverflowValue::Auto]
+    );
+}
+
+#[test]
+fn overflow_x_hidden_y_visible_computes_y_auto() {
+    use crate::style_parser::{parse_style, resolve_style, OverflowValue};
+    use std::collections::HashMap;
+    let attrs = |css: &str| {
+        let mut m = HashMap::new();
+        m.insert("style".to_string(), css.to_string());
+        m
+    };
+    // CSS Overflow computed-value adjustment: visible beside
+    // hidden becomes auto; clip beside hidden becomes hidden;
+    // visible beside clip is left alone.
+    let resolved = resolve_style(
+        parse_style(&attrs("overflow-x: hidden; overflow-y: visible")),
+        None,
+    );
+    assert_eq!(
+        resolved.parsed.overflow,
+        [OverflowValue::Hidden, OverflowValue::Auto]
+    );
+    let resolved = resolve_style(
+        parse_style(&attrs("overflow-x: clip; overflow-y: scroll")),
+        None,
+    );
+    assert_eq!(
+        resolved.parsed.overflow,
+        [OverflowValue::Hidden, OverflowValue::Scroll]
+    );
+    let resolved = resolve_style(
+        parse_style(&attrs("overflow-x: clip; overflow-y: visible")),
+        None,
+    );
+    assert_eq!(
+        resolved.parsed.overflow,
+        [OverflowValue::Clip, OverflowValue::Visible]
+    );
+}
+
+#[test]
+fn overflow_invalid_value_keeps_cascade_winner() {
+    use crate::style_parser::{cascaded_style, OverflowValue, Stylesheet};
+    use std::collections::HashMap;
+    let sheet =
+        Stylesheet::parse("div { overflow: hidden; overflow: banana; overflow-x: hidden auto; }");
+    assert_eq!(
+        cascaded_style("div", &HashMap::new(), &sheet, 1280.0).overflow,
+        [OverflowValue::Hidden, OverflowValue::Hidden],
+        "invalid overflow values must not erase the winner"
+    );
+}

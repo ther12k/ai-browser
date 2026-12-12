@@ -24,7 +24,9 @@ net = { path = "crates/net" }
 dom_css = { path = "crates/dom_css" }
 layout = { path = "crates/layout" }
 js_runtime = { path = "crates/js_runtime" }
-compositor = { path = "crates/compositor" }
+# No GPU by default: only browser_shell/tab_renderer opt
+# into compositor's `gpu` feature (shm/som/wgpu).
+compositor = { path = "crates/compositor", default-features = false }
 ai_bridge = { path = "crates/ai_bridge" }
 
 serde = { version = "1", features = ["derive"] }

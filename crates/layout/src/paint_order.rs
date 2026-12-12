@@ -1,6 +1,7 @@
-use crate::style_parser::{Rgba, TextAlignValue};
+use crate::style_parser::{OverflowValue, Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticRole, VisibilityState};
+use std::rc::Rc;
 
 /// Minimum composited alpha for a painted surface to count
 /// as visually opaque (PR4): `background alpha *
@@ -86,8 +87,20 @@ pub struct LayoutBox {
     /// orphaned arena nodes continue after the connected
     /// tree. Deterministic tie-break for paint order (PR3).
     pub doc_order: usize,
-    /// True if `overflow: hidden | clip | scroll` clips descendants to `border_box`.
-    pub clips_children: bool,
+    /// Computed `overflow` per axis `[x, y]` (PR5).
+    pub overflow: [OverflowValue; 2],
+    /// Scroll offset applied to descendants, owned by the
+    /// renderer (`container_scroll` state keyed by agent
+    /// id) and written onto the box after layout. Only
+    /// scrollable axes move; paint clamps to
+    /// `max_scroll_offset`, so a stale offset from a taller
+    /// layout can never scroll past the content.
+    pub scroll_offset: (f32, f32),
+    /// Largest scroll offset per axis: scrollable-overflow
+    /// extent (descendants, with clip-escape and nested
+    /// clipping accounted) plus end padding, minus the
+    /// padding box. Zero on non-scrollable axes.
+    pub max_scroll_offset: (f32, f32),
     pub position: PositionKind,
     /// Containing block for positioned layout (PR3): for
     /// `absolute`, the nearest positioned ancestor (its
@@ -147,8 +160,62 @@ pub struct LayoutBox {
     pub is_text: bool,
 }
 
+impl LayoutBox {
+    /// Any axis clips descendants to the padding box.
+    pub fn clips_children(&self) -> bool {
+        self.overflow.iter().any(|axis| axis.clips())
+    }
+
+    /// Any axis is a scroll container the agent/human can move.
+    pub fn is_scroll_container(&self) -> bool {
+        self.overflow.iter().any(|axis| axis.is_scrollable())
+    }
+
+    /// `scroll_offset` clamped to `[0, max_scroll_offset]`
+    /// per scrollable axis; non-scrollable axes and
+    /// non-finite values read as zero (fail closed: a
+    /// poisoned offset must not shift paint arbitrarily).
+    pub fn clamped_scroll_offset(&self) -> (f32, f32) {
+        let clamp_axis = |offset: f32, max: f32, scrollable: bool| {
+            if !scrollable || !offset.is_finite() || !max.is_finite() {
+                0.0
+            } else {
+                offset.clamp(0.0, max.max(0.0))
+            }
+        };
+        (
+            clamp_axis(
+                self.scroll_offset.0,
+                self.max_scroll_offset.0,
+                self.overflow[0].is_scrollable(),
+            ),
+            clamp_axis(
+                self.scroll_offset.1,
+                self.max_scroll_offset.1,
+                self.overflow[1].is_scrollable(),
+            ),
+        )
+    }
+}
+
+/// One ancestor clip in viewport space (PR5): the padding
+/// box of `owner` on the axes it clips (a non-clipping axis
+/// is expanded to a huge finite range, so intersection
+/// stays plain rect math), with the owner's corner radius
+/// when both axes clip. The display-list builder turns a
+/// paint item's clip stack into `PushClip`/`PopClip` ops;
+/// hit-testing checks the point against every entry's
+/// rounded shape, so pointer geometry matches the raster
+/// clip instead of only its rectangular intersection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipEntry {
+    pub owner: LayoutBoxId,
+    pub rect: Rect,
+    pub radius: f32,
+}
+
 /// Flattened paint-list item in back-to-front order (index 0 = bottom, last = top).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PaintItem {
     pub box_id: LayoutBoxId,
     pub agent_id: Option<AgentNodeId>,
@@ -159,6 +226,15 @@ pub struct PaintItem {
     /// the two to tell `Clipped` (an overflow ancestor
     /// emptied the rect) from `Offscreen`/`ZeroArea`.
     pub viewport_rect: Rect,
+    /// Intersection of every applicable ancestor clip, or
+    /// `None` when no ancestor clips this box. A descendant
+    /// whose containing block escapes a clipper (absolute)
+    /// or that lives in a fixed/top-layer subtree does not
+    /// carry that clipper here (PR5 clip-escape).
+    pub clip_rect: Option<Rect>,
+    /// The applicable ancestor clips, outermost first.
+    /// Shared (`Rc`) so cloning a paint item stays cheap.
+    pub clip_stack: Rc<[ClipEntry]>,
     pub paints_opaque_surface: bool,
     pub blocks_pointer_events: bool,
     pub is_visible_paint: bool,
@@ -192,6 +268,28 @@ impl LayoutTree {
     }
 
     /// Returns true if `maybe_ancestor` is equal to `node` or sits above it in the DOM/layout tree.
+    /// Write renderer-owned scroll-container offsets onto
+    /// the boxes they belong to (PR5), matched by agent id.
+    /// Boxes without a matching entry keep offset zero;
+    /// entries naming a missing or non-scrollable box are
+    /// ignored here (the renderer prunes its map). Paint
+    /// clamps each offset to the box's content extent.
+    pub fn apply_container_scroll(
+        &mut self,
+        offsets: &std::collections::HashMap<AgentNodeId, (f32, f32)>,
+    ) {
+        if offsets.is_empty() {
+            return;
+        }
+        for b in &mut self.boxes {
+            if let Some(offset) = b.agent_id.and_then(|id| offsets.get(&id)) {
+                if b.is_scroll_container() {
+                    b.scroll_offset = *offset;
+                }
+            }
+        }
+    }
+
     pub fn is_ancestor_or_self(&self, maybe_ancestor: LayoutBoxId, mut node: LayoutBoxId) -> bool {
         loop {
             if node == maybe_ancestor {
@@ -230,8 +328,7 @@ pub fn build_paint_list(
     collect_stacking_context(
         tree,
         tree.root,
-        None,
-        (0.0, 0.0),
+        &Rc::new(Vec::new()),
         scroll_offset,
         0,
         &mut items,
@@ -260,8 +357,7 @@ fn paint_top_layer(
     collect_stacking_context(
         tree,
         top_id,
-        None,
-        (0.0, 0.0),
+        &Rc::new(Vec::new()),
         scroll_offset,
         6,
         out,
@@ -271,6 +367,138 @@ fn paint_top_layer(
     nested.dedup();
     for nested_id in nested {
         paint_top_layer(tree, nested_id, scroll_offset, out);
+    }
+}
+
+/// One ancestor effect on a box's painting (PR5): an
+/// overflow clip and/or a paint shift (scroll-container
+/// offset, sticky clamp) contributed by `owner`. Keeping
+/// effects as a per-owner stack — instead of one
+/// intersected clip rect and one accumulated offset — is
+/// what makes clip-escape expressible: an absolutely
+/// positioned box keeps only the effects whose owner is
+/// an ancestor-or-self of its containing block, and a
+/// fixed/top-layer box keeps none. Transform/filter
+/// ancestors would retain fixed boxes in a real browser;
+/// neither property is parsed, so no such effect exists
+/// here (adding them must add a retaining effect).
+#[derive(Clone, Copy)]
+struct PaintEffect {
+    owner: LayoutBoxId,
+    clip: Option<ClipEntry>,
+    shift: (f32, f32),
+    /// Axes on which `owner` is a scroll container; sticky
+    /// thresholds resolve against the nearest such owner.
+    scroll_axes: (bool, bool),
+}
+
+/// The effects inherited by a box, outermost first.
+/// `Rc` so participants share the stack until a clipper,
+/// sticky box, or clip-escape actually changes it.
+type PaintEffects = Rc<Vec<PaintEffect>>;
+
+fn push_effect(base: &PaintEffects, effect: PaintEffect) -> PaintEffects {
+    let mut next = (**base).clone();
+    next.push(effect);
+    Rc::new(next)
+}
+
+/// Effects a child inherits from the effects accumulated
+/// at its parent (parent's own overflow effect included):
+/// fixed/top-layer children escape everything; absolute
+/// children keep only effects from ancestors-or-self of
+/// their containing block — an intermediate overflow
+/// ancestor between the containing block and the box
+/// neither clips nor scrolls it (CSS Overflow clip-escape,
+/// SPEC G15); everyone else inherits the full stack.
+fn effects_for_child(tree: &LayoutTree, child: &LayoutBox, base: &PaintEffects) -> PaintEffects {
+    if child.position == PositionKind::Fixed || child.in_top_layer {
+        return Rc::new(Vec::new());
+    }
+    if child.position == PositionKind::Absolute {
+        let Some(cb) = child.containing_block else {
+            return Rc::new(Vec::new());
+        };
+        if base
+            .iter()
+            .all(|effect| tree.is_ancestor_or_self(effect.owner, cb))
+        {
+            return Rc::clone(base);
+        }
+        return Rc::new(
+            base.iter()
+                .copied()
+                .filter(|effect| tree.is_ancestor_or_self(effect.owner, cb))
+                .collect(),
+        );
+    }
+    Rc::clone(base)
+}
+
+/// The overflow effect `b` contributes to its descendants,
+/// given the effects `b` itself inherited (its padding box
+/// must be placed in viewport space with the same shifts
+/// that place `b`). `None` when `b` clips on neither axis.
+/// The clip rect is the padding box (not the border box:
+/// descendants paint over the border area only when the
+/// border is transparent in a real browser — the padding
+/// box is the CSS clip edge); a non-clipping axis expands
+/// to a huge finite range. The shift is the clamped
+/// scroll offset, per scrollable axis only: the container
+/// itself is not moved by its own offset, descendants are.
+fn overflow_effect(
+    b: &LayoutBox,
+    inherited: &PaintEffects,
+    scroll_offset: (f32, f32),
+) -> Option<PaintEffect> {
+    if !b.clips_children() {
+        return None;
+    }
+    const UNCLIPPED: f32 = 1.0e9;
+    let vp = viewport_rect(b, inherited, scroll_offset);
+    let mut rect = Rect {
+        x: vp.x + (b.padding_box.x - b.border_box.x),
+        y: vp.y + (b.padding_box.y - b.border_box.y),
+        width: b.padding_box.width,
+        height: b.padding_box.height,
+    };
+    if !b.overflow[0].clips() {
+        rect.x = -UNCLIPPED;
+        rect.width = 2.0 * UNCLIPPED;
+    }
+    if !b.overflow[1].clips() {
+        rect.y = -UNCLIPPED;
+        rect.height = 2.0 * UNCLIPPED;
+    }
+    let radius = if b.overflow[0].clips() && b.overflow[1].clips() {
+        let widest_border = b.border_widths.iter().copied().fold(0.0f32, f32::max);
+        (b.paint.border_radius_px - widest_border).max(0.0)
+    } else {
+        0.0
+    };
+    let clamped = b.clamped_scroll_offset();
+    Some(PaintEffect {
+        owner: b.id,
+        clip: Some(ClipEntry {
+            owner: b.id,
+            rect,
+            radius,
+        }),
+        shift: (-clamped.0, -clamped.1),
+        scroll_axes: (b.overflow[0].is_scrollable(), b.overflow[1].is_scrollable()),
+    })
+}
+
+/// Effects for `b`'s descendants: what `b` inherited, plus
+/// `b`'s own overflow effect when it clips.
+fn descendant_effects(
+    b: &LayoutBox,
+    inherited: &PaintEffects,
+    scroll_offset: (f32, f32),
+) -> PaintEffects {
+    match overflow_effect(b, inherited, scroll_offset) {
+        Some(effect) => push_effect(inherited, effect),
+        None => Rc::clone(inherited),
     }
 }
 
@@ -289,8 +517,7 @@ enum ParticipantKind {
 
 struct Participant {
     id: LayoutBoxId,
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    effects: PaintEffects,
     layer: u8,
     z: i32,
     kind: ParticipantKind,
@@ -302,12 +529,10 @@ impl Participant {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_stacking_context(
     tree: &LayoutTree,
     root_id: LayoutBoxId,
-    inherited_clip: Option<Rect>,
-    inherited_offset: (f32, f32),
+    inherited: &PaintEffects,
     scroll_offset: (f32, f32),
     root_layer: u8,
     out: &mut Vec<PaintItem>,
@@ -317,45 +542,71 @@ fn collect_stacking_context(
     if root.style.display_none {
         return;
     }
-    // Fixed/top-layer roots reset clip and accumulated
-    // paint offset: their subtree is viewport space and
-    // no ancestor overflow or sticky shift applies.
-    let (clip, mut offset) = if root.position == PositionKind::Fixed || root.in_top_layer {
-        (None, (0.0, 0.0))
+    // Fixed/top-layer roots reset inherited effects: their
+    // subtree is viewport space and no ancestor overflow,
+    // scroll, or sticky shift applies.
+    let mut effects = if root.position == PositionKind::Fixed || root.in_top_layer {
+        Rc::new(Vec::new())
     } else {
-        (inherited_clip, inherited_offset)
+        Rc::clone(inherited)
     };
     // Sticky clamp (minimal, vertical + top only): the
     // box sticks at `sticky_top` once scrolled past it,
-    // bounded by its containing block's bottom edge. The
-    // delta shifts the whole subtree via `offset`.
+    // bounded by its parent's bottom edge. The threshold
+    // is measured from the nearest scroll container's
+    // padding-box top when there is one (PR5), else from
+    // the viewport top. The delta is an effect owned by
+    // the sticky box, so an absolute descendant whose
+    // containing block is above it escapes the shift while
+    // one anchored to it follows.
     if root.position == PositionKind::Sticky {
         if let Some(threshold) = root.sticky_top {
-            let rect = viewport_rect(root, scroll_offset, offset);
+            let rect = viewport_rect(root, &effects, scroll_offset);
+            let base_y = effects
+                .iter()
+                .rev()
+                .find(|effect| effect.scroll_axes.1)
+                .and_then(|effect| effect.clip)
+                .map(|clip| clip.rect.y)
+                .unwrap_or(0.0);
             let max_y = match root.parent {
                 Some(parent_id) => {
-                    let parent = viewport_rect(tree.get(parent_id), scroll_offset, offset);
+                    // The parent's own overflow effect moves
+                    // the sticky box, not the parent; place
+                    // the parent without it.
+                    let parent_effects: PaintEffects = Rc::new(
+                        effects
+                            .iter()
+                            .copied()
+                            .filter(|effect| effect.owner != parent_id)
+                            .collect(),
+                    );
+                    let parent = viewport_rect(tree.get(parent_id), &parent_effects, scroll_offset);
                     parent.y + parent.height - rect.height
                 }
                 None => f32::INFINITY,
             };
-            let delta = (threshold - rect.y).clamp(0.0, (max_y - rect.y).max(0.0));
-            offset.1 += delta;
+            let delta = (base_y + threshold - rect.y).clamp(0.0, (max_y - rect.y).max(0.0));
+            if delta != 0.0 {
+                effects = push_effect(
+                    &effects,
+                    PaintEffect {
+                        owner: root_id,
+                        clip: None,
+                        shift: (0.0, delta),
+                        scroll_axes: (false, false),
+                    },
+                );
+            }
         }
     }
-    emit_box(tree, root_id, clip, offset, scroll_offset, root_layer, out);
-    let child_clip = if root.clips_children {
-        let vp = viewport_rect(root, scroll_offset, offset);
-        Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
-    } else {
-        clip
-    };
+    emit_box(tree, root_id, &effects, scroll_offset, root_layer, out);
+    let child_base = descendant_effects(root, &effects, scroll_offset);
     let mut participants = Vec::new();
     gather_context_participants(
         tree,
         &root.children,
-        child_clip,
-        offset,
+        &child_base,
         scroll_offset,
         &mut participants,
         top_layer_roots,
@@ -366,8 +617,7 @@ fn collect_stacking_context(
             ParticipantKind::Context => collect_stacking_context(
                 tree,
                 participant.id,
-                participant.clip,
-                participant.offset,
+                &participant.effects,
                 scroll_offset,
                 participant.layer,
                 out,
@@ -376,16 +626,14 @@ fn collect_stacking_context(
             ParticipantKind::PseudoUnit => paint_pseudo_unit(
                 tree,
                 participant.id,
-                participant.clip,
-                participant.offset,
+                &participant.effects,
                 scroll_offset,
                 out,
             ),
             ParticipantKind::Box => emit_box(
                 tree,
                 participant.id,
-                participant.clip,
-                participant.offset,
+                &participant.effects,
                 scroll_offset,
                 participant.layer,
                 out,
@@ -402,32 +650,14 @@ fn context_layer(z: i32) -> u8 {
     }
 }
 
-/// Clip for descendants of `b`, given the clip inherited
-/// by `b` itself.
-fn descendant_clip(
-    b: &LayoutBox,
-    clip: Option<Rect>,
-    offset: (f32, f32),
-    scroll_offset: (f32, f32),
-) -> Option<Rect> {
-    if b.clips_children {
-        let vp = viewport_rect(b, scroll_offset, offset);
-        Some(clip.map_or(vp, |c| intersect_rect(vp, c)))
-    } else {
-        clip
-    }
-}
-
 /// Gather every descendant that participates in this
 /// stacking context: child contexts and positioned
 /// pseudo-units as units, in-flow boxes flat (descending
 /// through them).
-#[allow(clippy::too_many_arguments)]
 fn gather_context_participants(
     tree: &LayoutTree,
     children: &[LayoutBoxId],
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    base: &PaintEffects,
     scroll_offset: (f32, f32),
     participants: &mut Vec<Participant>,
     top_layer_roots: &mut Vec<LayoutBoxId>,
@@ -441,31 +671,23 @@ fn gather_context_participants(
             top_layer_roots.push(cid);
             continue;
         }
-        // A fixed box starts a viewport-space subtree:
-        // ancestor clip and sticky offset do not apply.
-        let (clip, offset) = if b.position == PositionKind::Fixed {
-            (None, (0.0, 0.0))
-        } else {
-            (clip, offset)
-        };
+        let effects = effects_for_child(tree, b, base);
         if b.creates_stacking_context {
             let z = b.z_index.unwrap_or(0);
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: context_layer(z),
                 z,
                 kind: ParticipantKind::Context,
             });
             continue;
         }
-        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
+        let child_base = descendant_effects(b, &effects, scroll_offset);
         if b.position != PositionKind::Static {
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: 4,
                 z: 0,
                 kind: ParticipantKind::PseudoUnit,
@@ -476,8 +698,7 @@ fn gather_context_participants(
             gather_escaping_participants(
                 tree,
                 &b.children,
-                child_clip,
-                offset,
+                &child_base,
                 scroll_offset,
                 participants,
                 top_layer_roots,
@@ -485,8 +706,7 @@ fn gather_context_participants(
         } else {
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: if b.is_inline_level { 3 } else { 2 },
                 z: 0,
                 kind: ParticipantKind::Box,
@@ -494,8 +714,7 @@ fn gather_context_participants(
             gather_context_participants(
                 tree,
                 &b.children,
-                child_clip,
-                offset,
+                &child_base,
                 scroll_offset,
                 participants,
                 top_layer_roots,
@@ -507,12 +726,10 @@ fn gather_context_participants(
 /// Inside a pseudo-unit, only stacking-context and
 /// top-layer descendants participate in the ancestor
 /// context; everything else paints inside the unit.
-#[allow(clippy::too_many_arguments)]
 fn gather_escaping_participants(
     tree: &LayoutTree,
     children: &[LayoutBoxId],
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    base: &PaintEffects,
     scroll_offset: (f32, f32),
     participants: &mut Vec<Participant>,
     top_layer_roots: &mut Vec<LayoutBoxId>,
@@ -526,29 +743,23 @@ fn gather_escaping_participants(
             top_layer_roots.push(cid);
             continue;
         }
-        let (clip, offset) = if b.position == PositionKind::Fixed {
-            (None, (0.0, 0.0))
-        } else {
-            (clip, offset)
-        };
+        let effects = effects_for_child(tree, b, base);
         if b.creates_stacking_context {
             let z = b.z_index.unwrap_or(0);
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: context_layer(z),
                 z,
                 kind: ParticipantKind::Context,
             });
             continue;
         }
-        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
+        let child_base = descendant_effects(b, &effects, scroll_offset);
         gather_escaping_participants(
             tree,
             &b.children,
-            child_clip,
-            offset,
+            &child_base,
             scroll_offset,
             participants,
             top_layer_roots,
@@ -564,20 +775,18 @@ fn gather_escaping_participants(
 fn paint_pseudo_unit(
     tree: &LayoutTree,
     root_id: LayoutBoxId,
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    effects: &PaintEffects,
     scroll_offset: (f32, f32),
     out: &mut Vec<PaintItem>,
 ) {
     let root = tree.get(root_id);
-    emit_box(tree, root_id, clip, offset, scroll_offset, 4, out);
-    let child_clip = descendant_clip(root, clip, offset, scroll_offset);
+    emit_box(tree, root_id, effects, scroll_offset, 4, out);
+    let child_base = descendant_effects(root, effects, scroll_offset);
     let mut participants = Vec::new();
     gather_pseudo_participants(
         tree,
         &root.children,
-        child_clip,
-        offset,
+        &child_base,
         scroll_offset,
         &mut participants,
     );
@@ -587,16 +796,14 @@ fn paint_pseudo_unit(
             ParticipantKind::PseudoUnit => paint_pseudo_unit(
                 tree,
                 participant.id,
-                participant.clip,
-                participant.offset,
+                &participant.effects,
                 scroll_offset,
                 out,
             ),
             _ => emit_box(
                 tree,
                 participant.id,
-                participant.clip,
-                participant.offset,
+                &participant.effects,
                 scroll_offset,
                 participant.layer,
                 out,
@@ -608,8 +815,7 @@ fn paint_pseudo_unit(
 fn gather_pseudo_participants(
     tree: &LayoutTree,
     children: &[LayoutBoxId],
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    base: &PaintEffects,
     scroll_offset: (f32, f32),
     participants: &mut Vec<Participant>,
 ) {
@@ -618,12 +824,12 @@ fn gather_pseudo_participants(
         if b.style.display_none || b.in_top_layer || b.creates_stacking_context {
             continue;
         }
-        let child_clip = descendant_clip(b, clip, offset, scroll_offset);
+        let effects = effects_for_child(tree, b, base);
+        let child_base = descendant_effects(b, &effects, scroll_offset);
         if b.position != PositionKind::Static {
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: 4,
                 z: 0,
                 kind: ParticipantKind::PseudoUnit,
@@ -632,20 +838,12 @@ fn gather_pseudo_participants(
         } else {
             participants.push(Participant {
                 id: cid,
-                clip,
-                offset,
+                effects,
                 layer: if b.is_inline_level { 3 } else { 2 },
                 z: 0,
                 kind: ParticipantKind::Box,
             });
-            gather_pseudo_participants(
-                tree,
-                &b.children,
-                child_clip,
-                offset,
-                scroll_offset,
-                participants,
-            );
+            gather_pseudo_participants(tree, &b.children, &child_base, scroll_offset, participants);
         }
     }
 }
@@ -653,20 +851,30 @@ fn gather_pseudo_participants(
 fn emit_box(
     tree: &LayoutTree,
     id: LayoutBoxId,
-    clip: Option<Rect>,
-    offset: (f32, f32),
+    effects: &PaintEffects,
     scroll_offset: (f32, f32),
     layer: u8,
     out: &mut Vec<PaintItem>,
 ) {
     let b = tree.get(id);
-    let vp_rect = viewport_rect(b, scroll_offset, offset);
-    let clipped = clip.map_or(vp_rect, |c| intersect_rect(vp_rect, c));
+    let vp_rect = viewport_rect(b, effects, scroll_offset);
+    let clip_stack: Rc<[ClipEntry]> = Rc::from(
+        effects
+            .iter()
+            .filter_map(|effect| effect.clip)
+            .collect::<Vec<_>>(),
+    );
+    let clip_rect = clip_stack.iter().fold(None::<Rect>, |acc, entry| {
+        Some(acc.map_or(entry.rect, |c| intersect_rect(entry.rect, c)))
+    });
+    let clipped = clip_rect.map_or(vp_rect, |c| intersect_rect(vp_rect, c));
     out.push(PaintItem {
         box_id: id,
         agent_id: b.agent_id,
         clipped_viewport_rect: clipped,
         viewport_rect: vp_rect,
+        clip_rect,
+        clip_stack,
         paints_opaque_surface: b.paints_opaque_surface,
         blocks_pointer_events: b.blocks_pointer_events,
         is_visible_paint: !b.style.visibility_hidden && b.style.effective_opacity >= 0.05,
@@ -675,13 +883,17 @@ fn emit_box(
     });
 }
 
-/// Border box in viewport space plus accumulated paint
-/// offset (sticky ancestor deltas).
-fn viewport_rect(b: &LayoutBox, scroll_offset: (f32, f32), offset: (f32, f32)) -> Rect {
+/// Border box in viewport space plus the accumulated
+/// paint shifts of applicable ancestor effects (scroll
+/// containers, sticky clamps).
+fn viewport_rect(b: &LayoutBox, effects: &PaintEffects, scroll_offset: (f32, f32)) -> Rect {
     let rect = to_viewport_rect(b, scroll_offset);
+    let (shift_x, shift_y) = effects.iter().fold((0.0, 0.0), |(x, y), effect| {
+        (x + effect.shift.0, y + effect.shift.1)
+    });
     Rect {
-        x: rect.x + offset.0,
-        y: rect.y + offset.1,
+        x: rect.x + shift_x,
+        y: rect.y + shift_y,
         width: rect.width,
         height: rect.height,
     }
@@ -701,7 +913,7 @@ pub fn classify_visibility(
     target_paint_idx: usize,
     viewport: Rect,
 ) -> OcclusionResult {
-    let target = paint_list[target_paint_idx];
+    let target = paint_list[target_paint_idx].clone();
     let visible_rect = intersect_rect(target.clipped_viewport_rect, viewport);
 
     if visible_rect.width < 1.0 || visible_rect.height < 1.0 {
@@ -763,7 +975,9 @@ pub fn classify_visibility(
 /// actual paint order. This is the one hit-test semantics
 /// for agent actionability and human clicks alike; the
 /// old centre-only, interactive-only test let clicks pass
-/// through plain overlay divs (SPEC G12/G13).
+/// through plain overlay divs (SPEC G12/G13). A point in
+/// the rounded corner a clip cut away does not hit the
+/// clipped box, matching what the rasterizer painted.
 ///
 /// `is_visible_paint` is deliberately not required: an
 /// `opacity: 0` overlay still swallows clicks in a real
@@ -778,8 +992,8 @@ pub fn hit_test_topmost(paint_list: &[PaintItem], x: f32, y: f32) -> Option<Pain
     paint_list
         .iter()
         .rev()
-        .copied()
-        .find(|item| item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y))
+        .find(|item| item.blocks_pointer_events && paint_item_contains_point(item, x, y))
+        .cloned()
 }
 
 /// Nearest interactive ancestor-or-self of a hit box, for
@@ -817,7 +1031,10 @@ fn find_occluder_at_point(
         if !item.paints_opaque_surface {
             continue;
         }
-        if !rect_contains(item.clipped_viewport_rect, x, y) {
+        // Same rounded-clip geometry as the pointer: a
+        // corner the clip cut away paints nothing there,
+        // so it occludes nothing there either.
+        if !paint_item_contains_point(item, x, y) {
             continue;
         }
         if tree.is_ancestor_or_self(target_box, item.box_id) {
@@ -829,7 +1046,7 @@ fn find_occluder_at_point(
         if tree.is_ancestor_or_self(item.box_id, target_box) {
             continue;
         }
-        return Some(*item);
+        return Some(item.clone());
     }
     None
 }
@@ -871,4 +1088,53 @@ pub(crate) fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
         && x <= r.x + r.width
         && y >= r.y
         && y <= r.y + r.height
+}
+
+/// Point-in-rounded-rect test with the rasterizer's exact
+/// semantics (`compositor::raster::inside_rounded`, which
+/// tests pixel centres): far edges exclusive, radius
+/// capped at half the smaller side. Pointer hit-testing
+/// must agree with the painted clip shape, corner cutouts
+/// included (PR #84 review P3).
+fn rounded_rect_contains(r: Rect, radius: f32, x: f32, y: f32) -> bool {
+    if x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height {
+        return false;
+    }
+    let radius = radius.min(r.width / 2.0).min(r.height / 2.0).max(0.0);
+    if radius <= 0.0 {
+        return true;
+    }
+    let cx = if x < r.x + radius {
+        r.x + radius
+    } else if x >= r.x + r.width - radius {
+        r.x + r.width - radius
+    } else {
+        return true;
+    };
+    let cy = if y < r.y + radius {
+        r.y + radius
+    } else if y >= r.y + r.height - radius {
+        r.y + r.height - radius
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Whether `(x, y)` lands on the area `item` actually
+/// paints: inside its clipped rect and inside every
+/// ancestor clip's rounded shape. The one point predicate
+/// for `hit_test_topmost`, occlusion sampling, and the
+/// actionability spatial index, so all three agree with
+/// the rasterizer (PR #84 review P3). An item's own
+/// border radius is not part of this test — only the
+/// ancestor clip shape.
+pub(crate) fn paint_item_contains_point(item: &PaintItem, x: f32, y: f32) -> bool {
+    rect_contains(item.clipped_viewport_rect, x, y)
+        && item
+            .clip_stack
+            .iter()
+            .all(|entry| rounded_rect_contains(entry.rect, entry.radius, x, y))
 }

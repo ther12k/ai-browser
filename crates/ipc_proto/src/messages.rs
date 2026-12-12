@@ -45,6 +45,11 @@ pub enum ShellToRenderer {
         modifiers: u8,
     },
     HumanScroll {
+        /// Pointer position in viewport space (PR5): the
+        /// renderer hit-tests the scrollable container under
+        /// the pointer and scrolls it before the document.
+        x: f32,
+        y: f32,
         delta_x: f32,
         delta_y: f32,
     },
@@ -113,6 +118,16 @@ pub enum AgentAction {
         node_id: AgentNodeId,
     },
     ScrollBy {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    /// Scroll one overflow scroll container by pixel deltas
+    /// (PR5). The target may be a plain container surfaced
+    /// with a synthetic agent id / `GenericInteractive`
+    /// role; the renderer clamps the offset to the
+    /// container's content extent and advances the epoch.
+    ScrollContainer {
+        node_id: AgentNodeId,
         delta_x: f32,
         delta_y: f32,
     },
@@ -192,6 +207,10 @@ pub enum ActionError {
     /// An overflow ancestor clips the target to nothing
     /// at dispatch time.
     NodeClipped(AgentNodeId),
+    /// `ScrollContainer` target is not a scroll container
+    /// (no `overflow: scroll|auto` axis), or the delta is
+    /// not finite (PR5).
+    NodeNotScrollable(AgentNodeId),
     SensitiveFieldBlocked(AgentNodeId),
     /// SelectOption value is not among the dropdown's options (issue #60).
     InvalidOption(AgentNodeId),

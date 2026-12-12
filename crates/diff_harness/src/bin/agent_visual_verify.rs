@@ -1,5 +1,9 @@
 //! Render one golden fixture and print the 3-gate report.
-//! Usage: agent_visual_verify [fixture] [--out png]
+//! Usage: agent_visual_verify [fixture] [--out png] [--compare png]
+//! `--compare` additionally diffs the rendered frame
+//! against another PNG file and prints the metadata-only
+//! visual-diff report (PR5); it does not change the gate
+//! verdict or exit code.
 //! Exit 0 = all gates pass, 1 = gate failure, 2 = usage/io.
 
 use std::path::PathBuf;
@@ -8,12 +12,17 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut fixture = "centered_card".to_string();
     let mut out: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" => {
                 i += 1;
                 out = args.get(i).map(PathBuf::from);
+            }
+            "--compare" => {
+                i += 1;
+                compare = args.get(i).map(PathBuf::from);
             }
             other if !other.starts_with("--") => fixture = other.to_string(),
             other => {
@@ -94,6 +103,31 @@ fn main() {
     };
     if oracle_required && !oracle_ok {
         println!("chromium oracle: REQUIRED but unavailable/failed");
+    }
+    if let Some(compare_path) = &compare {
+        match std::fs::read(compare_path) {
+            Ok(other_png) => match diff_harness::visual_diff_png(&rendered.png, &other_png) {
+                Ok(diff) => {
+                    println!("visual diff vs {}:", compare_path.display());
+                    println!("  identical: {}", diff.identical);
+                    println!(
+                        "  differing pixels: {} / {} ({:.4}%)",
+                        diff.differing_pixels,
+                        diff.total_pixels,
+                        diff.differing_ratio * 100.0
+                    );
+                    println!("  max channel delta: {}", diff.max_channel_delta);
+                    println!("  diff bbox: {:?}", diff.diff_bbox);
+                    println!("  sha256 rendered: {}", diff.sha256_a);
+                    println!("  sha256 compared: {}", diff.sha256_b);
+                }
+                Err(err) => println!("visual diff vs {}: {err}", compare_path.display()),
+            },
+            Err(err) => {
+                eprintln!("cannot read {}: {err}", compare_path.display());
+                std::process::exit(2);
+            }
+        }
     }
     let passed = report.passed() && oracle_ok;
     println!("verdict: {}", if passed { "PASS" } else { "FAIL" });

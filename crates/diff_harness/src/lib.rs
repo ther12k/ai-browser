@@ -33,6 +33,14 @@ use serde::{Deserialize, Serialize};
 
 pub const GEOMETRY_TOLERANCE_PX: f32 = 4.0;
 
+/// Exact visual diff (PR5): implemented in
+/// `compositor::visual_diff` so the `ai_bridge`
+/// verified-frame hook shares it; re-exported here as the
+/// harness-facing API. Metadata only — no page text.
+pub use compositor::visual_diff::{
+    visual_diff_frames, visual_diff_png, VisualDiffError, VisualDiffReport,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GeoEntry {
     pub id: u32,

@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 ipc_proto.workspace = true
-compositor.workspace = true
+compositor = { workspace = true, features = ["gpu"] }
 ai_bridge.workspace = true
 tokio.workspace = true
 wgpu.workspace = true

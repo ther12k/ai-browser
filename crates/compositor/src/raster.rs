@@ -37,6 +37,12 @@ pub const MAX_RASTER_DIMENSION: u32 = 4_096;
 pub const MAX_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
 pub const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
+/// Deepest `PushClip` nesting a display list may carry
+/// (PR5). The display-list builder collapses deeper
+/// ancestor clip stacks by intersecting the outermost
+/// entries, so a list past this cap is hostile or buggy
+/// and is rejected, never rasterized partially.
+pub const MAX_CLIP_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba8 {
@@ -103,6 +109,17 @@ pub enum DisplayOp {
         bold: bool,
         underline: bool,
     },
+    /// Push an overflow clip (PR5): subsequent ops paint
+    /// only inside `rect` (rounded by `radius`), intersected
+    /// with every enclosing clip, until the matching
+    /// `PopClip`. This is what clips text — fills were
+    /// pre-clipped by rect intersection in layout, glyphs
+    /// were not (SPEC G16).
+    PushClip {
+        rect: RectF,
+        radius: f32,
+    },
+    PopClip,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -153,6 +170,10 @@ pub enum RasterError {
     PngEncode(String),
     #[error("png output exceeds the {MAX_PNG_BYTES} byte cap")]
     PngTooLarge,
+    #[error("display list clip stack is unbalanced or has a non-finite clip rect")]
+    UnbalancedClip,
+    #[error("display list clip depth exceeds the {MAX_CLIP_DEPTH} cap")]
+    ClipDepthExceeded,
 }
 
 /// A rasterizer backend: display list in, RGBA frame out.
@@ -198,7 +219,33 @@ fn validate(list: &DisplayList, target: RasterTarget) -> Result<(u32, u32), Rast
         return Err(RasterError::TooManyOps(list.ops.len()));
     }
     let mut text_total = 0usize;
+    let mut clip_depth = 0usize;
     for op in &list.ops {
+        match op {
+            DisplayOp::PushClip { rect, radius } => {
+                if !rect.x.is_finite()
+                    || !rect.y.is_finite()
+                    || !rect.width.is_finite()
+                    || !rect.height.is_finite()
+                    || rect.width < 0.0
+                    || rect.height < 0.0
+                    || !radius.is_finite()
+                    || *radius < 0.0
+                {
+                    return Err(RasterError::UnbalancedClip);
+                }
+                clip_depth += 1;
+                if clip_depth > MAX_CLIP_DEPTH {
+                    return Err(RasterError::ClipDepthExceeded);
+                }
+            }
+            DisplayOp::PopClip => {
+                clip_depth = clip_depth
+                    .checked_sub(1)
+                    .ok_or(RasterError::UnbalancedClip)?;
+            }
+            _ => {}
+        }
         if let DisplayOp::Text { text, .. } = op {
             if text.len() > MAX_TEXT_BYTES_PER_OP {
                 return Err(RasterError::TextTooLarge);
@@ -208,6 +255,9 @@ fn validate(list: &DisplayList, target: RasterTarget) -> Result<(u32, u32), Rast
                 return Err(RasterError::TextTooLarge);
             }
         }
+    }
+    if clip_depth != 0 {
+        return Err(RasterError::UnbalancedClip);
     }
     Ok((out_w, out_h))
 }
@@ -310,14 +360,29 @@ impl RasterBackend for CpuRasterBackend {
             height: out_h,
             pixels: vec![255u8; (out_w as usize) * (out_h as usize) * 4],
         };
+        // Active overflow clips in device px (PR5),
+        // validated balanced and depth-capped above.
+        let mut clip_stack: Vec<(RectF, f32)> = Vec::new();
         for op in &list.ops {
             match op {
+                DisplayOp::PushClip { rect, radius } => {
+                    clip_stack.push((scale_rect(*rect, scale), radius * scale));
+                }
+                DisplayOp::PopClip => {
+                    clip_stack.pop();
+                }
                 DisplayOp::FillRect {
                     rect,
                     color,
                     radius,
                 } => {
-                    fill_rounded_rect(&mut frame, scale_rect(*rect, scale), *color, radius * scale);
+                    fill_rounded_rect(
+                        &mut frame,
+                        scale_rect(*rect, scale),
+                        *color,
+                        radius * scale,
+                        &clip_stack,
+                    );
                 }
                 DisplayOp::StrokeRect {
                     rect,
@@ -331,6 +396,7 @@ impl RasterBackend for CpuRasterBackend {
                         *color,
                         width * scale,
                         radius * scale,
+                        &clip_stack,
                     );
                 }
                 DisplayOp::Text {
@@ -365,7 +431,15 @@ impl RasterBackend for CpuRasterBackend {
                         };
                         let baseline = y * scale + ascent + (i as f32) * line_height * scale;
                         draw_text_line(
-                            &mut frame, &self.font, line, start_x, baseline, px, *color, *bold,
+                            &mut frame,
+                            &self.font,
+                            line,
+                            start_x,
+                            baseline,
+                            px,
+                            *color,
+                            *bold,
+                            &clip_stack,
                         );
                         if *underline {
                             let uy = baseline + (px * 0.12).max(1.0);
@@ -379,6 +453,7 @@ impl RasterBackend for CpuRasterBackend {
                                 },
                                 *color,
                                 0.0,
+                                &clip_stack,
                             );
                         }
                     }
@@ -398,9 +473,27 @@ fn scale_rect(rect: RectF, scale: f32) -> RectF {
     }
 }
 
-fn blend_pixel(frame: &mut RgbaFrame, x: i32, y: i32, color: Rgba8, coverage: f32) {
+fn blend_pixel(
+    frame: &mut RgbaFrame,
+    x: i32,
+    y: i32,
+    color: Rgba8,
+    coverage: f32,
+    clip_stack: &[(RectF, f32)],
+) {
     if x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
         return;
+    }
+    // Overflow clip (PR5): the pixel centre must lie inside
+    // every active clip, rounded corners included.
+    if !clip_stack.is_empty() {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        if clip_stack
+            .iter()
+            .any(|(rect, radius)| !inside_rounded(*rect, *radius, px, py))
+        {
+            return;
+        }
     }
     let alpha = (color.a as f32 / 255.0) * coverage.clamp(0.0, 1.0);
     if alpha <= 0.0 {
@@ -443,24 +536,62 @@ fn inside_rounded(rect: RectF, radius: f32, px: f32, py: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
-fn fill_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, radius: f32) {
+/// Loop bounds for a rect op: the rect intersected with
+/// the frame and every active clip's axis-aligned bounds,
+/// so a hostile huge rect (or huge clip) cannot make the
+/// rasterizer iterate off-frame pixels. Pixel results are
+/// identical: `blend_pixel` already discarded those.
+fn bounded_loop(
+    frame: &RgbaFrame,
+    rect: RectF,
+    clip_stack: &[(RectF, f32)],
+) -> (i32, i32, i32, i32) {
+    let mut x0 = rect.x.floor();
+    let mut y0 = rect.y.floor();
+    let mut x1 = (rect.x + rect.width).ceil();
+    let mut y1 = (rect.y + rect.height).ceil();
+    for (clip, _) in clip_stack {
+        x0 = x0.max(clip.x.floor());
+        y0 = y0.max(clip.y.floor());
+        x1 = x1.min((clip.x + clip.width).ceil());
+        y1 = y1.min((clip.y + clip.height).ceil());
+    }
+    (
+        (x0 as i32).clamp(0, frame.width as i32),
+        (y0 as i32).clamp(0, frame.height as i32),
+        (x1 as i32).clamp(0, frame.width as i32),
+        (y1 as i32).clamp(0, frame.height as i32),
+    )
+}
+
+fn fill_rounded_rect(
+    frame: &mut RgbaFrame,
+    rect: RectF,
+    color: Rgba8,
+    radius: f32,
+    clip_stack: &[(RectF, f32)],
+) {
     if rect.width <= 0.0 || rect.height <= 0.0 || color.a == 0 {
         return;
     }
-    let x0 = rect.x.floor() as i32;
-    let y0 = rect.y.floor() as i32;
-    let x1 = (rect.x + rect.width).ceil() as i32;
-    let y1 = (rect.y + rect.height).ceil() as i32;
+    let (x0, y0, x1, y1) = bounded_loop(frame, rect, clip_stack);
     for y in y0..y1 {
         for x in x0..x1 {
             if inside_rounded(rect, radius, x as f32 + 0.5, y as f32 + 0.5) {
-                blend_pixel(frame, x, y, color, 1.0);
+                blend_pixel(frame, x, y, color, 1.0, clip_stack);
             }
         }
     }
 }
 
-fn stroke_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, width: f32, radius: f32) {
+fn stroke_rounded_rect(
+    frame: &mut RgbaFrame,
+    rect: RectF,
+    color: Rgba8,
+    width: f32,
+    radius: f32,
+    clip_stack: &[(RectF, f32)],
+) {
     if rect.width <= 0.0 || rect.height <= 0.0 || color.a == 0 || width <= 0.0 {
         return;
     }
@@ -471,16 +602,13 @@ fn stroke_rounded_rect(frame: &mut RgbaFrame, rect: RectF, color: Rgba8, width: 
         height: (rect.height - 2.0 * width).max(0.0),
     };
     let inner_radius = (radius - width).max(0.0);
-    let x0 = rect.x.floor() as i32;
-    let y0 = rect.y.floor() as i32;
-    let x1 = (rect.x + rect.width).ceil() as i32;
-    let y1 = (rect.y + rect.height).ceil() as i32;
+    let (x0, y0, x1, y1) = bounded_loop(frame, rect, clip_stack);
     for y in y0..y1 {
         for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             if inside_rounded(rect, radius, px, py) && !inside_rounded(inner, inner_radius, px, py)
             {
-                blend_pixel(frame, x, y, color, 1.0);
+                blend_pixel(frame, x, y, color, 1.0, clip_stack);
             }
         }
     }
@@ -496,6 +624,7 @@ fn draw_text_line(
     px: f32,
     color: Rgba8,
     bold: bool,
+    clip_stack: &[(RectF, f32)],
 ) {
     let mut pen_x = start_x;
     for ch in line.chars() {
@@ -514,6 +643,7 @@ fn draw_text_line(
                         glyph_y + row as i32,
                         color,
                         cov,
+                        clip_stack,
                     );
                     if bold {
                         // Deterministic faux-bold: second pass
@@ -524,6 +654,7 @@ fn draw_text_line(
                             glyph_y + row as i32,
                             color,
                             cov,
+                            clip_stack,
                         );
                     }
                 }
@@ -757,5 +888,195 @@ mod tests {
             );
         }
         assert_eq!(lines[0], "see");
+    }
+
+    fn pixel(frame: &RgbaFrame, x: u32, y: u32) -> [u8; 4] {
+        let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+        frame.pixels[off..off + 4].try_into().expect("pixel")
+    }
+
+    #[test]
+    fn raster_push_clip_clips_fill_and_text_to_rect() {
+        // SPEC G16: text inside an overflow clip must not
+        // paint outside it, exactly like fills.
+        let list = DisplayList {
+            ops: vec![
+                DisplayOp::PushClip {
+                    rect: RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 60.0,
+                        height: 40.0,
+                    },
+                    radius: 0.0,
+                },
+                DisplayOp::FillRect {
+                    rect: RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 200.0,
+                        height: 40.0,
+                    },
+                    color: Rgba8 {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                    radius: 0.0,
+                },
+                DisplayOp::Text {
+                    x: 0.0,
+                    y: 0.0,
+                    max_width: 400.0,
+                    text: "WWWWWWWWWW".to_string(),
+                    font_size: 20.0,
+                    line_height: 25.0,
+                    color: Rgba8::BLACK,
+                    align: TextAlign::Left,
+                    bold: false,
+                    underline: false,
+                },
+                DisplayOp::PopClip,
+            ],
+        };
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let frame = backend
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 200,
+                    height: 80,
+                    scale: 1.0,
+                },
+            )
+            .expect("raster");
+        assert_eq!(pixel(&frame, 30, 35)[0], 255, "fill paints inside clip");
+        assert_eq!(
+            pixel(&frame, 100, 20),
+            [255, 255, 255, 255],
+            "nothing paints outside the clip rect"
+        );
+        assert_eq!(
+            pixel(&frame, 150, 10),
+            [255, 255, 255, 255],
+            "glyphs are clipped too, not just fills"
+        );
+    }
+
+    #[test]
+    fn raster_unbalanced_clip_is_rejected_not_panicked() {
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let target = RasterTarget {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        };
+        for ops in [
+            vec![DisplayOp::PopClip],
+            vec![DisplayOp::PushClip {
+                rect: RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                radius: 0.0,
+            }],
+            vec![
+                DisplayOp::PushClip {
+                    rect: RectF {
+                        x: f32::NAN,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    radius: 0.0,
+                },
+                DisplayOp::PopClip,
+            ],
+        ] {
+            assert_eq!(
+                backend.rasterize(&DisplayList { ops }, target),
+                Err(RasterError::UnbalancedClip)
+            );
+        }
+    }
+
+    #[test]
+    fn raster_clip_depth_over_cap_is_rejected() {
+        let mut ops = Vec::new();
+        for _ in 0..=MAX_CLIP_DEPTH {
+            ops.push(DisplayOp::PushClip {
+                rect: RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                radius: 0.0,
+            });
+        }
+        for _ in 0..=MAX_CLIP_DEPTH {
+            ops.push(DisplayOp::PopClip);
+        }
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        assert_eq!(
+            backend.rasterize(
+                &DisplayList { ops },
+                RasterTarget {
+                    width: 64,
+                    height: 64,
+                    scale: 1.0
+                }
+            ),
+            Err(RasterError::ClipDepthExceeded)
+        );
+    }
+
+    #[test]
+    fn raster_rounded_clip_cuts_corners() {
+        let list = DisplayList {
+            ops: vec![
+                DisplayOp::PushClip {
+                    rect: RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 80.0,
+                        height: 80.0,
+                    },
+                    radius: 40.0,
+                },
+                DisplayOp::FillRect {
+                    rect: RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 80.0,
+                        height: 80.0,
+                    },
+                    color: Rgba8 {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                    radius: 0.0,
+                },
+                DisplayOp::PopClip,
+            ],
+        };
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let frame = backend
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 80,
+                    height: 80,
+                    scale: 1.0,
+                },
+            )
+            .expect("raster");
+        assert_eq!(pixel(&frame, 1, 1), [255, 255, 255, 255], "corner cut");
+        assert_eq!(pixel(&frame, 40, 40)[0], 255, "centre paints");
     }
 }

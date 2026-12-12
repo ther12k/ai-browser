@@ -1,0 +1,84 @@
+{
+  "fixture": "scroll_container",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "0a9b7203d8df960baeb035b7a49b1f9a0ad1d2f285abfdbe58ecaa3114bbfdf6",
+  "rgba_sha256": "eba012b0810f5e03157e232d48311bdda9685579950905219a40dd63a0698175",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 2147483655,
+      "role": "GenericInteractive",
+      "name": "Feed",
+      "x": 36.0,
+      "y": 36.0,
+      "width": 450.0,
+      "height": 290.0
+    },
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "Feed item one",
+      "x": 63.0,
+      "y": 63.0,
+      "width": 396.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "Feed item two",
+      "x": 63.0,
+      "y": 171.0,
+      "width": 396.0,
+      "height": 19.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Feed item three partly clipped",
+      "x": 63.0,
+      "y": 279.0,
+      "width": 396.0,
+      "height": 19.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "Side panel is overflow hidden, not scrollable.",
+      "x": 555.0,
+      "y": 51.0,
+      "width": 300.0,
+      "height": 38.0
+    },
+    {
+      "id": 7,
+      "role": "Text",
+      "name": "Panel item one",
+      "x": 567.0,
+      "y": 101.0,
+      "width": 276.0,
+      "height": 18.0
+    },
+    {
+      "id": 8,
+      "role": "Text",
+      "name": "Panel item two",
+      "x": 567.0,
+      "y": 209.0,
+      "width": 276.0,
+      "height": 18.0
+    },
+    {
+      "id": 9,
+      "role": "Text",
+      "name": "Panel item three clipped",
+      "x": 567.0,
+      "y": 317.0,
+      "width": 276.0,
+      "height": 6.0
+    }
+  ],
+  "snapshot": "2147483655 GenericInteractive \"Feed\" 36.0,36.0 450.0x290.0 actionable=false occluded_by=-\n1 Text \"Feed item one\" 63.0,63.0 396.0x19.0 actionable=false occluded_by=-\n2 Text \"Feed item two\" 63.0,171.0 396.0x19.0 actionable=false occluded_by=-\n3 Text \"Feed item three partly clipped\" 63.0,279.0 396.0x19.0 actionable=false occluded_by=-\n6 Text \"Side panel is overflow hidden, not scrollable.\" 555.0,51.0 300.0x38.0 actionable=false occluded_by=-\n7 Text \"Panel item one\" 567.0,101.0 276.0x18.0 actionable=false occluded_by=-\n8 Text \"Panel item two\" 567.0,209.0 276.0x18.0 actionable=false occluded_by=-\n9 Text \"Panel item three clipped\" 567.0,317.0 276.0x6.0 actionable=false occluded_by=-"
+}

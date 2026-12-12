@@ -10,7 +10,7 @@ net.workspace = true
 dom_css.workspace = true
 layout.workspace = true
 js_runtime.workspace = true
-compositor.workspace = true
+compositor = { workspace = true, features = ["gpu"] }
 url.workspace = true
 tokio.workspace = true
 tracing.workspace = true

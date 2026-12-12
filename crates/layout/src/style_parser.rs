@@ -194,11 +194,20 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         FlexBasisValue::Content => Dimension::Auto,
         FlexBasisValue::Dimension(d) => dim(Some(d)),
     };
-    if parsed.overflow_hidden {
-        s.overflow = taffy::geometry::Point {
-            x: Overflow::Hidden,
-            y: Overflow::Hidden,
-        };
-    }
+    // Per-axis overflow (PR5). Scroll/Auto map to taffy's
+    // Scroll with no reserved scrollbar space: we paint no
+    // scrollbar, so layout must not shrink the content box
+    // for one (deviation recorded in ADR-0069).
+    let overflow = |v: OverflowValue| match v {
+        OverflowValue::Visible => Overflow::Visible,
+        OverflowValue::Clip => Overflow::Clip,
+        OverflowValue::Hidden => Overflow::Hidden,
+        OverflowValue::Scroll | OverflowValue::Auto => Overflow::Scroll,
+    };
+    s.overflow = taffy::geometry::Point {
+        x: overflow(parsed.overflow[0]),
+        y: overflow(parsed.overflow[1]),
+    };
+    s.scrollbar_width = 0.0;
     s
 }
