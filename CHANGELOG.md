@@ -6,6 +6,14 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- Issues #52/#55/#54/#48 (Dot audit, medium round B): GET
+  form fields serialize depth-first in document order and
+  land in the query before any URL fragment; new
+  navigations start unscrolled while history traversal
+  restores each entry's saved scroll offset (reload keeps
+  place); removing a focused element or its ancestor
+  clears focus so reinsertion does not restore it.
+  Workspace 199 tests, 0 warnings.
 - Issues #50/#64/#51/#53 (Dot audit, medium/low round A):
   start-tag scanning now finds `>` outside quoted attribute
   values; HTML character references (named/decimal/hex)
