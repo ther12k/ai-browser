@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
@@ -777,6 +778,35 @@ fn arg_string(args: &[JsValue], index: usize, context: &mut Context) -> JsResult
     }
 }
 
+/// Reads argument `index` as a string only when it is actually a JS
+/// string. Non-string arguments (numbers, objects, `undefined`) and
+/// missing arguments read as `None` — unlike `arg_string`, which
+/// coerces via `ToString`. `querySelectorAll` (Task 25) returns an
+/// empty array for a non-string selector instead of coercing it.
+fn arg_string_strict(args: &[JsValue], index: usize) -> Option<String> {
+    args.get(index)
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_std_string_lossy())
+}
+
+/// Builds a JS Array (`JsArray`) of element handles for `ids`, in
+/// order — the return type of `querySelectorAll` (Task 25). A static
+/// snapshot: later DOM mutations do not change the array's contents,
+/// and each handle is a fresh wrapper around the same `DomNodeId`.
+fn build_js_array(
+    context: &mut Context,
+    bridge: *const HostBridge,
+    ids: &[DomNodeId],
+) -> JsValue {
+    // Collect first: the lazy iterator would hold `context` while
+    // `from_iter` also needs it mutably.
+    let handles: Vec<JsValue> = ids
+        .iter()
+        .map(|&id| JsValue::from(build_element_object(context, bridge, id)))
+        .collect();
+    JsValue::from(JsArray::from_iter(handles, context))
+}
+
 /// Minimal `document` host object backed by the bridge's active
 /// document: `getElementById`, `setTitle` / `getTitle`.
 ///
@@ -835,6 +865,25 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             }
         }),
         js_string!("querySelector"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // A non-string (or missing) selector is an empty array,
+            // not a coercion or an error (Task 25); the same holds
+            // when there is no active document.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let ids = unsafe { (*doc).query_selector_all(&selector) };
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("querySelectorAll"),
         1,
     );
     init.function(
@@ -996,7 +1045,11 @@ fn build_event_object(
 /// Element handle returned by `document.getElementById`,
 /// `document.querySelector`, and `document.createElement`: `setText`,
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
-/// `addClass`, `removeClass`, `toggleClass`.
+/// `addClass`, `removeClass`, `toggleClass`, plus subtree-scoped
+/// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
+/// `closest` (Task 26), plus live read-only `parentElement` /
+/// `children` / `nextElementSibling` / `previousElementSibling`
+/// accessors (Task 27).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1006,6 +1059,91 @@ fn build_element_object(
     bridge: *const HostBridge,
     id: DomNodeId,
 ) -> JsObject {
+    // The four traversal getters are built before the
+    // `ObjectInitializer` borrows `context` mutably: each needs
+    // `context.realm()` to build a `JsFunction` from its native
+    // closure (same constraint as the Task 22 `defaultPrevented`
+    // getter in `build_event_object`). Each reads the live DOM at
+    // access time, so a listener that mutates the tree and then
+    // reads `this.parentElement` observes the new tree; a snapshot
+    // captured at build time would go stale. The accessors have no
+    // setters, so the properties are read-only. No active document
+    // or a detached element reads as `null` / `[]`, never a panic
+    // (Task 27).
+    let get_parent_element = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.parent_element(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get parentElement"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_children = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let doc = unsafe { &*doc };
+            let ids = doc.element_children(id);
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+    )
+    .name(js_string!("get children"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_next_element_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.next_element_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get nextElementSibling"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_previous_element_sibling = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.previous_element_sibling(id) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+    )
+    .name(js_string!("get previousElementSibling"))
+    .length(0)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("__dom_node_id"),
@@ -1256,6 +1394,136 @@ fn build_element_object(
         }),
         js_string!("removeEventListener"),
         2,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.querySelector` (Task 25):
+            // first matching descendant only — the element itself is
+            // never matched. A non-string selector, no active
+            // document, or a detached element is `null`, never a
+            // panic.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::null());
+            }
+            match doc.query_selector_within(id, &selector) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("querySelector"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Subtree-scoped `element.querySelectorAll` (Task 25):
+            // all matching descendants in document order, as a static
+            // `JsArray` snapshot. A non-string selector, no active
+            // document, or a detached element is an empty array.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            };
+            let doc = unsafe { &*doc };
+            if !doc.is_connected(id) {
+                return Ok(JsValue::from(JsArray::new(ctx)));
+            }
+            let ids = doc.query_selector_all_within(id, &selector);
+            Ok(build_js_array(ctx, bridge, &ids))
+        }),
+        js_string!("querySelectorAll"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.matches` (Task 26): whether this element
+            // matches a simple selector. A non-string or missing
+            // selector, no active document, or a detached element
+            // is `false` — never a panic, and never `ToString`
+            // coercion (`arg_string_strict`).
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::from(false));
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::from(false));
+            };
+            let doc = unsafe { &*doc };
+            Ok(JsValue::from(doc.matches_selector(id, &selector)))
+        }),
+        js_string!("matches"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.closest` (Task 26): the nearest ancestor
+            // (or the element itself) matching a simple selector,
+            // as a fresh element handle — or `null` when nothing
+            // matches. A non-string or missing selector, no active
+            // document, or a detached element is `null`, never a
+            // panic.
+            let Some(selector) = arg_string_strict(args, 0) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            let doc = unsafe { &*doc };
+            match doc.closest(id, &selector) {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("closest"),
+        1,
+    );
+    // Live read-only traversal accessors (Task 27): the getters
+    // above read the DOM at access time, so they track mutations.
+    // `tagName` (Task 30), `firstElementChild` /
+    // `lastElementChild` (Task 31), `childElementCount`
+    // (Task 34), and `isConnected` / `nodeType` / `nodeName`
+    // (Task 42) follow the same pattern, as do `firstChild` /
+    // `lastChild` / `nextSibling` / `previousSibling` (Task 45)
+    // — the text-node-inclusive versions of the Task 27/31
+    // accessors.
+    init.accessor(
+        js_string!("parentElement"),
+        Some(get_parent_element),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("children"),
+        Some(get_children),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("nextElementSibling"),
+        Some(get_next_element_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("previousElementSibling"),
+        Some(get_previous_element_sibling),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     init.build()
 }
@@ -2688,4 +2956,208 @@ mod tests {
             report.requested_navigation
         );
     }
+
+    #[test]
+    fn query_selector_all_returns_matching_connected_elements_in_order() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"a\"><p class=\"item\">One</p><p class=\"item\">Two</p></div>\
+             <p class=\"item\">Three</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // All three connected .item nodes, in document order; the
+        // dynamically created but unattached <p class="item"> must
+        // NOT be included. Mutating each item via a for loop must
+        // update all three in the DOM.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let detached = document.createElement('p'); \
+                 detached.setAttribute('class', 'item'); detached.setText('Detached'); \
+                 let items = document.querySelectorAll('.item'); \
+                 if (items.length !== 3) { throw new Error('querySelectorAll .item must find 3 connected, got ' + items.length); } \
+                 if (items[0].getText() !== 'One' || items[1].getText() !== 'Two' || items[2].getText() !== 'Three') { throw new Error('querySelectorAll must return One, Two, Three in document order'); } \
+                 for (let i = 0; i < items.length; i++) { items[i].setText('Updated ' + (i + 1)); } \
+                 if (items[0].getText() !== 'Updated 1' || items[1].getText() !== 'Updated 2' || items[2].getText() !== 'Updated 3') { throw new Error('for-loop mutation must update all three items'); } \
+                 if (document.querySelectorAll('.missing').length !== 0) { throw new Error('missing class must be an empty array'); } \
+                 if (document.querySelectorAll('').length !== 0) { throw new Error('empty selector must be an empty array'); } \
+                 if (document.querySelectorAll('div p').length !== 0) { throw new Error('invalid selector must be an empty array'); } \
+                 if (document.querySelectorAll(123).length !== 0) { throw new Error('non-string selector must be an empty array'); } \
+                 if (document.querySelectorAll().length !== 0) { throw new Error('missing selector must be an empty array'); }",
+            )
+            .expect("querySelectorAll script must run");
+        assert!(mutated, "setText mutations must report dom_mutated");
+        // The detached <p> was never appended, so it stays invisible
+        // to the Rust-side lookup too.
+        assert_eq!(
+            doc.query_selector_all(".item").len(),
+            3,
+            "Rust-side query_selector_all must also find exactly 3 connected .item nodes"
+        );
+    }
+
+
+    #[test]
+    fn element_query_selector_and_all_scope_to_descendants_only() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"box1\" class=\"box\"><span class=\"tag\">A</span><span class=\"tag\">B</span></div>\
+             <div id=\"box2\" class=\"box\"><span class=\"tag\">C</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // box1's scoped queries must see only A and B — never C from
+        // box2 — and must exclude box1 itself; a detached element's
+        // scoped queries return null / [] cleanly.
+        let result = js.eval_script(
+            &mut doc,
+            "let box1 = document.getElementById('box1'); \
+             if (box1.querySelector('.tag').getText() !== 'A') { throw new Error('box1.querySelector .tag must be A'); } \
+             let tags = box1.querySelectorAll('.tag'); \
+             if (tags.length !== 2) { throw new Error('box1.querySelectorAll .tag must be 2, got ' + tags.length); } \
+             if (tags[0].getText() !== 'A' || tags[1].getText() !== 'B') { throw new Error('box1 tags must be A, B in order'); } \
+             if (box1.querySelector('.box') !== null) { throw new Error('element.querySelector must exclude self'); } \
+             if (box1.querySelector('.missing') !== null) { throw new Error('missing descendant must be null'); } \
+             if (box1.querySelectorAll('.missing').length !== 0) { throw new Error('missing descendants must be an empty array'); } \
+             let box2 = document.getElementById('box2'); \
+             if (box2.querySelector('.tag').getText() !== 'C') { throw new Error('box2.querySelector .tag must be C'); } \
+             let d = document.createElement('div'); \
+             if (d.querySelector('.tag') !== null) { throw new Error('detached querySelector must be null'); } \
+             if (d.querySelectorAll('.tag').length !== 0) { throw new Error('detached querySelectorAll must be an empty array'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "element-scoped queries must complete without error, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_matches_and_closest_resolve_self_and_ancestors() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"outer\" class=\"panel\"><section id=\"mid\">\
+             <button id=\"btn\" class=\"action\">Go</button></section></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `matches` checks the element itself; `closest` starts at
+        // the element itself and walks up. Invalid and non-string
+        // selectors are `false` / `null`, never an error (Task 26).
+        let result = js.eval_script(
+            &mut doc,
+            "let btn = document.getElementById('btn'); \
+             if (btn.matches('.action') !== true) { throw new Error('btn must match .action'); } \
+             if (btn.matches('#btn') !== true) { throw new Error('btn must match #btn'); } \
+             if (btn.matches('button') !== true) { throw new Error('btn must match button'); } \
+             if (btn.matches('.panel') !== false) { throw new Error('btn must not match .panel'); } \
+             if (btn.closest('.action').getAttribute('id') !== 'btn') { throw new Error('closest .action must be self'); } \
+             if (btn.closest('.panel').getAttribute('id') !== 'outer') { throw new Error('closest .panel must be #outer'); } \
+             if (btn.closest('.missing') !== null) { throw new Error('closest .missing must be null'); } \
+             if (btn.matches('') !== false) { throw new Error('empty selector matches must be false'); } \
+             if (btn.matches(123) !== false) { throw new Error('non-string matches must be false'); } \
+             if (btn.closest('') !== null) { throw new Error('empty selector closest must be null'); } \
+             if (btn.closest(123) !== null) { throw new Error('non-string closest must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "matches/closest must resolve self and ancestors, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_matches_and_closest_return_false_or_null_when_detached() {
+        let mut doc = doc_with("<html><body><div id=\"root\"></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // A dynamically created, never-appended element matches
+        // nothing and has no ancestor to climb to — even though its
+        // own id/class attributes are set (Task 26).
+        let result = js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); ghost.setAttribute('class', 'panel'); \
+             if (ghost.matches('.panel') !== false) { throw new Error('detached matches must be false'); } \
+             if (ghost.closest('.panel') !== null) { throw new Error('detached closest must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "detached matches/closest must be false/null, got {result:?}"
+        );
+    }
+
+
+    #[test]
+    fn element_traversal_resolves_parent_children_and_siblings() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"wrap\">leading text<span id=\"first\">A</span> mid text \
+             <button id=\"second\">B</button><p id=\"third\">C</p></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // `children` must skip the "leading text" / " mid text "
+        // text nodes (3 element children, in DOM order), siblings
+        // must skip text too, and `wrap.parentElement` is the
+        // <body> element — never #wrap itself and never a panic
+        // (Task 27).
+        let result = js.eval_script(
+            &mut doc,
+            "let wrap = document.getElementById('wrap'); \
+             let first = document.getElementById('first'); \
+             let second = document.getElementById('second'); \
+             let third = document.getElementById('third'); \
+             if (wrap.children.length !== 3) { throw new Error('wrap.children must be 3, got ' + wrap.children.length); } \
+             if (wrap.children[0].getAttribute('id') !== 'first') { throw new Error('children[0] must be first'); } \
+             if (wrap.children[1].getAttribute('id') !== 'second') { throw new Error('children[1] must be second'); } \
+             if (wrap.children[2].getAttribute('id') !== 'third') { throw new Error('children[2] must be third'); } \
+             if (second.parentElement.getAttribute('id') !== 'wrap') { throw new Error('second.parentElement must be wrap'); } \
+             if (second.previousElementSibling.getAttribute('id') !== 'first') { throw new Error('second.previousElementSibling must be first'); } \
+             if (second.nextElementSibling.getAttribute('id') !== 'third') { throw new Error('second.nextElementSibling must be third'); } \
+             if (first.previousElementSibling !== null) { throw new Error('first.previousElementSibling must be null'); } \
+             if (third.nextElementSibling !== null) { throw new Error('third.nextElementSibling must be null'); } \
+             if (wrap.parentElement !== null && wrap.parentElement.getAttribute('id') === 'wrap') { throw new Error('wrap.parentElement must be null or another element, never wrap itself'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "traversal must resolve parent/children/siblings, got {result:?}"
+        );
+        // Rust-side proof of the actual behaviour: #wrap's parent
+        // is the <body> element (an element node), so
+        // `parent_element` returns it — not null, not #wrap.
+        let wrap = doc.get_element_by_id("wrap").expect("wrap node exists");
+        let parent = doc
+            .parent_element(wrap)
+            .expect("wrap.parent_element must be Some(body)");
+        if let dom_css::NodeKind::Element { tag, .. } = &doc.get(parent).kind {
+            assert_eq!(tag, "body", "wrap's parent element must be <body>");
+        } else {
+            panic!("wrap's parent must be an element node");
+        }
+    }
+
+
+    #[test]
+    fn element_traversal_returns_null_or_empty_when_detached() {
+        let mut doc = doc_with("<html><body><div id=\"root\"></div></body></html>");
+        let mut js = JsRuntime::new(100_000);
+        // A dynamically created, never-appended element — even with
+        // a child appended to it — must expose no tree relations:
+        // the `is_connected` guard means the detached subtree never
+        // leaks parent/children/sibling links (Task 27).
+        let result = js.eval_script(
+            &mut doc,
+            "let ghost = document.createElement('div'); \
+             ghost.setAttribute('id', 'ghost'); \
+             let kid = document.createElement('span'); \
+             kid.setAttribute('id', 'kid'); \
+             ghost.appendChild(kid); \
+             if (ghost.parentElement !== null) { throw new Error('detached parentElement must be null'); } \
+             if (ghost.children.length !== 0) { throw new Error('detached children must be empty'); } \
+             if (ghost.nextElementSibling !== null) { throw new Error('detached nextElementSibling must be null'); } \
+             if (ghost.previousElementSibling !== null) { throw new Error('detached previousElementSibling must be null'); } \
+             if (kid.parentElement !== null) { throw new Error('detached child parentElement must be null'); } \
+             if (kid.children.length !== 0) { throw new Error('detached child children must be empty'); } \
+             if (kid.nextElementSibling !== null) { throw new Error('detached child nextElementSibling must be null'); } \
+             if (kid.previousElementSibling !== null) { throw new Error('detached child previousElementSibling must be null'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "detached traversal must return null/empty without error, got {result:?}"
+        );
+    }
+
 }

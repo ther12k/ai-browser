@@ -25,13 +25,17 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0012 | event propagation control (stopPropagation/stopImmediatePropagation + live defaultPrevented) | Accepted 2026-12-11 (Task 22, Gemini approved 10:26 WIB; workspace 85 tests, 0 warnings; same-target semantics only, no bubbling) |
 | 0013 | click event bubbling + event.target & event.currentTarget | Accepted 2026-12-11 (Task 23, Gemini approved 10:32 WIB; workspace 88 tests, 0 warnings; snapshot bubble path, node-count cap) |
 | 0014 | this-binding in addEventListener callbacks + ancestor <a href> resolution | Accepted 2026-12-11 (Task 24, Gemini approved 10:45 WIB; workspace 91 tests, 0 warnings; shared currentTarget handle for this === e.currentTarget, bubble-path-first navigation) |
+| 0015 | document.querySelectorAll() + subtree-scoped element.querySelector()/querySelectorAll() | Accepted 2026-12-11 (Task 25, Gemini approved 10:54 WIB; workspace 100 tests, 0 warnings; shared SimpleSelector grammar, tag.class still rejected) |
+| 0016 | element.matches(selector) & element.closest(selector) for event delegation | Accepted 2026-12-11 (Task 26, Gemini approved 11:23 WIB; workspace 103 tests, 0 warnings; is_connected gate first) |
+| 0017 | DOM element traversal (parentElement, children, next/previousElementSibling) | Accepted 2026-12-11 (Task 27, Gemini approved 11:32 WIB; workspace 106 tests, 0 warnings; live read-only accessors, detached subtrees leak nothing) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
 | 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
 
-ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0037 are
-reserved for Tasks 25–47 (PRs 4–9); 0038 was taken by the PR #5 review
-fix and 0039 by the PR #6 review fix, so the next free number is 0041.
+ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
+in PR 4 (Tasks 25–27). ADRs 0018–0037 are reserved for Tasks 28–47
+(PRs 5–9); 0038 was taken by the PR #5 review fix and 0039 by the
+PR #6 review fix, so the next free number is 0041.
 
 ## How it works going forward
 
