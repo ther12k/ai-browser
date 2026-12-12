@@ -1,6 +1,6 @@
 use crate::style_parser::{Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
-use ipc_proto::types::{AgentNodeId, Rect, SemanticRole, VisibilityState};
+use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticRole, VisibilityState};
 
 /// Paint-only style resolved from CSS for the display-list
 /// builder (PR #73): own background (not the effective/
@@ -81,6 +81,27 @@ pub struct LayoutBox {
     /// True if `overflow: hidden | clip | scroll` clips descendants to `border_box`.
     pub clips_children: bool,
     pub position: PositionKind,
+    /// Containing block for positioned layout (PR3): for
+    /// `absolute`, the nearest positioned ancestor (its
+    /// padding box is the reference), else the root
+    /// (initial containing block); for `fixed`, `None`
+    /// (the viewport); otherwise the parent. PR5 uses this
+    /// for overflow clip-escape.
+    pub containing_block: Option<LayoutBoxId>,
+    /// True for a `fixed` box, a top-layer box, and all
+    /// their descendants: their `border_box` is stored in
+    /// viewport space and paint must not subtract scroll
+    /// (per-subtree, not per-box — SPEC G9).
+    pub in_fixed_subtree: bool,
+    /// Inline-level box (text, `display:inline*` not
+    /// blockified by a flex parent or abs/fixed
+    /// positioning): paints in the inline layer above
+    /// in-flow block backgrounds.
+    pub is_inline_level: bool,
+    /// Resolved `top` threshold for `position: sticky`
+    /// in px (percentages resolved against the parent
+    /// height); `None` = no sticky clamp.
+    pub sticky_top: Option<f32>,
     pub z_index: Option<i32>,
     pub creates_stacking_context: bool,
     /// True for `<dialog>::showModal()`, popovers, or fullscreen top-layer elements.
@@ -111,6 +132,11 @@ pub struct PaintItem {
 pub struct LayoutTree {
     pub root: LayoutBoxId,
     pub boxes: Vec<LayoutBox>,
+    /// Epoch this layout was computed from (PR3, SPEC
+    /// G18): actionability (PR4) binds hit-testing to the
+    /// epoch the agent observed. `layout_document` without
+    /// an epoch argument records `DomEpoch(0)`.
+    pub epoch: DomEpoch,
 }
 
 impl LayoutTree {
@@ -424,7 +450,9 @@ fn find_occluder_at_point(
 }
 
 fn to_viewport_rect(b: &LayoutBox, scroll_offset: (f32, f32)) -> Rect {
-    if b.position == PositionKind::Fixed || b.in_top_layer {
+    // Fixed/top-layer subtrees are stored in viewport
+    // space already; everything else is document space.
+    if b.in_fixed_subtree {
         b.border_box
     } else {
         Rect {

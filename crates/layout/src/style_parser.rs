@@ -45,8 +45,14 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         FlexWrapValue::WrapReverse => FlexWrap::WrapReverse,
     };
     s.position = match parsed.position {
+        // Sticky lays out in flow like relative; its `top`
+        // inset is a paint-time clamp (PR3), not a layout
+        // offset, so it maps to Relative with auto insets.
         PositionValue::Static | PositionValue::Sticky => Position::Relative,
         PositionValue::Relative => Position::Relative,
+        // Fixed shares taffy's Absolute; the extractor
+        // reparents it to the root (viewport) containing
+        // block and stores its subtree in viewport space.
         PositionValue::Absolute | PositionValue::Fixed => Position::Absolute,
     };
     // em/rem are resolved to px in dom_css::resolve_style
@@ -107,6 +113,29 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
         right: lpa(mr),
         bottom: lpa(mb),
         left: lpa(ml),
+    };
+    // Inset offsets. Static ignores them (CSS); sticky
+    // keeps them out of layout (paint clamp only, above).
+    // Relative/absolute/fixed pass them through: taffy
+    // resolves percentages against the containing block
+    // and left/top win over right/bottom in LTR (both
+    // verified by characterization probe, PR3).
+    s.inset = match parsed.position {
+        PositionValue::Static | PositionValue::Sticky => Rect {
+            top: LengthPercentageAuto::Auto,
+            right: LengthPercentageAuto::Auto,
+            bottom: LengthPercentageAuto::Auto,
+            left: LengthPercentageAuto::Auto,
+        },
+        PositionValue::Relative | PositionValue::Absolute | PositionValue::Fixed => {
+            let [top, right, bottom, left] = parsed.inset;
+            Rect {
+                top: top.map(lpa).unwrap_or(LengthPercentageAuto::Auto),
+                right: right.map(lpa).unwrap_or(LengthPercentageAuto::Auto),
+                bottom: bottom.map(lpa).unwrap_or(LengthPercentageAuto::Auto),
+                left: left.map(lpa).unwrap_or(LengthPercentageAuto::Auto),
+            }
+        }
     };
     // gap axes: taffy Size width = column gap (between
     // columns), height = row gap (between rows).
