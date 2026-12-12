@@ -35,5 +35,5 @@
       "height": 25.0
     }
   ],
-  "snapshot": "1 Text \"The quick brown fox jumps over the lazy dog while the meeting companion captures every visible word exactly once and never invents text that was hidden from the human.\" 32.0,32.0 420.0x102.0\n2 Text \"Centered line wraps across the column width for alignment checks.\" 32.0,152.0 420.0x52.0\n3 Text \"Right aligned closing line.\" 32.0,222.0 420.0x25.0"
+  "snapshot": "1 Text \"The quick brown fox jumps over the lazy dog while the meeting companion captures every visible word exactly once and never invents text that was hidden from the human.\" 32.0,32.0 420.0x102.0 actionable=false occluded_by=-\n2 Text \"Centered line wraps across the column width for alignment checks.\" 32.0,152.0 420.0x52.0 actionable=false occluded_by=-\n3 Text \"Right aligned closing line.\" 32.0,222.0 420.0x25.0 actionable=false occluded_by=-"
 }

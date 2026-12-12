@@ -26,5 +26,5 @@
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Nested box with em padding and percent width.\" 60.0,68.0 384.0x19.0\n2 Text \"Second inner box, same geometry rules.\" 60.0,127.0 384.0x19.0"
+  "snapshot": "1 Text \"Nested box with em padding and percent width.\" 60.0,68.0 384.0x19.0 actionable=false occluded_by=-\n2 Text \"Second inner box, same geometry rules.\" 60.0,127.0 384.0x19.0 actionable=false occluded_by=-"
 }

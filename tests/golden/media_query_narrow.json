@@ -26,5 +26,5 @@
       "height": 37.0
     }
   ],
-  "snapshot": "1 Heading { level: 1 } \"Responsive Card\" 80.0,60.0 320.0x28.0\n2 Text \"Layout switches under the media query breakpoint.\" 80.0,100.0 320.0x37.0"
+  "snapshot": "1 Heading { level: 1 } \"Responsive Card\" 80.0,60.0 320.0x28.0 actionable=false occluded_by=-\n2 Text \"Layout switches under the media query breakpoint.\" 80.0,100.0 320.0x37.0 actionable=false occluded_by=-"
 }

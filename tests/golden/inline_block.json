@@ -98,5 +98,5 @@
       "height": 46.0
     }
   ],
-  "snapshot": "1 Text \"Read the layout guide before joining.\" 56.0,56.0 520.0x20.0\n2 Link \"layout guide\" 135.0,56.0 106.0x20.0\n3 Button \"Join standup\" 56.0,92.0 150.0x42.0\n4 Button \"Mute\" 218.0,92.0 150.0x42.0\n5 Button \"Leave\" 380.0,92.0 150.0x42.0\n6 Text \"alpha\" 56.0,146.0 122.0x46.0\n7 Text \"beta\" 188.0,146.0 122.0x46.0\n8 Text \"gamma\" 320.0,146.0 122.0x46.0\n9 Text \"delta wraps\" 56.0,202.0 122.0x46.0\n10 Text \"epsilon\" 188.0,202.0 122.0x46.0"
+  "snapshot": "1 Text \"Read the layout guide before joining.\" 56.0,56.0 520.0x20.0 actionable=false occluded_by=-\n2 Link \"layout guide\" 135.0,56.0 106.0x20.0 actionable=true occluded_by=-\n3 Button \"Join standup\" 56.0,92.0 150.0x42.0 actionable=true occluded_by=-\n4 Button \"Mute\" 218.0,92.0 150.0x42.0 actionable=true occluded_by=-\n5 Button \"Leave\" 380.0,92.0 150.0x42.0 actionable=true occluded_by=-\n6 Text \"alpha\" 56.0,146.0 122.0x46.0 actionable=false occluded_by=-\n7 Text \"beta\" 188.0,146.0 122.0x46.0 actionable=false occluded_by=-\n8 Text \"gamma\" 320.0,146.0 122.0x46.0 actionable=false occluded_by=-\n9 Text \"delta wraps\" 56.0,202.0 122.0x46.0 actionable=false occluded_by=-\n10 Text \"epsilon\" 188.0,202.0 122.0x46.0 actionable=false occluded_by=-"
 }

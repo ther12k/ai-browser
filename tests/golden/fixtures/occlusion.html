@@ -1,0 +1,17 @@
+<!DOCTYPE html><html><head><title>Occlusion</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+h1 { font-size: 28px; margin: 28px 36px 4px 36px; color: #1c2733; }
+.stage { position: relative; width: 520px; height: 120px; margin: 20px 36px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+button { width: 220px; height: 44px; margin: 36px; font-size: 16px; }
+input { width: 300px; height: 40px; margin: 38px 36px; font-size: 15px; }
+.overlay-opaque { position: absolute; left: 0; top: 0; width: 520px; height: 120px; background-color: #223344; }
+.overlay-clear { position: absolute; left: 0; top: 0; width: 520px; height: 120px; background-color: rgba(37, 99, 235, 0.15); }
+.overlay-partial { position: absolute; left: 180px; top: 0; width: 340px; height: 120px; background-color: #7a2e2e; }
+p { font-size: 16px; margin: 44px 36px; color: #ffffff; }
+</style></head><body>
+<h1>Occlusion</h1>
+<div class="stage"><button>Pay invoice</button></div>
+<div class="stage"><button>Delete account</button><div class="overlay-opaque"><p>Session expired</p></div></div>
+<div class="stage"><input type="text" placeholder="Display name"><div class="overlay-clear"></div></div>
+<div class="stage"><button>Archive project</button><div class="overlay-partial"></div></div>
+</body></html>
