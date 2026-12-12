@@ -32,6 +32,14 @@ pub struct DomNode {
 pub struct Document {
     pub url: String,
     pub title: String,
+    /// Whether the title text has been materialized into the
+    /// `<title>` element by a DOM edit (`set_document_title` or
+    /// `set_text_content` on the title element). Parsed titles live
+    /// only in the `title` field (no text node, like script/style
+    /// bodies), so `document_title` falls back to the field only
+    /// while this is false — an explicitly cleared title must read
+    /// back empty, not resurrect the parsed value (PR #33 P2).
+    title_materialized: bool,
     pub root: DomNodeId,
     pub nodes: Vec<DomNode>,
     /// Inline `<script>` bodies collected during parsing, in document order.
@@ -61,6 +69,7 @@ impl Document {
         Self {
             url: url.into(),
             title: String::new(),
+            title_materialized: false,
             root: DomNodeId(0),
             nodes: vec![root_node],
             scripts: Vec::new(),
@@ -558,19 +567,22 @@ impl Document {
     /// Text of the first connected `<title>` element (Task 35), or
     /// an empty string when the document has no title element.
     /// The text is read from the element's text children
-    /// (`inner_text`); when the element holds no text —
-    /// `parse_simple_html` stores a parsed title's text in the
-    /// `Document::title` field instead of a text node — the field
-    /// is used as the fallback, so a parsed title still reads back.
-    /// `set_document_title` keeps the field in sync on every
-    /// change, so the fallback can never go stale through this
-    /// accessor's own writes.
+    /// (`inner_text`); while the title has not been materialized
+    /// into the element — `parse_simple_html` stores a parsed
+    /// title's text in the `Document::title` field instead of a
+    /// text node — the field is the fallback, so a parsed title
+    /// still reads back. Once a DOM edit materializes the title
+    /// (`set_document_title`, or `set_text_content` on the title
+    /// element), the element is authoritative: an explicitly
+    /// cleared title reads back empty instead of resurrecting the
+    /// cached field (PR #33 review P2). Both edit paths keep the
+    /// field in sync for the tab/snapshot title.
     pub fn document_title(&self) -> String {
         let Some(id) = self.title_element() else {
             return String::new();
         };
         let text = self.inner_text(id);
-        if !text.is_empty() {
+        if !text.is_empty() || self.title_materialized {
             return text;
         }
         self.title.clone()
@@ -596,6 +608,7 @@ impl Document {
             }
             self.set_text_content(title_id, title.clone());
             self.title = title;
+            self.title_materialized = true;
             return true;
         }
         let Some(parent) = self.head_element().or_else(|| self.document_element()) else {
@@ -605,6 +618,7 @@ impl Document {
         self.append_child(parent, title_id);
         self.set_text_content(title_id, title.clone());
         self.title = title;
+        self.title_materialized = true;
         true
     }
 
@@ -1233,7 +1247,15 @@ impl Document {
             .collect();
         self.nodes[id.0].children = non_text_children;
         if !text.is_empty() {
-            self.append_text(id, text);
+            self.append_text(id, text.clone());
+        }
+        // Keep the cached tab/snapshot title in sync when the
+        // edited element is a <title> (PR #33 review P2): clearing
+        // the title element's text must clear the cache too.
+        if matches!(&self.nodes[id.0].kind, NodeKind::Element { tag, .. } if tag.eq_ignore_ascii_case("title"))
+        {
+            self.title = text;
+            self.title_materialized = true;
         }
     }
 

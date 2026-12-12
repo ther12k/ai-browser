@@ -1050,7 +1050,14 @@ fn build_document_object(context: &mut Context, bridge: *const HostBridge) -> Js
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
                 unsafe {
-                    (*doc).title = title;
+                    // Route through `set_document_title` so the
+                    // <title> element and the cached field stay in
+                    // sync (PR #33 review P2); fall back to the
+                    // field alone when there is no head/document
+                    // element to attach a title to.
+                    if !(*doc).set_document_title(title.clone()) {
+                        (*doc).title = title;
+                    }
                 }
                 bridge.mutated.set(true);
             }
@@ -5070,5 +5077,33 @@ mod tests {
             "detached ghost queries must not mark dom_mutated"
         );
     }
+
+
+
+    #[test]
+    fn document_title_cleared_via_text_content_does_not_resurrect_old_title() {
+        // PR #33 review P2: clearing the live <title> element's
+        // text must clear `document.title` too — the cached
+        // `Document::title` field must not resurrect the old value.
+        let mut doc = doc_with(
+            "<html><head><title>Initial</title></head><body><p>Hi</p></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        js.eval_script(
+            &mut doc,
+            "if (document.title !== 'Initial') { throw new Error('document.title must start as Initial'); } \
+             document.title = 'Updated'; \
+             if (document.title !== 'Updated') { throw new Error('document.title must be Updated after write'); } \
+             const titleEl = document.getElementsByTagName('title')[0]; \
+             if (!titleEl) { throw new Error('title element must exist'); } \
+             titleEl.textContent = ''; \
+             if (document.title !== '') { throw new Error('document.title must stay cleared, got: ' + document.title); } \
+             if (document.getTitle() !== '') { throw new Error('getTitle must stay cleared, got: ' + document.getTitle()); } \
+             document.setTitle('Legacy'); \
+             if (document.title !== 'Legacy') { throw new Error('document.title must track setTitle, got: ' + document.title); }",
+        )
+        .expect("cleared title script must run");
+    }
+
 
 }
