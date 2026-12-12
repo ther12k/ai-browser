@@ -5,6 +5,24 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+- PR #70 amendment (Gemini Neon High adoption, 87/100): host-owned
+  boundary codified in `js_runtime` module docs (host sole authority
+  for PolicyEngine / TaintFilterConfig / DomEpoch / AgentNodeId ref
+  tables; engine receives only `&mut Document` and returns a
+  mutation/navigation report) and Boa placed behind a `JsEngine`
+  trait (`tab_renderer` holds `Box<dyn JsEngine>`; `JsRuntime`
+  inherent API unchanged). Deterministic resource caps at the JS
+  boundary: `MAX_SCRIPT_BYTES` 1 MiB, microtask queue 1024 tasks /
+  1 MiB, `MAX_LISTENERS` 8192, pinned Boa stack size — Boa 0.20
+  `RuntimeLimits` has no heap limit, documented honestly rather
+  than claimed. Deterministic IPC tamper tests
+  (`crates/ai_bridge/tests/ipc_tamper.rs`): exhaustive payload
+  byte-flips, truncated/oversized/zero length prefixes, seeded
+  garbage, trailing garbage, replayed stale epoch, NonceFramer
+  forged/embedded tags, newline injection, truncated-frame
+  closure. Workspace 222 tests (203 + 19 new), 0 warnings.
+
 ### Changed
 - PR #70 structural refactor (zero behavior change): split
   `crates/js_runtime/src/lib.rs` (8,406 lines) into `bridge.rs`
