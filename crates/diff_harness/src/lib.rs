@@ -339,27 +339,101 @@ pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, S
     Some(match status {
         Ok(s) if s.success() => std::fs::read(&out)
             .map_err(|err| format!("oracle screenshot unreadable: {err}"))
-            .and_then(|bytes| {
-                // Decode and verify non-blank pixels; file
-                // size alone proves nothing about content.
-                let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
-                let mut reader = decoder
-                    .read_info()
-                    .map_err(|err| format!("oracle PNG decode failed: {err}"))?;
-                let mut buf = vec![0u8; reader.output_buffer_size()];
-                let info = reader
-                    .next_frame(&mut buf)
-                    .map_err(|err| format!("oracle PNG frame failed: {err}"))?;
-                let px = &buf[..info.buffer_size()];
-                let first = px.get(..4).unwrap_or(&[]);
-                let nonblank = px.chunks_exact(4).any(|p| p != first);
-                if nonblank {
-                    Ok(bytes.len())
-                } else {
-                    Err("oracle screenshot is blank".to_string())
-                }
+            .and_then(|bytes| match png_is_nonblank(&bytes) {
+                Ok(true) => Ok(bytes.len()),
+                Ok(false) => Err("oracle screenshot is blank".to_string()),
+                Err(err) => Err(err),
             }),
         Ok(s) => Err(format!("chromium oracle exited with {s}")),
         Err(err) => Err(format!("chromium oracle spawn failed: {err}")),
     })
+}
+
+/// Decode a PNG and report whether any pixel differs from
+/// the first. Stride comes from the decoded color type —
+/// Chromium screenshots may be RGB (3 bytes/px) or RGBA
+/// (4 bytes/px); assuming 4 misaligns RGB rows and can
+/// report a blank RGB frame as non-blank (or vice versa).
+/// Alpha-only differences do not count as content.
+pub fn png_is_nonblank(bytes: &[u8]) -> Result<bool, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("oracle PNG decode failed: {err}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| format!("oracle PNG frame failed: {err}"))?;
+    let channels = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => {
+            return Err("oracle PNG decode failed: indexed color not expanded".to_string())
+        }
+    };
+    // Compare color channels only (drop trailing alpha).
+    let color_channels = if channels == 2 || channels == 4 {
+        channels - 1
+    } else {
+        channels
+    };
+    let px = &buf[..info.buffer_size()];
+    let first = px.get(..color_channels).unwrap_or(&[]);
+    Ok(px
+        .chunks_exact(channels)
+        .any(|p| &p[..color_channels] != first))
+}
+
+#[cfg(test)]
+mod oracle_png_tests {
+    use super::png_is_nonblank;
+
+    fn encode(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn oracle_png_rgb_blank_reports_blank() {
+        // 2x2 all-white RGB: the old chunks_exact(4) stride
+        // misaligned rows and could call this non-blank.
+        let png = encode(2, 2, png::ColorType::Rgb, &[255u8; 12]);
+        assert_eq!(png_is_nonblank(&png), Ok(false));
+    }
+
+    #[test]
+    fn oracle_png_rgb_one_dark_pixel_reports_nonblank() {
+        let mut data = [255u8; 12];
+        data[9..12].copy_from_slice(&[0, 0, 0]);
+        let png = encode(2, 2, png::ColorType::Rgb, &data);
+        assert_eq!(png_is_nonblank(&png), Ok(true));
+    }
+
+    #[test]
+    fn oracle_png_rgba_alpha_only_difference_reports_blank() {
+        let data = [255, 255, 255, 255, 255, 255, 255, 0];
+        let png = encode(2, 1, png::ColorType::Rgba, &data);
+        assert_eq!(png_is_nonblank(&png), Ok(false));
+    }
+
+    #[test]
+    fn oracle_png_grayscale_dark_pixel_reports_nonblank() {
+        let png = encode(2, 1, png::ColorType::Grayscale, &[255, 0]);
+        assert_eq!(png_is_nonblank(&png), Ok(true));
+    }
+
+    #[test]
+    fn oracle_png_garbage_bytes_reports_error() {
+        assert!(png_is_nonblank(b"not a png").is_err());
+    }
 }

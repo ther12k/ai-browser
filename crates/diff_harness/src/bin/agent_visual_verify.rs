@@ -73,11 +73,26 @@ fn main() {
     for note in &report.notes {
         println!("note: {note}");
     }
-    match diff_harness::chromium_oracle(&html_path) {
-        None => println!("chromium oracle: skipped (no chromium binary; non-blocking)"),
-        Some(Ok(bytes)) => println!("chromium oracle: screenshot {bytes} bytes (non-blocking)"),
-        Some(Err(err)) => println!("chromium oracle: {err} (non-blocking)"),
+    let oracle_required = std::env::var_os("AI_BROWSER_REQUIRE_CHROMIUM_ORACLE")
+        .is_some_and(|v| v == "1");
+    let oracle_ok = match diff_harness::chromium_oracle(&html_path) {
+        None => {
+            println!("chromium oracle: skipped (no chromium binary)");
+            !oracle_required
+        }
+        Some(Ok(bytes)) => {
+            println!("chromium oracle: screenshot {bytes} bytes");
+            true
+        }
+        Some(Err(err)) => {
+            println!("chromium oracle: {err}");
+            !oracle_required
+        }
+    };
+    if oracle_required && !oracle_ok {
+        println!("chromium oracle: REQUIRED but unavailable/failed");
     }
-    println!("verdict: {}", if report.passed() { "PASS" } else { "FAIL" });
-    std::process::exit(if report.passed() { 0 } else { 1 });
+    let passed = report.passed() && oracle_ok;
+    println!("verdict: {}", if passed { "PASS" } else { "FAIL" });
+    std::process::exit(if passed { 0 } else { 1 });
 }
