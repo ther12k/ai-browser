@@ -6,6 +6,11 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Fixed
+- PR #44 review P2: classList tokens now split on ASCII
+  whitespace only, matching token validation — a token
+  containing a nonbreaking space round-trips through
+  `add` / `contains` / `remove` instead of being added but
+  unfindable. Workspace 164 tests, 0 warnings.
 - PR #43 review P2: moving a connected node into a detached
   subtree through `before` / `after` / `prepend` /
   `replaceWith` / `append` / `replaceChildren` now marks the
