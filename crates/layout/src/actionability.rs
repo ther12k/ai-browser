@@ -278,7 +278,7 @@ impl<'a> HitTestIndex<'a> {
                     return Err(BudgetExhausted);
                 }
                 if item.blocks_pointer_events && rect_contains(item.clipped_viewport_rect, x, y) {
-                    return Ok(Some(*item));
+                    return Ok(Some(item.clone()));
                 }
             }
             return Ok(None);
@@ -314,7 +314,7 @@ impl<'a> HitTestIndex<'a> {
             if !budget.try_spend() {
                 return Err(BudgetExhausted);
             }
-            let item = self.paint_list[paint_idx];
+            let item = self.paint_list[paint_idx].clone();
             if rect_contains(item.clipped_viewport_rect, x, y) {
                 return Ok(Some(item));
             }
@@ -542,16 +542,19 @@ fn check_actionability_inner(
         TargetRef::Agent(_) => paint_list
             .iter()
             .find(|item| item.box_id == target_box.id)
-            .copied(),
+            .cloned(),
         TargetRef::Indexed { paint_idx, .. } => paint_list
             .get(paint_idx)
-            .copied()
-            .filter(|item| item.box_id == target_box.id),
+            .filter(|item| item.box_id == target_box.id)
+            .cloned(),
     };
     let Some(item) = item else {
         return Actionability::Occluded { by: None };
     };
-    if !rect_is_finite(item.viewport_rect) || !rect_is_finite(item.clipped_viewport_rect) {
+    if !rect_is_finite(item.viewport_rect)
+        || !rect_is_finite(item.clipped_viewport_rect)
+        || item.clip_rect.is_some_and(|clip| !rect_is_finite(clip))
+    {
         return Actionability::Occluded { by: None };
     }
     if item.viewport_rect.width < 1.0 || item.viewport_rect.height < 1.0 {
@@ -864,6 +867,30 @@ mod tests {
             "Pay",
         );
         assert_eq!(check(&tree, id), Actionability::Clipped);
+    }
+
+    #[test]
+    fn actionability_target_clipped_by_scroll_container_reports_clipped() {
+        // Button below the fold of a scroll container: not
+        // actionable until the container scrolls it into
+        // the clip, then actionable at the scrolled point.
+        let (mut tree, id) = tree_with_button(
+            "<div style=\"width:200px; height:50px; overflow:auto\">\
+             <div style=\"height:100px\"></div>\
+             <button style=\"width:100px; height:40px\">Pay</button></div>",
+            "Pay",
+        );
+        assert_eq!(check(&tree, id), Actionability::Clipped);
+        for b in &mut tree.boxes {
+            if b.is_scroll_container() {
+                b.scroll_offset = (0.0, 100.0);
+            }
+        }
+        assert!(
+            matches!(check(&tree, id), Actionability::Actionable { .. }),
+            "after scrolling the container the button is clickable: {:?}",
+            check(&tree, id)
+        );
     }
 
     #[test]

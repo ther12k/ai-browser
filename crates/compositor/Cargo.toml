@@ -4,10 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# GPU/SHM/SOM surface. `ai_bridge` depends on compositor
+# with default-features off for the verified-frame visual
+# diff hook, so it does not pull wgpu into the bridge.
+default = ["gpu"]
+gpu = ["dep:ipc_proto", "dep:wgpu", "dep:bytemuck"]
+
 [dependencies]
-ipc_proto.workspace = true
-wgpu.workspace = true
-bytemuck.workspace = true
+ipc_proto = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 thiserror.workspace = true
 fontdue.workspace = true
 png.workspace = true

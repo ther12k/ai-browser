@@ -66,7 +66,9 @@ mod tests {
             content_box: rect,
             border_widths: [0.0; 4],
             doc_order: id,
-            clips_children: false,
+            overflow: [super::style_parser::OverflowValue::Visible; 2],
+            scroll_offset: (0.0, 0.0),
+            max_scroll_offset: (0.0, 0.0),
             position: PositionKind::Static,
             containing_block: parent.map(LayoutBoxId),
             in_fixed_subtree: false,
@@ -1620,5 +1622,306 @@ mod tests {
             .position(|item| tree.get(item.box_id).is_text)
             .expect("text paint item");
         assert!(badge < text, "badge fill paints before its text leaf");
+    }
+
+    fn paint_item(
+        paint: &[super::paint_order::PaintItem],
+        id: LayoutBoxId,
+    ) -> &super::paint_order::PaintItem {
+        paint
+            .iter()
+            .find(|item| item.box_id == id)
+            .expect("paint item")
+    }
+
+    #[test]
+    fn overflow_hidden_clips_child_fill_to_padding_box() {
+        // Clip edge is the padding box (5,5,220x120), not
+        // the border box: child at (15,15) 400x200 clips to
+        // 210x110.
+        let (doc, tree) = layout_html(
+            "<div style=\"width:200px;height:100px;padding:10px;border:5px solid #000000;\
+             overflow:hidden\"><div id=\"child\" style=\"width:400px;height:200px;\
+             background-color:#ff0000\"></div></div>",
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(
+            item.clip_rect,
+            Some(Rect {
+                x: 5.0,
+                y: 5.0,
+                width: 220.0,
+                height: 120.0
+            })
+        );
+        assert_eq!(
+            item.clipped_viewport_rect,
+            Rect {
+                x: 15.0,
+                y: 15.0,
+                width: 210.0,
+                height: 110.0
+            }
+        );
+        assert_eq!(item.viewport_rect.width, 400.0, "geometry stays unclipped");
+    }
+
+    #[test]
+    fn overflow_visible_child_paints_outside_parent() {
+        let (doc, tree) = layout_html(
+            "<div style=\"width:100px;height:100px;overflow:visible\">\
+             <div id=\"child\" style=\"width:200px;height:200px\"></div></div>",
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(item.clip_rect, None);
+        assert!(item.clip_stack.is_empty());
+        assert_eq!(item.clipped_viewport_rect, item.viewport_rect);
+        assert_eq!(item.clipped_viewport_rect.width, 200.0);
+    }
+
+    #[test]
+    fn overflow_clip_axis_clips_only_that_axis() {
+        // overflow-x: clip beside overflow-y: visible stays
+        // as authored (no computed adjustment): x clips,
+        // y spills.
+        let (doc, tree) = layout_html(
+            "<div style=\"width:100px;height:100px;overflow-x:clip;overflow-y:visible\">\
+             <div id=\"child\" style=\"width:200px;height:200px\"></div></div>",
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(
+            item.clipped_viewport_rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 200.0
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_clip_absolute_child_escapes_non_containing_clipper() {
+        // The clipper is static; the absolute child's
+        // containing block is the outer relative box, so
+        // the clipper neither clips nor scrolls it (G15).
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:300px\">\
+             <div style=\"width:100px;height:100px;overflow:hidden\">\
+             <div id=\"badge\" style=\"position:absolute;left:150px;top:10px;\
+             width:50px;height:50px;background-color:#ff0000\"></div></div></div>",
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "badge").id);
+        assert_eq!(item.clip_rect, None, "escaped clipper must not clip");
+        assert_eq!(
+            item.clipped_viewport_rect,
+            Rect {
+                x: 150.0,
+                y: 10.0,
+                width: 50.0,
+                height: 50.0
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_clip_absolute_child_clipped_by_containing_clipper() {
+        // Same shape, but the clipper is positioned, so it
+        // is the containing block and its clip applies.
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:100px;height:100px;overflow:hidden\">\
+             <div id=\"badge\" style=\"position:absolute;left:80px;top:10px;\
+             width:50px;height:50px;background-color:#ff0000\"></div></div>",
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "badge").id);
+        assert_eq!(
+            item.clipped_viewport_rect,
+            Rect {
+                x: 80.0,
+                y: 10.0,
+                width: 20.0,
+                height: 50.0
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_clip_fixed_child_escapes_clipper_and_scroll() {
+        let (doc, mut tree) = layout_html(
+            "<div id=\"scroller\" style=\"width:100px;height:100px;overflow:auto\">\
+             <div style=\"height:300px\"></div>\
+             <div id=\"bar\" style=\"position:fixed;left:150px;top:10px;\
+             width:50px;height:50px;background-color:#ff0000\"></div></div>",
+        );
+        let scroller = box_by_id(&doc, &tree, "scroller").id;
+        tree.boxes[scroller.0].scroll_offset = (0.0, 80.0);
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let item = paint_item(&paint, box_by_id(&doc, &tree, "bar").id);
+        assert_eq!(item.clip_rect, None);
+        assert_eq!(
+            item.viewport_rect,
+            Rect {
+                x: 150.0,
+                y: 10.0,
+                width: 50.0,
+                height: 50.0
+            },
+            "fixed box is not shifted by the container scroll"
+        );
+    }
+
+    #[test]
+    fn scroll_container_offset_shifts_children_not_container() {
+        let (doc, mut tree) = layout_html(
+            "<div id=\"scroller\" style=\"width:200px;height:100px;overflow:auto\">\
+             <div id=\"child\" style=\"width:100px;height:300px\"></div></div>",
+        );
+        let scroller = box_by_id(&doc, &tree, "scroller");
+        assert_eq!(scroller.max_scroll_offset, (0.0, 200.0));
+        let scroller_id = scroller.id;
+        tree.boxes[scroller_id.0].scroll_offset = (0.0, 50.0);
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let container_item = paint_item(&paint, scroller_id);
+        assert_eq!(
+            container_item.viewport_rect.y, 0.0,
+            "container itself stays"
+        );
+        let child_item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(child_item.viewport_rect.y, -50.0);
+        assert_eq!(
+            child_item.clipped_viewport_rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_container_offset_clamps_to_content_bounds() {
+        let (doc, mut tree) = layout_html(
+            "<div id=\"scroller\" style=\"width:200px;height:100px;padding:10px;\
+             border:5px solid #000000;overflow:scroll\">\
+             <div id=\"child\" style=\"width:500px;height:300px\"></div></div>",
+        );
+        let scroller = box_by_id(&doc, &tree, "scroller");
+        // Content 500x300 + end padding 10 - padding box
+        // 220x120 = max offset (300, 200).
+        assert_eq!(scroller.max_scroll_offset, (300.0, 200.0));
+        let scroller_id = scroller.id;
+        tree.boxes[scroller_id.0].scroll_offset = (9999.0, 9999.0);
+        assert_eq!(
+            tree.boxes[scroller_id.0].clamped_scroll_offset(),
+            (300.0, 200.0)
+        );
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let child_item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(child_item.viewport_rect.x, 15.0 - 300.0);
+        assert_eq!(child_item.viewport_rect.y, 15.0 - 200.0);
+        tree.boxes[scroller_id.0].scroll_offset = (-5.0, f32::NAN);
+        assert_eq!(
+            tree.boxes[scroller_id.0].clamped_scroll_offset(),
+            (0.0, 0.0),
+            "negative and NaN offsets fail closed to zero"
+        );
+    }
+
+    #[test]
+    fn scroll_container_nested_offsets_accumulate() {
+        let (doc, mut tree) = layout_html(
+            "<div id=\"outer\" style=\"width:200px;height:200px;overflow:auto\">\
+             <div id=\"inner\" style=\"width:150px;height:150px;overflow:auto\">\
+             <div id=\"child\" style=\"width:100px;height:400px\"></div></div>\
+             <div style=\"height:300px\"></div></div>",
+        );
+        let outer = box_by_id(&doc, &tree, "outer").id;
+        let inner = box_by_id(&doc, &tree, "inner").id;
+        tree.boxes[outer.0].scroll_offset = (0.0, 20.0);
+        tree.boxes[inner.0].scroll_offset = (0.0, 30.0);
+        let paint = super::paint_order::build_paint_list(&tree, viewport(), (0.0, 0.0));
+        let child_item = paint_item(&paint, box_by_id(&doc, &tree, "child").id);
+        assert_eq!(child_item.viewport_rect.y, -50.0, "20 + 30 accumulate");
+        let inner_item = paint_item(&paint, inner);
+        assert_eq!(
+            inner_item.viewport_rect.y, -20.0,
+            "inner moved by outer only"
+        );
+    }
+
+    #[test]
+    fn scroll_container_absolute_escape_does_not_inflate_max_offset() {
+        let (doc, tree) = layout_html(
+            "<div style=\"position:relative;width:400px;height:400px\">\
+             <div id=\"scroller\" style=\"width:100px;height:100px;overflow:auto\">\
+             <div style=\"position:absolute;left:300px;top:0;width:100px;height:50px\"></div>\
+             </div></div>",
+        );
+        assert_eq!(
+            box_by_id(&doc, &tree, "scroller").max_scroll_offset,
+            (0.0, 0.0),
+            "badge anchored outside contributes no scroll range"
+        );
+        let (doc, tree) = layout_html(
+            "<div id=\"scroller\" style=\"position:relative;width:100px;height:100px;\
+             overflow:auto\">\
+             <div style=\"position:absolute;left:150px;top:0;width:100px;height:50px\"></div>\
+             </div>",
+        );
+        assert_eq!(
+            box_by_id(&doc, &tree, "scroller").max_scroll_offset,
+            (150.0, 0.0),
+            "badge anchored inside extends the scroll range"
+        );
+    }
+
+    #[test]
+    fn scroll_container_plain_div_surfaces_in_snapshot_with_aria_label_only() {
+        let (doc, tree) = layout_html(
+            "<div aria-label=\"Feed\" style=\"width:200px;height:50px;overflow:auto\">\
+             <p>Visible item</p><div style=\"height:60px\"></div><p>SECRET clipped item</p></div>",
+        );
+        let _ = doc;
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap = extractor.extract(
+            &tree,
+            DomEpoch(0),
+            "https://example.test".into(),
+            "Test",
+            viewport(),
+            (0.0, 0.0),
+            ExtractOptions {
+                viewport_only: false,
+                max_nodes: 512,
+            },
+        );
+        let container = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::GenericInteractive)
+            .expect("plain scroll container surfaces with a synthetic id");
+        assert_eq!(container.name.as_untrusted_str(), "Feed");
+        assert!(
+            container.id.0 >= super::semantic_extractor::SYNTHETIC_SCROLL_AGENT_ID_BASE,
+            "synthetic id range: {:?}",
+            container.id
+        );
+        assert!(
+            !snap
+                .nodes
+                .iter()
+                .any(|n| n.name.as_untrusted_str().contains("SECRET")),
+            "clipped text must not leak through the container name: {:?}",
+            snap.nodes
+                .iter()
+                .map(|n| n.name.as_untrusted_str())
+                .collect::<Vec<_>>()
+        );
     }
 }
