@@ -45,6 +45,9 @@ Tier 3 real two-process + local HTTP; redteam_security append-only;
 | 0032 | element.isConnected / nodeType / nodeName | Accepted 2026-12-11 (Task 42, Gemini approved ~14:54 WIB; workspace 157 tests, 0 warnings; read-only identity accessors) |
 | 0033 | element.focus / blur, document.activeElement | Accepted 2026-12-11 (Task 43, Muse self-review; workspace 160 tests, 0 warnings; connected-only focus) |
 | 0034 | element.classList | Accepted 2026-12-11 (Task 44, Muse self-review; workspace 163 tests, 0 warnings; live token list, dirty only on real change) |
+| 0035 | element.firstChild / lastChild / nextSibling / previousSibling | Accepted 2026-12-11 (Task 45, Muse self-review; workspace 167 tests, 0 warnings; text-node-inclusive traversal) |
+| 0036 | document.createTextNode | Accepted 2026-12-11 (Task 46, Muse self-review; workspace 170 tests, 0 warnings; detached text node, strict string arg) |
+| 0037 | nodeValue accessor | Accepted 2026-12-11 (Task 47, Muse self-review; workspace 173 tests, 0 warnings; read/write text-node value, null for elements) |
 | 0038 | Parent-first style resolution + statement-form at-rule handling (PR #5 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 78/100) |
 | 0039 | Canceled default actions, removal during dispatch, late href resolution (PR #6 review 1/3) | Accepted 2026-12-11 (Dot review 1/3, 82/100) |
 | 0040 | Per-registration listener IDs for remove-then-re-register during dispatch (PR #6 review 2/3) | Accepted 2026-12-12 (Dot review 2/3, 89/100) |
@@ -65,8 +68,8 @@ ADRs 0009–0014 landed in PR 3 (Tasks 19–24). ADRs 0015–0017 landed
 in PR 4 (Tasks 25–27). ADRs 0018–0021 landed in PR 5 (Tasks 28–31). ADRs 0022–0026
 landed in PR 6 (Tasks 32–36). ADRs 0027–0030 landed in PR 7
 (Tasks 37–40). ADRs 0031–0034 landed in PR 8
-(Tasks 41–44). ADRs 0035–0037 are reserved for
-Tasks 45–47 (PR 9); 0038 was
+(Tasks 41–44). ADRs 0035–0037 landed in PR 9
+(Tasks 45–47); 0038 was
 taken by the PR #5 review fix, 0039–0040 by the PR #6 review fixes,
 0041 by the PR #8 review fix, 0042–0044 by the PR #33 review fixes, 0045 by
 the PR #43 review fix, 0046 by the PR #44 review fix, so the
