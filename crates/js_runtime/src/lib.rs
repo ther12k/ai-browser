@@ -3110,11 +3110,9 @@ fn build_element_object(
             // failure (out-of-range or not-focused no-op) is a
             // safe no-op returning `undefined` without
             // panicking. The DOM is marked dirty only when a
-            // connected element actually lost focus: the helper
-            // itself needs no `is_connected` check, so a
-            // detached-but-still-focused node can be blurred
-            // (its flag is cleared) without raising
-            // `DomEpoch`.
+            // connected element actually lost focus. Removal
+            // already clears focus (bug #48), so blurring a
+            // detached node is a no-op.
             if let Some(doc) = bridge.active_doc() {
                 let blurred = unsafe { (*doc).blur_element(id) };
                 if blurred && unsafe { (*doc).is_connected(id) } {
