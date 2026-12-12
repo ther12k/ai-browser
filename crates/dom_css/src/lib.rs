@@ -2081,17 +2081,45 @@ impl Document {
         }
     }
 
-    /// Replaces the element's text content: detaches existing child text
-    /// nodes (they stay orphaned in the arena, unreachable from the tree)
-    /// and appends a single new text node, if `text` is non-empty.
+    /// True when the element's children already are exactly the
+    /// plain-text form `set_text_content` would produce for
+    /// `text`: no children for empty text, or a single text
+    /// child holding `text`. Lets callers skip a same-value
+    /// write only when no element children would be left
+    /// behind (issue #49).
+    pub fn is_plain_text_content(&self, id: DomNodeId, text: &str) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        match self.nodes[id.0].children.as_slice() {
+            [] => text.is_empty(),
+            [only] => {
+                only.0 < self.nodes.len()
+                    && matches!(&self.nodes[only.0].kind, NodeKind::Text(t) if t == text)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the element has no element children (text
+    /// children or none). Used by the `textContent` setter's
+    /// same-value no-op for the current <title>, whose parsed
+    /// text may live only in the title cache.
+    pub fn has_no_element_children(&self, id: DomNodeId) -> bool {
+        id.0 < self.nodes.len()
+            && self.nodes[id.0]
+                .children
+                .iter()
+                .all(|c| c.0 < self.nodes.len() && matches!(self.nodes[c.0].kind, NodeKind::Text(_)))
+    }
+
+    /// Replaces the element's text content: detaches ALL
+    /// existing children — element children included (issue
+    /// #49) — clearing each removed child's parent link so
+    /// saved references report disconnected, then appends a
+    /// single new text node, if `text` is non-empty.
     pub fn set_text_content(&mut self, id: DomNodeId, text: String) {
-        let non_text_children: Vec<DomNodeId> = self.nodes[id.0]
-            .children
-            .iter()
-            .copied()
-            .filter(|c| !matches!(self.nodes[c.0].kind, NodeKind::Text(_)))
-            .collect();
-        self.nodes[id.0].children = non_text_children;
+        self.detach_all_children(id);
         if !text.is_empty() {
             self.append_text(id, text.clone());
         }

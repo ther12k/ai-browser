@@ -1732,7 +1732,18 @@ fn build_element_object(
                     (*doc).inner_text(id)
                 }
             };
-            if previous == val {
+            // Same-value write is a no-op only when the children
+            // already are plain text (issue #49): nested element
+            // children must still be replaced even when the
+            // resulting text is unchanged. The current <title>
+            // may hold its parsed text only in the cache, so
+            // text-only children suffice there.
+            let already_plain = unsafe {
+                (*doc).is_plain_text_content(id, &val)
+                    || ((*doc).is_current_title_element(id)
+                        && (*doc).has_no_element_children(id))
+            };
+            if previous == val && already_plain {
                 return Ok(JsValue::undefined());
             }
             unsafe {
@@ -8043,4 +8054,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn textcontent_assignment_with_nested_element_replaces_all_children() {
+        // Regression test for issue #49 (Dot static audit of main
+        // 1c16052): assigning `textContent` must replace ALL
+        // children — nested elements included — and clear the
+        // parent link of every removed child, so saved references
+        // report `isConnected === false`.
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let box49 = document.getElementById('box'); \
+                 let kid49 = document.getElementById('kid'); \
+                 let lead49 = box49.firstChild; \
+                 box49.textContent = 'Fresh'; \
+                 if (box49.textContent !== 'Fresh') { throw new Error('box.textContent must be Fresh, got ' + box49.textContent); } \
+                 if (box49.childElementCount !== 0) { throw new Error('nested span must be removed, childElementCount=' + box49.childElementCount); } \
+                 if (document.getElementById('kid') !== null) { throw new Error('removed span must not resolve via getElementById'); } \
+                 if (kid49.isConnected !== false) { throw new Error('saved span reference must report isConnected false'); } \
+                 if (lead49.isConnected !== false) { throw new Error('saved text reference must report isConnected false'); }",
+            )
+            .expect("textContent replacement script must run");
+        assert!(mutated, "textContent assignment must mark dom_mutated");
+    }
+
+    #[test]
+    fn textcontent_same_text_with_nested_element_still_replaces_children() {
+        // Issue #49 follow-through: the setter's same-value
+        // no-op must not leave nested element children behind
+        // when the assigned text equals the current inner text.
+        let mut doc = doc_with(
+            "<html><body><div id=\"box\">Lead<span id=\"kid\">Old</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let box49s = document.getElementById('box'); \
+                 if (box49s.textContent !== 'Lead Old') { throw new Error('precondition inner text, got ' + box49s.textContent); } \
+                 box49s.textContent = 'Lead Old'; \
+                 if (box49s.childElementCount !== 0) { throw new Error('nested span must be removed on same-text assignment'); } \
+                 if (box49s.textContent !== 'Lead Old') { throw new Error('text must stay Lead Old, got ' + box49s.textContent); }",
+            )
+            .expect("same-text textContent script must run");
+        assert!(mutated, "replacing nested children must mark dom_mutated");
+    }
 }
