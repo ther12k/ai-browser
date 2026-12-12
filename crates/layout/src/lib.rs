@@ -381,4 +381,49 @@ mod tests {
             Err(DiffError::EpochExpired { oldest_available: DomEpoch(2) })
         );
     }
+
+    #[test]
+    fn reparented_older_text_node_into_newer_container_uses_parent_origin() {
+        // Regression (#59): absolute origins accumulate in arena order.
+        // An older text node moved under a later-created container is
+        // visited before its parent, so it reads an uncomputed parent
+        // origin of zero and renders at the wrong coordinates.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<p id=\"kid\">MovedText</p>\
+             <div style=\"height:200px\"></div>\
+             <div id=\"late\" style=\"height:60px\"></div>",
+        );
+        let kid = doc.get_element_by_id("kid").expect("kid node");
+        let late = doc.get_element_by_id("late").expect("late node");
+        let text = *doc.get(kid).children.first().expect("kid text child");
+        assert!(
+            text.0 < late.0,
+            "test setup: text node {} must predate container {} in the arena",
+            text.0, late.0
+        );
+        doc.append_child(late, text);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        // Boxes are emitted in arena order with id == arena index.
+        let late_box = &tree.boxes[late.0];
+        assert_eq!(late_box.id, LayoutBoxId(late.0));
+        assert!(
+            late_box.border_box.y >= 190.0,
+            "test setup: container must sit below the 200px spacer, got {:?}",
+            late_box.border_box
+        );
+        let text_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.raw_name == "MovedText")
+            .expect("moved text box");
+        assert!(
+            text_box.border_box.y >= late_box.border_box.y,
+            "moved text must render inside its new container: text y={} container y={} (boxes: text {:?}, container {:?})",
+            text_box.border_box.y,
+            late_box.border_box.y,
+            text_box.border_box,
+            late_box.border_box
+        );
+    }
 }
