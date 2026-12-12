@@ -1047,10 +1047,10 @@ fn build_event_object(
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
 /// `addClass`, `removeClass`, `toggleClass`, plus subtree-scoped
 /// `querySelector` / `querySelectorAll` (Task 25) and `matches` /
-/// `closest` (Task 26), plus live read-only `parentElement` /
-/// `children` / `nextElementSibling` / `previousElementSibling`
-/// accessors (Task 27), plus `insertBefore` / `remove`
-/// (Task 28).
+/// `closest` (Task 26), plus `cloneNode` / `replaceChild`
+/// (Task 29), plus live read-only `parentElement` / `children` /
+/// `nextElementSibling` / `previousElementSibling` accessors
+/// (Task 27), plus `insertBefore` / `remove` (Task 28).
 ///
 /// The handle stores its node's `DomNodeId` as the internal numeric
 /// property `__dom_node_id`, so host methods can identify child
@@ -1539,6 +1539,68 @@ fn build_element_object(
         }),
         js_string!("closest"),
         1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.cloneNode(deep)` (Task 29): a detached copy
+            // of this element. `deep` is optional and defaults to
+            // false; when given it is evaluated with `to_boolean()`.
+            // The DOM is NOT marked dirty — the clone is detached,
+            // so the visible tree is unchanged and `tab_renderer`
+            // must not raise `DomEpoch`. Listeners are not copied.
+            // No active document or a failed clone is `null`, never
+            // a panic.
+            let deep = args.first().map(|v| v.to_boolean()).unwrap_or(false);
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            match unsafe { (*doc).clone_node(id, deep) } {
+                None => Ok(JsValue::null()),
+                Some(node_id) => Ok(build_element_object(ctx, bridge, node_id).into()),
+            }
+        }),
+        js_string!("cloneNode"),
+        1,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // `element.replaceChild(newChild, oldChild)` (Task 29):
+            // replaces `oldChild` under this element with `newChild`
+            // at the same position and returns the replaced node
+            // (per the DOM standard). Invalid handles, no active
+            // document, or a `replace_child` failure (cycle, or
+            // `oldChild` is not a child of this element) returns
+            // `null` without mutating the DOM and without panicking.
+            // On success the DOM is marked dirty, following the
+            // `insertBefore` pattern, and the handle for `oldChild`
+            // is returned.
+            let Some(new_id) = args.first().and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let Some(old_id) = args.get(1).and_then(|v| child_node_id(v, ctx)) else {
+                return Ok(JsValue::null());
+            };
+            let Some(doc) = bridge.active_doc() else {
+                return Ok(JsValue::null());
+            };
+            if new_id.0 >= unsafe { (*doc).nodes.len() }
+                || old_id.0 >= unsafe { (*doc).nodes.len() }
+            {
+                return Ok(JsValue::null());
+            }
+            let replaced = unsafe { (*doc).replace_child(id, new_id, old_id) };
+            if !replaced {
+                return Ok(JsValue::null());
+            }
+            bridge.mutated.set(true);
+            Ok(build_element_object(ctx, bridge, old_id).into())
+        }),
+        js_string!("replaceChild"),
+        2,
     );
     // Live read-only traversal accessors (Task 27): the getters
     // above read the DOM at access time, so they track mutations.
@@ -3304,6 +3366,193 @@ mod tests {
             doc.get(list).children,
             vec![child],
             "list must still have exactly one child after the failed inserts"
+        );
+    }
+
+
+    #[test]
+    fn element_clone_node_and_replace_child_update_dom_structure() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"first\">One</span><div id=\"orig\" class=\"card\"><span id=\"inner\">Hello</span></div><span id=\"last\">Three</span></div></body></html>",
+        );
+        // The original #orig id is captured before the script runs:
+        // after the replacement, `get_element_by_id("orig")` finds
+        // the connected deep copy instead (same id attribute), while
+        // the original is detached.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let orig = doc.get_element_by_id("orig").expect("orig node exists");
+        let first = doc.get_element_by_id("first").expect("first node exists");
+        let last = doc.get_element_by_id("last").expect("last node exists");
+        let mut js = JsRuntime::new(100_000);
+        // Script 1 — clone creation and detached checks (Task 29,
+        // Option (b), Gemini 2026-12-11 11:48 WIB): `cloneNode(false)`
+        // is a detached copy that keeps the class attribute;
+        // `cloneNode(true)` copies the subtree, proven here via
+        // `getText()` (no connectedness gate) instead of the gated
+        // `children` accessor. The deep clone is stashed on
+        // `globalThis` so the second script can reach it — detached
+        // nodes are unreachable from the document, and
+        // `eval_script` shares one persistent Boa context, so
+        // `globalThis` properties survive across calls. Cloning
+        // alone must not mark the DOM dirty.
+        let mutated1 = js
+            .eval_script(
+                &mut doc,
+                "let list = document.getElementById('list'); \
+                 let orig = document.getElementById('orig'); \
+                 let shallow = orig.cloneNode(false); \
+                 if (shallow === null) { throw new Error('shallow clone must not be null'); } \
+                 if (shallow.parentElement !== null) { throw new Error('shallow clone must be detached'); } \
+                 if (shallow.getAttribute('class') !== 'card') { throw new Error('shallow clone must keep class card'); } \
+                 let deepCopy = orig.cloneNode(true); \
+                 if (deepCopy === null) { throw new Error('deep clone must not be null'); } \
+                 if (deepCopy.parentElement !== null) { throw new Error('deep clone must be detached'); } \
+                 if (deepCopy.getAttribute('class') !== 'card') { throw new Error('deep clone must keep class card'); } \
+                 if (deepCopy.getText() !== 'Hello') { throw new Error('deep clone text must be Hello'); } \
+                 globalThis.__deepCopy = deepCopy;",
+            )
+            .expect("cloneNode script must run");
+        assert!(!mutated1, "cloneNode/getText must not report dom_mutated");
+        // Rust-side child counts on the arena, BEFORE any `setText`
+        // mutation (`set_text_content` appends a text child to the
+        // clone). The two clones are the only detached nodes
+        // carrying id "orig" — the original is still connected
+        // under #list at this point. `children` is deliberately NOT
+        // read through JS here: the Task 27 gate reports
+        // `children.length === 0` for any detached node, so a
+        // JS-side count would be vacuous for the shallow clone and
+        // wrong for the deep one. The clones are told apart by
+        // their text: only the deep clone carries "Hello".
+        let clones: Vec<DomNodeId> = (0..doc.nodes.len())
+            .map(DomNodeId)
+            .filter(|&id| {
+                doc.get(id).parent.is_none()
+                    && doc.get_attribute(id, "id").as_deref() == Some("orig")
+            })
+            .collect();
+        assert_eq!(
+            clones.len(),
+            2,
+            "exactly two detached clones of #orig must exist"
+        );
+        for &clone in &clones {
+            match doc.inner_text(clone).as_str() {
+                "Hello" => assert_eq!(
+                    doc.get(clone).children.len(),
+                    1,
+                    "deep clone must have exactly 1 child"
+                ),
+                "" => assert_eq!(
+                    doc.get(clone).children.len(),
+                    0,
+                    "shallow clone must have no children"
+                ),
+                other => panic!("unexpected detached clone text: {other:?}"),
+            }
+        }
+        // Script 2 — mutate the clone's text and swap it in:
+        // changing the deep copy via `setText` must leave #orig
+        // untouched (independence), and `replaceChild` returns the
+        // detached original with the deep copy exactly between
+        // #first and #last (Task 29). Bindings are renamed
+        // (`list2`, `orig2`, `deep2`): top-level `let` bindings
+        // persist in the shared Boa global lexical environment
+        // across `eval_script` calls, so redeclaring `list` /
+        // `orig` / `deepCopy` here is a SyntaxError.
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let list2 = document.getElementById('list'); \
+                 let orig2 = document.getElementById('orig'); \
+                 let deep2 = globalThis.__deepCopy; \
+                 if (deep2 === undefined || deep2 === null) { throw new Error('deep clone must survive on globalThis'); } \
+                 deep2.setText('Changed'); \
+                 if (orig2.getText() !== 'Hello') { throw new Error('changing the clone must not change #orig'); } \
+                 const replaced = list2.replaceChild(deep2, orig2); \
+                 if (replaced === null) { throw new Error('replaceChild must return the replaced node'); } \
+                 if (replaced.getAttribute('id') !== 'orig') { throw new Error('replaced must be #orig'); } \
+                 if (replaced.parentElement !== null) { throw new Error('replaced #orig must be detached'); } \
+                 if (list2.children.length !== 3) { throw new Error('list must still have 3 children'); } \
+                 if (list2.children[0].getAttribute('id') !== 'first') { throw new Error('children[0] must be #first'); } \
+                 if (list2.children[1].getAttribute('id') !== 'orig') { throw new Error('children[1] must be the deep copy'); } \
+                 if (list2.children[2].getAttribute('id') !== 'last') { throw new Error('children[2] must be #last'); }",
+            )
+            .expect("cloneNode/replaceChild script must run");
+        assert!(mutated, "cloneNode/replaceChild must report dom_mutated");
+        // Rust-side proof of the final order: first, deep copy, last;
+        // the original #orig is detached. `get_element_by_id("orig")`
+        // now resolves to the connected deep copy (same id attribute).
+        let deep_copy = doc.get_element_by_id("orig").expect("deep copy exists");
+        assert_ne!(deep_copy, orig, "deep copy must be a different node than #orig");
+        assert_eq!(
+            doc.get(list).children,
+            vec![first, deep_copy, last],
+            "final child order must be first, deep copy, last"
+        );
+        assert_eq!(doc.get(orig).parent, None, "original #orig must be detached");
+    }
+
+
+    #[test]
+    fn element_replace_child_and_clone_node_enforce_guards() {
+        let mut doc = doc_with(
+            "<html><body><div id=\"list\"><span id=\"child\">C</span></div>\
+             <div id=\"outer\"><div id=\"mid\"><span id=\"leaf\">L</span></div></div>\
+             <div id=\"other\"><span id=\"unrelated\">U</span></div></body></html>",
+        );
+        let mut js = JsRuntime::new(100_000);
+        // Cycle and reference guards must return null without
+        // mutating; a non-handle argument must return null without
+        // error; replacing a node with itself is a safe no-op that
+        // returns the node (Task 29).
+        let result = js.eval_script(
+            &mut doc,
+            "let list = document.getElementById('list'); \
+             let child = document.getElementById('child'); \
+             let outer = document.getElementById('outer'); \
+             let mid = document.getElementById('mid'); \
+             let leaf = document.getElementById('leaf'); \
+             let other = document.getElementById('other'); \
+             let unrelated = document.getElementById('unrelated'); \
+             if (child.replaceChild(list, child) !== null) { throw new Error('replacing with an ancestor must return null'); } \
+             if (list.replaceChild(list, child) !== null) { throw new Error('replacing with self must return null'); } \
+             if (mid.replaceChild(outer, leaf) !== null) { throw new Error('replacing with an ancestor of the parent must return null'); } \
+             let fresh = document.createElement('span'); \
+             fresh.setAttribute('id', 'fresh'); \
+             if (list.replaceChild(fresh, unrelated) !== null) { throw new Error('replacing a non-child must return null'); } \
+             if (list.replaceChild(123, child) !== null) { throw new Error('replaceChild(123, child) must return null'); } \
+             if (list.replaceChild(fresh, 123) !== null) { throw new Error('replaceChild(fresh, 123) must return null'); } \
+             let selfReplaced = list.replaceChild(child, child); \
+             if (selfReplaced === null || selfReplaced.getAttribute('id') !== 'child') { throw new Error('replacing a node with itself must return the node'); } \
+             if (list.children.length !== 1 || list.children[0].getAttribute('id') !== 'child') { throw new Error('list children must stay intact'); } \
+             if (mid.children.length !== 1 || mid.children[0].getAttribute('id') !== 'leaf') { throw new Error('mid children must stay intact'); } \
+             if (other.children.length !== 1 || other.children[0].getAttribute('id') !== 'unrelated') { throw new Error('other children must stay intact'); } \
+             if (fresh.parentElement !== null) { throw new Error('fresh must stay detached'); }",
+        );
+        assert!(
+            result.is_ok(),
+            "invalid replaceChild guards must hold without error, got {result:?}"
+        );
+        // `orig.cloneNode()` with no argument is a safe shallow clone
+        // and does not mark the DOM dirty (Task 29).
+        let mutated = js
+            .eval_script(
+                &mut doc,
+                "let orig = document.getElementById('child'); \
+                 let copy = orig.cloneNode(); \
+                 if (copy === null) { throw new Error('cloneNode() must not be null'); } \
+                 if (copy.parentElement !== null) { throw new Error('cloneNode() must be detached'); } \
+                 if (copy.children.length !== 0) { throw new Error('cloneNode() with no argument must be shallow'); }",
+            )
+            .expect("cloneNode() script must run");
+        assert!(!mutated, "cloneNode() must not report dom_mutated");
+        // Rust-side proof the tree is intact.
+        let list = doc.get_element_by_id("list").expect("list node exists");
+        let child = doc.get_element_by_id("child").expect("child node exists");
+        assert_eq!(
+            doc.get(list).children,
+            vec![child],
+            "list must still have exactly one child after the failed replacements"
         );
     }
 
