@@ -110,6 +110,36 @@ fn diff_forced_drift_eight_px_fails_geometry_gate() {
 }
 
 #[test]
+fn diff_within_tolerance_geometry_passes_complete_verdict() {
+    // Dot P2: a 2px geometry-only shift (inside the 4px
+    // tolerance, recorded as baseline drift) with shifted
+    // snapshot bounds must pass the complete verdict; the
+    // snapshot gate compares identity, not bounds text.
+    let html = load_fixture("centered_card");
+    let rendered = render_fixture(&html, 1280, 720);
+    let mut baseline = rendered.baseline("centered_card", 1280, 720);
+    for entry in &mut baseline.geometry {
+        entry.x += 2.0;
+    }
+    baseline.geometry_drift_px = 2.0;
+    baseline.snapshot = rendered
+        .snapshot_text
+        .lines()
+        .map(|line| {
+            let mut end = line.len();
+            for _ in 0..2 {
+                end = line[..end].rfind(' ').unwrap_or(0);
+            }
+            format!("{} 999.0,999.0 1.0x1.0", &line[..end])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report = evaluate(&rendered, &baseline);
+    assert!(report.snapshot_ok, "identity must match: {:?}", report.notes);
+    assert!(report.passed(), "within-tolerance must pass: {:?}", report.notes);
+}
+
+#[test]
 fn diff_unexpected_improvement_fails_until_baseline_promoted() {
     // Baseline records an accepted 3px drift + inexact
     // raster; a run that suddenly matches exactly must fail

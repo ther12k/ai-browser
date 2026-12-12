@@ -216,6 +216,20 @@ pub fn worst_geometry_drift(actual: &[GeoEntry], baseline: &[GeoEntry]) -> f32 {
     worst
 }
 
+/// Snapshot lines are `id role "name" x,y wxh`; identity
+/// drops the two trailing bounds tokens.
+fn snapshot_identity(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(|line| {
+            let mut end = line.len();
+            for _ in 0..2 {
+                end = line[..end].rfind(' ').unwrap_or(0);
+            }
+            &line[..end]
+        })
+        .collect()
+}
+
 pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     let mut notes = Vec::new();
     let profile_ok = actual.diagnostics.is_empty();
@@ -261,9 +275,12 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
         DiffVerdict::Pass
     };
 
-    let snapshot_ok = actual.snapshot_text == baseline.snapshot;
+    // Semantic identity (id/role/name) is compared exactly;
+    // bounds are the geometry gate's job (4px tolerance), so
+    // a within-tolerance geometry change must not fail here.
+    let snapshot_ok = snapshot_identity(&actual.snapshot_text) == snapshot_identity(&baseline.snapshot);
     if !snapshot_ok {
-        notes.push("snapshot gate: semantic snapshot text differs from baseline".to_string());
+        notes.push("snapshot gate: semantic identity differs from baseline".to_string());
     }
     let blank = actual.frame.is_blank();
     if blank {
@@ -321,8 +338,27 @@ pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, S
         .status();
     Some(match status {
         Ok(s) if s.success() => std::fs::read(&out)
-            .map(|bytes| bytes.len())
-            .map_err(|err| format!("oracle screenshot unreadable: {err}")),
+            .map_err(|err| format!("oracle screenshot unreadable: {err}"))
+            .and_then(|bytes| {
+                // Decode and verify non-blank pixels; file
+                // size alone proves nothing about content.
+                let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+                let mut reader = decoder
+                    .read_info()
+                    .map_err(|err| format!("oracle PNG decode failed: {err}"))?;
+                let mut buf = vec![0u8; reader.output_buffer_size()];
+                let info = reader
+                    .next_frame(&mut buf)
+                    .map_err(|err| format!("oracle PNG frame failed: {err}"))?;
+                let px = &buf[..info.buffer_size()];
+                let first = px.get(..4).unwrap_or(&[]);
+                let nonblank = px.chunks_exact(4).any(|p| p != first);
+                if nonblank {
+                    Ok(bytes.len())
+                } else {
+                    Err("oracle screenshot is blank".to_string())
+                }
+            }),
         Ok(s) => Err(format!("chromium oracle exited with {s}")),
         Err(err) => Err(format!("chromium oracle spawn failed: {err}")),
     })

@@ -747,6 +747,7 @@ dependencies = [
  "dom_css",
  "ipc_proto",
  "layout",
+ "png",
  "serde",
  "serde_json",
 ]

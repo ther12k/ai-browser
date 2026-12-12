@@ -229,6 +229,20 @@ impl CpuRasterBackend {
     /// Greedy word wrap at `max_width` (device px). Long
     /// words break by character. Deterministic: same metrics
     /// every run.
+    fn break_long_word(&self, word: &str, px: f32, max_width: f32, lines: &mut Vec<String>) -> String {
+        let mut chunk = String::new();
+        for ch in word.chars() {
+            let next = format!("{chunk}{ch}");
+            if self.text_width(&next, px) > max_width && !chunk.is_empty() {
+                lines.push(chunk);
+                chunk = ch.to_string();
+            } else {
+                chunk = next;
+            }
+        }
+        chunk
+    }
+
     fn wrap(&self, text: &str, px: f32, max_width: f32) -> Vec<String> {
         let mut lines = Vec::new();
         for paragraph in text.split('\n') {
@@ -239,26 +253,21 @@ impl CpuRasterBackend {
                 } else {
                     format!("{line} {word}")
                 };
-                if self.text_width(&candidate, px) <= max_width || line.is_empty() {
-                    if self.text_width(&candidate, px) > max_width && line.is_empty() {
-                        // Single over-wide word: break by char.
-                        let mut chunk = String::new();
-                        for ch in word.chars() {
-                            let next = format!("{chunk}{ch}");
-                            if self.text_width(&next, px) > max_width && !chunk.is_empty() {
-                                lines.push(chunk);
-                                chunk = ch.to_string();
-                            } else {
-                                chunk = next;
-                            }
-                        }
-                        line = chunk;
-                    } else {
-                        line = candidate;
-                    }
+                if self.text_width(&candidate, px) <= max_width {
+                    line = candidate;
+                } else if line.is_empty() {
+                    // Single over-wide word: break by char.
+                    line = self.break_long_word(word, px, max_width, &mut lines);
                 } else {
                     lines.push(line);
-                    line = word.to_string();
+                    // The flushed word starts a fresh line; it
+                    // must obey the same width limit (a long
+                    // URL after a short word breaks by char).
+                    line = if self.text_width(word, px) > max_width {
+                        self.break_long_word(word, px, max_width, &mut lines)
+                    } else {
+                        word.to_string()
+                    };
                 }
             }
             lines.push(line);
@@ -683,5 +692,23 @@ mod tests {
             .enumerate()
             .any(|(i, px)| (i as u32 / frame.width) > 25 && px[0] < 100);
         assert!(dark_below, "wrapped lines must paint below line one");
+    }
+
+    #[test]
+    fn wrap_long_word_after_short_word_breaks_by_char() {
+        // Dot P2: an over-wide word following another word
+        // must break by char on its fresh line, exactly like
+        // a leading over-wide word.
+        let backend = CpuRasterBackend::new().expect("backend");
+        let long = "https://example.test/some/very/long/identifier/path";
+        let lines = backend.wrap(&format!("see {long}"), 16.0, 120.0);
+        assert!(lines.len() > 2, "long word must split: {lines:?}");
+        for line in &lines {
+            assert!(
+                backend.text_width(line, 16.0) <= 120.0,
+                "line exceeds max width: {line:?}"
+            );
+        }
+        assert_eq!(lines[0], "see");
     }
 }
