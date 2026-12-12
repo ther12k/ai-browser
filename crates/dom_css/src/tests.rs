@@ -713,3 +713,26 @@ fn template_contents_are_inert_not_in_tree() {
     let body = doc.body_element().expect("body");
     assert_eq!(doc.inner_text(body), "shown");
 }
+#[test]
+fn selector_unicode_id_class_query_matches_and_cascade_parse() {
+    // Dot PR #71 P2: non-ASCII id/class must parse and match
+    // everywhere the unified grammar is used.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<div id=\"café\" class=\"日本語 a\u{a0}b\">x</div>",
+    );
+    let node = doc.get_element_by_id("café").expect("unicode id node");
+    assert_eq!(doc.query_selector("#café"), Some(node));
+    assert_eq!(doc.query_selector(".日本語"), Some(node));
+    assert_eq!(doc.query_selector(".a\u{a0}b"), Some(node));
+    assert!(doc.matches_selector(node, "#café"));
+    assert!(doc.matches_selector(node, ".日本語"));
+    assert_eq!(doc.closest(node, ".日本語"), Some(node));
+    // Cascade side: stylesheet selector parse accepts them too.
+    assert!(crate::CssSelector::parse("#café").is_some());
+    assert!(crate::CssSelector::parse(".日本語").is_some());
+    let sheet = crate::style_parser::Stylesheet::parse(".日本語 { color: #ff0000; }");
+    assert_eq!(sheet.rules.len(), 1);
+    // ASCII punctuation still rejected.
+    assert!(crate::CssSelector::parse("#a$b").is_none());
+}

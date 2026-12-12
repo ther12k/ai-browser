@@ -9,7 +9,9 @@
 //!
 //! Unified grammar: the selector is trimmed; `#name` / `.name`
 //! and bare tag names must be a "simple name" — non-empty,
-//! ASCII alphanumeric, `-`, or `_`. Tag names are stored
+//! ASCII alphanumeric, `-`, `_`, or any non-ASCII character
+//! (CSS ident code points >= U+0080, e.g. `#café`, `.日本語`,
+//! NBSP inside a class token). Tag names are stored
 //! lowercased and matched ASCII-case-insensitively. Anything
 //! else (empty, whitespace, combinators, attribute selectors,
 //! pseudo-classes, compound selectors like `tag.class`, `*`)
@@ -34,7 +36,7 @@ pub enum CssSelector {
 fn is_simple_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80)
 }
 
 impl CssSelector {
