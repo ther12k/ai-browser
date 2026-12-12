@@ -124,7 +124,7 @@ impl CssSelector {
         let mut classes: Vec<String> = Vec::new();
         let mut ids: Vec<String> = Vec::new();
         // Optional leading tag name.
-        if bytes[0] != b'.' && bytes[0] != b'#' {
+        if bytes[0] != b'.' && bytes[0] != b'#' && bytes[0] != b':' {
             let (name, next) = read_name(sel, 0)?;
             tag = Some(name.to_ascii_lowercase());
             i = next;
@@ -172,7 +172,7 @@ impl CssSelector {
         if components == 0 {
             return None;
         }
-        if components == 1 {
+        if components == 1 && !link && !visited {
             if let Some(t) = tag {
                 return Some(CssSelector::Tag(t));
             }

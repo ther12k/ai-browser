@@ -1213,3 +1213,61 @@ fn selector_link_visited_example_com_rule_zero_diagnostics() {
     assert!(doc.query_selector("a:link").is_some());
     assert!(doc.query_selector("a:visited").is_none());
 }
+
+#[test]
+fn cascade_invalid_declaration_preserves_valid_fallback() {
+    // Dot PR #72 P2: invalid values are dropped, not applied
+    // as resets — in stylesheet and inline paths alike.
+    use crate::style_parser::{cascaded_style, DimensionSpec, Stylesheet};
+    use std::collections::HashMap;
+    let sheet = Stylesheet::parse(
+        "div { width: 100px; max-width: 480px; color: #ff0000; } \
+         .x { width: banana; max-width: banana; color: banana; }",
+    );
+    let mut attrs = HashMap::new();
+    attrs.insert("class".to_string(), "x".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(100.0)));
+    assert_eq!(style.max_width, Some(DimensionSpec::Length(480.0)));
+    assert_eq!(style.color.map(|c| c.r), Some(255));
+    // Inline invalid does not erase the stylesheet winner.
+    attrs.insert("style".to_string(), "width: banana".to_string());
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, Some(DimensionSpec::Length(100.0)));
+    // Valid resets still reset.
+    attrs.insert(
+        "style".to_string(),
+        "width: auto; max-width: none".to_string(),
+    );
+    let style = cascaded_style("div", &attrs, &sheet, 1280.0);
+    assert_eq!(style.width, None);
+    assert_eq!(style.max_width, None);
+}
+
+#[test]
+fn selector_standalone_link_pseudo_matches_anchor_with_href() {
+    // Dot PR #72 P2: `:link` alone is a valid compound.
+    use crate::style_parser::{cascaded_style, Stylesheet};
+    use std::collections::HashMap;
+    let sel = crate::CssSelector::parse(":link").expect("standalone :link parses");
+    assert!(sel.matches_element("a", &[], None, true));
+    assert!(!sel.matches_element("a", &[], None, false));
+    assert!(!sel.matches_element("div", &[], None, true));
+    let visited = crate::CssSelector::parse(":visited").expect(":visited parses");
+    assert!(!visited.matches_element("a", &[], None, true));
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<a href=\"/x\">link</a><a>plain</a>",
+    );
+    let found = doc.query_selector(":link").expect("querySelector :link");
+    assert_eq!(doc.inner_text(found), "link");
+    assert!(doc.query_selector(":visited").is_none());
+    let sheet = Stylesheet::parse(":link { color: #38488f; }");
+    assert_eq!(sheet.rules.len(), 1);
+    let mut attrs = HashMap::new();
+    attrs.insert("href".to_string(), "/x".to_string());
+    let style = cascaded_style("a", &attrs, &sheet, 1280.0);
+    assert_eq!(style.color.map(|c| (c.r, c.g, c.b)), Some((0x38, 0x48, 0x8f)));
+    let style = cascaded_style("a", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(style.color, None);
+}

@@ -209,6 +209,17 @@ fn font_size_keyword_px(value: &str) -> Option<f32> {
 fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
     let prop = prop.trim().to_ascii_lowercase();
     let value = value.trim().to_ascii_lowercase();
+    // An invalid value must never erase a valid
+    // lower-priority declaration (Dot PR #72 P2): CSS drops
+    // the invalid declaration, the cascade keeps the earlier
+    // winner. Valid resets (`max-width: none`, `width: auto`)
+    // are Supported and still apply below.
+    if matches!(
+        declaration_status(&prop, &value),
+        DeclarationStatus::InvalidValue
+    ) {
+        return;
+    }
     match prop.as_str() {
         "display" => {
             style.display = match value.as_str() {
