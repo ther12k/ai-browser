@@ -197,20 +197,21 @@ struct FormIdentity {
     form_node: usize,
     action: Option<String>,
     method: Option<String>,
-    /// (node, tag, type, name, submitted value,
-    /// checked, disabled) per descendant control, in
-    /// document order. Password values are excluded
-    /// (never submitted); their name/type/disabled
-    /// still fingerprint.
-    fields: Vec<(
-        usize,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<bool>,
-        bool,
-    )>,
+    /// Per descendant control, in document order.
+    /// Password values are excluded (never submitted);
+    /// their name/type/disabled still fingerprint.
+    fields: Vec<FormFieldIdentity>,
+}
+
+#[derive(Clone, PartialEq)]
+struct FormFieldIdentity {
+    node: usize,
+    tag: String,
+    control_type: Option<String>,
+    name: Option<String>,
+    value: String,
+    checked: Option<bool>,
+    disabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1245,18 +1246,7 @@ impl RendererState {
         }
     }
 
-    fn form_fields_fingerprint(
-        &self,
-        form_id: dom_css::DomNodeId,
-    ) -> Vec<(
-        usize,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<bool>,
-        bool,
-    )> {
+    fn form_fields_fingerprint(&self, form_id: dom_css::DomNodeId) -> Vec<FormFieldIdentity> {
         let mut fields = Vec::new();
         let mut stack: Vec<dom_css::DomNodeId> = self
             .doc
@@ -1289,15 +1279,15 @@ impl RendererState {
                     } else {
                         format!("{:?}|{:?}", self.doc.get(id).value, attrs.get("value"))
                     };
-                    fields.push((
-                        id.0,
-                        tag.clone(),
+                    fields.push(FormFieldIdentity {
+                        node: id.0,
+                        tag: tag.clone(),
                         control_type,
-                        attrs.get("name").cloned(),
+                        name: attrs.get("name").cloned(),
                         value,
-                        self.doc.get(id).checked,
-                        self.doc.is_disabled(id),
-                    ));
+                        checked: self.doc.get(id).checked,
+                        disabled: self.doc.is_disabled(id),
+                    });
                 }
             }
             stack.extend(children.iter().rev().copied());
@@ -2089,11 +2079,11 @@ impl RendererState {
                             (&mut current.form, &identity.form)
                         {
                             for field in &mut cur_form.fields {
-                                if field.0 == dom_id.0 {
+                                if field.node == dom_id.0 {
                                     if let Some(obs) =
-                                        obs_form.fields.iter().find(|f| f.0 == dom_id.0)
+                                        obs_form.fields.iter().find(|f| f.node == dom_id.0)
                                     {
-                                        field.5 = obs.5;
+                                        field.checked = obs.checked;
                                     }
                                 }
                             }
