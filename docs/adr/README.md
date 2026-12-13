@@ -93,7 +93,9 @@ PR3 (positioning/stacking/paint order), 0068 by PR4
 (overflow/scroll clipping + verified visual diff), 0070
 by PR6 (LayoutPaintEpoch + scroll-clip actionability), 0071
 by step 2 (box-sizing bridge + structural layout-box
-oracle vs Chromium), so the next free number is 0072.
+oracle vs Chromium), 0072 by step 3 (VerifiedFrame
+provenance + deterministic tainted-region redaction),
+so the next free number is 0073.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
