@@ -32,8 +32,11 @@ move to a release section when merged via PR.
   provenance, and changed pixels. New
   `form_controls_states` golden fixture; reviewed raster
   baseline updates for `form_controls` and `occlusion`
-  only. 21 new tests (incl. 2 append-only redteam);
-  workspace 528 -> 549 tests.
+  only. 24 new tests (incl. 2 append-only redteam);
+  workspace 528 -> 552 tests. Fix loop 1 (Dot 84):
+  handler-stage precondition revalidation, content-box
+  raster clip for control text/caret, cleared textarea
+  never repaints initial text (explicit placeholder).
 - VerifiedFrame provenance + deterministic tainted-region
   redaction (step 3, ADR-0072): captures carry
   `FrameProvenance` (DomEpoch + LayoutPaintEpoch, primary

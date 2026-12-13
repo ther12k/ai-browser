@@ -186,6 +186,12 @@ the existing `select`, checkbox, or radio behavior.
   without an agent id cannot receive a synthetic blur,
   although its focused flag is cleared by the next focus
   transition.
-- 21 new tests, including two append-only redteam tests
+- 24 new tests, including two append-only redteam tests
   for readonly policy denial and fieldset-disabled
-  non-actionability; workspace 528 -> 549 tests.
+  non-actionability; workspace 528 -> 552 tests.
+- Fix loop 1 (Dot 84/100): precondition revalidation
+  after every mutating handler stage (focus geometry +
+  change/submit safety state), content-box PushClip
+  around control value/button text and caret, and an
+  explicit placeholder field so a cleared textarea
+  never repaints its initial text.
