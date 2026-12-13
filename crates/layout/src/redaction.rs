@@ -25,9 +25,11 @@
 //! exists in the document. Flags are document-level
 //! facts at the capture epoch; regions are viewport
 //! geometry after scroll + ancestor clipping
-//! (ScrollClip), snapped outward to integer pixels,
-//! overlap-merged, and canonically sorted. Same tree +
-//! viewport + scroll → same regions → same PNG.
+//! (ScrollClip), quantized outward to a fixed grid
+//! (so the mask does not trace the exact geometry of
+//! the tainted element), overlap-merged, and
+//! canonically sorted. Same tree + viewport + scroll →
+//! same regions → same PNG.
 
 use std::collections::{HashMap, HashSet};
 
@@ -195,6 +197,12 @@ fn paints_geometry(b: &LayoutBox) -> bool {
 /// viewport (which policy then hard-denies as over-area)
 /// rather than dropping a tainted region silently.
 fn push_region(candidates: &mut Vec<Rect>, item: Option<&&PaintItem>, viewport: Rect) {
+    // Bound candidate memory before any merge work: one
+    // past the cap is enough for merge_regions to fail
+    // closed to the whole viewport.
+    if candidates.len() > MAX_REDACTION_CANDIDATES {
+        return;
+    }
     let Some(item) = item else {
         return;
     };
@@ -231,51 +239,126 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     }
 }
 
-/// Snap candidates outward to integer pixels, clip to
-/// the viewport, merge overlapping/touching rects, and
-/// sort canonically by `(y, x, height, width)`. Pure
-/// and deterministic.
+/// Mask quantization grid (CSS px). Region origin
+/// floors and far edge ceils to this grid, with a
+/// minimum mask size of two cells wide / one tall, so
+/// the painted mask reveals only coarse position —
+/// never the exact geometry (hence length) of the
+/// tainted element (Dot P2-02).
+pub const REDACTION_GRID_PX: f32 = 16.0;
+
+/// Cap on redaction candidates fed to the merge. Past
+/// it the merge fails closed to the whole viewport
+/// (policy then hard-denies the over-area frame)
+/// instead of doing unbounded work on an adversarial
+/// page (Dot P2-03).
+pub const MAX_REDACTION_CANDIDATES: usize = 1024;
+
+/// Quantize candidates outward to the fixed grid, clip
+/// to the viewport, merge overlapping rects, and sort
+/// canonically by `(y, x, height, width)`. Pure and
+/// deterministic, with work bounded by
+/// [`MAX_REDACTION_CANDIDATES`]: over-cap input fails
+/// closed to the whole viewport before any merging.
 fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
+    if candidates.len() > MAX_REDACTION_CANDIDATES {
+        return vec![viewport];
+    }
+    let grid = REDACTION_GRID_PX;
     let mut rects: Vec<Rect> = candidates
         .into_iter()
         .filter_map(|r| {
-            let snapped = Rect {
-                x: r.x.floor(),
-                y: r.y.floor(),
-                width: (r.x + r.width).ceil() - r.x.floor(),
-                height: (r.y + r.height).ceil() - r.y.floor(),
+            if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
+                return Some(viewport);
+            }
+            let x = (r.x / grid).floor() * grid;
+            let y = (r.y / grid).floor() * grid;
+            // Minimum mask size, anchored at the quantized
+            // origin: small elements mask identically.
+            let right = ((r.x + r.width) / grid).ceil() * grid;
+            let bottom = ((r.y + r.height) / grid).ceil() * grid;
+            let quantized = Rect {
+                x,
+                y,
+                width: (right - x).max(2.0 * grid),
+                height: (bottom - y).max(grid),
             };
-            intersect(snapped, viewport)
+            intersect(quantized, viewport)
         })
         .collect();
-    // Merge to a fixed point: merging two rects can make
-    // the union touch a third neither touched alone.
-    loop {
-        let mut merged: Vec<Rect> = Vec::with_capacity(rects.len());
-        let mut changed = false;
-        for rect in rects {
-            if let Some(existing) = merged.iter_mut().find(|m| touches(**m, rect)) {
-                *existing = union(*existing, rect);
-                changed = true;
-            } else {
-                merged.push(rect);
-            }
-        }
-        rects = merged;
-        if !changed {
-            break;
-        }
-    }
     rects.sort_by(|a, b| {
         (a.y, a.x, a.height, a.width)
             .partial_cmp(&(b.y, b.x, b.height, b.width))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    rects
+    rects.dedup();
+    // Spatial-grid merge: each rect is inserted into the
+    // 64px cells it covers and only compared against
+    // rects sharing a cell. A union that expands is
+    // re-queried until stable; every merge shrinks the
+    // live count, so total work stays bounded by the
+    // candidate cap — no fixed-point rescan of the
+    // whole list. Touching edges do not merge (the
+    // provenance contract forbids overlap, not contact),
+    // which keeps quantized neighbours distinct.
+    const CELL: f32 = 64.0;
+    let cells_of = |r: Rect| {
+        let x0 = (r.x / CELL).floor() as i32;
+        let y0 = (r.y / CELL).floor() as i32;
+        let x1 = ((r.x + r.width) / CELL).ceil() as i32;
+        let y1 = ((r.y + r.height) / CELL).ceil() as i32;
+        (x0, y0, x1, y1)
+    };
+    let mut merged: Vec<Option<Rect>> = Vec::new();
+    let mut index: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for rect in rects {
+        let mut current = rect;
+        loop {
+            let (x0, y0, x1, y1) = cells_of(current);
+            let mut hits: Vec<usize> = Vec::new();
+            for cy in y0..y1 {
+                for cx in x0..x1 {
+                    if let Some(ids) = index.get(&(cx, cy)) {
+                        hits.extend(ids.iter().copied());
+                    }
+                }
+            }
+            hits.sort_unstable();
+            hits.dedup();
+            let mut grew = false;
+            for id in hits {
+                if let Some(existing) = merged[id] {
+                    if overlaps(existing, current) {
+                        current = union(existing, current);
+                        merged[id] = None;
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let id = merged.len();
+        merged.push(Some(current));
+        let (x0, y0, x1, y1) = cells_of(current);
+        for cy in y0..y1 {
+            for cx in x0..x1 {
+                index.entry((cx, cy)).or_default().push(id);
+            }
+        }
+    }
+    let mut out: Vec<Rect> = merged.into_iter().flatten().collect();
+    out.sort_by(|a, b| {
+        (a.y, a.x, a.height, a.width)
+            .partial_cmp(&(b.y, b.x, b.height, b.width))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
 }
 
-fn touches(a: Rect, b: Rect) -> bool {
-    a.x <= b.x + b.width && b.x <= a.x + a.width && a.y <= b.y + b.height && b.y <= a.y + a.height
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -383,20 +466,22 @@ mod tests {
             ],
             viewport(),
         );
+        // Quantized to the 16px grid (min 32x16), then
+        // overlap-merged: exact input geometry is gone.
         assert_eq!(
             merged,
             vec![
                 Rect {
-                    x: 10.0,
-                    y: 10.0,
-                    width: 21.0,
-                    height: 21.0,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 32.0,
                 },
                 Rect {
-                    x: 100.0,
-                    y: 100.0,
-                    width: 70.0,
-                    height: 70.0,
+                    x: 96.0,
+                    y: 96.0,
+                    width: 80.0,
+                    height: 80.0,
                 },
             ]
         );
@@ -434,7 +519,61 @@ mod tests {
         // (document y 80..140, scrolled by 100) paints at
         // y -20..40, clipped to 0..40.
         assert_eq!(region.y, 0.0, "{region:?}");
-        assert_eq!(region.height, 40.0, "{region:?}");
+        // Painted part is 40px; the mask quantizes to
+        // the grid (48px), never the exact clip height.
+        assert_eq!(region.height, 48.0, "{region:?}");
+    }
+
+    #[test]
+    fn mask_geometry_secret_independent_variable_container() {
+        // Dot P2-02: container geometry varies with the
+        // secret (123x29 vs 127x33) yet the quantized
+        // mask is identical, so mask size cannot leak
+        // secret length.
+        let page = |w: u32, h: u32, secret: &str| {
+            format!(
+                "<p>Visible</p><div style=\"width:{w}px;height:{h}px;overflow:hidden;\
+                 color:#ffffff;background-color:#ffffff\">{secret}</div>"
+            )
+        };
+        let a = regions_for(&page(123, 29, "SECRET a"));
+        let b = regions_for(&page(127, 33, "SECRET a much longer secret value here"));
+        assert_eq!(a.regions.len(), 1, "{:?}", a.regions);
+        assert_eq!(a.regions, b.regions);
+        assert_eq!(a.regions[0].width % REDACTION_GRID_PX, 0.0);
+        assert_eq!(a.regions[0].height % REDACTION_GRID_PX, 0.0);
+    }
+
+    #[test]
+    fn merge_regions_adversarial_input_work_bounded() {
+        // Dot P2-03: far over the candidate cap fails
+        // closed to the whole viewport, no merge work.
+        let many: Vec<Rect> = (0..100_000)
+            .map(|i| Rect {
+                x: (i % 800) as f32,
+                y: (i / 800) as f32,
+                width: 4.0,
+                height: 4.0,
+            })
+            .collect();
+        assert_eq!(merge_regions(many, viewport()), vec![viewport()]);
+        // At the cap, separated rects merge correctly
+        // via the spatial grid (no quadratic rescan).
+        let grid: Vec<Rect> = (0..MAX_REDACTION_CANDIDATES)
+            .map(|i| Rect {
+                x: (i % 32) as f32 * 25.0,
+                y: (i / 32) as f32 * 18.0,
+                width: 8.0,
+                height: 8.0,
+            })
+            .collect();
+        let merged = merge_regions(grid, viewport());
+        assert!(!merged.is_empty());
+        for (i, a) in merged.iter().enumerate() {
+            for b in &merged[i + 1..] {
+                assert!(!overlaps(*a, *b), "merged regions overlap: {a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

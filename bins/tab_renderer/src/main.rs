@@ -2382,7 +2382,7 @@ mod tests {
             .contains(ipc_proto::types::TaintFlags::CAMOUFLAGED_TEXT_SUPPRESSED));
         assert_eq!(provenance.redacted_regions.len(), 1);
         let region = provenance.redacted_regions[0];
-        assert_eq!((region.y, region.height), (0.0, 40.0), "{region:?}");
+        assert_eq!((region.y, region.height), (0.0, 48.0), "{region:?}"); // 40px painted, grid-quantized mask
         assert_eq!(provenance.validate(), Ok(()));
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);

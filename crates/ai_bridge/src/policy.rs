@@ -571,7 +571,12 @@ impl PolicyEngine {
         let viewport_px =
             u64::from(provenance.viewport_width) * u64::from(provenance.viewport_height);
         let redacted_px = provenance.redacted_area_px();
-        if redacted_px * 2 > viewport_px {
+        // Checked: a forged area near u64::MAX must not
+        // wrap under the 50% gate.
+        if redacted_px
+            .checked_mul(2)
+            .is_none_or(|doubled| doubled > viewport_px)
+        {
             return PolicyDecision::HardDeny(PolicyViolation::FrameRedactionTooLarge {
                 redacted_px,
                 viewport_px,
@@ -1100,6 +1105,17 @@ mod tests {
         assert_eq!(
             engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
             PolicyDecision::AutoAllow
+        );
+        // Oversized forged viewport: refused by
+        // validation before the area gate.
+        let mut prov = frame_provenance("https://bank.example");
+        prov.viewport_width = u32::MAX;
+        prov.viewport_height = u32::MAX;
+        assert_eq!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
+                ProvenanceError::ViewportTooLarge
+            ))
         );
     }
 }

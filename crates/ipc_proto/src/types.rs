@@ -219,6 +219,13 @@ pub const MAX_REDACTED_REGIONS: usize = 256;
 /// longer is not an origin the renderer produced.
 pub const MAX_ORIGIN_LEN: usize = 512;
 
+/// Cap on one capture viewport dimension (CSS px),
+/// matching the request-side policy/raster bound. A
+/// provenance naming a larger viewport was not produced
+/// by a gated capture and is refused on receipt, so the
+/// redaction-area gate never runs on forged geometry.
+pub const MAX_CAPTURE_VIEWPORT_DIM: u32 = 4096;
+
 /// One origin a captured frame's content came from
 /// (ADR-0072). `Tuple` is the ASCII serialization of a
 /// `url::Url::origin()` for http/https documents
@@ -403,6 +410,9 @@ pub enum ProvenanceError {
     CrossOriginFlagMismatch,
     /// Viewport dimensions are zero.
     EmptyViewport,
+    /// A viewport dimension exceeds
+    /// [`MAX_CAPTURE_VIEWPORT_DIM`].
+    ViewportTooLarge,
 }
 
 impl std::fmt::Display for ProvenanceError {
@@ -422,6 +432,7 @@ impl std::fmt::Display for ProvenanceError {
                 "cross-origin flag disagrees with origin set"
             }
             ProvenanceError::EmptyViewport => "capture viewport is empty",
+            ProvenanceError::ViewportTooLarge => "capture viewport exceeds the cap",
         };
         f.write_str(reason)
     }
@@ -468,10 +479,27 @@ impl FrameProvenance {
     /// Total redacted area in CSS px². Regions are
     /// validated non-overlapping, so the sum is exact.
     pub fn redacted_area_px(&self) -> u64 {
-        self.redacted_regions
-            .iter()
-            .map(|r| (r.width as u64) * (r.height as u64))
-            .sum()
+        // Saturating throughout: this may run on an
+        // unvalidated (forged) provenance, and an
+        // overflowing area must read as huge, never wrap
+        // under the policy area gate.
+        self.redacted_regions.iter().fold(0u64, |acc, r| {
+            let w = if r.width.is_finite() && r.width > 0.0 {
+                r.width as u64
+            } else if r.width > 0.0 {
+                u64::MAX
+            } else {
+                0
+            };
+            let h = if r.height.is_finite() && r.height > 0.0 {
+                r.height as u64
+            } else if r.height > 0.0 {
+                u64::MAX
+            } else {
+                0
+            };
+            acc.saturating_add(w.saturating_mul(h))
+        })
     }
 
     /// Fail-closed consistency check (ADR-0072): caps,
@@ -482,6 +510,11 @@ impl FrameProvenance {
     pub fn validate(&self) -> Result<(), ProvenanceError> {
         if self.viewport_width == 0 || self.viewport_height == 0 {
             return Err(ProvenanceError::EmptyViewport);
+        }
+        if self.viewport_width > MAX_CAPTURE_VIEWPORT_DIM
+            || self.viewport_height > MAX_CAPTURE_VIEWPORT_DIM
+        {
+            return Err(ProvenanceError::ViewportTooLarge);
         }
         let origins = &self.origin_set.origins;
         if origins.is_empty() {
@@ -590,12 +623,14 @@ fn is_serialized_http_origin(origin: &str) -> bool {
         let Some((addr, after)) = stripped.split_once(']') else {
             return false;
         };
-        if addr.is_empty()
-            || !addr
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-        {
-            return false;
+        // Must parse as IPv6 *and* already be in the
+        // canonical serialization `url` would emit
+        // (compressed, lowercase): `[abcd]` is not an
+        // address, and `[0:0:0:0:0:0:0:1]` / `[::FFFF]`
+        // are not serializations a renderer produced.
+        match addr.parse::<std::net::Ipv6Addr>() {
+            Ok(parsed) if parsed.to_string() == addr => {}
+            _ => return false,
         }
         match after {
             "" => (rest, None),
@@ -617,7 +652,7 @@ fn is_serialized_http_origin(origin: &str) -> bool {
             || host.contains("..")
             || !host
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.')))
     {
         return false;
     }
@@ -625,6 +660,7 @@ fn is_serialized_http_origin(origin: &str) -> bool {
         None => true,
         Some(port) => {
             !port.is_empty()
+                && (port.len() == 1 || !port.starts_with('0'))
                 && port.len() <= 5
                 && port.bytes().all(|b| b.is_ascii_digit())
                 && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
@@ -716,6 +752,11 @@ mod tests {
             "null",
             "https://",
             "https://bank.example:99999",
+            "https://[abcd]",
+            "https://[0:0:0:0:0:0:0:1]",
+            "https://[::FFFF]",
+            "https://BANK.example",
+            "https://bank.example:0443",
         ] {
             let mut prov = provenance();
             prov.primary_origin = FrameOrigin::Tuple(forged.to_string());
@@ -782,6 +823,31 @@ mod tests {
             })
             .collect();
         assert_eq!(prov.validate(), Err(ProvenanceError::TooManyRegions));
+    }
+
+    #[test]
+    fn provenance_oversized_viewport_and_area_overflow_refused() {
+        let mut prov = provenance();
+        prov.viewport_width = MAX_CAPTURE_VIEWPORT_DIM + 1;
+        assert_eq!(prov.validate(), Err(ProvenanceError::ViewportTooLarge));
+        let mut prov = provenance();
+        prov.viewport_height = u32::MAX;
+        assert_eq!(prov.validate(), Err(ProvenanceError::ViewportTooLarge));
+        // Canonical IPv6 origin validates.
+        let mut prov = provenance();
+        prov.primary_origin = FrameOrigin::Tuple("https://[::1]:8443".into());
+        prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+        assert_eq!(prov.validate(), Ok(()));
+        // Area arithmetic saturates instead of wrapping
+        // under the policy 50% gate.
+        let mut prov = provenance();
+        prov.redacted_regions = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f32::MAX,
+            height: f32::MAX,
+        }];
+        assert_eq!(prov.redacted_area_px(), u64::MAX);
     }
 
     #[test]

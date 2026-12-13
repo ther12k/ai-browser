@@ -161,6 +161,50 @@ pub struct GatedTabClient {
 /// Default bound on a single RPC response.
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Receive-side binding of a capture reply to the exact
+/// request that produced it (ADR-0072, Dot P2-01):
+/// provenance viewport must equal the requested
+/// viewport, the raw capture epoch must equal the
+/// requested DOM epoch, and PNG dimensions must equal
+/// `round(viewport * scale)` per axis (the raster
+/// contract). A reply describing some other capture —
+/// however internally consistent — is refused.
+fn verify_capture_binding(
+    provenanced: &ProvenancedCapture,
+    expected: SnapshotEpochs,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale: f32,
+) -> Result<(), String> {
+    let provenance = &provenanced.provenance;
+    if provenance.viewport_width != viewport_width || provenance.viewport_height != viewport_height
+    {
+        return Err(format!(
+            "frame provenance viewport {}x{} does not match requested {viewport_width}x{viewport_height}",
+            provenance.viewport_width, provenance.viewport_height
+        ));
+    }
+    if provenanced.capture.epoch != expected.dom {
+        return Err(format!(
+            "capture epoch {} does not match requested {}",
+            provenanced.capture.epoch.0, expected.dom.0
+        ));
+    }
+    if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
+        return Err(format!("capture scale {scale} outside the raster bounds"));
+    }
+    let expected_width = (viewport_width as f32 * scale).round() as u32;
+    let expected_height = (viewport_height as f32 * scale).round() as u32;
+    if provenanced.capture.width != expected_width || provenanced.capture.height != expected_height
+    {
+        return Err(format!(
+            "capture dimensions {}x{} do not match viewport {viewport_width}x{viewport_height} at scale {scale} ({expected_width}x{expected_height})",
+            provenanced.capture.width, provenanced.capture.height
+        ));
+    }
+    Ok(())
+}
+
 impl GatedTabClient {
     /// Wrap an already-connected `TcpStream` (the shell side of the channel
     /// `tab_renderer` connects to) and spawn the background reader task.
@@ -281,6 +325,13 @@ impl GatedTabClient {
         match self.send_request(msg).await? {
             RendererToShell::FramePngCapture(result) => {
                 let provenanced = result.map_err(|err| format!("capture failed: {err:?}"))?;
+                verify_capture_binding(
+                    &provenanced,
+                    expected,
+                    viewport_width,
+                    viewport_height,
+                    scale,
+                )?;
                 match policy.evaluate_frame_provenance(
                     &provenanced.provenance,
                     expected,
@@ -891,5 +942,57 @@ mod tests {
         let live = rx.borrow();
         assert!(live.content_valid);
         assert_eq!(live.snapshot.nodes.len(), 1);
+    }
+    #[test]
+    fn capture_binding_rejects_unbound_reply() {
+        use ipc_proto::messages::CapturedFramePng;
+        use ipc_proto::types::{FrameOrigin, FrameProvenance, OriginSet, TaintFlags};
+        let primary = FrameOrigin::Tuple("https://bank.example".into());
+        let reply = |vw: u32, vh: u32, w: u32, h: u32, epoch: u64| ProvenancedCapture {
+            capture: CapturedFramePng {
+                sha256: String::new(),
+                png: Vec::new(),
+                width: w,
+                height: h,
+                epoch: DomEpoch(epoch),
+            },
+            provenance: FrameProvenance {
+                dom_epoch: DomEpoch(epoch),
+                layout_paint_epoch: LayoutPaintEpoch(2),
+                origin_set: OriginSet::canonical(vec![primary.clone()]),
+                primary_origin: primary.clone(),
+                taint_flags: TaintFlags::NONE,
+                redacted_regions: Vec::new(),
+                viewport_width: vw,
+                viewport_height: vh,
+            },
+        };
+        let expected = SnapshotEpochs {
+            dom: DomEpoch(1),
+            layout: LayoutPaintEpoch(2),
+        };
+        // Exact binding at scale 2 passes.
+        assert!(
+            verify_capture_binding(&reply(800, 600, 1600, 1200, 1), expected, 800, 600, 2.0)
+                .is_ok()
+        );
+        // Provenance viewport swapped.
+        assert!(
+            verify_capture_binding(&reply(400, 600, 1600, 1200, 1), expected, 800, 600, 2.0)
+                .is_err()
+        );
+        // PNG dimensions not viewport*scale.
+        assert!(
+            verify_capture_binding(&reply(800, 600, 800, 600, 1), expected, 800, 600, 2.0).is_err()
+        );
+        assert!(
+            verify_capture_binding(&reply(800, 600, 1600, 1199, 1), expected, 800, 600, 2.0)
+                .is_err()
+        );
+        // Raw capture epoch not the requested epoch.
+        assert!(
+            verify_capture_binding(&reply(800, 600, 1600, 1200, 9), expected, 800, 600, 2.0)
+                .is_err()
+        );
     }
 }

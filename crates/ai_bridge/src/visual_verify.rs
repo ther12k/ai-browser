@@ -110,6 +110,25 @@ impl VerifiedFrame {
         if provenance.dom_epoch != capture.epoch {
             return Err(VisualVerifyError::ProvenanceEpochMismatch);
         }
+        // PNG geometry must be the provenance viewport at
+        // some raster scale (Dot P2-01): dimensions capped
+        // like the raster target, aspect matching the
+        // viewport within per-axis rounding. The exact
+        // requested-viewport/scale binding is checked in
+        // the tab client, which owns the request.
+        if capture.width == 0
+            || capture.height == 0
+            || capture.width > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
+            || capture.height > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
+        {
+            return Err(VisualVerifyError::TooLarge);
+        }
+        let lhs = u64::from(capture.width) * u64::from(provenance.viewport_height);
+        let rhs = u64::from(capture.height) * u64::from(provenance.viewport_width);
+        let rounding = u64::from(provenance.viewport_width.max(provenance.viewport_height));
+        if lhs.abs_diff(rhs) > rounding {
+            return Err(VisualVerifyError::DimensionMismatch);
+        }
         let mut frame = Self::from_capture(capture)?;
         frame.provenance = Some(provenance);
         Ok(frame)
@@ -376,6 +395,17 @@ mod tests {
                 provenance: provenance(4),
             }),
             Err(VisualVerifyError::ProvenanceEpochMismatch)
+        );
+        // PNG aspect (4x2) vs a forged square viewport.
+        let mut bad = provenance(3);
+        bad.viewport_width = 4;
+        bad.viewport_height = 4;
+        assert_eq!(
+            VerifiedFrame::from_provenanced_capture(ProvenancedCapture {
+                capture: capture(3, [0, 0, 0, 255]),
+                provenance: bad,
+            }),
+            Err(VisualVerifyError::DimensionMismatch)
         );
     }
 }
