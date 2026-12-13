@@ -1,6 +1,6 @@
 # ADR-0075: Epoch/diff identity binding + focus-lifecycle revalidation
 
-Status: accepted (step 1 of the Gemini #91–#94 sequence, PR #91)
+Status: accepted (step 1 of the Gemini #91–#94 sequence, PR #93)
 Date: 2026-12-13
 
 ## Context
@@ -84,6 +84,18 @@ target and its focus handler still ran.
 - No invariant is weakened: PolicyEngine, NonceFramer,
   TaintFilterConfig, and DomEpoch semantics are
   unchanged; the new identity only refuses more.
-- Tests: 587 → 591 (layout-only diff, readonly-only
+- Tests: 587 → 594 (layout-only diff, readonly-only
   update, previous-navigation refusal, blur-disables-
-  target focus block).
+  target focus block; fix loop 1: old-document epoch
+  pair refusal, unknown-navigation refusal, readonly
+  removal).
+- Amendment (Dot 88/100 fix loop 1, PR #93): snapshot
+  and navigation identity travel as one
+  `ObservationEnvelope` from a single renderer
+  response — the trait has no navigation re-read and
+  the client's atomic copy is gone, so a same-URL
+  reload between reads cannot bind old nodes to the
+  new navigation. `diff_since_observed` also requires
+  the base ring entry itself to belong to the claimed
+  navigation, and `NavigationId(0)` fails closed on
+  the observed path.

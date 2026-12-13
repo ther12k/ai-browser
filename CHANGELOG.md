@@ -19,7 +19,10 @@ move to a release section when merged via PR.
   diff only when pair + navigation match the presented
   observation. A blur handler that invalidates the next
   focus target now stops the focus event itself via
-  intermediate revalidation. Tests 587 -> 591.
+  intermediate revalidation. Tests 587 -> 594. Fix loop 1 (Dot 88): one
+  `ObservationEnvelope` per observation (no navigation
+  re-read), base-entry navigation guard in the diff
+  ring, `NavigationId(0)` fails closed.
 
 ### Added
 - Sanitized offline corpus + scripted headless
