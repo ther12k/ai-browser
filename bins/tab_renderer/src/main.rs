@@ -15,10 +15,12 @@ use ipc_proto::types::{
     OriginSet, Rect, RequestId, SemanticRole, SnapshotEpochs, TabId, TaintedText,
     MAX_FRAME_ORIGINS, MAX_REDACTED_REGIONS,
 };
-use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
+use js_runtime::{EventDispatchReport, JsEngine, JsRuntime, SyntheticEvent};
 use layout::actionability::{check_actionability_epochs, Actionability};
 use layout::diff_ring::SemanticHistory;
-use layout::paint_order::{build_paint_list, hit_test_topmost, interactive_ancestor, LayoutTree};
+use layout::paint_order::{
+    build_paint_list, hit_test_topmost, interactive_ancestor, LayoutBoxId, LayoutTree,
+};
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
@@ -306,6 +308,37 @@ impl RendererState {
         self.layout_tree.layout_epoch = self.layout_epoch;
         self.layout_tree
             .apply_container_scroll(&self.container_scroll);
+        // Scroll preservation with clamping (ADR-0073):
+        // container offsets are re-applied above (paint
+        // clamps each to its extent), and the document
+        // offset — preserved across the relayout — clamps
+        // to the new content extent, so a mutation that
+        // shrinks the page cannot leave the viewport
+        // scrolled past the end. Fixed/top-layer boxes
+        // live in viewport space and do not extend the
+        // document.
+        let (mut extent_x, mut extent_y) = (0.0f32, 0.0f32);
+        for b in &self.layout_tree.boxes {
+            if b.in_fixed_subtree || b.id == self.layout_tree.root {
+                continue;
+            }
+            let right = b.border_box.x + b.border_box.width;
+            let bottom = b.border_box.y + b.border_box.height;
+            if right.is_finite() {
+                extent_x = extent_x.max(right);
+            }
+            if bottom.is_finite() {
+                extent_y = extent_y.max(bottom);
+            }
+        }
+        self.scroll_offset.0 = self
+            .scroll_offset
+            .0
+            .clamp(0.0, (extent_x - self.viewport.width).max(0.0));
+        self.scroll_offset.1 = self
+            .scroll_offset
+            .1
+            .clamp(0.0, (extent_y - self.viewport.height).max(0.0));
         let snap = self.extractor.extract(
             &self.layout_tree,
             self.epoch,
@@ -728,6 +761,228 @@ impl RendererState {
         self.scroll_offset.1 = (self.scroll_offset.1 + remaining.1).max(0.0);
     }
 
+    /// Fold one dispatch report into the action's
+    /// accumulated report: mutation is sticky, the last
+    /// requested navigation wins, `preventDefault` is
+    /// sticky within the action sequence.
+    fn merge_report(acc: &mut EventDispatchReport, next: EventDispatchReport) {
+        acc.dom_mutated = acc.dom_mutated || next.dom_mutated;
+        if next.requested_navigation.is_some() {
+            acc.requested_navigation = next.requested_navigation;
+        }
+        acc.default_prevented = acc.default_prevented || next.default_prevented;
+    }
+
+    /// Browser focus order (ADR-0073): blur the previously
+    /// focused control (when it is a different node), then
+    /// focus the target — before the click/input event
+    /// itself. Already-focused targets fire neither event.
+    /// A previously focused node without an agent id cannot
+    /// receive a synthetic blur; the focus dispatch clears
+    /// its flag regardless.
+    fn dispatch_focus_transition(
+        &mut self,
+        target_id: AgentNodeId,
+    ) -> Result<EventDispatchReport, ActionError> {
+        let mut report = EventDispatchReport::default();
+        let previous = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused)
+            .and_then(|n| n.agent_id);
+        if let Some(previous_id) = previous {
+            if previous_id != target_id {
+                let blur = self
+                    .js
+                    .dispatch_synthetic_event(
+                        &mut self.doc,
+                        SyntheticEvent::Blur {
+                            target: previous_id,
+                        },
+                    )
+                    .map_err(|_| ActionError::NodeNotFound(previous_id))?;
+                Self::merge_report(&mut report, blur);
+            }
+        }
+        let already_focused = self
+            .doc
+            .lookup_agent_node(target_id)
+            .is_some_and(|dom_id| self.doc.get(dom_id).focused);
+        if !already_focused {
+            let focus = self
+                .js
+                .dispatch_synthetic_event(
+                    &mut self.doc,
+                    SyntheticEvent::Focus { target: target_id },
+                )
+                .map_err(|_| ActionError::NodeNotFound(target_id))?;
+            Self::merge_report(&mut report, focus);
+        }
+        Ok(report)
+    }
+
+    /// True for a submit button: `input[type=submit]`, or
+    /// a `button` whose type is absent/invalid/`submit`
+    /// (the HTML default). Clicking one submits the
+    /// enclosing form as the click's default action
+    /// unless a handler prevented it (ADR-0073).
+    fn is_submit_control(&self, dom_id: dom_css::DomNodeId) -> bool {
+        match &self.doc.get(dom_id).kind {
+            dom_css::NodeKind::Element { tag, attrs } => {
+                let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
+                match tag.as_str() {
+                    "input" => control_type.as_deref() == Some("submit"),
+                    "button" => !matches!(control_type.as_deref(), Some("button") | Some("reset")),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Minimal scroll-into-view (ADR-0073): adjust the
+    /// scroll containers that clip `target_box_id`
+    /// (innermost first, from its paint clip stack), then
+    /// the document, by the smallest amount that reveals
+    /// the box. Shared by `ScrollToNode` and the
+    /// post-action focused-target reveal; the caller
+    /// commits the layout. Fixed/top-layer boxes already
+    /// live in viewport space and are left alone.
+    fn reveal_box(&mut self, target_box_id: LayoutBoxId) {
+        let target = self.layout_tree.get(target_box_id);
+        if target.in_fixed_subtree {
+            return;
+        }
+        let border_box = target.border_box;
+        let container_owners: Vec<_> =
+            build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
+                .iter()
+                .find(|item| item.box_id == target_box_id)
+                .map(|item| {
+                    item.clip_stack
+                        .iter()
+                        .rev()
+                        .map(|entry| entry.owner)
+                        .filter(|owner| self.layout_tree.get(*owner).is_scroll_container())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+        for owner in container_owners {
+            let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+            let Some(item) = paint_list.iter().find(|item| item.box_id == target_box_id) else {
+                break;
+            };
+            let Some(clip) = item
+                .clip_stack
+                .iter()
+                .find(|entry| entry.owner == owner)
+                .map(|entry| entry.rect)
+            else {
+                continue;
+            };
+            let vp = item.viewport_rect;
+            let container = self.layout_tree.get(owner);
+            let Some(agent_id) = container.agent_id else {
+                continue;
+            };
+            let current = container.clamped_scroll_offset();
+            let max = container.max_scroll_offset;
+            let mut next = current;
+            if container.overflow[0].is_scrollable() {
+                let shift = if vp.width >= clip.width || vp.x < clip.x {
+                    clip.x - vp.x
+                } else if vp.x + vp.width > clip.x + clip.width {
+                    clip.x + clip.width - (vp.x + vp.width)
+                } else {
+                    0.0
+                };
+                next.0 = (current.0 - shift).clamp(0.0, max.0.max(0.0));
+            }
+            if container.overflow[1].is_scrollable() {
+                let shift = if vp.height >= clip.height || vp.y < clip.y {
+                    clip.y - vp.y
+                } else if vp.y + vp.height > clip.y + clip.height {
+                    clip.y + clip.height - (vp.y + vp.height)
+                } else {
+                    0.0
+                };
+                next.1 = (current.1 - shift).clamp(0.0, max.1.max(0.0));
+            }
+            self.container_scroll.insert(agent_id, next);
+            if let Some(b) = self.layout_tree.boxes.iter_mut().find(|b| b.id == owner) {
+                b.scroll_offset = next;
+            }
+        }
+        let (mut ox, mut oy) = self.scroll_offset;
+        let final_item = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
+            .into_iter()
+            .find(|item| item.box_id == target_box_id);
+        match &final_item {
+            Some(item) => {
+                let vp = item.viewport_rect;
+                if border_box.width >= self.viewport.width || vp.x < 0.0 {
+                    ox += vp.x;
+                } else if vp.x + border_box.width > self.viewport.width {
+                    ox += vp.x + border_box.width - self.viewport.width;
+                }
+                if border_box.height >= self.viewport.height || vp.y < 0.0 {
+                    oy += vp.y;
+                } else if vp.y + border_box.height > self.viewport.height {
+                    oy += vp.y + border_box.height - self.viewport.height;
+                }
+            }
+            None => {
+                if border_box.width >= self.viewport.width || border_box.x < ox {
+                    ox = border_box.x;
+                } else if border_box.x + border_box.width > ox + self.viewport.width {
+                    ox = border_box.x + border_box.width - self.viewport.width;
+                }
+                if border_box.height >= self.viewport.height || border_box.y < oy {
+                    oy = border_box.y;
+                } else if border_box.y + border_box.height > oy + self.viewport.height {
+                    oy = border_box.y + border_box.height - self.viewport.height;
+                }
+            }
+        }
+        self.scroll_offset = (ox.max(0.0), oy.max(0.0));
+    }
+
+    /// True when `target_box_id` paints fully inside the
+    /// viewport and its clip stack (or is larger than the
+    /// viewport with its top-left visible). The
+    /// post-action reveal runs only when this is false,
+    /// so an action that does not move the focused
+    /// target never scrolls.
+    fn box_fully_visible(&self, target_box_id: LayoutBoxId) -> bool {
+        let paint_list = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+        let Some(item) = paint_list.iter().find(|item| item.box_id == target_box_id) else {
+            return false;
+        };
+        let vp = item.viewport_rect;
+        let clipped = item.clipped_viewport_rect;
+        if clipped.width <= 0.0 || clipped.height <= 0.0 {
+            return false;
+        }
+        let x_visible = if vp.width >= self.viewport.width {
+            vp.x <= 0.0 && vp.x + vp.width >= self.viewport.width
+        } else {
+            vp.x >= 0.0 && vp.x + vp.width <= self.viewport.width
+        };
+        let y_visible = if vp.height >= self.viewport.height {
+            vp.y <= 0.0 && vp.y + vp.height >= self.viewport.height
+        } else {
+            vp.y >= 0.0 && vp.y + vp.height <= self.viewport.height
+        };
+        // Clipping by an ancestor counts as not fully
+        // visible even inside the viewport.
+        let unclipped = (clipped.width - vp.width).abs() < 0.5
+            && (clipped.height - vp.height).abs() < 0.5
+            && (clipped.x - vp.x).abs() < 0.5
+            && (clipped.y - vp.y).abs() < 0.5;
+        x_visible && y_visible && unclipped
+    }
+
     async fn execute_action(
         &mut self,
         stream: &mut TcpStream,
@@ -914,117 +1169,10 @@ impl RendererState {
                     focused_node: None,
                 });
             }
-            // Reveal through scroll containers first
-            // (PR5): the containers that actually clip this
-            // target are exactly the scrollable owners in
-            // its paint clip stack — an absolute target that
-            // escapes a container is not moved by it, so it
-            // must not be scrolled for it either. Adjust
-            // innermost to outermost, rebuilding the paint
-            // list after each adjustment so nested offsets
-            // and sticky shifts are already accounted in the
-            // geometry, then scroll the document for
-            // whatever remains outside the viewport.
-            let target_box_id = target_box.id;
-            let container_owners: Vec<_> =
-                build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
-                    .iter()
-                    .find(|item| item.box_id == target_box_id)
-                    .map(|item| {
-                        item.clip_stack
-                            .iter()
-                            .rev()
-                            .map(|entry| entry.owner)
-                            .filter(|owner| self.layout_tree.get(*owner).is_scroll_container())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-            for owner in container_owners {
-                let paint_list =
-                    build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
-                let Some(item) = paint_list.iter().find(|item| item.box_id == target_box_id) else {
-                    break;
-                };
-                let Some(clip) = item
-                    .clip_stack
-                    .iter()
-                    .find(|entry| entry.owner == owner)
-                    .map(|entry| entry.rect)
-                else {
-                    continue;
-                };
-                let vp = item.viewport_rect;
-                let container = self.layout_tree.get(owner);
-                let Some(agent_id) = container.agent_id else {
-                    continue;
-                };
-                let current = container.clamped_scroll_offset();
-                let max = container.max_scroll_offset;
-                let mut next = current;
-                if container.overflow[0].is_scrollable() {
-                    // Paint shift needed to bring the target
-                    // inside the clip on this axis; scrolling
-                    // by `-shift` applies it.
-                    let shift = if vp.width >= clip.width || vp.x < clip.x {
-                        clip.x - vp.x
-                    } else if vp.x + vp.width > clip.x + clip.width {
-                        clip.x + clip.width - (vp.x + vp.width)
-                    } else {
-                        0.0
-                    };
-                    next.0 = (current.0 - shift).clamp(0.0, max.0.max(0.0));
-                }
-                if container.overflow[1].is_scrollable() {
-                    let shift = if vp.height >= clip.height || vp.y < clip.y {
-                        clip.y - vp.y
-                    } else if vp.y + vp.height > clip.y + clip.height {
-                        clip.y + clip.height - (vp.y + vp.height)
-                    } else {
-                        0.0
-                    };
-                    next.1 = (current.1 - shift).clamp(0.0, max.1.max(0.0));
-                }
-                self.container_scroll.insert(agent_id, next);
-                if let Some(b) = self.layout_tree.boxes.iter_mut().find(|b| b.id == owner) {
-                    b.scroll_offset = next;
-                }
-            }
-            // Document scroll for the remaining viewport
-            // overflow, from the target's final painted
-            // rect. Without a paint item (detached), fall
-            // back to document coordinates as before.
-            let (mut ox, mut oy) = self.scroll_offset;
-            let final_item = build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset)
-                .into_iter()
-                .find(|item| item.box_id == target_box_id);
-            match &final_item {
-                Some(item) => {
-                    let vp = item.viewport_rect;
-                    if border_box.width >= self.viewport.width || vp.x < 0.0 {
-                        ox += vp.x;
-                    } else if vp.x + border_box.width > self.viewport.width {
-                        ox += vp.x + border_box.width - self.viewport.width;
-                    }
-                    if border_box.height >= self.viewport.height || vp.y < 0.0 {
-                        oy += vp.y;
-                    } else if vp.y + border_box.height > self.viewport.height {
-                        oy += vp.y + border_box.height - self.viewport.height;
-                    }
-                }
-                None => {
-                    if border_box.width >= self.viewport.width || border_box.x < ox {
-                        ox = border_box.x;
-                    } else if border_box.x + border_box.width > ox + self.viewport.width {
-                        ox = border_box.x + border_box.width - self.viewport.width;
-                    }
-                    if border_box.height >= self.viewport.height || border_box.y < oy {
-                        oy = border_box.y;
-                    } else if border_box.y + border_box.height > oy + self.viewport.height {
-                        oy = border_box.y + border_box.height - self.viewport.height;
-                    }
-                }
-            }
-            self.scroll_offset = (ox.max(0.0), oy.max(0.0));
+            // Reveal through scroll containers first, then
+            // the document (shared minimal scroll-into-view,
+            // ADR-0073).
+            self.reveal_box(target_box.id);
             let (new_epoch, _, _) = self.commit_layout(false);
             return Ok(ActionOutcome {
                 new_epoch,
@@ -1158,6 +1306,26 @@ impl RendererState {
             }
         }
 
+        // Typing only ever lands in a text field
+        // (ADR-0073): a button/link/checkbox target is
+        // refused here even if policy was bypassed, and a
+        // readonly input/textarea refuses with its own
+        // variant — before any focus change or mutation,
+        // so a refused action leaves value and focus
+        // exactly as observed. Click/focus on the same
+        // readonly node stay allowed.
+        if matches!(action, AgentAction::TypeText { .. }) {
+            if !matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+            ) {
+                return Err(ActionError::NodeNotInteractive(target_id));
+            }
+            if self.doc.is_readonly(dom_id) {
+                return Err(ActionError::NodeReadOnly(target_id));
+            }
+        }
+
         // SelectOption must resolve against the dropdown's own
         // options before mutating anything (issue #60): an
         // unknown value is rejected and the previous selection
@@ -1201,9 +1369,13 @@ impl RendererState {
             }
         }
 
-        // TypeText with press_enter submits the enclosing form after
-        // typing (the Submit dispatch below); without it the action is
-        // just an Input event.
+        // Dispatch order (ADR-0073), after every refusal
+        // above has been decided at the observed epoch:
+        // blur(old) -> focus(target) -> click/input ->
+        // change (typing/select) -> submit (press_enter
+        // or an unprevented submit-button click) ->
+        // link navigation. A handler that mutates the DOM
+        // cannot undo a refusal already decided.
         let press_enter = matches!(
             &action,
             AgentAction::TypeText {
@@ -1211,67 +1383,95 @@ impl RendererState {
                 ..
             }
         );
+        let is_click = matches!(action, AgentAction::Click { .. });
+        let fires_change = matches!(
+            action,
+            AgentAction::TypeText { .. } | AgentAction::SelectOption { .. }
+        );
+        let submit_control = is_click && self.is_submit_control(dom_id);
 
         let synthetic = match action {
-            AgentAction::Click { node_id, .. } => SyntheticEvent::Click { target: node_id },
+            AgentAction::Click { node_id, .. } => Some(SyntheticEvent::Click { target: node_id }),
             AgentAction::TypeText {
                 node_id,
                 text,
                 clear_first,
                 ..
             } => {
-                // clear_first replaces the field; otherwise append to
-                // the node's existing value (or "" when it has none).
+                // clear_first replaces the field; otherwise
+                // append to the existing value (a textarea's
+                // initial value is its text content).
                 let next_value = if clear_first {
                     text
                 } else {
-                    let existing = self.doc.get(dom_id).value.clone().unwrap_or_default();
+                    let existing = self.doc.get(dom_id).value.clone().unwrap_or_else(|| {
+                        if matches!(self.doc.get(dom_id).role, Some(SemanticRole::TextArea)) {
+                            self.doc.inner_text(dom_id)
+                        } else {
+                            String::new()
+                        }
+                    });
                     format!("{existing}{text}")
                 };
-                SyntheticEvent::Input {
+                Some(SyntheticEvent::Input {
                     target: node_id,
                     new_value: next_value,
-                }
+                })
             }
             AgentAction::SelectOption {
                 node_id,
                 option_value,
-            } => SyntheticEvent::Input {
+            } => Some(SyntheticEvent::Input {
                 target: node_id,
                 new_value: option_value,
-            },
-            AgentAction::Focus { node_id } => SyntheticEvent::Focus { target: node_id },
+            }),
+            // The focus transition below is the action.
+            AgentAction::Focus { .. } => None,
             AgentAction::ScrollBy { .. }
             | AgentAction::ScrollToNode { .. }
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
-        let mut report = self
-            .js
-            .dispatch_synthetic_event(&mut self.doc, synthetic)
-            .map_err(|_| ActionError::NodeNotFound(target_id))?;
-
-        // TypeText with press_enter: submit the enclosing form (if
-        // any) after typing. A submit that reports a navigation takes
-        // over `report.requested_navigation`, so the navigation block
-        // below runs it before returning.
-        if press_enter {
+        let mut report = self.dispatch_focus_transition(target_id)?;
+        let mut main_default_prevented = false;
+        if let Some(synthetic) = synthetic {
+            let main_report = self
+                .js
+                .dispatch_synthetic_event(&mut self.doc, synthetic)
+                .map_err(|_| ActionError::NodeNotFound(target_id))?;
+            main_default_prevented = main_report.default_prevented;
+            Self::merge_report(&mut report, main_report);
+        }
+        if fires_change {
+            if let Ok(change_report) = self.js.dispatch_synthetic_event(
+                &mut self.doc,
+                SyntheticEvent::Change { target: target_id },
+            ) {
+                Self::merge_report(&mut report, change_report);
+            }
+        }
+        // Submit as the default action: press_enter after
+        // typing, or clicking a submit button whose click
+        // was not prevented. A submit that reports a
+        // navigation takes over the navigation block below.
+        if press_enter || (submit_control && !main_default_prevented) {
             if let Ok(submit_report) = self.js.dispatch_synthetic_event(
                 &mut self.doc,
                 SyntheticEvent::Submit { target: target_id },
             ) {
-                if submit_report.requested_navigation.is_some() {
-                    report.requested_navigation = submit_report.requested_navigation;
-                }
-                report.dom_mutated = report.dom_mutated || submit_report.dom_mutated;
+                Self::merge_report(&mut report, submit_report);
             }
         }
-
-        // Link click: the onclick dispatch reports the <a href> it hit.
-        // Resolve it against the current document URL and navigate to
-        // the destination *before* returning, so the document, DomEpoch
-        // and FramePresented all update to the destination page and the
-        // returned outcome carries the post-navigation epoch.
+        // Link click / form submit: resolve the reported
+        // destination against the current document URL and
+        // navigate *before* returning, so the document,
+        // DomEpoch and FramePresented all update to the
+        // destination page and the outcome carries the
+        // post-navigation epoch. `preventDefault` already
+        // suppressed the report inside the dispatch, so a
+        // prevented click never reaches here. The focused
+        // node of the old document is meaningless after
+        // navigation: report `None`, never the stale id.
         if let Some(href) = report.requested_navigation {
             if let Some(url) = resolve_href(&self.doc.url, &href) {
                 if let Some(new_epoch) = self
@@ -1282,18 +1482,44 @@ impl RendererState {
                         new_epoch,
                         new_layout_epoch: self.layout_epoch,
                         triggered_navigation: true,
-                        focused_node: Some(target_id),
+                        focused_node: None,
                     });
                 }
             }
         }
 
+        // Exactly one DomEpoch advance per action; scroll
+        // document+container are preserved and clamped by
+        // the commit. If the mutation pushed the focused
+        // target out of view, scroll minimally to reveal
+        // it (a layout-only commit: DomEpoch does not move
+        // again).
         let (new_epoch, _) = self.relayout_and_commit();
+        let focused_node = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused)
+            .and_then(|n| n.agent_id);
+        if let Some(focused_id) = focused_node {
+            if let Some(box_id) = self
+                .layout_tree
+                .boxes
+                .iter()
+                .find(|b| b.agent_id == Some(focused_id))
+                .map(|b| b.id)
+            {
+                if !self.box_fully_visible(box_id) {
+                    self.reveal_box(box_id);
+                    self.commit_layout(false);
+                }
+            }
+        }
         Ok(ActionOutcome {
             new_epoch,
             new_layout_epoch: self.layout_epoch,
             triggered_navigation: false,
-            focused_node: Some(target_id),
+            focused_node,
         })
     }
 }
@@ -1363,6 +1589,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         max_nodes: max_nodes as usize,
                     },
                 );
+                // Readonly ids ride beside the snapshot
+                // (ADR-0073), in document order, so policy
+                // can hard-deny typing before IPC.
+                let mut readonly_boxes: Vec<_> = state
+                    .layout_tree
+                    .boxes
+                    .iter()
+                    .filter(|b| b.readonly)
+                    .filter_map(|b| b.agent_id.map(|id| (b.doc_order, id)))
+                    .collect();
+                readonly_boxes.sort_by_key(|(doc_order, _)| *doc_order);
+                let readonly_nodes: Vec<AgentNodeId> =
+                    readonly_boxes.into_iter().map(|(_, id)| id).collect();
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -1372,6 +1611,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             snapshot: snap,
                             layout_epoch: state.layout_epoch,
                             content_valid: true,
+                            readonly_nodes,
                         }),
                     },
                 )
@@ -1542,10 +1782,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .filter(|b| !b.disabled)
                         .and_then(|b| b.agent_id);
                     if let Some(target) = resolved {
-                        if let Ok(report) = state.js.dispatch_synthetic_event(
+                        // Same focus order as agent actions
+                        // (ADR-0073): blur(old) -> focus ->
+                        // click -> submit default action.
+                        let _ = state.dispatch_focus_transition(target);
+                        let submit_control = state
+                            .doc
+                            .lookup_agent_node(target)
+                            .is_some_and(|dom_id| state.is_submit_control(dom_id));
+                        let click_report = state.js.dispatch_synthetic_event(
                             &mut state.doc,
                             SyntheticEvent::Click { target },
-                        ) {
+                        );
+                        let click_report = click_report.map(|mut report| {
+                            if submit_control && !report.default_prevented {
+                                if let Ok(submit_report) = state.js.dispatch_synthetic_event(
+                                    &mut state.doc,
+                                    SyntheticEvent::Submit { target },
+                                ) {
+                                    RendererState::merge_report(&mut report, submit_report);
+                                }
+                            }
+                            report
+                        });
+                        if let Ok(report) = click_report {
                             // Link click: resolve the href and navigate
                             // via the shared helper. Any other outcome
                             // (plain click, unresolvable href, failed
@@ -1601,8 +1861,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .find(|n| n.focused && n.agent_id.is_some())
                     .map(|n| (n.id, n.agent_id.expect("focused node has an agent id")))
                 {
+                    // Readonly/disabled fields refuse human
+                    // typing too (ADR-0073); Enter in a
+                    // readonly field still submits, as in a
+                    // browser. A disabled field cannot hold
+                    // focus, so a stale focused flag on one
+                    // ignores every key.
+                    let human_disabled = state.doc.is_disabled(dom_id);
+                    let human_readonly = state.doc.is_readonly(dom_id);
+                    let current_value = |state: &RendererState| {
+                        state.doc.get(dom_id).value.clone().unwrap_or_else(|| {
+                            if matches!(state.doc.get(dom_id).role, Some(SemanticRole::TextArea)) {
+                                state.doc.inner_text(dom_id)
+                            } else {
+                                String::new()
+                            }
+                        })
+                    };
                     match key.as_str() {
-                        "Enter" => {
+                        "Enter" if !human_disabled => {
                             // Submit the enclosing form (if any): a
                             // resolvable http/https navigation runs via
                             // the shared helper, otherwise relayout +
@@ -1627,8 +1904,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        "Backspace" => {
-                            let mut value = state.doc.get(dom_id).value.clone().unwrap_or_default();
+                        "Backspace" if !human_disabled && !human_readonly => {
+                            let mut value = current_value(&state);
                             value.pop();
                             if state
                                 .js
@@ -1646,8 +1923,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.push_frame_presented(&mut stream).await;
                             }
                         }
-                        _ if key.chars().count() == 1 => {
-                            let mut value = state.doc.get(dom_id).value.clone().unwrap_or_default();
+                        _ if key.chars().count() == 1 && !human_disabled && !human_readonly => {
+                            let mut value = current_value(&state);
                             value.push_str(&key);
                             if state
                                 .js
@@ -2414,6 +2691,481 @@ mod tests {
                 captured.provenance.redacted_regions.len()
             ),
         }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+    #[tokio::test]
+    async fn renderer_form_control_rejection_matrix() {
+        // ADR-0073 matrix: button / input / textarea /
+        // a[href] x disabled / hidden / clipped /
+        // occluded — every cell refuses deterministically
+        // in the renderer, epoch and focus unchanged.
+        let controls: [(&str, &str, &str); 4] = [
+            (
+                "button",
+                "<button style=\"width:160px;height:40px;{style}\" {extra}>Pay</button>",
+                "Pay",
+            ),
+            (
+                "input",
+                "<input type=\"text\" placeholder=\"Name\" style=\"width:160px;height:40px;{style}\" {extra}>",
+                "Name",
+            ),
+            (
+                "textarea",
+                "<textarea aria-label=\"Note\" style=\"width:160px;height:60px;{style}\" {extra}>hi</textarea>",
+                "Note",
+            ),
+            (
+                "link",
+                "<a href=\"/next\" style=\"display:inline-block;width:160px;height:40px;{style}\" {extra}>Next</a>",
+                "Next",
+            ),
+        ];
+        for (control, template, name) in controls {
+            for (case, html, expected) in [
+                (
+                    "disabled",
+                    template.replace("{style}", "").replace("{extra}", "disabled"),
+                    "disabled",
+                ),
+                (
+                    "hidden",
+                    template
+                        .replace("{style}", "visibility:hidden;")
+                        .replace("{extra}", ""),
+                    "hidden",
+                ),
+                (
+                    "clipped",
+                    format!(
+                        "<div style=\"position:relative;width:300px;height:50px;overflow:hidden\">{}</div>",
+                        template
+                            .replace("{style}", "position:absolute;left:0;top:80px;")
+                            .replace("{extra}", "")
+                    ),
+                    "clipped",
+                ),
+                (
+                    "occluded",
+                    format!(
+                        "<div style=\"position:relative;width:300px;height:120px\">{}\
+                         <div style=\"position:absolute;left:0;top:0;width:300px;height:120px;background-color:#111111\"></div></div>",
+                        template.replace("{style}", "").replace("{extra}", "")
+                    ),
+                    "occluded",
+                ),
+            ] {
+                let (mut state, mut stream, shm_dir) =
+                    state_with_html(&format!("matrix_{control}_{case}"), &html).await;
+                let target = agent_id_named(&state, name);
+                let epoch = state.epoch;
+                let result = state
+                    .execute_action(
+                        &mut stream,
+                        state.epochs(),
+                        AgentAction::Click {
+                            node_id: target,
+                            button: MouseButton::Left,
+                        },
+                    )
+                    .await;
+                let err = result.expect_err("matrix cell must refuse");
+                let matches_expected = match expected {
+                    "disabled" => err == ActionError::NodeDisabled(target),
+                    "hidden" => err == ActionError::NodeHidden(target),
+                    "clipped" => err == ActionError::NodeClipped(target),
+                    _ => matches!(err, ActionError::NodeOccluded { target: t, .. } if t == target),
+                };
+                assert!(
+                    matches_expected,
+                    "{control} x {case}: wrong refusal {err:?}"
+                );
+                assert_eq!(state.epoch, epoch, "{control} x {case}: epoch must not move");
+                assert!(
+                    !state.doc.nodes.iter().any(|n| n.focused),
+                    "{control} x {case}: refused action must not focus"
+                );
+                drop(state);
+                let _ = std::fs::remove_dir_all(&shm_dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_readonly_typing_refused_click_focus_and_fieldset_disabled() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "readonly_fieldset",
+            "<input type=\"text\" placeholder=\"Locked\" value=\"fixed\" readonly>\
+             <fieldset disabled><button>Inside</button></fieldset>",
+        )
+        .await;
+        let input = agent_id_named(&state, "Locked");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::TypeText {
+                    node_id: input,
+                    text: "new".to_string(),
+                    clear_first: true,
+                    press_enter: false,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeReadOnly(input));
+        assert_eq!(
+            state.epoch, epoch,
+            "readonly refusal must not advance epoch"
+        );
+        let dom_id = state.doc.lookup_agent_node(input).expect("input");
+        assert_eq!(state.doc.get(dom_id).value.as_deref(), Some("fixed"));
+        assert!(!state.doc.get(dom_id).focused, "refusal must not focus");
+
+        // Click/focus on the readonly field still work.
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: input,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("readonly click allowed");
+        assert_eq!(outcome.focused_node, Some(input));
+        assert_eq!(outcome.new_epoch.0, epoch.0 + 1);
+
+        // Fieldset-disabled button refuses as disabled.
+        let button = agent_id_named(&state, "Inside");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: button,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeDisabled(button));
+        assert_eq!(state.epoch, epoch);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_form_loop_click_type_submit_mutates_epoch_and_pixels() {
+        // Headless form loop (ADR-0073): click the input
+        // (focus), type (input+change), click submit
+        // (blur+focus+click+submit). Each action advances
+        // DomEpoch exactly once; the handler mutation and
+        // the captured pixels change; provenance matches.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "form_loop",
+            "<form id=\"f\"><div id=\"log\"></div><div id=\"status\">Waiting</div>\
+             <input id=\"name\" type=\"text\" placeholder=\"Name\">\
+             <button id=\"go\" type=\"submit\">Send</button></form>\
+             <script>\
+             var log = document.getElementById('log');\
+             var name = document.getElementById('name');\
+             name.addEventListener('focus', function() { log.setText(log.textContent + 'focus;'); });\
+             name.addEventListener('blur', function() { log.setText(log.textContent + 'blur;'); });\
+             name.addEventListener('input', function() { log.setText(log.textContent + 'input;'); });\
+             name.addEventListener('change', function() { log.setText(log.textContent + 'change;'); });\
+             document.getElementById('f').addEventListener('submit', function(e) { \
+               e.preventDefault(); \
+               log.setText(log.textContent + 'submit;'); \
+               document.getElementById('status').setText('Sent ' + name.value); });\
+             </script>",
+        )
+        .await;
+        // state_with_html does not run page scripts; run
+        // them exactly as navigate_to does.
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("page script runs");
+        }
+        state.relayout_and_commit();
+        let before = state
+            .capture_frame_png(state.epochs(), 800, 600, 1.0)
+            .expect("capture before");
+
+        let input = agent_id_named(&state, "Name");
+        let epoch = state.epoch;
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: input,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click input");
+        assert_eq!(outcome.new_epoch.0, epoch.0 + 1, "one epoch per action");
+        assert_eq!(outcome.focused_node, Some(input));
+
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::TypeText {
+                    node_id: input,
+                    text: "Rizky".to_string(),
+                    clear_first: true,
+                    press_enter: false,
+                },
+            )
+            .await
+            .expect("type into input");
+        assert_eq!(outcome.new_epoch.0, epoch.0 + 2);
+        assert_eq!(outcome.focused_node, Some(input));
+        let snap = state.history.latest().expect("snapshot after typing");
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == input)
+            .expect("input in snapshot");
+        assert_eq!(
+            node.value.as_ref().map(|v| v.as_untrusted_str()),
+            Some("Rizky"),
+            "typed value visible in the new snapshot"
+        );
+        assert!(node.focused, "focus stays on the input");
+
+        let submit = agent_id_named(&state, "Send");
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: submit,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click submit");
+        assert_eq!(outcome.new_epoch.0, epoch.0 + 3);
+        assert!(!outcome.triggered_navigation, "submit prevented by handler");
+        assert_eq!(outcome.focused_node, Some(submit));
+
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(
+            state.doc.inner_text(log),
+            "focus;input;change;blur;submit;",
+            "event order blur/focus/input/change/submit"
+        );
+        let status = state.doc.get_element_by_id("status").expect("status");
+        assert_eq!(state.doc.inner_text(status), "Sent Rizky");
+
+        let after = state
+            .capture_frame_png(state.epochs(), 800, 600, 1.0)
+            .expect("capture after");
+        assert_ne!(
+            before.capture.png, after.capture.png,
+            "pixels change after the form loop"
+        );
+        assert_eq!(after.provenance.dom_epoch, state.epoch);
+        assert_eq!(after.provenance.layout_paint_epoch, state.layout_epoch);
+        assert_eq!(after.provenance.validate(), Ok(()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_prevent_default_cancels_submit_button_and_link() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "prevent_default",
+            "<form id=\"f\" action=\"/done\"><div id=\"status\">Idle</div>\
+             <button id=\"go\" type=\"submit\">Send</button></form>\
+             <a id=\"lnk\" href=\"/next\">Next</a>\
+             <script>\
+             document.getElementById('go').addEventListener('click', function(e) { e.preventDefault(); });\
+             document.getElementById('f').addEventListener('submit', function() { \
+               document.getElementById('status').setText('Submitted'); });\
+             document.getElementById('lnk').addEventListener('click', function(e) { e.preventDefault(); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+
+        let submit = agent_id_named(&state, "Send");
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: submit,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click prevented submit");
+        assert!(!outcome.triggered_navigation);
+        let status = state.doc.get_element_by_id("status").expect("status");
+        assert_eq!(
+            state.doc.inner_text(status),
+            "Idle",
+            "prevented click must not submit the form"
+        );
+
+        let link = agent_id_named(&state, "Next");
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: link,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click prevented link");
+        assert!(
+            !outcome.triggered_navigation,
+            "preventDefault cancels navigation"
+        );
+        assert_eq!(outcome.focused_node, Some(link));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_preserved_across_action_and_clamped_on_shrink() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_preserve",
+            "<div aria-label=\"Feed\" style=\"width:200px;height:50px;overflow:auto\">\
+             <div style=\"height:200px\"></div></div>\
+             <div style=\"height:400px\"></div>\
+             <button id=\"pay\" onclick=\"this.setText('Paid')\">Pay</button>\
+             <div id=\"tall\" style=\"height:1200px\"></div>",
+        )
+        .await;
+        let container = container_id(&state);
+        state.container_scroll.insert(container, (0.0, 80.0));
+        state.scroll_offset = (0.0, 300.0);
+        state.commit_layout(false);
+        assert_eq!(
+            state.scroll_offset,
+            (0.0, 300.0),
+            "scroll survives relayout"
+        );
+
+        let button = agent_id_named(&state, "Pay");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: button,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click at scrolled position");
+        assert_eq!(
+            state.scroll_offset,
+            (0.0, 300.0),
+            "document scroll preserved across the action"
+        );
+        assert_eq!(
+            state.container_scroll.get(&container),
+            Some(&(0.0, 80.0)),
+            "container scroll preserved across the action"
+        );
+
+        // Shrinking the page clamps the document scroll to
+        // the new content extent instead of stranding the
+        // viewport past the end.
+        state.scroll_offset = (0.0, 900.0);
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "document.getElementById('tall').setAttribute('style', 'height:10px');",
+            )
+            .expect("shrink script");
+        state.relayout_and_commit();
+        assert!(
+            state.scroll_offset.1 < 900.0,
+            "scroll clamped after shrink: {:?}",
+            state.scroll_offset
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_focused_target_revealed_when_mutation_pushes_it_out() {
+        // Typing grows a spacer above the input, pushing
+        // it below the viewport; the action scrolls
+        // minimally to reveal the focused target while
+        // DomEpoch still advances exactly once.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "focused_reveal",
+            "<div id=\"spacer\" style=\"height:600px\"></div>\
+             <input id=\"name\" type=\"text\" placeholder=\"Name\">\
+             <div style=\"height:600px\"></div>\
+             <script>document.getElementById('name').addEventListener('input', function() { \
+               document.getElementById('spacer').setAttribute('style', 'height:900px'); });</script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        assert_eq!(state.scroll_offset, (0.0, 0.0));
+        let input = agent_id_named(&state, "Name");
+        let epoch = state.epoch;
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::TypeText {
+                    node_id: input,
+                    text: "Rizky".to_string(),
+                    clear_first: true,
+                    press_enter: false,
+                },
+            )
+            .await
+            .expect("type pushes input out");
+        assert_eq!(outcome.new_epoch.0, epoch.0 + 1, "DomEpoch exactly once");
+        assert!(
+            state.scroll_offset.1 > 0.0,
+            "focused target revealed by scrolling: {:?}",
+            state.scroll_offset
+        );
+        let snap = state.history.latest().expect("snapshot");
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == input)
+            .expect("input node");
+        assert!(
+            node.bounds.y >= 0.0 && node.bounds.y + node.bounds.height <= 760.0,
+            "input back inside the viewport: {:?}",
+            node.bounds
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

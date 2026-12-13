@@ -513,6 +513,86 @@ impl Document {
         }
     }
 
+    /// Effective disabled state (ADR-0073): the element's
+    /// own `disabled` attribute, `aria-disabled="true"`,
+    /// or — for form controls (`button`/`input`/
+    /// `textarea`/`select`) — a `fieldset[disabled]`
+    /// ancestor, with the HTML exception that descendants
+    /// of that fieldset's first `legend` element child
+    /// stay enabled (per fieldset: an outer disabled
+    /// fieldset still disables them). This is the one
+    /// definition layout snapshot/actionability, policy
+    /// (via the snapshot), the renderer, and form
+    /// serialization all share; the ancestor walk is
+    /// bounded by the arena size so a corrupted parent
+    /// cycle terminates.
+    pub fn is_disabled(&self, id: DomNodeId) -> bool {
+        let Some(node) = self.nodes.get(id.0) else {
+            return false;
+        };
+        let NodeKind::Element { tag, attrs } = &node.kind else {
+            return false;
+        };
+        if attrs.contains_key("disabled")
+            || attrs
+                .get("aria-disabled")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+        if !matches!(tag.as_str(), "button" | "input" | "textarea" | "select") {
+            return false;
+        }
+        // Walk ancestors, remembering the child of each
+        // ancestor we came through (for the legend rule).
+        let mut child_on_path = id;
+        let mut cursor = node.parent;
+        for _ in 0..=self.nodes.len() {
+            let Some(ancestor_id) = cursor else {
+                return false;
+            };
+            let Some(ancestor) = self.nodes.get(ancestor_id.0) else {
+                return false;
+            };
+            if let NodeKind::Element { tag, attrs } = &ancestor.kind {
+                if tag == "fieldset" && attrs.contains_key("disabled") {
+                    // First `legend` element child of this
+                    // fieldset: its descendants are exempt
+                    // from *this* fieldset only.
+                    let first_legend = ancestor.children.iter().copied().find(|child| {
+                        matches!(
+                            self.nodes.get(child.0).map(|n| &n.kind),
+                            Some(NodeKind::Element { tag, .. }) if tag == "legend"
+                        )
+                    });
+                    if first_legend != Some(child_on_path) {
+                        return true;
+                    }
+                }
+            }
+            child_on_path = ancestor_id;
+            cursor = ancestor.parent;
+        }
+        false
+    }
+
+    /// Effective readonly state (ADR-0073): `readonly`
+    /// applies to `input`/`textarea` only. A readonly
+    /// control stays focusable/clickable; typing into it
+    /// is refused (`NodeReadOnly` at dispatch, hard-deny
+    /// in policy).
+    pub fn is_readonly(&self, id: DomNodeId) -> bool {
+        let Some(node) = self.nodes.get(id.0) else {
+            return false;
+        };
+        matches!(
+            &node.kind,
+            NodeKind::Element { tag, attrs }
+                if matches!(tag.as_str(), "input" | "textarea")
+                    && attrs.contains_key("readonly")
+        )
+    }
+
     /// Moves focus to element `id` (Task 43): requires
     /// `is_connected(id)` and an element node; out-of-range,
     /// detached, or non-element ids return `false` without

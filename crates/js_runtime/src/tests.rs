@@ -4602,3 +4602,107 @@ fn add_event_listener_over_total_cap_registrations_dropped() {
         "only cap-many listeners may be live"
     );
 }
+
+#[test]
+fn blur_focus_input_change_handlers_observe_host_dispatch_order() {
+    // ADR-0073: the host dispatches blur(old) ->
+    // focus(new) -> input -> change; handlers (listener
+    // and inline) must observe exactly that order.
+    let mut doc = doc_with(
+        "<html><body><div id=\"log\"></div>\
+         <input id=\"a\" type=\"text\">\
+         <input id=\"b\" type=\"text\" onfocus=\"document.getElementById('log').setText(document.getElementById('log').textContent + 'focus-b;')\">\
+         </body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('a').addEventListener('blur', function() { \
+           document.getElementById('log').setText(document.getElementById('log').textContent + 'blur-a;'); }); \
+         document.getElementById('b').addEventListener('input', function() { \
+           document.getElementById('log').setText(document.getElementById('log').textContent + 'input-b;'); }); \
+         document.getElementById('b').addEventListener('change', function() { \
+           document.getElementById('log').setText(document.getElementById('log').textContent + 'change-b;'); });",
+    )
+    .expect("listener registration");
+    let agent = |doc: &Document, id: &str| {
+        doc.get_element_by_id(id)
+            .and_then(|node| doc.get(node).agent_id)
+            .expect("agent id")
+    };
+    let (a, b) = (agent(&doc, "a"), agent(&doc, "b"));
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Focus { target: a })
+        .expect("focus a");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Blur { target: a })
+        .expect("blur a");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Focus { target: b })
+        .expect("focus b");
+    js.dispatch_synthetic_event(
+        &mut doc,
+        SyntheticEvent::Input {
+            target: b,
+            new_value: "hello".to_string(),
+        },
+    )
+    .expect("input b");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Change { target: b })
+        .expect("change b");
+    let log = doc.get_element_by_id("log").expect("log node");
+    assert_eq!(
+        doc.inner_text(log),
+        "blur-a;focus-b;input-b;change-b;",
+        "handlers observe blur -> focus -> input -> change"
+    );
+    let b_node = doc.get_element_by_id("b").expect("b node");
+    assert!(doc.get(b_node).focused, "focus landed on b");
+    assert_eq!(doc.get(b_node).value.as_deref(), Some("hello"));
+}
+
+#[test]
+fn click_report_carries_default_prevented_for_submit_decision() {
+    let mut doc = doc_with(
+        "<html><body><form><button id=\"go\" type=\"submit\">Go</button></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('go').addEventListener('click', function(e) { e.preventDefault(); });",
+    )
+    .expect("listener registration");
+    let target = doc
+        .get_element_by_id("go")
+        .and_then(|node| doc.get(node).agent_id)
+        .expect("agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    assert!(
+        report.default_prevented,
+        "host must see preventDefault to skip the submit default action"
+    );
+}
+
+#[test]
+fn submit_query_excludes_disabled_and_fieldset_disabled_fields() {
+    let mut doc = doc_with(
+        "<html><body><form id=\"f\" action=\"/search\">\
+         <input id=\"q\" name=\"q\" type=\"text\" value=\"rust\">\
+         <input name=\"off\" type=\"text\" value=\"no\" disabled>\
+         <fieldset disabled><input name=\"nested\" type=\"text\" value=\"no2\"></fieldset>\
+         <input name=\"ro\" type=\"text\" value=\"yes\" readonly>\
+         </form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|node| doc.get(node).agent_id)
+        .expect("agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch");
+    assert_eq!(
+        report.requested_navigation.as_deref(),
+        Some("/search?q=rust&ro=yes"),
+        "disabled fields excluded, readonly included"
+    );
+}

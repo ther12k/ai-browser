@@ -70,7 +70,17 @@ pub struct LayoutBox {
     pub raw_value: Option<String>,
     pub raw_href: Option<String>,
     pub interactive: bool,
+    /// Effective disabled state (ADR-0073): own
+    /// `disabled`/`aria-disabled`, or a disabled
+    /// `fieldset` ancestor (first-`legend` exception) —
+    /// computed once in the extractor via
+    /// `dom_css::Document::is_disabled`.
     pub disabled: bool,
+    /// Readonly input/textarea (ADR-0073): focusable and
+    /// clickable, typing refused. Painted with a distinct
+    /// fill; carried to policy via
+    /// `ObservedSnapshot::readonly_nodes`.
+    pub readonly: bool,
     pub focused: bool,
     pub checked: Option<bool>,
 

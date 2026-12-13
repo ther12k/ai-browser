@@ -245,6 +245,10 @@ pub enum ActionError {
     NodeHidden(AgentNodeId),
     /// Target is disabled at dispatch time.
     NodeDisabled(AgentNodeId),
+    /// `TypeText` target is a readonly input/textarea at
+    /// dispatch time (ADR-0073). Click/focus on the same
+    /// node stay allowed; only typing is refused.
+    NodeReadOnly(AgentNodeId),
     /// An overflow ancestor clips the target to nothing
     /// at dispatch time.
     NodeClipped(AgentNodeId),

@@ -2,8 +2,8 @@
   "fixture": "form_controls",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "03ebb1f61447434f00c0217f3468335be4b2ed8fae4b83eb63f689d04d0c8065",
-  "rgba_sha256": "5a06155dd0c978b3553c2d8e0246ba9f6d2e82a597f899c31150d01fbd15fca8",
+  "png_sha256": "ef5889b66449abeda6ba19ff6628408d82681c7fd20fa4541218bf1fc6e42202",
+  "rgba_sha256": "ebbe711c347280dc4f8b77a30ea46e832e706baa347ec9d91040fcbd536fc9bb",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [

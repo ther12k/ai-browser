@@ -1666,10 +1666,79 @@ pub fn parse_stylesheets_with_diagnostics(
 /// inline. `tag` is the element's lowercase tag name;
 /// `viewport_width` (CSS px) evaluates `@media` conditions —
 /// an explicit parameter, never a global.
+/// UA font size for form controls (ADR-0073): Chromium's
+/// control font is ~13.33px, not the inherited page font.
+/// Pinned as a constant so intrinsic control sizing
+/// (`layout`) and paint agree deterministically; author
+/// `font-size` of any specificity wins over this tier.
+pub const UA_CONTROL_FONT_SIZE_PX: f32 = 13.333_334;
+
+/// Narrow UA stylesheet tier for the form controls in
+/// scope (ADR-0073, extending ADR-0066 explicitly): the
+/// lowest cascade tier, below every author declaration.
+/// `button`, text-like `input` (not hidden/checkbox/
+/// radio — those keep their established geometry), and
+/// `textarea` get Chromium-like padding, a 1px solid
+/// border, `box-sizing: border-box` (real browsers size
+/// form controls border-box), and the UA control font
+/// size. Nothing else is in this tier: no UA margins, no
+/// heading/body rules, and the `hidden` attribute still
+/// wins over author display (taint safety, ADR-0066).
+fn apply_ua_form_control_style(
+    style: &mut ParsedStyle,
+    tag: &str,
+    attrs: &HashMap<String, String>,
+) {
+    let padding: Spacing = match tag {
+        "button" => [
+            LengthSpec::Px(1.0),
+            LengthSpec::Px(6.0),
+            LengthSpec::Px(1.0),
+            LengthSpec::Px(6.0),
+        ],
+        "input" => {
+            let input_type = attrs
+                .get("type")
+                .map(|t| t.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            if matches!(input_type.as_str(), "hidden" | "checkbox" | "radio") {
+                return;
+            }
+            [
+                LengthSpec::Px(1.0),
+                LengthSpec::Px(2.0),
+                LengthSpec::Px(1.0),
+                LengthSpec::Px(2.0),
+            ]
+        }
+        "textarea" => [LengthSpec::Px(2.0); 4],
+        _ => return,
+    };
+    style.padding = padding;
+    style.border_width = [LengthSpec::Px(1.0); 4];
+    style.border_style_enabled = [true; 4];
+    // Same grey the display list painted as the default
+    // control outline before this tier existed, so an
+    // unstyled control's border pixels do not change.
+    style.border_color = Some(Rgba {
+        r: 118,
+        g: 118,
+        b: 118,
+        a: 1.0,
+    });
+    style.box_sizing = BoxSizingValue::BorderBox;
+    style.font_size_px = Some(UA_CONTROL_FONT_SIZE_PX);
+    // Same corner radius the display list painted as the
+    // default control outline before this tier existed.
+    style.border_radius = Some(LengthSpec::Px(if tag == "button" { 4.0 } else { 2.0 }));
+}
+
 /// Minimal UA display defaults (PR2): only `display`, no
 /// UA margins/font sizes (those would shift every golden
 /// baseline; separate decision, ADR-0066). Author rules of
-/// any specificity win over this tier.
+/// any specificity win over this tier. Form controls
+/// additionally get the narrow UA tier in
+/// `apply_ua_form_control_style` (ADR-0073).
 pub fn ua_display_default(tag: &str) -> DisplayValue {
     match tag {
         "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript" => {
@@ -1698,6 +1767,10 @@ pub fn cascaded_style(
             .unwrap_or(false),
         ..ParsedStyle::default()
     };
+    // UA form-control tier (ADR-0073): seeded before the
+    // author cascade below, so any author declaration —
+    // stylesheet or inline, any specificity — wins.
+    apply_ua_form_control_style(&mut style, tag, attrs);
 
     let classes: Vec<&str> = attrs
         .get("class")

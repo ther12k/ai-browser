@@ -16,6 +16,7 @@ const FIXTURES: &[(&str, &str, u32, u32)] = &[
     ("flex_row", "flex_row", 1280, 720),
     ("hidden_tainted", "hidden_tainted", 1280, 720),
     ("form_controls", "form_controls", 1280, 720),
+    ("form_controls_states", "form_controls_states", 1280, 720),
     ("media_query", "media_query", 1280, 720),
     ("media_query_narrow", "media_query", 480, 720),
     ("example_equivalent", "example_equivalent", 1280, 720),

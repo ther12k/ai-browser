@@ -45,6 +45,7 @@ fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
     ObservedSnapshot {
         content_valid: false,
         layout_epoch: LayoutPaintEpoch(0),
+        readonly_nodes: Vec::new(),
         snapshot: SemanticSnapshot {
             epoch: DomEpoch(0),
             url: String::new(),
@@ -112,6 +113,7 @@ pub(crate) fn invalidate_observed(
         snapshot_tx,
         ObservedSnapshot {
             content_valid: false,
+            readonly_nodes: Vec::new(),
             layout_epoch: layout,
             snapshot: SemanticSnapshot {
                 epoch: dom,
@@ -876,6 +878,7 @@ mod tests {
     fn observed(dom: u64, layout: u64, valid: bool) -> ObservedSnapshot {
         ObservedSnapshot {
             content_valid: valid,
+            readonly_nodes: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(dom),

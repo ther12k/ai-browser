@@ -55,6 +55,12 @@ pub struct SnapshotEpochs {
 /// established shape (the append-only redteam suite builds it
 /// literally), while every live observation still carries the
 /// pair an action must name.
+///
+/// `readonly_nodes` rides beside the snapshot for the same
+/// reason (ADR-0073): `SemanticNode` keeps its pinned shape,
+/// while policy still hard-denies `TypeText` into a readonly
+/// input/textarea before IPC and the framer can mark the
+/// node readonly for the model. Ids only — no page text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservedSnapshot {
     pub snapshot: SemanticSnapshot,
@@ -66,6 +72,9 @@ pub struct ObservedSnapshot {
     /// relabeled with a newer epoch. Policy hard-denies actions
     /// and captures against invalidated content.
     pub content_valid: bool,
+    /// Agent ids of readonly `input`/`textarea` nodes in
+    /// `snapshot`, in document order.
+    pub readonly_nodes: Vec<AgentNodeId>,
 }
 
 impl ObservedSnapshot {

@@ -131,12 +131,33 @@ pub enum SyntheticEvent {
     Focus {
         target: AgentNodeId,
     },
+    /// Focus leaves the target (ADR-0073): clears the
+    /// focused flag and fires `blur` handlers. The host
+    /// dispatches this before focusing the next control,
+    /// so handlers observe blur(old) -> focus(new) ->
+    /// click/input -> change.
+    Blur {
+        target: AgentNodeId,
+    },
+    /// Committed value change (ADR-0073): fires `change`
+    /// handlers after an `Input` dispatch. No value is
+    /// carried — the field already holds it.
+    Change {
+        target: AgentNodeId,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct EventDispatchReport {
     pub dom_mutated: bool,
     pub requested_navigation: Option<String>,
+    /// A listener called `preventDefault()` during this
+    /// dispatch (ADR-0073). The host reads it to decide
+    /// whether the click's remaining default actions
+    /// (submit-button form submission) still run; link
+    /// navigation and checkbox toggling already honour
+    /// it inside the click dispatch itself.
+    pub default_prevented: bool,
 }
 
 /// The host-facing JavaScript engine surface.
@@ -786,13 +807,61 @@ impl JsRuntime {
                 let dom_id = doc
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
+                // Focus moves first, then handlers run —
+                // a focus listener observing the document
+                // sees its target already focused.
                 self.focus_node(doc, dom_id);
                 report.dom_mutated = true;
+                if self.fire_simple_event(doc, dom_id, "focus") {
+                    report.dom_mutated = true;
+                }
+            }
+            SyntheticEvent::Blur { target } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if doc.get(dom_id).focused {
+                    doc.get_mut(dom_id).focused = false;
+                    report.dom_mutated = true;
+                }
+                if self.fire_simple_event(doc, dom_id, "blur") {
+                    report.dom_mutated = true;
+                }
+            }
+            SyntheticEvent::Change { target } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if self.fire_simple_event(doc, dom_id, "change") {
+                    report.dom_mutated = true;
+                }
             }
         }
 
         let _ = self.drain_microtasks()?;
+        report.default_prevented = self.bridge.default_prevented.get();
         Ok(report)
+    }
+
+    /// Fire a non-bubbling lifecycle event (`focus` /
+    /// `blur` / `change`, ADR-0073): the inline
+    /// `on<event>` handler first (same error-swallowing
+    /// rule as onclick), then registered listeners on the
+    /// target. Focus/blur do not bubble in browsers;
+    /// change is kept target-only for consistency with
+    /// the existing non-bubbling `input` dispatch.
+    /// Returns whether any handler mutated the DOM.
+    fn fire_simple_event(&mut self, doc: &mut Document, target: DomNodeId, event: &str) -> bool {
+        let mut mutated = false;
+        if let Some(handler) = doc.get_attribute(target, &format!("on{event}")) {
+            if let Ok(handler_mutated) = self.eval_inline_handler(doc, target, &handler) {
+                mutated = mutated || handler_mutated;
+            }
+        }
+        if self.invoke_listeners(doc, target, event, target) {
+            mutated = true;
+        }
+        mutated
     }
 
     fn focus_node(&self, doc: &mut Document, target: DomNodeId) {
@@ -837,7 +906,11 @@ impl JsRuntime {
                         .get("type")
                         .map(|t| t.as_str() == "password")
                         .unwrap_or(false);
-                    if !is_password {
+                    // Disabled controls are not submitted
+                    // (HTML form data set rule, ADR-0073),
+                    // including via a disabled fieldset;
+                    // readonly controls are submitted.
+                    if !is_password && !doc.is_disabled(id) {
                         if let Some(name) = attrs.get("name") {
                             if !name.is_empty() {
                                 // <input> values come from the `value`

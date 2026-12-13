@@ -6676,3 +6676,150 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+#[tokio::test]
+async fn form_controls_e2e_observe_click_type_submit_verify_frame() {
+    // ADR-0073 headless loop through the real stack:
+    // ai_bridge policy -> gated dispatch -> tab_renderer
+    // -> Boa handlers -> DomEpoch bump -> relayout ->
+    // VerifiedFrame with matching provenance. Load a
+    // form, click the input, type, submit, and verify
+    // the mutation, the epoch, and that pixels changed.
+    let page_html = "<!DOCTYPE html><html><head><title>Form</title></head><body>\
+        <form id=\"f\"><div id=\"status\">Waiting</div>\
+        <input id=\"name\" type=\"text\" placeholder=\"Name\">\
+        <textarea id=\"note\" aria-label=\"Note\" cols=\"20\" rows=\"2\"></textarea>\
+        <button id=\"go\" type=\"submit\">Join</button></form>\
+        <script>document.getElementById('f').addEventListener('submit', function(e) { \
+          e.preventDefault(); \
+          document.getElementById('status').setText('Sent ' + document.getElementById('name').value); \
+        });</script></body></html>"
+        .to_string();
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/");
+    let http_server = tokio::spawn(serve_test_page(http_listener, page_html));
+
+    let (mut child, client, _push_rx, _modal_rx, shm_dir) =
+        spawn_renderer_with_push("form_e2e").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate to form page");
+
+    // Observe: input actionable at the snapshot epoch.
+    let snap = client.snapshot(false).await.expect("snapshot form");
+    let input = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Name"))
+        .expect("name input in snapshot")
+        .clone();
+    assert!(input.actionable, "input actionable: {input:?}");
+    let frame_before = client
+        .capture_verified_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
+        .await
+        .expect("verified frame before");
+
+    // Click the input (focus), then type into it.
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: input.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click input through policy");
+    assert_eq!(snap.epoch.0, frame_before.epoch().0 + 1);
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::TypeText {
+                node_id: input.id,
+                text: "Rizky".to_string(),
+                clear_first: true,
+                press_enter: false,
+            },
+        )
+        .await
+        .expect("type through policy");
+    let typed = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == input.id)
+        .expect("input after typing");
+    assert_eq!(
+        typed.value.as_ref().map(|v| v.as_untrusted_str()),
+        Some("Rizky"),
+        "typed value in snapshot"
+    );
+    assert!(typed.focused, "input focused after typing");
+
+    // Submit via the submit button's default action.
+    let submit = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Join"))
+        .expect("submit button in snapshot")
+        .clone();
+    let epoch_before_submit = snap.epoch;
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: submit.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click submit through policy");
+    assert_eq!(
+        snap.epoch.0,
+        epoch_before_submit.0 + 1,
+        "one epoch for submit"
+    );
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Sent Rizky")),
+        "submit handler mutation visible: {:?}",
+        snap.nodes
+            .iter()
+            .map(|n| n.name.as_untrusted_str().to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // Verify: VerifiedFrame at the new epoch, provenance
+    // matching, pixels changed from before the loop.
+    let frame_after = client
+        .capture_verified_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
+        .await
+        .expect("verified frame after");
+    assert_eq!(frame_after.epoch(), snap.epoch);
+    let provenance = frame_after.provenance().expect("provenance present");
+    assert_eq!(provenance.dom_epoch, snap.epoch);
+    assert_eq!(provenance.layout_paint_epoch, snap.layout_epoch);
+    let diff = ai_bridge::visual_verify::visual_diff_verified(&frame_before, &frame_after)
+        .expect("visual diff");
+    assert!(
+        diff.report.differing_pixels > 0,
+        "pixels changed across the form loop"
+    );
+    assert_eq!(diff.epoch_b, snap.epoch);
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

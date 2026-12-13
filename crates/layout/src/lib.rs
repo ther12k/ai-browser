@@ -60,6 +60,7 @@ mod tests {
             raw_href: None,
             interactive: false,
             disabled: false,
+            readonly: false,
             focused: false,
             checked: None,
             border_box: rect,
