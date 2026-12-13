@@ -188,10 +188,20 @@ the existing `select`, checkbox, or radio behavior.
   transition.
 - 24 new tests, including two append-only redteam tests
   for readonly policy denial and fieldset-disabled
-  non-actionability; workspace 528 -> 552 tests.
+  non-actionability; workspace 528 -> 558 tests.
 - Fix loop 1 (Dot 84/100): precondition revalidation
   after every mutating handler stage (focus geometry +
   change/submit safety state), content-box PushClip
   around control value/button text and caret, and an
   explicit placeholder field so a cleared textarea
   never repaints its initial text.
+- Fix loop 2 (Dot 89/100): lifecycle error paths commit
+  the mutation epoch (focus/main dispatch failures after
+  a handler mutated); human takeover click/key share the
+  handler-stage revalidation and commit-on-error rules,
+  with a typing role guard (text fields only, textarea
+  Enter inserts a newline); diff observations carry
+  `readonly=true` metadata; persisted container scroll
+  offsets are clamped in the stored map on commit;
+  `input[type=submit|button]` paints its label directly,
+  centered under the content-box clip.

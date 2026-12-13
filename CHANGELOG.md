@@ -33,10 +33,16 @@ move to a release section when merged via PR.
   `form_controls_states` golden fixture; reviewed raster
   baseline updates for `form_controls` and `occlusion`
   only. 24 new tests (incl. 2 append-only redteam);
-  workspace 528 -> 552 tests. Fix loop 1 (Dot 84):
+  workspace 528 -> 558 tests. Fix loop 1 (Dot 84):
   handler-stage precondition revalidation, content-box
   raster clip for control text/caret, cleared textarea
   never repaints initial text (explicit placeholder).
+  Fix loop 2 (Dot 89): lifecycle error paths commit the
+  mutation epoch; human takeover shares handler-stage
+  revalidation with a typing role guard; diff framing
+  carries readonly metadata; persisted container scroll
+  offsets clamp on commit; submit/button input labels
+  paint directly under the content-box clip.
 - VerifiedFrame provenance + deterministic tainted-region
   redaction (step 3, ADR-0072): captures carry
   `FrameProvenance` (DomEpoch + LayoutPaintEpoch, primary
