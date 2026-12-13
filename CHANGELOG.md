@@ -16,7 +16,8 @@ move to a release section when merged via PR.
   redteam suite). The renderer computes tainted regions
   from the capture's own layout tree (honesty-rejected
   text, password fields, aria-hidden geometry; scroll/
-  clip-aware, integer-snapped, overlap-merged, canonically
+  clip-aware, grid-quantized (mask geometry does not
+  trace the tainted element), overlap-merged, canonically
   sorted) and paints an opaque fill over each as the last
   display ops, outside the page clip stack; clean-page
   PNG and golden baselines unchanged. Over-cap provenance
@@ -29,10 +30,13 @@ move to a release section when merged via PR.
   is flag names + counts + epochs. No subresource loader
   exists yet, so the origin set holds exactly the primary
   origin and the cross-origin flag is contract-only.
-  23 new tests (incl. 3 append-only redteam: secret swap
-  changes neither PNG nor provenance, tainted overlay
-  redacted + target non-actionable, forged origin
-  hard-denied); workspace 486 -> 509 tests.
+  Receive-side binding ties the reply to the exact
+  request (viewport, raw epoch, PNG dimensions vs
+  raster scale). 27 new tests (incl. 3 append-only
+  redteam: secret swap changes neither PNG nor
+  provenance, tainted overlay redacted + target
+  non-actionable, forged origin hard-denied);
+  workspace 497 -> 524 tests.
 - Box-sizing bridge locked + structural layout-box
   oracle vs Chromium (step 2, ADR-0071):
   `to_taffy_style` is the only element-style path

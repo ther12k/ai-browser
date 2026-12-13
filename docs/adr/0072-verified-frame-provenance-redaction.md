@@ -1,6 +1,6 @@
 # ADR-0072: VerifiedFrame provenance + deterministic tainted-region redaction
 
-Status: accepted (step 3 of the Gemini sequence, PR #87 scope)
+Status: accepted (step 3 of the Gemini sequence, PR #88)
 Date: 2026-12-13
 
 ## Context
@@ -54,8 +54,12 @@ or task origin. ADR-0070 supplied the missing
    `check_visual_honesty`, same thresholds — not weakened),
    password fields, and `aria-hidden` boxes with painted
    geometry produce a viewport region after scroll +
-   ancestor clipping, snapped outward to integer pixels,
-   overlap/touch-merged, canonically sorted by
+   ancestor clipping, quantized outward to a fixed
+   16px grid with a minimum mask size (the mask must not
+   trace the tainted element's exact geometry, hence
+   secret length), overlap-merged via a spatial grid
+   over at most 1024 candidates (over-cap fails closed
+   to the whole viewport), canonically sorted by
    `(y, x, height, width)`. `display:none` /
    `visibility:hidden` paint nothing, so they set flags
    without regions. Flags are document-level facts at the
@@ -141,4 +145,4 @@ or task origin. ADR-0070 supplied the missing
   `NonceFramer`, `TaintFilter` thresholds,
   `DomEpoch`/`LayoutPaintEpoch`, or the
   `js_runtime`-only-in-`tab_renderer` rule.
-- 23 new tests; workspace 486 -> 509 tests.
+- 27 new tests; workspace 497 -> 524 tests.
