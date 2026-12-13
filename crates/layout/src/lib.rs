@@ -2,6 +2,7 @@ pub mod actionability;
 pub mod diff_ring;
 pub mod display_list;
 pub mod paint_order;
+pub mod redaction;
 pub mod semantic_extractor;
 pub mod style_parser;
 pub mod taint_filter;

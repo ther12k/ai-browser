@@ -219,15 +219,19 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
                 args.scale,
             )
             .await?;
-        std::fs::write(&args.out, &frame.png)
+        std::fs::write(&args.out, &frame.capture.png)
             .map_err(|err| format!("write {}: {err}", args.out.display()))?;
+        // Provenance summary for the operator: flag names
+        // + region count only, same LLM-safe form.
         Ok::<String, String>(format!(
-            "wrote {} ({}x{}, epoch {}, sha256 {})",
+            "wrote {} ({}x{}, epoch {}, sha256 {}, taint_flags {:?}, redacted_regions {})",
             args.out.display(),
-            frame.width,
-            frame.height,
-            frame.epoch.0,
-            frame.sha256
+            frame.capture.width,
+            frame.capture.height,
+            frame.capture.epoch.0,
+            frame.capture.sha256,
+            frame.provenance.taint_flags.names(),
+            frame.provenance.redacted_regions.len()
         ))
     }
     .await;

@@ -24,7 +24,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    AgentAction, CapturedFramePng, DiffError, IpcEnvelope, MouseButton, RendererToShell,
+    AgentAction, DiffError, IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell,
     ShellToRenderer,
 };
 use ipc_proto::types::{
@@ -242,7 +242,13 @@ impl GatedTabClient {
     /// Policy-gated deterministic PNG capture (PR #73):
     /// dispatch evaluates `PolicyEngine::evaluate_capture`
     /// against the live snapshot first; a denied or stale
-    /// capture never reaches the renderer.
+    /// capture never reaches the renderer. ADR-0072: the
+    /// reply's provenance is then hard-deny checked
+    /// (`evaluate_frame_provenance` — origin, epochs,
+    /// consistency, redaction area) against the snapshot
+    /// origin at request time before the frame is handed
+    /// to any consumer; there is no deliver-with-warning
+    /// path.
     pub async fn capture_frame_png(
         &self,
         policy: &mut PolicyEngine,
@@ -250,7 +256,8 @@ impl GatedTabClient {
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
-    ) -> Result<CapturedFramePng, String> {
+    ) -> Result<ProvenancedCapture, String> {
+        let snapshot_url = self.snapshot_rx.borrow().snapshot.url.clone();
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
@@ -273,7 +280,20 @@ impl GatedTabClient {
             .ok_or_else(|| "dispatch approved capture but produced no IPC message".to_string())?;
         match self.send_request(msg).await? {
             RendererToShell::FramePngCapture(result) => {
-                result.map_err(|err| format!("capture failed: {err:?}"))
+                let provenanced = result.map_err(|err| format!("capture failed: {err:?}"))?;
+                match policy.evaluate_frame_provenance(
+                    &provenanced.provenance,
+                    expected,
+                    &snapshot_url,
+                ) {
+                    crate::policy::PolicyDecision::AutoAllow => Ok(provenanced),
+                    crate::policy::PolicyDecision::HardDeny(violation) => {
+                        Err(format!("frame provenance denied by policy: {violation}"))
+                    }
+                    crate::policy::PolicyDecision::RequireConfirmation(_) => {
+                        Err("frame provenance requires confirmation".to_string())
+                    }
+                }
             }
             other => Err(format!(
                 "unexpected IPC response to CaptureFramePng: {other:?}"
@@ -285,7 +305,8 @@ impl GatedTabClient {
     /// verification, yielding a frame the visual-diff hook
     /// accepts (PR5). The capture still goes through the
     /// same policy/epoch gate; verification only refuses a
-    /// reply whose sha/dimensions do not check out.
+    /// reply whose sha/dimensions/provenance do not check
+    /// out (ADR-0072).
     pub async fn capture_verified_frame_png(
         &self,
         policy: &mut PolicyEngine,
@@ -297,7 +318,8 @@ impl GatedTabClient {
         let capture = self
             .capture_frame_png(policy, expected, viewport_width, viewport_height, scale)
             .await?;
-        crate::visual_verify::VerifiedFrame::from_capture(capture).map_err(|err| err.to_string())
+        crate::visual_verify::VerifiedFrame::from_provenanced_capture(capture)
+            .map_err(|err| err.to_string())
     }
 
     /// Send `ShellToRenderer::Shutdown` without awaiting a reply: the

@@ -705,3 +705,151 @@ fn redteam_visual_diff_stale_epoch_capture_never_reaches_hook() {
         ))
     ));
 }
+
+// --- ADR-0072 VerifiedFrame provenance (append-only) ---
+
+fn redteam_provenanced_capture(
+    secret: &str,
+) -> (
+    ai_bridge::visual_verify::VerifiedFrame,
+    ipc_proto::types::FrameProvenance,
+) {
+    let html = format!(
+        "<p>Visible summary</p>\
+         <div style=\"width:240px;height:40px;margin-bottom:10px;color:#ffffff;\
+         background-color:#ffffff\">{secret}</div>\
+         <input type=\"password\" value=\"{secret}\" style=\"width:200px;height:36px\">"
+    );
+    let doc = dom_css::Document::parse_simple_html("https://bank.example/", &html);
+    let viewport = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let (list, taint) =
+        layout::display_list::build_display_list_with_redaction(&tree, viewport, (0.0, 0.0));
+    let debug = format!("{list:?}");
+    assert!(!debug.contains(secret), "secret must not reach the display list");
+    let mut backend = compositor::raster::CpuRasterBackend::new().expect("backend");
+    let frame = compositor::raster::RasterBackend::rasterize(
+        &mut backend,
+        &list,
+        compositor::raster::RasterTarget { width: 400, height: 200, scale: 1.0 },
+    )
+    .expect("raster");
+    let png = compositor::raster::encode_png(&frame).expect("png");
+    let primary = ipc_proto::types::FrameOrigin::Tuple("https://bank.example".to_string());
+    let provenance = ipc_proto::types::FrameProvenance {
+        dom_epoch: DomEpoch(1),
+        layout_paint_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        origin_set: ipc_proto::types::OriginSet::canonical(vec![primary.clone()]),
+        primary_origin: primary,
+        taint_flags: taint.flags,
+        redacted_regions: taint.regions,
+        viewport_width: 400,
+        viewport_height: 200,
+    };
+    let verified = ai_bridge::visual_verify::VerifiedFrame::from_provenanced_capture(
+        ipc_proto::messages::ProvenancedCapture {
+            capture: ipc_proto::messages::CapturedFramePng {
+                sha256: compositor::raster::sha256_hex(&png),
+                png,
+                width: 400,
+                height: 200,
+                epoch: DomEpoch(1),
+            },
+            provenance: provenance.clone(),
+        },
+    )
+    .expect("verified frame");
+    (verified, provenance)
+}
+
+#[test]
+fn redteam_redacted_secret_change_does_not_change_png_or_provenance() {
+    // ADR-0072: tainted regions are painted over opaque
+    // as the last ops, so swapping the secret (text and
+    // password value alike) changes neither the PNG bytes
+    // nor the provenance; LLM metadata carries flag names
+    // and counts only.
+    let (a, prov_a) = redteam_provenanced_capture("SECRET alpha instruction");
+    let (b, prov_b) = redteam_provenanced_capture("SECRET beta, entirely different length");
+    assert_eq!(a.png(), b.png(), "redacted PNG must not depend on the secret");
+    assert_eq!(prov_a, prov_b, "provenance must not depend on the secret");
+    assert_eq!(prov_a.redacted_regions.len(), 2, "camo div + password field");
+    let metadata = format!("{:?}", a.llm_metadata());
+    assert!(!metadata.contains("SECRET"), "metadata is flags/counts only");
+    assert!(!metadata.contains("bank.example"), "origin stays host-only");
+    let diff = ai_bridge::visual_verify::visual_diff_verified(&a, &b).expect("diff");
+    assert!(diff.report.identical);
+    assert_eq!(diff.provenance_a, diff.provenance_b);
+}
+
+#[test]
+fn redteam_tainted_overlay_redacted_and_button_not_actionable() {
+    // An aria-hidden overlay covering a button: its
+    // region is redacted in the frame and the button
+    // stays non-actionable in the snapshot.
+    let html = "<div style=\"position:relative;width:400px;height:200px\">\
+        <button style=\"width:200px;height:40px\">Pay</button>\
+        <div aria-hidden=\"true\" style=\"position:absolute;left:0;top:0;\
+        width:400px;height:200px;background-color:#111111\">SECRET overlay</div></div>";
+    let doc = dom_css::Document::parse_simple_html("https://bank.example/", html);
+    let viewport = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let extractor = layout::semantic_extractor::SemanticExtractor::new(
+        layout::taint_filter::TaintFilterConfig::default(),
+    );
+    let snap = extractor.extract(
+        &tree,
+        DomEpoch(1),
+        "https://bank.example/".to_string(),
+        "Bank",
+        viewport,
+        (0.0, 0.0),
+        layout::semantic_extractor::ExtractOptions { viewport_only: true, max_nodes: 256 },
+    );
+    assert!(
+        !snap.nodes.iter().any(|n| n.role == SemanticRole::Button && n.actionable),
+        "overlay-covered button must not be actionable"
+    );
+    let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_untrusted_str()).collect();
+    assert!(!names.iter().any(|n| n.contains("SECRET")), "overlay text suppressed");
+    let taint = layout::redaction::compute_taint_regions(&tree, viewport, (0.0, 0.0));
+    assert!(
+        taint.flags.contains(ipc_proto::types::TaintFlags::ARIA_HIDDEN_SUPPRESSED),
+        "aria overlay flags: {:?}",
+        taint.flags.names()
+    );
+    assert_eq!(taint.regions.len(), 1, "overlay region redacted: {:?}", taint.regions);
+    assert_eq!(taint.regions[0].width, 400.0);
+    assert_eq!(taint.regions[0].height, 200.0);
+}
+
+#[test]
+fn redteam_forged_provenance_origin_hard_denied_by_policy() {
+    // Provenance forged in IPC (origin swapped after
+    // capture) is hard-denied at policy; an inconsistent
+    // provenance is refused with its own variant. Neither
+    // reaches an agent consumer as a verified frame.
+    let (_frame, mut provenance) = redteam_provenanced_capture("SECRET alpha");
+    let engine = PolicyEngine::new(SessionPolicy::default());
+    let epochs = ipc_proto::types::SnapshotEpochs {
+        dom: DomEpoch(1),
+        layout: ipc_proto::types::LayoutPaintEpoch(1),
+    };
+    assert_eq!(
+        engine.evaluate_frame_provenance(&provenance, epochs, "https://bank.example/"),
+        PolicyDecision::AutoAllow
+    );
+    let evil = ipc_proto::types::FrameOrigin::Tuple("https://evil.example".to_string());
+    provenance.origin_set = ipc_proto::types::OriginSet::canonical(vec![evil.clone()]);
+    provenance.primary_origin = evil;
+    assert_eq!(
+        engine.evaluate_frame_provenance(&provenance, epochs, "https://bank.example/"),
+        PolicyDecision::HardDeny(PolicyViolation::FrameOriginNotAllowed)
+    );
+    let (_frame, mut inconsistent) = redteam_provenanced_capture("SECRET alpha");
+    inconsistent.redacted_regions.clear();
+    assert!(matches!(
+        engine.evaluate_frame_provenance(&inconsistent, epochs, "https://bank.example/"),
+        PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(_))
+    ));
+}

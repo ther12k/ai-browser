@@ -12,6 +12,16 @@
 //! exposes. Background fills still paint (shape without
 //! text), and occluded text is covered by later paint ops
 //! in paint order.
+//!
+//! Agent frames additionally redact the tainted regions
+//! themselves (ADR-0072): [`build_display_list_with_redaction`]
+//! appends an opaque fill over every region
+//! `redaction::compute_taint_regions_from_paint_list`
+//! reports, as the last ops, after every clip is closed —
+//! page paint, including top-layer, cannot overpaint it.
+//! The plain [`build_display_list`] stays unredacted for
+//! host-side fixture/golden comparison only; it must not
+//! produce agent-facing frames.
 
 use compositor::raster::{DisplayList, DisplayOp, RectF, Rgba8, TextAlign, MAX_CLIP_DEPTH};
 use ipc_proto::types::{Rect, SemanticRole};
@@ -132,15 +142,57 @@ fn sync_clip_stack(ops: &mut Vec<DisplayOp>, active: &mut Vec<ClipEntry>, target
     *active = target;
 }
 
+/// Opaque redaction fill (ADR-0072): solid black, no
+/// pattern — a hatch would need rasterizer support the
+/// fill does not, and solid is the deterministic choice.
+const REDACTION_FILL: Rgba8 = Rgba8 {
+    r: 0,
+    g: 0,
+    b: 0,
+    a: 255,
+};
+
 /// Build the display list for `tree` at `viewport` with
 /// `scroll_offset`, in back-to-front paint order.
+/// Host-side fixture/golden comparison only: agent frames
+/// use [`build_display_list_with_redaction`].
 pub fn build_display_list(
     tree: &LayoutTree,
     viewport: Rect,
     scroll_offset: (f32, f32),
 ) -> DisplayList {
+    build_display_list_inner(tree, viewport, scroll_offset, false).0
+}
+
+/// Build the display list with tainted regions redacted
+/// (ADR-0072), returning the regions/flags the frame
+/// provenance must carry. Regions are computed from the
+/// same paint list being rasterized, and the redaction
+/// fills are the last ops, outside the page clip stack.
+pub fn build_display_list_with_redaction(
+    tree: &LayoutTree,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+) -> (DisplayList, crate::redaction::TaintRegions) {
+    build_display_list_inner(tree, viewport, scroll_offset, true)
+}
+
+fn build_display_list_inner(
+    tree: &LayoutTree,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+    redact: bool,
+) -> (DisplayList, crate::redaction::TaintRegions) {
     let taint_cfg = TaintFilterConfig::default();
     let paint_list = build_paint_list(tree, viewport, scroll_offset);
+    let taint_regions = if redact {
+        crate::redaction::compute_taint_regions_from_paint_list(tree, &paint_list, viewport)
+    } else {
+        crate::redaction::TaintRegions {
+            regions: Vec::new(),
+            flags: ipc_proto::types::TaintFlags::NONE,
+        }
+    };
     // Viewport-space rect per box, so button text centres
     // on the painted button rect under scroll, sticky
     // clamp, and fixed positioning alike (the stored
@@ -592,7 +644,18 @@ pub fn build_display_list(
     // Close every clip still active at the end of paint.
     sync_clip_stack(&mut ops, &mut active_clip, &[]);
 
-    DisplayList { ops }
+    // Redaction last, outside the page clip stack and
+    // above top-layer paint (ADR-0072): nothing the page
+    // painted can cover or clip the fill.
+    for region in &taint_regions.regions {
+        ops.push(DisplayOp::FillRect {
+            rect: rect_f(*region),
+            color: REDACTION_FILL,
+            radius: 0.0,
+        });
+    }
+
+    (DisplayList { ops }, taint_regions)
 }
 
 #[cfg(test)]
@@ -660,6 +723,72 @@ mod tests {
             )
             .expect("raster");
         assert!(!frame.is_blank());
+    }
+
+    #[test]
+    fn redacted_display_list_paints_opaque_fill_last_over_tainted_region() {
+        // ADR-0072: the camouflaged region's geometry is
+        // closed with an opaque fill as the final op, and
+        // the rasterized pixels inside it are black
+        // whatever the secret says.
+        let page = |secret: &str| {
+            format!(
+                "<p>Visible hello</p>\
+                 <div style=\"width:200px;height:40px;color:#ffffff;\
+                 background-color:#ffffff\">{secret}</div>"
+            )
+        };
+        let raster = |html: &str| {
+            let doc = dom_css::Document::parse_simple_html("https://example.test", html);
+            let tree = SemanticExtractor::layout_document(&doc, viewport());
+            let (list, regions) = build_display_list_with_redaction(&tree, viewport(), (0.0, 0.0));
+            assert_eq!(regions.regions.len(), 1, "{:?}", regions.regions);
+            assert!(matches!(
+                list.ops.last(),
+                Some(DisplayOp::FillRect { color, radius, .. })
+                    if color.r == 0 && color.g == 0 && color.b == 0
+                        && color.a == 255 && *radius == 0.0
+            ));
+            let mut backend = CpuRasterBackend::new().expect("backend");
+            backend
+                .rasterize(
+                    &list,
+                    RasterTarget {
+                        width: 800,
+                        height: 600,
+                        scale: 1.0,
+                    },
+                )
+                .expect("raster")
+        };
+        let a = raster(&page("SECRET alpha"));
+        let b = raster(&page("SECRET beta, different words and length"));
+        assert_eq!(a.pixels, b.pixels, "secret must not change any pixel");
+        let region_y = 40;
+        let off = ((region_y * 800) + 100) * 4;
+        assert_eq!(
+            &a.pixels[off..off + 4],
+            &[0, 0, 0, 255],
+            "redacted region is opaque black, not the page fill"
+        );
+    }
+
+    #[test]
+    fn redacted_display_list_clean_page_matches_unredacted() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<h1>Hello</h1><p>Visible text</p><button>Go</button>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let plain = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let (redacted, regions) = build_display_list_with_redaction(&tree, viewport(), (0.0, 0.0));
+        assert!(regions.regions.is_empty());
+        assert_eq!(regions.flags, ipc_proto::types::TaintFlags::NONE);
+        assert_eq!(
+            format!("{:?}", plain.ops),
+            format!("{:?}", redacted.ops),
+            "clean page paint is unchanged"
+        );
     }
 
     #[test]
