@@ -2,8 +2,8 @@
   "fixture": "form_controls",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "59447d71b57ac69cfd4dae21063bffd9463908088dbe28d2cec2fa00f2ad399f",
-  "rgba_sha256": "9490ed7405773344cd9e53577a9b748474bd75c21c49aaa7017de838f23a96d1",
+  "png_sha256": "03ebb1f61447434f00c0217f3468335be4b2ed8fae4b83eb63f689d04d0c8065",
+  "rgba_sha256": "5a06155dd0c978b3553c2d8e0246ba9f6d2e82a597f899c31150d01fbd15fca8",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -13,8 +13,8 @@
       "name": "Display name",
       "x": 60.0,
       "y": 60.0,
-      "width": 420.0,
-      "height": 20.0
+      "width": 92.0,
+      "height": 18.0
     },
     {
       "id": 2,
@@ -29,17 +29,17 @@
       "id": 3,
       "role": "Text",
       "name": "PIN",
-      "x": 60.0,
-      "y": 138.0,
-      "width": 420.0,
-      "height": 20.0
+      "x": 429.0,
+      "y": 80.0,
+      "width": 23.0,
+      "height": 18.0
     },
     {
       "id": 4,
       "role": "TextInput { is_password: true }",
       "name": "",
       "x": 60.0,
-      "y": 164.0,
+      "y": 144.0,
       "width": 360.0,
       "height": 36.0
     },
@@ -48,10 +48,10 @@
       "role": "Button",
       "name": "Join standup",
       "x": 60.0,
-      "y": 216.0,
+      "y": 196.0,
       "width": 180.0,
       "height": 40.0
     }
   ],
-  "snapshot": "1 Text \"Display name\" 60.0,60.0 420.0x20.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 60.0,86.0 360.0x36.0 actionable=true occluded_by=-\n3 Text \"PIN\" 60.0,138.0 420.0x20.0 actionable=false occluded_by=-\n4 TextInput { is_password: true } \"\" 60.0,164.0 360.0x36.0 actionable=true occluded_by=-\n5 Button \"Join standup\" 60.0,216.0 180.0x40.0 actionable=true occluded_by=-"
+  "snapshot": "1 Text \"Display name\" 60.0,60.0 92.0x18.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 60.0,86.0 360.0x36.0 actionable=true occluded_by=-\n3 Text \"PIN\" 429.0,80.0 23.0x18.0 actionable=false occluded_by=-\n4 TextInput { is_password: true } \"\" 60.0,144.0 360.0x36.0 actionable=true occluded_by=-\n5 Button \"Join standup\" 60.0,196.0 180.0x40.0 actionable=true occluded_by=-"
 }

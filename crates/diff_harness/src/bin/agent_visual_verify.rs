@@ -10,9 +10,11 @@
 //! against another PNG file and prints the metadata-only
 //! visual-diff report (PR5); it does not change the gate
 //! verdict or exit code.
-//! Exit 0 = all gates pass (or oracle explicitly SKIPPED
-//! locally without AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1),
-//! 1 = gate failure, 2 = usage/io.
+//! Exit 0 = all gates pass including a completed oracle
+//! pass. A locally SKIPPED oracle (no Chromium, not
+//! required) is verdict SKIPPED with exit 3 — never a
+//! final PASS (Dot P3, PR #87 fix loop).
+//! 1 = gate failure, 2 = usage/io, 3 = oracle skipped.
 
 use std::path::{Path, PathBuf};
 
@@ -58,25 +60,73 @@ fn write_scorecard(path: &Path, outcome: &OracleOutcome) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateVerdict {
+    Pass,
+    Fail,
+    Skipped,
+}
+
+impl GateVerdict {
+    fn label(self) -> &'static str {
+        match self {
+            GateVerdict::Pass => "PASS",
+            GateVerdict::Fail => "FAIL",
+            GateVerdict::Skipped => "SKIPPED",
+        }
+    }
+    fn exit_code(self) -> i32 {
+        match self {
+            GateVerdict::Pass => 0,
+            GateVerdict::Fail => 1,
+            GateVerdict::Skipped => 3,
+        }
+    }
+}
+
+/// Final verdict: SKIPPED oracle can never become PASS,
+/// even when every other gate passes.
+fn final_verdict(other_gates_pass: bool, oracle: GateVerdict) -> GateVerdict {
+    if !other_gates_pass || oracle == GateVerdict::Fail {
+        GateVerdict::Fail
+    } else if oracle == GateVerdict::Skipped {
+        GateVerdict::Skipped
+    } else {
+        GateVerdict::Pass
+    }
+}
+
 /// Run the oracle for `names` (`None` = all registered),
 /// print scorecards, write the artifact. Returns the
 /// oracle gate verdict.
-fn oracle_gate(fixtures_dir: &Path, names: Option<&[&str]>, scorecard_out: &Path) -> bool {
+fn oracle_gate(fixtures_dir: &Path, names: Option<&[&str]>, scorecard_out: &Path) -> GateVerdict {
     match run_oracle(fixtures_dir, names, oracle_required()) {
         Ok(outcome) => {
             print_outcome(&outcome);
             let written = write_scorecard(scorecard_out, &outcome);
             match &outcome {
-                // Explicit local skip: not a pass claim,
-                // and only reachable when not required
-                // (required + missing is an Err below).
-                OracleOutcome::Skipped { .. } => written,
-                OracleOutcome::Completed { summary } => written && summary.passed(),
+                // Explicit local skip: verdict SKIPPED,
+                // never PASS, and only reachable when not
+                // required (required + missing is Err).
+                OracleOutcome::Skipped { .. } => {
+                    if written {
+                        GateVerdict::Skipped
+                    } else {
+                        GateVerdict::Fail
+                    }
+                }
+                OracleOutcome::Completed { summary } => {
+                    if written && summary.passed() {
+                        GateVerdict::Pass
+                    } else {
+                        GateVerdict::Fail
+                    }
+                }
             }
         }
         Err(err) => {
             println!("chromium oracle: {err}");
-            false
+            GateVerdict::Fail
         }
     }
 }
@@ -117,9 +167,9 @@ fn main() {
     let scorecard_out = scorecard_out.unwrap_or_else(|| root.join("target/oracle-scorecard.json"));
 
     if oracle_all {
-        let passed = oracle_gate(&fixtures_dir, None, &scorecard_out);
-        println!("verdict: {}", if passed { "PASS" } else { "FAIL" });
-        std::process::exit(if passed { 0 } else { 1 });
+        let verdict = oracle_gate(&fixtures_dir, None, &scorecard_out);
+        println!("verdict: {}", verdict.label());
+        std::process::exit(verdict.exit_code());
     }
 
     let html_path = fixtures_dir.join(format!("{fixture}.html"));
@@ -204,7 +254,29 @@ fn main() {
             }
         }
     }
-    let passed = report.passed() && oracle_ok;
-    println!("verdict: {}", if passed { "PASS" } else { "FAIL" });
-    std::process::exit(if passed { 0 } else { 1 });
+    let verdict = final_verdict(report.passed(), oracle_ok);
+    println!("verdict: {}", verdict.label());
+    std::process::exit(verdict.exit_code());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{final_verdict, GateVerdict};
+
+    #[test]
+    fn skipped_oracle_never_becomes_final_pass() {
+        assert_eq!(
+            final_verdict(true, GateVerdict::Skipped),
+            GateVerdict::Skipped
+        );
+        assert_eq!(GateVerdict::Skipped.label(), "SKIPPED");
+        assert_ne!(GateVerdict::Skipped.exit_code(), 0);
+        assert_eq!(final_verdict(true, GateVerdict::Pass), GateVerdict::Pass);
+        assert_eq!(final_verdict(false, GateVerdict::Pass), GateVerdict::Fail);
+        assert_eq!(final_verdict(true, GateVerdict::Fail), GateVerdict::Fail);
+        assert_eq!(
+            final_verdict(false, GateVerdict::Skipped),
+            GateVerdict::Fail
+        );
+    }
 }

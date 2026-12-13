@@ -5,14 +5,14 @@ body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
 .percent { position: absolute; left: 50%; top: 60%; width: 140px; height: 44px; background-color: #dde8f5; border: 2px solid #3366aa; }
 .shifted { position: relative; left: 40px; top: 18px; width: 220px; height: 48px; background-color: #e2f5e8; border: 2px solid #339966; }
 .bar { position: fixed; left: 0; bottom: 0; width: 1280px; height: 52px; background-color: #223344; }
-p { font-size: 15px; line-height: 18.75px; margin: 0; color: #222222; }
+p { font-size: 15px; margin: 0; color: #222222; }
 .light { color: #ffffff; }
 </style></head><body>
-<div class="card" data-oracle="card">
+<div class="card">
 <p>Relative card is the containing block.</p>
-<div class="badge" data-oracle="badge"><p class="light">Badge</p></div>
-<div class="shifted" data-oracle="shifted"><p>Shifted relative box</p></div>
-<div class="percent" data-oracle="percent"><p>Percent inset box</p></div>
+<div class="badge"><p class="light">Badge</p></div>
+<div class="shifted"><p>Shifted relative box</p></div>
+<div class="percent"><p>Percent inset box</p></div>
 </div>
-<div class="bar" data-oracle="fixed-bar"><p class="light">Fixed bottom bar</p></div>
+<div class="bar"><p class="light">Fixed bottom bar</p></div>
 </body></html>

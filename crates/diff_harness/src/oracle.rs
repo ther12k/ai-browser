@@ -22,6 +22,11 @@
 //!   (no longer needed) entry also fails, so the allowlist
 //!   cannot quietly rot.
 //!
+//! Oracle fixtures live in `fixtures/oracle/` as separate
+//! determinism-edited copies; the golden fixtures keep
+//! their original scenarios and baselines untouched by
+//! oracle needs (Dot P2, PR #87 fix loop).
+//!
 //! The probe script lives only in a temporary copy handed
 //! to Chromium; the fixture our engine renders is never
 //! modified and never contains the script. Oracle ids are
@@ -45,6 +50,7 @@ const PROBE_BEGIN: &str = "__AI_BROWSER_ORACLE_JSON_BEGIN__";
 const PROBE_END: &str = "__AI_BROWSER_ORACLE_JSON_END__";
 const CHROMIUM_TIMEOUT_SECS: u64 = 30;
 const MAX_PROBE_DOM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// One fixture registered with the structural oracle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,51 +647,186 @@ fn file_url(path: &Path) -> String {
     out
 }
 
-/// Run Chromium with a hard timeout; stdout/stderr are
-/// drained on threads so a chatty browser cannot deadlock
-/// on a full pipe.
+/// Kill the child's whole process group (Chromium spawns
+/// descendants that can hold the pipes open after the
+/// leader exits). Fail-closed: a failed group kill is an
+/// error, never a silent leak.
+#[cfg(unix)]
+fn kill_process_group(child: &mut std::process::Child) -> Result<(), String> {
+    let pgid = child.id();
+    let status = std::process::Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{pgid}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => {
+            // Group may already be gone (leader reaped and
+            // no descendants); only accept that when the
+            // leader itself is confirmed exited.
+            match child.try_wait() {
+                Ok(Some(_)) => Ok(()),
+                _ => {
+                    let _ = child.kill();
+                    Err(format!(
+                        "chromium oracle could not kill process group {pgid}"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(child: &mut std::process::Child) -> Result<(), String> {
+    child
+        .kill()
+        .map_err(|err| format!("chromium oracle kill failed: {err}"))
+}
+
+/// Drain one pipe with a hard cap enforced *while*
+/// reading: the moment the cap is exceeded the reader
+/// stops and reports overflow instead of accumulating an
+/// unbounded buffer first (Dot P2, PR #87 fix loop).
+fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+    label: &'static str,
+) -> std::sync::mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let result = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok(buf),
+                Ok(n) => {
+                    if buf.len() + n > cap {
+                        break Err(format!(
+                            "chromium oracle {label} exceeds {cap}-byte cap while reading"
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) => break Err(format!("chromium oracle {label} read failed: {err}")),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+/// Run Chromium with a hard timeout covering process
+/// exit *and* pipe drainage/join, output caps enforced
+/// during the read, and process-group cleanup of
+/// descendants on every failure path (fail-closed).
 fn run_chromium(bin: &Path, args: &[String]) -> Result<(bool, Vec<u8>, String), String> {
-    let mut child = std::process::Command::new(bin)
+    run_chromium_with_limits(
+        bin,
+        args,
+        std::time::Duration::from_secs(CHROMIUM_TIMEOUT_SECS),
+        MAX_PROBE_DOM_BYTES,
+        MAX_STDERR_BYTES,
+    )
+}
+
+fn run_chromium_with_limits(
+    bin: &Path,
+    args: &[String],
+    timeout: std::time::Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> Result<(bool, Vec<u8>, String), String> {
+    let mut command = std::process::Command::new(bin);
+    command
         .args(args)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("chromium oracle spawn failed: {err}"))?;
-    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
-    let stdout_thread = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = String::new();
-        let _ = stderr_pipe.read_to_string(&mut buf);
-        buf
-    });
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(CHROMIUM_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "chromium oracle timed out after {CHROMIUM_TIMEOUT_SECS}s"
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_rx = spawn_capped_reader(stdout_pipe, stdout_cap, "stdout");
+    let stderr_rx = spawn_capped_reader(stderr_pipe, stderr_cap, "stderr");
+    let deadline = std::time::Instant::now() + timeout;
+
+    // One deadline governs exit, both readers, and the
+    // join: nothing blocks past it.
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut stdout: Option<Result<Vec<u8>, String>> = None;
+    let mut stderr: Option<Result<Vec<u8>, String>> = None;
+    let outcome = loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(s) => status = s,
+                Err(err) => break Err(format!("chromium oracle wait failed: {err}")),
             }
-            Err(err) => return Err(format!("chromium oracle wait failed: {err}")),
         }
+        if stdout.is_none() {
+            match stdout_rx.try_recv() {
+                Ok(r) => stdout = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    stdout = Some(Err("chromium oracle stdout reader died".to_string()));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stderr.is_none() {
+            match stderr_rx.try_recv() {
+                Ok(r) => stderr = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    stderr = Some(Err("chromium oracle stderr reader died".to_string()));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Cap overflow / read error: fail immediately,
+        // do not wait for the process to finish spewing.
+        if let Some(Err(err)) = &stdout {
+            break Err(err.clone());
+        }
+        if let Some(Err(err)) = &stderr {
+            break Err(err.clone());
+        }
+        if let (Some(status), Some(Ok(out)), Some(Ok(err))) = (&status, &stdout, &stderr) {
+            break Ok((
+                status.success(),
+                out.clone(),
+                String::from_utf8_lossy(err).into_owned(),
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            break Err(format!(
+                "chromium oracle timed out after {}s (exit/drain/join)",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    Ok((status.success(), stdout, stderr))
+    if outcome.is_err() {
+        // Kill leader + descendants, then reap the leader
+        // with a bounded wait so cleanup itself cannot hang.
+        let kill_result = kill_process_group(&mut child);
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < reap_deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        kill_result?;
+    }
+    outcome
 }
 
 fn chromium_base_args(window_width: u32, window_height: u32, profile_dir: &Path) -> Vec<String> {
@@ -703,7 +844,9 @@ fn chromium_base_args(window_width: u32, window_height: u32, profile_dir: &Path)
 }
 
 fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> FixtureScorecard {
-    let html_path = fixtures_dir.join(format!("{}.html", spec.name));
+    let html_path = fixtures_dir
+        .join("oracle")
+        .join(format!("{}.html", spec.name));
     let html = match std::fs::read_to_string(&html_path) {
         Ok(html) => html,
         Err(err) => {
@@ -760,9 +903,6 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
                     "chromium oracle dump-dom failed: {}",
                     stderr.chars().take(400).collect::<String>()
                 ));
-            }
-            if stdout.len() > MAX_PROBE_DOM_BYTES {
-                return Err("chromium oracle dump-dom output exceeds cap".to_string());
             }
             let dom = String::from_utf8_lossy(&stdout);
             let dump = parse_chromium_probe(&dom)?;
@@ -841,6 +981,76 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
     }
 }
 
+/// Registry completeness, enforced (Dot P3): every
+/// golden fixture file is either registered or excluded
+/// with a reason, never both, and every registered
+/// fixture has its separate oracle copy on disk. An
+/// unregistered oracle copy is also an error.
+pub fn validate_registry(fixtures_dir: &Path) -> Result<(), String> {
+    let mut golden: BTreeSet<String> = BTreeSet::new();
+    let entries = std::fs::read_dir(fixtures_dir)
+        .map_err(|err| format!("read fixtures dir {}: {err}", fixtures_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("fixtures dir entry: {err}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "html") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                golden.insert(stem.to_string());
+            }
+        }
+    }
+    let registered: BTreeSet<&str> = ORACLE_FIXTURES.iter().map(|f| f.name).collect();
+    if registered.len() != ORACLE_FIXTURES.len() {
+        return Err("oracle registry has duplicate fixture names".to_string());
+    }
+    let mut excluded: BTreeSet<&str> = BTreeSet::new();
+    for (name, reason) in ORACLE_EXCLUDED_FIXTURES {
+        if reason.trim().is_empty() {
+            return Err(format!("oracle exclusion {name:?} has no reason"));
+        }
+        if !excluded.insert(name) {
+            return Err(format!("oracle exclusion {name:?} is duplicated"));
+        }
+        if registered.contains(name) {
+            return Err(format!("fixture {name:?} is both registered and excluded"));
+        }
+    }
+    for name in &golden {
+        if !registered.contains(name.as_str()) && !excluded.contains(name.as_str()) {
+            return Err(format!(
+                "golden fixture {name:?} is neither oracle-registered nor excluded with a reason"
+            ));
+        }
+    }
+    for name in registered.iter().chain(excluded.iter()) {
+        if !golden.contains(*name) {
+            return Err(format!(
+                "oracle registry names {name:?} but no golden fixture file exists"
+            ));
+        }
+    }
+    let oracle_dir = fixtures_dir.join("oracle");
+    let mut oracle_files: BTreeSet<String> = BTreeSet::new();
+    let entries = std::fs::read_dir(&oracle_dir)
+        .map_err(|err| format!("read oracle fixtures dir {}: {err}", oracle_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("oracle fixtures dir entry: {err}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "html") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                oracle_files.insert(stem.to_string());
+            }
+        }
+    }
+    let registered_owned: BTreeSet<String> = registered.iter().map(|n| n.to_string()).collect();
+    if oracle_files != registered_owned {
+        return Err(format!(
+            "oracle fixture copies {oracle_files:?} do not match registered fixtures {registered_owned:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve requested fixture names (`None` = the whole
 /// registry) to specs. Unknown names are an error.
 pub fn resolve_fixtures(names: Option<&[&str]>) -> Result<Vec<OracleFixture>, String> {
@@ -880,6 +1090,7 @@ pub fn run_oracle_with_bin(
     bin: Option<PathBuf>,
     unavailable_reason: &str,
 ) -> Result<OracleOutcome, String> {
+    validate_registry(fixtures_dir)?;
     let specs = resolve_fixtures(names)?;
     // Global allowlist hygiene: every entry must name a
     // registered fixture, even when this run is a subset.
@@ -924,6 +1135,10 @@ pub fn run_oracle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/fixtures")
+    }
 
     fn spec() -> OracleFixture {
         fixture("box_sizing")
@@ -1076,16 +1291,15 @@ mod tests {
 
     #[test]
     fn oracle_required_without_chromium_fails_closed() {
-        let err = run_oracle_with_bin(Path::new("/nonexistent"), None, true, None, "no binary")
+        let err = run_oracle_with_bin(&fixtures_dir(), None, true, None, "no binary")
             .expect_err("required + missing must fail");
         assert!(err.contains("required"), "{err}");
     }
 
     #[test]
     fn oracle_without_chromium_and_not_required_skips_explicitly() {
-        let outcome =
-            run_oracle_with_bin(Path::new("/nonexistent"), None, false, None, "no binary")
-                .expect("skip is not an error");
+        let outcome = run_oracle_with_bin(&fixtures_dir(), None, false, None, "no binary")
+            .expect("skip is not an error");
         match outcome {
             OracleOutcome::Skipped { reason, summary } => {
                 assert_eq!(reason, "no binary");
@@ -1116,10 +1330,11 @@ mod tests {
     fn oracle_our_dump_matches_fixture_ids_exactly() {
         // Integration: every registered fixture's
         // data-oracle ids appear exactly once in our dump.
-        let fixtures_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/fixtures");
+        let fixtures_dir = fixtures_dir();
         for spec in ORACLE_FIXTURES {
-            let path = fixtures_dir.join(format!("{}.html", spec.name));
+            let path = fixtures_dir
+                .join("oracle")
+                .join(format!("{}.html", spec.name));
             let html = std::fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
             let mut declared: Vec<String> = Vec::new();
@@ -1138,5 +1353,159 @@ mod tests {
             dumped.sort();
             assert_eq!(dumped, declared, "{} ids match exactly once", spec.name);
         }
+    }
+    #[test]
+    fn oracle_registry_completeness_is_enforced() {
+        validate_registry(&fixtures_dir()).expect("registry complete");
+        // A golden fixture with no registry entry fails.
+        let dir =
+            std::env::temp_dir().join(format!("ai_browser_registry_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("oracle")).expect("mkdir");
+        std::fs::write(dir.join("unregistered_new.html"), "<html></html>").expect("write");
+        let err = validate_registry(&dir).expect_err("unregistered fixture must fail");
+        assert!(err.contains("neither"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn golden_original_scenarios_survive_oracle_determinism_copies() {
+        // Dot P2: the seven fixtures whose geometry was
+        // edited for Chromium determinism keep their
+        // original golden scenario + baseline; the edited
+        // copies live only under fixtures/oracle/.
+        let dir = fixtures_dir();
+        let originals: &[(&str, &str, &str)] = &[
+            ("box_model", "margin: 0.5em 0", "height: 64px"),
+            (
+                "box_sizing",
+                ".content { width: 300px; padding:",
+                "height: 120px",
+            ),
+            ("centered_card", "margin: 48px auto", "height: 220px"),
+            (
+                "flex_row",
+                ".item { width: 180px; padding:",
+                "height: 120px",
+            ),
+            (
+                "form_controls",
+                "form { width: 420px; margin:",
+                "height: 280px",
+            ),
+            (
+                "inline_block",
+                ".panel { width: 520px; margin:",
+                "height: 280px",
+            ),
+            (
+                "positioning",
+                "p { font-size: 15px; margin: 0;",
+                "line-height: 18.75px",
+            ),
+        ];
+        for (name, original_marker, oracle_only_marker) in originals {
+            let golden = std::fs::read_to_string(dir.join(format!("{name}.html")))
+                .unwrap_or_else(|err| panic!("read golden {name}: {err}"));
+            assert!(
+                golden.contains(original_marker),
+                "{name} golden keeps original scenario marker {original_marker:?}"
+            );
+            assert!(
+                !golden.contains(oracle_only_marker),
+                "{name} golden must not carry oracle determinism edit {oracle_only_marker:?}"
+            );
+            let oracle_copy =
+                std::fs::read_to_string(dir.join("oracle").join(format!("{name}.html")))
+                    .unwrap_or_else(|err| panic!("read oracle {name}: {err}"));
+            assert!(
+                oracle_copy.contains(oracle_only_marker),
+                "{name} oracle copy carries determinism edit"
+            );
+            assert!(oracle_copy.contains("data-oracle=\""));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chromium_stdout_cap_is_enforced_while_reading() {
+        // Spews far past the cap and keeps running: the
+        // reader must fail on overflow, not accumulate.
+        let err = run_chromium_with_limits(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                "while :; do printf '0123456789abcdef'; done".to_string(),
+            ],
+            std::time::Duration::from_secs(10),
+            4096,
+            4096,
+        )
+        .expect_err("overflow must fail");
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chromium_timeout_covers_join_and_kills_descendants() {
+        // Leader exits immediately; a descendant holds
+        // stdout open. The deadline must cover the
+        // drain/join and the process-group kill must stop
+        // the descendant (verified via /proc, no sleeps).
+        let pid_file = std::env::temp_dir().join(format!(
+            "ai_browser_oracle_descendant_{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > {}; exit 0", pid_file.display());
+        let started = std::time::Instant::now();
+        let err = run_chromium_with_limits(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), script],
+            std::time::Duration::from_millis(300),
+            4096,
+            4096,
+        )
+        .expect_err("descendant-held pipe must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "deadline covers join, elapsed {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("descendant pid recorded")
+            .trim()
+            .parse()
+            .expect("pid parses");
+        let proc_path = format!("/proc/{pid}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Path::new(&proc_path).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(&proc_path).exists(),
+            "descendant {pid} was killed with the process group"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chromium_normal_run_returns_capped_output() {
+        let (success, stdout, stderr) = run_chromium_with_limits(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                "printf hello; printf warn >&2".to_string(),
+            ],
+            std::time::Duration::from_secs(5),
+            4096,
+            4096,
+        )
+        .expect("normal run");
+        assert!(success);
+        assert_eq!(stdout, b"hello");
+        assert_eq!(stderr, "warn");
     }
 }

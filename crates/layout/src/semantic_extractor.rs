@@ -1807,13 +1807,21 @@ mod tests {
     #[test]
     fn anonymous_line_container_has_no_box_model_inputs() {
         // ADR-0071: the wrapper's BorderBox is inert only
-        // while it carries no size/padding/border. Pin
+        // while it carries no size/padding/border/margin. Pin
         // those fields so a future wrapper change cannot
         // silently alter inline children's box model.
         let style = anonymous_line_container_style(None);
         assert_eq!(style.box_sizing, taffy::BoxSizing::BorderBox);
         assert_eq!(style.size.width, taffy::Dimension::Auto);
         assert_eq!(style.size.height, taffy::Dimension::Auto);
+        for side in [
+            style.margin.top,
+            style.margin.right,
+            style.margin.bottom,
+            style.margin.left,
+        ] {
+            assert_eq!(side, taffy::LengthPercentageAuto::Length(0.0));
+        }
         for side in [
             style.padding.top,
             style.padding.right,

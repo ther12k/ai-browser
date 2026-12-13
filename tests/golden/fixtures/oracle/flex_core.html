@@ -1,0 +1,15 @@
+<!DOCTYPE html><html><head><title>Flex Core</title><style>
+body { margin: 0; font-family: sans-serif; }
+.bar { display: flex; justify-content: space-between; align-items: center; width: 720px; margin: 28px; padding: 16px; background-color: #eef3e8; }
+.chip { width: 140px; height: 44px; background-color: #ffffff; border: 2px solid #7a9a5b; }
+.grow { display: flex; gap: 12px; width: 720px; margin: 0 28px; }
+.cell { flex: 1 1 0%; height: 56px; padding: 10px; background-color: #dde8f5; }
+.cell.wide { flex-grow: 2; background-color: #f5e3dd; }
+.wrap { display: flex; flex-wrap: wrap; gap: 10px; width: 460px; margin: 20px 28px; }
+.tile { width: 140px; height: 48px; background-color: #e8e2f5; }
+p { font-size: 14px; margin: 0; color: #333333; }
+</style></head><body>
+<div class="bar" data-oracle="bar"><div class="chip" data-oracle="chip-1"><p>Left chip</p></div><div class="chip" data-oracle="chip-2"><p>Middle chip</p></div><div class="chip" data-oracle="chip-3"><p>Right chip</p></div></div>
+<div class="grow" data-oracle="grow"><div class="cell" data-oracle="cell-1"><p>Grow one</p></div><div class="cell wide" data-oracle="cell-2"><p>Grow two wide</p></div><div class="cell" data-oracle="cell-3"><p>Grow one</p></div></div>
+<div class="wrap" data-oracle="wrap"><div class="tile" data-oracle="tile-1"><p>Tile 1</p></div><div class="tile"><p>Tile 2</p></div><div class="tile"><p>Tile 3</p></div><div class="tile"><p>Tile 4 wraps</p></div><div class="tile" data-oracle="tile-5"><p>Tile 5 wraps</p></div></div>
+</body></html>

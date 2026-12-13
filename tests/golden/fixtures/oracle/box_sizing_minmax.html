@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><title>Box Sizing Min Max</title><style>
+body { margin: 0; font-family: sans-serif; }
+div { margin: 0; padding: 20px; border: 5px solid #3366aa; background-color: #dde8f5; }
+.min-content { width: 200px; min-width: 260px; height: 40px; }
+.min-border { box-sizing: border-box; width: 200px; min-width: 260px; height: 90px; }
+.max-content { width: 400px; max-width: 240px; height: 40px; }
+.max-border { box-sizing: border-box; width: 400px; max-width: 240px; height: 90px; }
+.min-height-content { width: 200px; height: 30px; min-height: 80px; padding: 10px; }
+.min-height-border { box-sizing: border-box; width: 200px; height: 30px; min-height: 80px; padding: 10px; }
+p { font-size: 15px; margin: 0; color: #222222; }
+</style></head><body>
+<div class="min-content" data-oracle="min-content"><p>min-width, content-box</p></div>
+<div class="min-border" data-oracle="min-border"><p>min-width, border-box</p></div>
+<div class="max-content" data-oracle="max-content"><p>max-width, content-box</p></div>
+<div class="max-border" data-oracle="max-border"><p>max-width, border-box</p></div>
+<div class="min-height-content" data-oracle="min-height-content"><p>min-height, content-box</p></div>
+<div class="min-height-border" data-oracle="min-height-border"><p>min-height, border-box</p></div>
+</body></html>
