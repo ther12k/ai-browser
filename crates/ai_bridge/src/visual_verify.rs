@@ -88,6 +88,69 @@ pub struct FrameLlmMetadata {
     pub redacted_region_count: usize,
 }
 
+/// The single integrity-verification path for a
+/// provenanced capture (Dot #88 loop 2 P2-01): provenance
+/// consistency + epoch agreement, declared dimensions
+/// capped and aspect-bound to the provenance viewport,
+/// and the *actual* PNG bytes — size cap, SHA-256
+/// checksum, decode, and decoded dimensions equal to the
+/// declared ones. Every consumer runs this before the
+/// frame is handed out: `capture_frame_png` (headless
+/// included) and, through
+/// [`VerifiedFrame::from_provenanced_capture`],
+/// `capture_verified_frame_png`. There is no second,
+/// weaker path that trusts declared metadata.
+pub fn verify_provenanced_capture(
+    provenanced: &ProvenancedCapture,
+) -> Result<(), VisualVerifyError> {
+    let ProvenancedCapture {
+        capture,
+        provenance,
+    } = provenanced;
+    provenance
+        .validate()
+        .map_err(VisualVerifyError::ProvenanceInconsistent)?;
+    if provenance.dom_epoch != capture.epoch {
+        return Err(VisualVerifyError::ProvenanceEpochMismatch);
+    }
+    // PNG geometry must be the provenance viewport at
+    // some raster scale: dimensions capped like the
+    // raster target, aspect matching the viewport within
+    // per-axis rounding. The exact
+    // requested-viewport/scale binding is checked in the
+    // tab client, which owns the request.
+    if capture.width == 0
+        || capture.height == 0
+        || capture.width > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
+        || capture.height > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
+    {
+        return Err(VisualVerifyError::TooLarge);
+    }
+    let lhs = u64::from(capture.width) * u64::from(provenance.viewport_height);
+    let rhs = u64::from(capture.height) * u64::from(provenance.viewport_width);
+    let rounding = u64::from(provenance.viewport_width.max(provenance.viewport_height));
+    if lhs.abs_diff(rhs) > rounding {
+        return Err(VisualVerifyError::DimensionMismatch);
+    }
+    verify_capture_bytes(capture)
+}
+
+/// Actual-PNG integrity: size cap, checksum, decode,
+/// decoded dimensions == declared dimensions.
+fn verify_capture_bytes(capture: &CapturedFramePng) -> Result<(), VisualVerifyError> {
+    if capture.png.len() > MAX_PNG_BYTES {
+        return Err(VisualVerifyError::TooLarge);
+    }
+    if sha256_hex(&capture.png) != capture.sha256 {
+        return Err(VisualVerifyError::ShaMismatch);
+    }
+    let decoded = decode_png_rgba(&capture.png)?;
+    if decoded.width != capture.width || decoded.height != capture.height {
+        return Err(VisualVerifyError::DimensionMismatch);
+    }
+    Ok(())
+}
+
 impl VerifiedFrame {
     /// Verify a gated capture reply with provenance
     /// (ADR-0072): integrity as in
@@ -100,35 +163,11 @@ impl VerifiedFrame {
     pub fn from_provenanced_capture(
         provenanced: ProvenancedCapture,
     ) -> Result<Self, VisualVerifyError> {
+        verify_provenanced_capture(&provenanced)?;
         let ProvenancedCapture {
             capture,
             provenance,
         } = provenanced;
-        provenance
-            .validate()
-            .map_err(VisualVerifyError::ProvenanceInconsistent)?;
-        if provenance.dom_epoch != capture.epoch {
-            return Err(VisualVerifyError::ProvenanceEpochMismatch);
-        }
-        // PNG geometry must be the provenance viewport at
-        // some raster scale (Dot P2-01): dimensions capped
-        // like the raster target, aspect matching the
-        // viewport within per-axis rounding. The exact
-        // requested-viewport/scale binding is checked in
-        // the tab client, which owns the request.
-        if capture.width == 0
-            || capture.height == 0
-            || capture.width > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
-            || capture.height > ipc_proto::types::MAX_CAPTURE_VIEWPORT_DIM
-        {
-            return Err(VisualVerifyError::TooLarge);
-        }
-        let lhs = u64::from(capture.width) * u64::from(provenance.viewport_height);
-        let rhs = u64::from(capture.height) * u64::from(provenance.viewport_width);
-        let rounding = u64::from(provenance.viewport_width.max(provenance.viewport_height));
-        if lhs.abs_diff(rhs) > rounding {
-            return Err(VisualVerifyError::DimensionMismatch);
-        }
         let mut frame = Self::from_capture(capture)?;
         frame.provenance = Some(provenance);
         Ok(frame)
@@ -143,16 +182,7 @@ impl VerifiedFrame {
     /// consumers use
     /// [`VerifiedFrame::from_provenanced_capture`].
     pub fn from_capture(capture: CapturedFramePng) -> Result<Self, VisualVerifyError> {
-        if capture.png.len() > MAX_PNG_BYTES {
-            return Err(VisualVerifyError::TooLarge);
-        }
-        if sha256_hex(&capture.png) != capture.sha256 {
-            return Err(VisualVerifyError::ShaMismatch);
-        }
-        let decoded = decode_png_rgba(&capture.png)?;
-        if decoded.width != capture.width || decoded.height != capture.height {
-            return Err(VisualVerifyError::DimensionMismatch);
-        }
+        verify_capture_bytes(&capture)?;
         Ok(Self {
             png: capture.png,
             epoch: capture.epoch,
@@ -374,6 +404,42 @@ mod tests {
         let legacy = VerifiedFrame::from_capture(capture(3, [0, 0, 0, 255])).expect("legacy");
         assert!(legacy.provenance().is_none());
         assert!(legacy.taint_flags().is_none());
+    }
+
+    #[test]
+    fn verify_provenanced_capture_checks_actual_png_bytes() {
+        // Dot #88 loop 2 P2-01: the shared path used by
+        // capture_frame_png (headless consumer) verifies
+        // the actual PNG, not just declared metadata.
+        let good = ProvenancedCapture {
+            capture: capture(3, [0, 0, 0, 255]),
+            provenance: provenance(3),
+        };
+        assert_eq!(verify_provenanced_capture(&good), Ok(()));
+        // Checksum lie over otherwise-valid bytes.
+        let mut bad = good.clone();
+        bad.capture.sha256 = "0".repeat(64);
+        assert_eq!(
+            verify_provenanced_capture(&bad),
+            Err(VisualVerifyError::ShaMismatch)
+        );
+        // Declared dims match provenance aspect (8x4 vs
+        // 4x2 viewport) but the actual PNG is 4x2.
+        let mut bad = good.clone();
+        bad.capture.width = 8;
+        bad.capture.height = 4;
+        assert_eq!(
+            verify_provenanced_capture(&bad),
+            Err(VisualVerifyError::DimensionMismatch)
+        );
+        // Corrupt bytes with a matching checksum.
+        let mut bad = good;
+        bad.capture.png = b"not a png".to_vec();
+        bad.capture.sha256 = sha256_hex(&bad.capture.png);
+        assert_eq!(
+            verify_provenanced_capture(&bad),
+            Err(VisualVerifyError::DecodeFailed)
+        );
     }
 
     #[test]

@@ -240,12 +240,23 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 /// Mask quantization grid (CSS px). Region origin
-/// floors and far edge ceils to this grid, with a
-/// minimum mask size of two cells wide / one tall, so
-/// the painted mask reveals only coarse position —
-/// never the exact geometry (hence length) of the
-/// tainted element (Dot P2-02).
-pub const REDACTION_GRID_PX: f32 = 16.0;
+/// floors to this grid; mask width is a whole number
+/// of [`REDACTION_MIN_WIDTH_PX`] buckets and height a
+/// whole number of grid rows, with a minimum mask of
+/// one bucket wide / one row tall. The 16px grid of
+/// loop 1 still leaked geometry: an automatic/inline
+/// box grows with secret length and a wrapping box
+/// grows a line at a time, both visible at 16px
+/// resolution. At 64px origin / 256px width buckets /
+/// 64px height rows, secret swaps that change the
+/// element's exact size produce the identical mask
+/// (Dot #88 loop 2 P2-02; pinned by tests).
+pub const REDACTION_GRID_PX: f32 = 64.0;
+
+/// Minimum mask width and width bucket (CSS px): mask
+/// widths are multiples of this, so inline/automatic
+/// secret length is visible only in 256px steps.
+pub const REDACTION_MIN_WIDTH_PX: f32 = 256.0;
 
 /// Cap on redaction candidates fed to the merge. Past
 /// it the merge fails closed to the whole viewport
@@ -254,6 +265,17 @@ pub const REDACTION_GRID_PX: f32 = 16.0;
 /// page (Dot P2-03).
 pub const MAX_REDACTION_CANDIDATES: usize = 1024;
 
+/// Explicit work budget for the spatial merge (cell
+/// scans + candidate comparisons). Dense-overlap
+/// adversarial input that would exceed it fails closed
+/// to the whole viewport instead of burning unbounded
+/// CPU (Dot #88 loop 2 P2-03). Generous for legitimate
+/// pages: 1024 candidates over a 4096px viewport touch
+/// at most ~64x64 cells each in the worst case, and
+/// merged-away IDs are removed from the index (below),
+/// so real comparisons stay far under this.
+pub const MAX_MERGE_WORK: usize = 1 << 20;
+
 /// Quantize candidates outward to the fixed grid, clip
 /// to the viewport, merge overlapping rects, and sort
 /// canonically by `(y, x, height, width)`. Pure and
@@ -261,6 +283,14 @@ pub const MAX_REDACTION_CANDIDATES: usize = 1024;
 /// [`MAX_REDACTION_CANDIDATES`]: over-cap input fails
 /// closed to the whole viewport before any merging.
 fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
+    merge_regions_with_budget(candidates, viewport, MAX_MERGE_WORK)
+}
+
+fn merge_regions_with_budget(
+    candidates: Vec<Rect>,
+    viewport: Rect,
+    work_budget: usize,
+) -> Vec<Rect> {
     if candidates.len() > MAX_REDACTION_CANDIDATES {
         return vec![viewport];
     }
@@ -273,15 +303,19 @@ fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
             }
             let x = (r.x / grid).floor() * grid;
             let y = (r.y / grid).floor() * grid;
-            // Minimum mask size, anchored at the quantized
-            // origin: small elements mask identically.
-            let right = ((r.x + r.width) / grid).ceil() * grid;
-            let bottom = ((r.y + r.height) / grid).ceil() * grid;
+            // Fixed-bucket mask size anchored at the
+            // quantized origin: width in whole 256px
+            // buckets (minimum one), height in whole
+            // 64px rows (minimum one). Exact element
+            // size — hence secret length / line count —
+            // does not survive quantization.
+            let raw_width = (r.x + r.width) - x;
+            let raw_height = (r.y + r.height) - y;
             let quantized = Rect {
                 x,
                 y,
-                width: (right - x).max(2.0 * grid),
-                height: (bottom - y).max(grid),
+                width: (raw_width / REDACTION_MIN_WIDTH_PX).ceil() * REDACTION_MIN_WIDTH_PX,
+                height: (raw_height / grid).ceil() * grid,
             };
             intersect(quantized, viewport)
         })
@@ -311,6 +345,10 @@ fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
     };
     let mut merged: Vec<Option<Rect>> = Vec::new();
     let mut index: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    // Explicit work budget (Dot P2-03): every cell scan
+    // and candidate comparison counts; exceeding the
+    // budget fails closed to the whole viewport.
+    let mut work: usize = 0;
     for rect in rects {
         let mut current = rect;
         loop {
@@ -318,6 +356,10 @@ fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
             let mut hits: Vec<usize> = Vec::new();
             for cy in y0..y1 {
                 for cx in x0..x1 {
+                    work += 1;
+                    if work > work_budget {
+                        return vec![viewport];
+                    }
                     if let Some(ids) = index.get(&(cx, cy)) {
                         hits.extend(ids.iter().copied());
                     }
@@ -327,10 +369,31 @@ fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
             hits.dedup();
             let mut grew = false;
             for id in hits {
+                work += 1;
+                if work > work_budget {
+                    return vec![viewport];
+                }
                 if let Some(existing) = merged[id] {
                     if overlaps(existing, current) {
                         current = union(existing, current);
                         merged[id] = None;
+                        // Remove the merged-away ID from
+                        // every index cell it occupied:
+                        // stale IDs otherwise accumulate
+                        // and every later query rescans
+                        // them (Dot P2-03).
+                        let (ex0, ey0, ex1, ey1) = cells_of(existing);
+                        for cy in ey0..ey1 {
+                            for cx in ex0..ex1 {
+                                work += 1;
+                                if work > work_budget {
+                                    return vec![viewport];
+                                }
+                                if let Some(ids) = index.get_mut(&(cx, cy)) {
+                                    ids.retain(|&kept| kept != id);
+                                }
+                            }
+                        }
                         grew = true;
                     }
                 }
@@ -344,6 +407,10 @@ fn merge_regions(candidates: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
         let (x0, y0, x1, y1) = cells_of(current);
         for cy in y0..y1 {
             for cx in x0..x1 {
+                work += 1;
+                if work > work_budget {
+                    return vec![viewport];
+                }
                 index.entry((cx, cy)).or_default().push(id);
             }
         }
@@ -416,8 +483,10 @@ mod tests {
         assert!(result.flags.contains(TaintFlags::PASSWORD_FIELD_PRESENT));
         assert!(result.flags.contains(TaintFlags::REGION_REDACTED));
         // Camo div + aria div + password field redact;
-        // display:none paints nothing, so no region for it.
-        assert_eq!(result.regions.len(), 3, "{:?}", result.regions);
+        // display:none paints nothing, so no region for
+        // it. Coarse 256x64 masks of the aria div and
+        // password field overlap and merge into one.
+        assert_eq!(result.regions.len(), 2, "{:?}", result.regions);
         for region in &result.regions {
             assert_eq!(region.x.fract(), 0.0);
             assert_eq!(region.y.fract(), 0.0);
@@ -466,22 +535,23 @@ mod tests {
             ],
             viewport(),
         );
-        // Quantized to the 16px grid (min 32x16), then
-        // overlap-merged: exact input geometry is gone.
+        // Quantized to 64px origin / 256px width bucket
+        // / 64px height rows, then overlap-merged: exact
+        // input geometry is gone.
         assert_eq!(
             merged,
             vec![
                 Rect {
                     x: 0.0,
                     y: 0.0,
-                    width: 32.0,
-                    height: 32.0,
+                    width: 256.0,
+                    height: 64.0,
                 },
                 Rect {
-                    x: 96.0,
-                    y: 96.0,
-                    width: 80.0,
-                    height: 80.0,
+                    x: 64.0,
+                    y: 64.0,
+                    width: 256.0,
+                    height: 128.0,
                 },
             ]
         );
@@ -519,9 +589,9 @@ mod tests {
         // (document y 80..140, scrolled by 100) paints at
         // y -20..40, clipped to 0..40.
         assert_eq!(region.y, 0.0, "{region:?}");
-        // Painted part is 40px; the mask quantizes to
-        // the grid (48px), never the exact clip height.
-        assert_eq!(region.height, 48.0, "{region:?}");
+        // Painted part is 40px; the mask quantizes to a
+        // 64px row, never the exact clip height.
+        assert_eq!(region.height, 64.0, "{region:?}");
     }
 
     #[test]
@@ -542,6 +612,74 @@ mod tests {
         assert_eq!(a.regions, b.regions);
         assert_eq!(a.regions[0].width % REDACTION_GRID_PX, 0.0);
         assert_eq!(a.regions[0].height % REDACTION_GRID_PX, 0.0);
+    }
+
+    #[test]
+    fn mask_identical_across_secret_swap_automatic_inline_wrapping() {
+        // Dot #88 loop 2 P2-02: element geometry grows
+        // with the secret in all three sizing modes; the
+        // mask must not. Short vs long secret, same page
+        // otherwise, identical regions.
+        let cases: [(&str, &str, &str); 3] = [
+            // Automatic block width/height.
+            (
+                "automatic",
+                "<div style=\"color:#ffffff;background-color:#ffffff\">SECRET a</div>",
+                "<div style=\"color:#ffffff;background-color:#ffffff\">SECRET a considerably longer secret value</div>",
+            ),
+            // Inline box sized by its text.
+            (
+                "inline",
+                "<p>Visible <span style=\"color:#ffffff;background-color:#ffffff\">SECRET a</span></p>",
+                "<p>Visible <span style=\"color:#ffffff;background-color:#ffffff\">SECRET a longer value</span></p>",
+            ),
+            // Wrapping box: more lines for the long secret.
+            (
+                "wrapping",
+                "<div style=\"width:180px;color:#ffffff;background-color:#ffffff\">SECRET a</div>",
+                "<div style=\"width:180px;color:#ffffff;background-color:#ffffff\">SECRET a longer secret value wrapping lines</div>",
+            ),
+        ];
+        for (name, short, long) in cases {
+            let a = regions_for(short);
+            let b = regions_for(long);
+            assert_eq!(a.regions.len(), 1, "{name} short: {:?}", a.regions);
+            assert_eq!(b.regions.len(), 1, "{name} long: {:?}", b.regions);
+            assert_eq!(a.regions, b.regions, "{name}: mask leaks secret geometry");
+            // Width is a whole bucket, or clipped by the
+            // viewport edge (automatic full-width box).
+            assert!(
+                a.regions[0].width % REDACTION_MIN_WIDTH_PX == 0.0
+                    || a.regions[0].x + a.regions[0].width == viewport().width,
+                "{name}: {:?}",
+                a.regions[0]
+            );
+            assert_eq!(a.regions[0].height % REDACTION_GRID_PX, 0.0, "{name}");
+        }
+    }
+
+    #[test]
+    fn merge_regions_dense_overlap_and_budget_fail_closed() {
+        // Dot #88 loop 2 P2-03: dense overlapping chain
+        // at the candidate cap merges to one union with
+        // stale IDs removed from the index (no rescan
+        // blowup), and a tiny work budget fails closed
+        // to the whole viewport.
+        let dense: Vec<Rect> = (0..MAX_REDACTION_CANDIDATES)
+            .map(|i| Rect {
+                x: (i % 32) as f32 * 8.0,
+                y: (i / 32) as f32 * 8.0,
+                width: 400.0,
+                height: 300.0,
+            })
+            .collect();
+        let merged = merge_regions(dense.clone(), viewport());
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(
+            merge_regions_with_budget(dense, viewport(), 16),
+            vec![viewport()],
+            "over-budget merge fails closed"
+        );
     }
 
     #[test]

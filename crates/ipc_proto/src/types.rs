@@ -605,10 +605,11 @@ fn is_serialized_http_origin(origin: &str) -> bool {
     if origin.is_empty() || origin.len() > MAX_ORIGIN_LEN || !origin.is_ascii() {
         return false;
     }
-    let Some(rest) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-    else {
+    let (rest, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
+        (rest, 443)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (rest, 80)
+    } else {
         return false;
     };
     if rest.is_empty()
@@ -663,7 +664,14 @@ fn is_serialized_http_origin(origin: &str) -> bool {
                 && (port.len() == 1 || !port.starts_with('0'))
                 && port.len() <= 5
                 && port.bytes().all(|b| b.is_ascii_digit())
-                && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+                // Explicit default port is not a canonical
+                // serialization (`url` omits it): refuse
+                // https://host:443 / http://host:80 rather
+                // than letting two spellings of one origin
+                // compare unequal (Dot #88 loop 2 P3-01).
+                && port
+                    .parse::<u32>()
+                    .is_ok_and(|p| (1..=65535).contains(&p) && p != default_port)
         }
     }
 }
@@ -848,6 +856,40 @@ mod tests {
             height: f32::MAX,
         }];
         assert_eq!(prov.redacted_area_px(), u64::MAX);
+    }
+
+    #[test]
+    fn origin_explicit_default_port_rejected() {
+        // Dot #88 loop 2 P3-01: canonical serialization
+        // omits the default port, so the explicit
+        // spelling is refused; non-default ports and the
+        // other scheme's port stay valid.
+        for bad in [
+            "https://bank.example:443",
+            "http://bank.example:80",
+            "https://[::1]:443",
+            "http://[::1]:80",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(bad.into());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(
+                prov.validate(),
+                Err(ProvenanceError::MalformedOrigin),
+                "{bad}"
+            );
+        }
+        for good in [
+            "https://bank.example:8443",
+            "https://bank.example:80",
+            "http://bank.example:443",
+            "https://bank.example",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(good.into());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(prov.validate(), Ok(()), "{good}");
+        }
     }
 
     #[test]

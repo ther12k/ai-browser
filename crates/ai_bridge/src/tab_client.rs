@@ -332,6 +332,13 @@ impl GatedTabClient {
                     viewport_height,
                     scale,
                 )?;
+                // Dot #88 loop 2 P2-01: same actual-PNG
+                // integrity verification as the verified
+                // path (dimensions + checksum + decode),
+                // so headless/plain consumers of this
+                // method are protected identically.
+                crate::visual_verify::verify_provenanced_capture(&provenanced)
+                    .map_err(|err| format!("capture integrity verification failed: {err}"))?;
                 match policy.evaluate_frame_provenance(
                     &provenanced.provenance,
                     expected,
@@ -352,12 +359,12 @@ impl GatedTabClient {
         }
     }
 
-    /// [`GatedTabClient::capture_frame_png`] plus integrity
-    /// verification, yielding a frame the visual-diff hook
-    /// accepts (PR5). The capture still goes through the
-    /// same policy/epoch gate; verification only refuses a
-    /// reply whose sha/dimensions/provenance do not check
-    /// out (ADR-0072).
+    /// [`GatedTabClient::capture_frame_png`] wrapped as a
+    /// [`crate::visual_verify::VerifiedFrame`] for the
+    /// visual-diff hook (PR5). Integrity verification is
+    /// not extra here: `capture_frame_png` already runs
+    /// the shared actual-PNG verification, and the
+    /// constructor re-runs it (ADR-0072).
     pub async fn capture_verified_frame_png(
         &self,
         policy: &mut PolicyEngine,

@@ -2382,7 +2382,7 @@ mod tests {
             .contains(ipc_proto::types::TaintFlags::CAMOUFLAGED_TEXT_SUPPRESSED));
         assert_eq!(provenance.redacted_regions.len(), 1);
         let region = provenance.redacted_regions[0];
-        assert_eq!((region.y, region.height), (0.0, 48.0), "{region:?}"); // 40px painted, grid-quantized mask
+        assert_eq!((region.y, region.height), (0.0, 64.0), "{region:?}"); // 40px painted, 64px-row mask
         assert_eq!(provenance.validate(), Ok(()));
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
@@ -2392,16 +2392,18 @@ mod tests {
     async fn renderer_capture_region_cap_refuses_whole_capture() {
         // More separated tainted regions than the cap:
         // explicit CaptureError, never partial redaction.
-        let mut html = String::from("<div style=\"display:flex;flex-wrap:wrap;width:1600px\">");
+        // Coarse 256x64 masks (loop 2) need 320x128
+        // pitch to stay separated past the region cap.
+        let mut html = String::from("<div style=\"display:flex;flex-wrap:wrap;width:3840px\">");
         for i in 0..(MAX_REDACTED_REGIONS + 1) {
             html.push_str(&format!(
-                "<div style=\"width:50px;height:20px;margin:10px;font-size:8px;\
+                "<div style=\"width:50px;height:20px;margin:0 270px 108px 0;font-size:8px;\
                  color:#ffffff;background-color:#ffffff\">Secret {i}</div>"
             ));
         }
         html.push_str("</div>");
         let (state, _stream, shm_dir) = state_with_html("capture_region_cap", &html).await;
-        let result = state.capture_frame_png(state.epochs(), 1600, 1200, 1.0);
+        let result = state.capture_frame_png(state.epochs(), 4096, 3000, 0.25);
         match result {
             Err(CaptureError::ProvenanceCapExceeded { regions, .. }) => {
                 assert!(regions > MAX_REDACTED_REGIONS, "regions={regions}");
