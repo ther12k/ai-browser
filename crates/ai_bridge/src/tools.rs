@@ -1,4 +1,4 @@
-use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton};
+use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton, ScrollAlignment};
 use ipc_proto::types::AgentNodeId;
 use serde_json::{json, Value};
 
@@ -75,6 +75,19 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
                     "delta_x": { "type": "number", "default": 0.0 },
                     "delta_y": { "type": "number", "default": 480.0 }
                 }
+            }),
+        },
+        CanonicalToolDef {
+            name: "scroll_into_view".into(),
+            description: "Scroll a node into view with block/inline alignment (start|center|end|nearest, default nearest), through nested scroll containers then the document. Does not change focus; password/hidden targets are refused.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "block": { "type": "string", "enum": ["start", "center", "end", "nearest"], "default": "nearest" },
+                    "inline": { "type": "string", "enum": ["start", "center", "end", "nearest"], "default": "nearest" }
+                },
+                "required": ["node_id"]
             }),
         },
         CanonicalToolDef {
@@ -223,6 +236,27 @@ pub fn parse_agent_action(tool_name: &str, args: &Value) -> Result<AgentAction, 
                 })
             }
         }
+        "scroll_into_view" => {
+            let id = required_node_id(args)?;
+            let alignment = |key: &str| -> Result<ScrollAlignment, String> {
+                match args.get(key) {
+                    None => Ok(ScrollAlignment::Nearest),
+                    Some(value) => {
+                        value
+                            .as_str()
+                            .and_then(ScrollAlignment::parse)
+                            .ok_or_else(|| {
+                                format!("scroll_into_view {key} must be start|center|end|nearest")
+                            })
+                    }
+                }
+            };
+            Ok(AgentAction::ScrollIntoView {
+                node_id: id,
+                block: alignment("block")?,
+                inline: alignment("inline")?,
+            })
+        }
         "press_key" => {
             let key = match args["key"].as_str() {
                 Some("tab") => KeyboardKey::Tab,
@@ -273,6 +307,59 @@ mod tests {
             parse_agent_action("scroll", &json!({"node_id": 1, "container_node_id": 2}),).is_err()
         );
     }
+    #[test]
+    fn scroll_into_view_tool_defaults_nearest_and_validates_alignment() {
+        // Defaults: both axes nearest (minimal reveal).
+        let action = parse_agent_action("scroll_into_view", &json!({"node_id": 7}))
+            .expect("scroll_into_view parses");
+        assert!(matches!(
+            action,
+            AgentAction::ScrollIntoView {
+                node_id: AgentNodeId(7),
+                block: ScrollAlignment::Nearest,
+                inline: ScrollAlignment::Nearest,
+            }
+        ));
+        // Explicit alignments map through.
+        let action = parse_agent_action(
+            "scroll_into_view",
+            &json!({"node_id": 7, "block": "center", "inline": "end"}),
+        )
+        .expect("aligned scroll_into_view parses");
+        assert!(matches!(
+            action,
+            AgentAction::ScrollIntoView {
+                block: ScrollAlignment::Center,
+                inline: ScrollAlignment::End,
+                ..
+            }
+        ));
+        // Invalid / non-string alignment and missing node
+        // id refuse; the tool is exposed to the subagent.
+        assert!(parse_agent_action(
+            "scroll_into_view",
+            &json!({"node_id": 7, "block": "middle"})
+        )
+        .is_err());
+        assert!(
+            parse_agent_action("scroll_into_view", &json!({"node_id": 7, "inline": 3})).is_err()
+        );
+        assert!(parse_agent_action("scroll_into_view", &json!({"block": "center"})).is_err());
+        assert!(
+            subagent_browser_tools()
+                .iter()
+                .any(|tool| tool.name == "scroll_into_view"),
+            "scroll_into_view tool is exposed to the subagent"
+        );
+        // The existing scroll tool is unchanged.
+        assert!(matches!(
+            parse_agent_action("scroll", &json!({"node_id": 7})).expect("scroll parses"),
+            AgentAction::ScrollToNode {
+                node_id: AgentNodeId(7)
+            }
+        ));
+    }
+
     #[test]
     fn navigate_history_direction_parses_back_forward_reload_only() {
         for (raw, want) in [

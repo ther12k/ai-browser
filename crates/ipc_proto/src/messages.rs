@@ -167,6 +167,21 @@ pub enum AgentAction {
     ScrollToNode {
         node_id: AgentNodeId,
     },
+    /// Scroll a node into view with explicit block/inline
+    /// alignment (ADR-0083), mirroring DOM
+    /// `scrollIntoView({block, inline})`: nested scroll
+    /// containers align innermost-first, then the
+    /// document. Policy parity with `ScrollToNode`
+    /// (password hard-deny, occlusion allowed, epoch-pair
+    /// bound); the renderer refuses hidden/password
+    /// targets, leaves fixed boxes alone, and never
+    /// changes focus. `ScrollToNode` stays the minimal
+    /// nearest-edge reveal.
+    ScrollIntoView {
+        node_id: AgentNodeId,
+        block: ScrollAlignment,
+        inline: ScrollAlignment,
+    },
     ScrollBy {
         delta_x: f32,
         delta_y: f32,
@@ -194,6 +209,34 @@ pub enum AgentAction {
     PressKey {
         key: KeyboardKey,
     },
+}
+
+/// Alignment of a scrolled-into-view target inside each
+/// scroll container / the viewport (ADR-0083), mirroring
+/// the DOM `ScrollLogicalPosition` values. `Nearest` is
+/// the minimal reveal: no movement when already fully
+/// visible on that axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollAlignment {
+    Start,
+    Center,
+    End,
+    #[default]
+    Nearest,
+}
+
+impl ScrollAlignment {
+    /// Parse the agent-tool / corpus spelling.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "start" => Some(Self::Start),
+            "center" => Some(Self::Center),
+            "end" => Some(Self::End),
+            "nearest" => Some(Self::Nearest),
+            _ => None,
+        }
+    }
 }
 
 /// The only keys an agent may press (ADR-0081). Arbitrary

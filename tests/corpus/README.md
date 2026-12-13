@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Ten fictional, offline fixtures lock the observe -> verify -> act ->
+Eleven fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -22,7 +22,10 @@ by the restricted-origin policy; local navigation still works), and
 `form-keyboard` (Tab/Shift+Tab traversal, Enter toggle, radio group
 stop, select value + disabled-option refusal, Escape blur), and
 `navigation-history` (cross-origin link denied, link + form-submit
-navigation, back/forward/reload across documents, bound no-op). The
+navigation, back/forward/reload across documents, bound no-op), and
+`scroll-into-view` (password scroll refused, center alignment through
+nested containers, end alignment in the document, actionable+visible
+without focus change). The
 benchmark session is restricted to the fixture origin in policy and
 in the renderer's network client, so encoded or JS-constructed
 external URLs cannot leave the fixture either.
@@ -38,7 +41,10 @@ The scorecard prints one JSON line per fixture plus a summary:
 steps, actions, epoch range, initial/final frame hashes, PNG diff
 percent between the initial and final frames, layout-box accuracy
 against the baseline boxes, taint flags, redaction count, and
-capture / hit-test latency p95. Deterministic fields must match each
+capture / hit-test latency p95 with its sample count, the binary's
+`build_profile` (debug/release), and `final_frame_verified` (provenance
+present, epoch pair and viewport matching the final snapshot, sampled
+recaptures reproducing the final hash). Deterministic fields must match each
 fixture's committed `baseline.json` in both directions — a regression
 and an unexpected improvement both fail. Latency is reported, never
 gated. Promote a baseline only explicitly, after reviewing the diff:

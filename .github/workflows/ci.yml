@@ -103,5 +103,15 @@ jobs:
           cargo build --quiet -p browser_shell -p tab_renderer --locked
           ./target/debug/browser_shell --headless --benchmark --corpus tests/corpus
 
+      # Release-profile corpus benchmark (ADR-0083): the
+      # same baseline gate as the debug run above, with
+      # capture/hit-test p95 reported under
+      # build_profile=release. Latency is reported, never
+      # threshold-gated: CI machines vary.
+      - name: Corpus benchmark release (gate, p95 reported)
+        run: |
+          cargo build --release --quiet -p browser_shell -p tab_renderer --locked
+          ./target/release/browser_shell --headless --benchmark --corpus tests/corpus
+
       - name: Build workspace
         run: cargo build --workspace --locked
