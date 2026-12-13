@@ -75,21 +75,31 @@ the protected file on every run.
 4. **CI format isolation without restore.** Stable
    rustfmt's `ignore` key is nightly-only, so
    `rustfmt.toml` cannot exclude the redteam file on the
-   pinned toolchain. `scripts/fmt_check.sh` is the gate
-   locally and in CI: `cargo fmt --all --exclude
-   ai_bridge -- --check`, then `rustfmt --check` over
-   every tracked `ai_bridge` source except
-   `crates/ai_bridge/tests/redteam_security.rs`. The
-   protected file is never formatted, restored, or
-   touched; its bytes are unchanged.
+   pinned toolchain, and `cargo fmt` has no `--exclude`
+   flag. `scripts/fmt_check.sh` is the gate locally and in
+   CI: it runs `rustfmt --edition 2021 --check` over every
+   tracked `.rs` file in the workspace except
+   `crates/ai_bridge/tests/redteam_security.rs` (excluded
+   via a git pathspec). The protected file is never
+   formatted, restored, or touched; its bytes are
+   unchanged.
 
 ## Consequences
 
 - The subagent's stuck-loop streak counts a fully
   unchanged epoch pair, so legitimate scroll actions no
-  longer look like a frozen page; diffs still key on
-  `DomEpoch`, and a layout-only change re-observes with a
-  full snapshot.
+  longer look like a frozen page; a layout-only change
+  re-observes with a full snapshot.
+- Epoch-advance notifications invalidate the live
+  snapshot's content (`content_valid: false`, nodes and
+  geometry cleared) instead of relabeling stale content
+  with the new pair; the reader loop is the single,
+  monotonic publication path, so a delayed duplicate can
+  never roll either epoch half back. Diffs are bound to
+  the full pair: the request names the base pair and the
+  response names the destination pair, which must equal
+  the observation being presented or the caller falls
+  back to a full snapshot (Dot review, PR #86).
 - Any future paint-affecting state (transforms,
   animations, sticky thresholds) must advance
   `LayoutPaintEpoch` at commit, or stale geometry can
