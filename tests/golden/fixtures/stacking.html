@@ -10,11 +10,11 @@ body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
 p { font-size: 15px; margin: 0; color: #222222; }
 .light { color: #ffffff; }
 </style></head><body>
-<div class="stage">
-<div class="neg"><p>Negative z</p></div>
-<div class="flow"><p>In-flow block</p></div>
-<div class="pos"><p>Positive z</p></div>
+<div class="stage" data-oracle="stage">
+<div class="neg" data-oracle="neg"><p>Negative z</p></div>
+<div class="flow" data-oracle="flow"><p>In-flow block</p></div>
+<div class="pos" data-oracle="pos"><p>Positive z</p></div>
 </div>
-<div class="trap"><p>Opacity trap</p><div class="inner"><p class="light">Trapped z 999</p></div></div>
-<div class="over"><p class="light">Outside z 1</p></div>
+<div class="trap" data-oracle="trap"><p>Opacity trap</p><div class="inner" data-oracle="inner"><p class="light">Trapped z 999</p></div></div>
+<div class="over" data-oracle="over"><p class="light">Outside z 1</p></div>
 </body></html>

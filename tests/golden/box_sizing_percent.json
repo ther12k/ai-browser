@@ -1,0 +1,48 @@
+{
+  "fixture": "box_sizing_percent",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "2030a3d4434e8f74ce2dcb950f75d9039c3913f840adb2cf2ad0aa3658eaaa5a",
+  "rgba_sha256": "e50b863f36462e47833d3b37ea5613291e76825645f485f8fe3c4f3aa40bd1c3",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "width 50%, content-box",
+      "x": 25.0,
+      "y": 25.0,
+      "width": 400.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "width 50%, border-box",
+      "x": 25.0,
+      "y": 135.0,
+      "width": 350.0,
+      "height": 19.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "height 25%",
+      "x": 25.0,
+      "y": 245.0,
+      "width": 200.0,
+      "height": 19.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "negative margin",
+      "x": -5.0,
+      "y": 385.0,
+      "width": 200.0,
+      "height": 19.0
+    }
+  ],
+  "snapshot": "1 Text \"width 50%, content-box\" 25.0,25.0 400.0x19.0 actionable=false occluded_by=-\n2 Text \"width 50%, border-box\" 25.0,135.0 350.0x19.0 actionable=false occluded_by=-\n3 Text \"height 25%\" 25.0,245.0 200.0x19.0 actionable=false occluded_by=-\n4 Text \"negative margin\" -5.0,385.0 200.0x19.0 actionable=false occluded_by=-"
+}

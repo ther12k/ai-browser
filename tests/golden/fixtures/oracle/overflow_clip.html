@@ -1,0 +1,30 @@
+<!DOCTYPE html><html><head><title>Overflow Clip</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.stage { position: relative; width: 900px; height: 520px; margin: 32px; background-color: #ffffff; border: 2px solid #8899aa; }
+.clipper { position: absolute; left: 36px; top: 36px; width: 300px; height: 180px; padding: 16px; overflow: hidden; background-color: #dde8f5; border: 4px solid #3366aa; }
+.wide { width: 520px; height: 64px; background-color: #cc3333; }
+.tall { width: 180px; height: 260px; background-color: #339966; }
+.escape-stage { position: absolute; left: 460px; top: 36px; width: 380px; height: 180px; background-color: #fff4dd; border: 2px dashed #aa8833; }
+.static-clipper { width: 140px; height: 110px; margin: 18px; overflow: hidden; background-color: #f3e2e2; border: 3px solid #aa4444; }
+.escaped { position: absolute; left: 240px; top: 54px; width: 110px; height: 64px; background-color: #7a3fa0; }
+.axis { position: absolute; left: 36px; top: 300px; width: 300px; height: 90px; overflow-x: clip; overflow-y: visible; background-color: #e8f5e2; border: 3px solid #558844; }
+.axis-child { width: 520px; height: 150px; background-color: #e08a2e; }
+p { font-size: 15px; margin: 0; color: #222222; }
+.light { color: #ffffff; }
+</style></head><body>
+<div class="stage" data-oracle="stage">
+<div class="clipper" data-oracle="clipper">
+<div class="wide" data-oracle="wide"><p class="light">Wide child clipped at padding box edge</p></div>
+<div class="tall" data-oracle="tall"><p class="light">Tall child clipped below</p></div>
+</div>
+<div class="escape-stage">
+<div class="static-clipper" data-oracle="static-clipper">
+<p>Static clipper</p>
+<div class="escaped" data-oracle="escaped"><p class="light">Escaped badge</p></div>
+</div>
+</div>
+<div class="axis" data-oracle="axis">
+<div class="axis-child" data-oracle="axis-child"><p class="light">X clipped, Y spills</p></div>
+</div>
+</div>
+</body></html>

@@ -82,6 +82,7 @@ mod tests {
             style: style_visible(),
             paint: PaintStyle::default(),
             is_text: false,
+            oracle_id: None,
         }
     }
 

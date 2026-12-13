@@ -2,8 +2,8 @@ use crate::actionability::{
     check_actionability_budgeted, Actionability, ActionabilityWorkBudget, HitTestIndex,
 };
 use crate::paint_order::{
-    build_paint_list, classify_visibility, LayoutBox, LayoutBoxId, LayoutTree, PaintStyle,
-    PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
+    build_paint_list, classify_visibility, sanitize_oracle_id, LayoutBox, LayoutBoxId, LayoutTree,
+    PaintStyle, PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
 };
 use crate::style_parser::{
     cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
@@ -71,6 +71,37 @@ fn resolve_node_style(
     };
     let display_none = parsed.display == DisplayValue::None || hidden_attr;
     (resolve_style(parsed, parent_resolved), display_none)
+}
+
+/// Style for the anonymous line container that stands in
+/// for an inline formatting context (ADR-0066). This is
+/// the one `taffy::Style::DEFAULT` construction outside
+/// `to_taffy_style`, and it is safe only because the
+/// wrapper is not an element: it has no authored size,
+/// padding, border, or margin, so `box_sizing` has
+/// nothing to size — `BorderBox` and `ContentBox` lay the
+/// children out identically. The unit test pins those
+/// zero/auto fields; giving the wrapper padding, border,
+/// or an explicit size must revisit this choice instead
+/// of silently changing the children's box model
+/// (ADR-0071). Baseline alignment is not promised
+/// (flex-start); text-align on the block container shifts
+/// the whole line.
+fn anonymous_line_container_style(
+    text_align: Option<crate::style_parser::TextAlignValue>,
+) -> taffy::Style {
+    let mut wrapper = taffy::Style::DEFAULT;
+    wrapper.display = taffy::Display::Flex;
+    wrapper.flex_direction = taffy::FlexDirection::Row;
+    wrapper.flex_wrap = taffy::FlexWrap::Wrap;
+    wrapper.align_items = Some(taffy::AlignItems::FlexStart);
+    wrapper.justify_content = Some(match text_align {
+        Some(crate::style_parser::TextAlignValue::Center) => taffy::JustifyContent::Center,
+        Some(crate::style_parser::TextAlignValue::Right) => taffy::JustifyContent::FlexEnd,
+        _ => taffy::JustifyContent::FlexStart,
+    });
+    wrapper.box_sizing = taffy::BoxSizing::BorderBox;
+    wrapper
 }
 
 impl SemanticExtractor {
@@ -454,25 +485,10 @@ impl SemanticExtractor {
                                     false,
                                 ));
                             }
-                            // Anonymous line container. Baseline
-                            // alignment is not promised (flex-start);
-                            // text-align on the block container
-                            // shifts the whole line.
-                            let mut wrapper = taffy::Style::DEFAULT;
-                            wrapper.display = taffy::Display::Flex;
-                            wrapper.flex_direction = taffy::FlexDirection::Row;
-                            wrapper.flex_wrap = taffy::FlexWrap::Wrap;
-                            wrapper.align_items = Some(taffy::AlignItems::FlexStart);
-                            wrapper.justify_content = Some(match res.parsed.text_align {
-                                Some(crate::style_parser::TextAlignValue::Center) => {
-                                    taffy::JustifyContent::Center
-                                }
-                                Some(crate::style_parser::TextAlignValue::Right) => {
-                                    taffy::JustifyContent::FlexEnd
-                                }
-                                _ => taffy::JustifyContent::FlexStart,
-                            });
-                            wrapper.box_sizing = taffy::BoxSizing::BorderBox;
+                            // Anonymous line container (see
+                            // `anonymous_line_container_style` for
+                            // why its box-sizing choice is inert).
+                            let wrapper = anonymous_line_container_style(res.parsed.text_align);
                             let wrapper_id = taffy
                                 .new_with_children(wrapper, &line_children)
                                 .expect("taffy line container creation");
@@ -534,7 +550,17 @@ impl SemanticExtractor {
             } else if children.is_empty() {
                 // Sized leaf elements with no explicit size and no children
                 // (e.g. an empty <button> or <input>) get a usable default
-                // instead of collapsing to 0x0.
+                // instead of collapsing to 0x0. The 120x36
+                // override is a CSS width/height value, not
+                // a border-box promise: it is written into
+                // `style.size` after `to_taffy_style`, so the
+                // element's own `box-sizing` still applies —
+                // `content-box` (the initial) adds authored
+                // padding/border on top of 120x36, while
+                // `border-box` keeps the border box at
+                // 120x36. ADR-0071 locks that semantics with
+                // tests; intrinsic control sizing replaces
+                // the numbers themselves in a later step.
                 let is_interactive = matches!(
                     node.role,
                     Some(
@@ -909,11 +935,30 @@ impl SemanticExtractor {
                 has_default_fill,
                 is_replaced,
                 aria_label,
+                oracle_id,
             ) = match &node.kind {
-                NodeKind::Document => {
-                    (String::new(), None, false, false, false, false, false, None)
-                }
-                NodeKind::Text(t) => (t.clone(), None, false, false, false, false, false, None),
+                NodeKind::Document => (
+                    String::new(),
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                ),
+                NodeKind::Text(t) => (
+                    t.clone(),
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                ),
                 NodeKind::Element { tag, attrs } => {
                     let name = attrs
                         .get("aria-label")
@@ -952,6 +997,14 @@ impl SemanticExtractor {
                         )
                     );
                     let replaced = matches!(tag.as_str(), "img" | "canvas" | "video");
+                    // Oracle identity only (ADR-0071):
+                    // sanitized here, at the one place the
+                    // attribute is read, so no other
+                    // attribute and no unsanitized value can
+                    // reach `LayoutBox`.
+                    let oracle = attrs
+                        .get("data-oracle")
+                        .and_then(|raw| sanitize_oracle_id(raw));
                     (
                         name,
                         href,
@@ -961,6 +1014,7 @@ impl SemanticExtractor {
                         default_fill,
                         replaced,
                         attrs.get("aria-label").cloned(),
+                        oracle,
                     )
                 }
             };
@@ -1167,6 +1221,7 @@ impl SemanticExtractor {
                 style,
                 paint,
                 is_text: matches!(node.kind, NodeKind::Text(_)),
+                oracle_id,
             });
         }
 
@@ -1747,5 +1802,113 @@ mod tests {
                 .all(|n| !n.actionable && n.occluded_by.is_none()),
             "unverified entries are non-actionable with no claimed blocker"
         );
+    }
+
+    #[test]
+    fn anonymous_line_container_has_no_box_model_inputs() {
+        // ADR-0071: the wrapper's BorderBox is inert only
+        // while it carries no size/padding/border/margin. Pin
+        // those fields so a future wrapper change cannot
+        // silently alter inline children's box model.
+        let style = anonymous_line_container_style(None);
+        assert_eq!(style.box_sizing, taffy::BoxSizing::BorderBox);
+        assert_eq!(style.size.width, taffy::Dimension::Auto);
+        assert_eq!(style.size.height, taffy::Dimension::Auto);
+        for side in [
+            style.margin.top,
+            style.margin.right,
+            style.margin.bottom,
+            style.margin.left,
+        ] {
+            assert_eq!(side, taffy::LengthPercentageAuto::Length(0.0));
+        }
+        for side in [
+            style.padding.top,
+            style.padding.right,
+            style.padding.bottom,
+            style.padding.left,
+            style.border.top,
+            style.border.right,
+            style.border.bottom,
+            style.border.left,
+        ] {
+            assert_eq!(side, taffy::LengthPercentage::Length(0.0));
+        }
+    }
+
+    #[test]
+    fn inline_padded_children_keep_content_box_geometry_in_line_container() {
+        // Two inline-block spans inside the anonymous line
+        // container: content-box width 100 + padding 20 +
+        // border 4 = 124 each, second starts at x=124.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<div style=\"width:400px\"><span style=\"display:inline-block; width:100px; height:40px; padding:10px; border:2px solid #000000\"></span><span style=\"display:inline-block; width:100px; height:40px; padding:10px; border:2px solid #000000\"></span></div>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let mut spans: Vec<Rect> = tree
+            .boxes
+            .iter()
+            .filter(|b| (b.border_box.width - 124.0).abs() < 0.01)
+            .map(|b| b.border_box)
+            .collect();
+        spans.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        assert_eq!(spans.len(), 2, "both spans laid out: {spans:?}");
+        assert!((spans[0].x - 0.0).abs() < 0.01, "first at {spans:?}");
+        assert!((spans[1].x - 124.0).abs() < 0.01, "second at {spans:?}");
+        assert!((spans[0].height - 64.0).abs() < 0.01);
+    }
+
+    fn empty_button_border_box(box_sizing: &str) -> Rect {
+        let html = format!(
+            "<button style=\"display:block; padding:10px; border:2px solid #000000; box-sizing:{box_sizing}\"></button>"
+        );
+        let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        tree.boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .expect("button box")
+            .border_box
+    }
+
+    #[test]
+    fn empty_leaf_default_size_is_content_box_by_default() {
+        // ADR-0071: the 120x36 leaf override is a CSS
+        // width/height value. Initial content-box adds
+        // padding (20) and border (4) on top.
+        let rect = empty_button_border_box("content-box");
+        assert!((rect.width - 144.0).abs() < 0.01, "width {rect:?}");
+        assert!((rect.height - 60.0).abs() < 0.01, "height {rect:?}");
+    }
+
+    #[test]
+    fn empty_leaf_default_size_respects_border_box() {
+        // Same override under border-box: the border box
+        // itself is 120x36, padding/border inside it.
+        let rect = empty_button_border_box("border-box");
+        assert!((rect.width - 120.0).abs() < 0.01, "width {rect:?}");
+        assert!((rect.height - 36.0).abs() < 0.01, "height {rect:?}");
+    }
+
+    #[test]
+    fn oracle_id_is_carried_only_when_sanitized() {
+        // Valid fixture id survives; uppercase/space and
+        // overlong page-controlled values are dropped, not
+        // truncated into a plausible-looking id.
+        let long = "a".repeat(65);
+        let html = format!(
+            "<div data-oracle=\"good-id_1\" style=\"width:10px; height:10px\"></div>\
+             <div data-oracle=\"Bad Id!\" style=\"width:10px; height:10px\"></div>\
+             <div data-oracle=\"{long}\" style=\"width:10px; height:10px\"></div>"
+        );
+        let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let ids: Vec<&str> = tree
+            .boxes
+            .iter()
+            .filter_map(|b| b.oracle_id.as_deref())
+            .collect();
+        assert_eq!(ids, ["good-id_1"]);
     }
 }

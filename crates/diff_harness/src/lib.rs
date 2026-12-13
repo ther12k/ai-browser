@@ -31,6 +31,8 @@ use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use serde::{Deserialize, Serialize};
 
+pub mod oracle;
+
 pub const GEOMETRY_TOLERANCE_PX: f32 = 4.0;
 
 /// Exact visual diff (PR5): implemented in
@@ -320,58 +322,11 @@ pub fn evaluate(actual: &RenderedFixture, baseline: &Baseline) -> GateReport {
     }
 }
 
-/// Chromium oracle (non-blocking): when a Chromium/Chrome
-/// binary is available, screenshot the same fixture file
-/// and report whether it produced a non-blank PNG. The
-/// golden gates above stay blocking either way; the oracle
-/// only adds a cross-engine sanity signal. Returns None
-/// when no browser binary is found.
-pub fn chromium_oracle(fixture_path: &std::path::Path) -> Option<Result<usize, String>> {
-    let bin = std::env::var_os("CHROMIUM_BIN")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| {
-            [
-                "chromium",
-                "chromium-browser",
-                "google-chrome",
-                "google-chrome-stable",
-            ]
-            .iter()
-            .find_map(|name| {
-                std::env::var_os("PATH").and_then(|paths| {
-                    std::env::split_paths(&paths)
-                        .map(|dir| dir.join(name))
-                        .find(|p| p.exists())
-                })
-            })
-        })?;
-    let out = std::env::temp_dir().join(format!("ai_browser_oracle_{}.png", std::process::id()));
-    let status = std::process::Command::new(&bin)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--hide-scrollbars",
-            "--window-size=1280,720",
-            &format!("--screenshot={}", out.display()),
-            &format!("file://{}", fixture_path.display()),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    Some(match status {
-        Ok(s) if s.success() => std::fs::read(&out)
-            .map_err(|err| format!("oracle screenshot unreadable: {err}"))
-            .and_then(|bytes| match png_is_nonblank(&bytes) {
-                Ok(true) => Ok(bytes.len()),
-                Ok(false) => Err("oracle screenshot is blank".to_string()),
-                Err(err) => Err(err),
-            }),
-        Ok(s) => Err(format!("chromium oracle exited with {s}")),
-        Err(err) => Err(format!("chromium oracle spawn failed: {err}")),
-    })
-}
+// The Chromium differential oracle lives in
+// [`oracle`]: a structural layout-box comparison
+// (ADR-0071), not the screenshot-nonblank check this
+// module used to run. `png_is_nonblank` below remains
+// as its pixel sanity signal.
 
 /// Decode a PNG and report whether any pixel differs from
 /// the first. Stride comes from the decoded color type —

@@ -1,0 +1,17 @@
+<!DOCTYPE html><html><head><title>Box Sizing Percent</title><style>
+body { margin: 0; font-family: sans-serif; }
+.parent { width: 800px; height: 400px; margin: 0; background-color: #f4f6f8; }
+.child { margin: 0; padding: 20px; border: 5px solid #3366aa; background-color: #dde8f5; }
+.percent-content { width: 50%; height: 60px; }
+.percent-border { box-sizing: border-box; width: 50%; height: 110px; }
+.percent-height { width: 200px; height: 25%; }
+.negative-margin { width: 200px; height: 40px; margin-left: -20px; padding: 10px; }
+p { font-size: 15px; margin: 0; color: #222222; }
+</style></head><body>
+<div class="parent" data-oracle="parent">
+<div class="child percent-content" data-oracle="percent-content"><p>width 50%, content-box</p></div>
+<div class="child percent-border" data-oracle="percent-border"><p>width 50%, border-box</p></div>
+<div class="child percent-height" data-oracle="percent-height"><p>height 25%</p></div>
+<div class="child negative-margin" data-oracle="negative-margin"><p>negative margin</p></div>
+</div>
+</body></html>

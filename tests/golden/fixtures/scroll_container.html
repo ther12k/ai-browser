@@ -7,14 +7,14 @@ body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
 p { font-size: 15px; margin: 0; color: #222222; }
 button { width: 160px; height: 40px; font-size: 15px; }
 </style></head><body>
-<div class="feed" aria-label="Feed">
-<div class="item"><p>Feed item one</p></div>
-<div class="item item-alt"><p>Feed item two</p></div>
+<div class="feed" data-oracle="feed" aria-label="Feed">
+<div class="item" data-oracle="feed-item-1"><p>Feed item one</p></div>
+<div class="item item-alt" data-oracle="feed-item-2"><p>Feed item two</p></div>
 <div class="item"><p>Feed item three partly clipped</p></div>
 <div class="item item-alt"><p>Feed item four below fold</p></div>
 <button>Load more</button>
 </div>
-<div class="side">
+<div class="side" data-oracle="side">
 <p>Side panel is overflow hidden, not scrollable.</p>
 <div class="item"><p>Panel item one</p></div>
 <div class="item item-alt"><p>Panel item two</p></div>

@@ -73,9 +73,14 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      # The Chromium differential oracle is a required gate
-      # in CI (locally it stays optional): a skipped oracle
-      # must not pass silently before layout work.
+      # The structural layout-box oracle vs Chromium
+      # (ADR-0071) is a required gate in CI (locally it
+      # stays an explicit SKIPPED without the env var): a
+      # skipped or failing oracle must not pass silently.
+      # It runs every registered fixture (>=10), prints a
+      # numeric JSON scorecard per fixture plus a summary
+      # (fixture count, threshold, worst-case delta) to
+      # this log, and writes target/oracle-scorecard.json.
       - name: Chromium oracle differential (gate)
         env:
           AI_BROWSER_REQUIRE_CHROMIUM_ORACLE: "1"
@@ -83,7 +88,7 @@ jobs:
           CHROMIUM_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           echo "chromium binary: ${CHROMIUM_BIN:-none}"
           export CHROMIUM_BIN
-          scripts/agent_visual_verify.sh centered_card
+          cargo run --quiet -p diff_harness --bin agent_visual_verify -- --oracle-all
 
       - name: Build workspace
         run: cargo build --workspace --locked
