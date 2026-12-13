@@ -43,7 +43,10 @@ Tab/Shift+Tab/Enter/Escape, content-box raster, corpus.
    identity (tag/role, accessible name, href/type/name/
    value/checked/disabled, submit overrides, enclosing
    form identity/action/method and its submittable-field
-   fingerprint) and re-checks it after keydown and
+   fingerprint plus the exact submitted data set from
+   the one shared `dom_css::form_data_entries`
+   collector that GET submission also serializes) and
+   re-checks it after keydown and
    again before any navigation, so handlers cannot
    retarget the approval. Tab/Shift+Tab/Escape
    auto-allow off password.

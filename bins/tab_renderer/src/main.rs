@@ -201,6 +201,12 @@ struct FormIdentity {
     /// Password values are excluded (never submitted);
     /// their name/type/disabled still fingerprint.
     fields: Vec<FormFieldIdentity>,
+    /// The exact submitted data set from the ONE
+    /// shared collector (Dot #105 loop3 P2) — same
+    /// entries GET submission serializes, so textarea
+    /// text fallback and select absent-vs-empty are
+    /// represented exactly, not approximated.
+    submitted: Vec<(usize, String, String)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1215,6 +1221,12 @@ impl RendererState {
                     action: self.doc.get_attribute(id, "action"),
                     method: self.doc.get_attribute(id, "method"),
                     fields: self.form_fields_fingerprint(id),
+                    submitted: self
+                        .doc
+                        .form_data_entries(id)
+                        .into_iter()
+                        .map(|e| (e.node.0, e.name, e.value))
+                        .collect(),
                 });
                 break;
             }
@@ -2088,7 +2100,18 @@ impl RendererState {
                                 }
                             }
                         }
-                        current == *identity
+                        // Focused toggle's intended flip
+                        // also changes its submitted entry;
+                        // normalise that one node out of
+                        // both data sets.
+                        let mut observed = identity.clone();
+                        if let Some(form) = &mut current.form {
+                            form.submitted.retain(|(node, _, _)| *node != dom_id.0);
+                        }
+                        if let Some(form) = &mut observed.form {
+                            form.submitted.retain(|(node, _, _)| *node != dom_id.0);
+                        }
+                        current == observed
                     });
                 if !unchanged {
                     self.relayout_and_commit();
@@ -4817,6 +4840,55 @@ mod tests {
                 !state.doc.url.contains("other.test"),
                 "{name}: must not navigate, url {}",
                 state.doc.url
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_submitted_dataset_textarea_and_select_empty_swaps_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 loop3 P2: fingerprint = shared
+        // submitted data set. Keydown rewriting a
+        // textarea's text (fallback value) or turning a
+        // no-enabled-option select (no entry) into an
+        // enabled empty-value select (name=) must refuse.
+        for (name, html) in [
+            (
+                "keydown_textarea_text_swap",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <textarea id=\"note\" name=\"note\" aria-label=\"Note\">safe</textarea></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('note').setText('999'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+            (
+                "keydown_select_absent_to_empty",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <select id=\"s\" name=\"s\" aria-label=\"S\"><option id=\"o\" value=\"\" disabled>None</option></select></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('o').removeAttribute('disabled'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+        ] {
+            let (mut state, mut stream, shm_dir) = state_with_html(name, html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to target");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no submit may fire"
             );
             drop(state);
             let _ = std::fs::remove_dir_all(&shm_dir);

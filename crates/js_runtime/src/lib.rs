@@ -937,84 +937,14 @@ impl JsRuntime {
     /// exclude `type="password"` inputs unconditionally, include every
     /// other named input.)
     fn form_query_string(&self, doc: &Document, form_id: DomNodeId) -> String {
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        // Depth-first pre-order walk = document order (bug
-        // #52): a nested earlier field serializes before a
-        // later direct field. Steps bounded by arena size so
-        // a corrupted children cycle terminates.
-        let mut stack: Vec<DomNodeId> = doc.get(form_id).children.iter().rev().copied().collect();
-        let mut steps = 0usize;
-        while let Some(id) = stack.pop() {
-            steps += 1;
-            if steps > doc.nodes.len() {
-                break;
-            }
-            if id.0 >= doc.nodes.len() {
-                continue;
-            }
-            let children = doc.get(id).children.clone();
-            if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
-                if tag == "input" || tag == "textarea" || tag == "select" {
-                    let is_password = attrs
-                        .get("type")
-                        .map(|t| t.as_str() == "password")
-                        .unwrap_or(false);
-                    // Disabled controls are not submitted
-                    // (HTML form data set rule, ADR-0073),
-                    // including via a disabled fieldset;
-                    // readonly controls are submitted.
-                    let unchecked_toggle = tag == "input"
-                        && matches!(
-                            attrs.get("type").map(|t| t.to_ascii_lowercase()).as_deref(),
-                            Some("checkbox" | "radio")
-                        )
-                        && doc.get(id).checked != Some(true);
-                    if !is_password && !unchecked_toggle && !doc.is_disabled(id) {
-                        if let Some(name) = attrs.get("name") {
-                            if !name.is_empty() {
-                                // <input> values come from the `value`
-                                // attribute; a <textarea>'s value is its
-                                // text content (the parser stores no
-                                // `value` attribute for it).
-                                // A select submits its derived
-                                // value (selected / first enabled
-                                // option), never a stale stored
-                                // value or empty default.
-                                // A select with no enabled
-                                // option contributes no entry
-                                // (an enabled empty-value
-                                // option still submits name=).
-                                if tag == "select"
-                                    && !doc
-                                        .select_options(id)
-                                        .iter()
-                                        .any(|(_, _, disabled, _)| !disabled)
-                                {
-                                    continue;
-                                }
-                                let value = if tag == "select" {
-                                    doc.select_value(id)
-                                } else {
-                                    doc.get(id).value.clone().unwrap_or_else(|| {
-                                        if tag == "textarea" {
-                                            doc.inner_text(id)
-                                        } else {
-                                            String::new()
-                                        }
-                                    })
-                                };
-                                pairs.push((name.clone(), value));
-                            }
-                        }
-                    }
-                }
-            }
-            // Push children reversed so they pop in document order.
-            stack.extend(children.iter().rev().copied());
-        }
+        // Dot #105 loop3 P2: serialize the ONE shared
+        // collector (dom_css::form_data_entries) that
+        // the renderer also fingerprints for Enter
+        // authorization — submission and approval can
+        // never disagree about the data set.
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for (name, value) in &pairs {
-            serializer.append_pair(name, value);
+        for entry in doc.form_data_entries(form_id) {
+            serializer.append_pair(&entry.name, &entry.value);
         }
         serializer.finish()
     }
