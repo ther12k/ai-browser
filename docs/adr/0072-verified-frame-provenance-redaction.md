@@ -54,12 +54,16 @@ or task origin. ADR-0070 supplied the missing
    `check_visual_honesty`, same thresholds — not weakened),
    password fields, and `aria-hidden` boxes with painted
    geometry produce a viewport region after scroll +
-   ancestor clipping, quantized outward to a fixed
-   16px grid with a minimum mask size (the mask must not
-   trace the tainted element's exact geometry, hence
-   secret length), overlap-merged via a spatial grid
-   over at most 1024 candidates (over-cap fails closed
-   to the whole viewport), canonically sorted by
+   ancestor clipping, quantized outward to a coarse
+   fixed mask (64px origin grid, width in whole 256px
+   buckets, height in 64px rows — loop 2: the 16px grid
+   still leaked automatic/inline/wrapping geometry;
+   secret swaps now produce the identical mask, pinned
+   by tests), overlap-merged via a spatial grid over at
+   most 1024 candidates with merged-away IDs removed
+   from the index and an explicit work budget (over-cap
+   or over-budget fails closed to the whole viewport),
+   canonically sorted by
    `(y, x, height, width)`. `display:none` /
    `visibility:hidden` paint nothing, so they set flags
    without regions. Flags are document-level facts at the
@@ -145,4 +149,10 @@ or task origin. ADR-0070 supplied the missing
   `NonceFramer`, `TaintFilter` thresholds,
   `DomEpoch`/`LayoutPaintEpoch`, or the
   `js_runtime`-only-in-`tab_renderer` rule.
-- 27 new tests; workspace 497 -> 524 tests.
+- Loop 2 (Dot 89/100): one shared actual-PNG
+  verification path (`verify_provenanced_capture` —
+  dimensions + checksum + decode) for every capture
+  consumer including headless; explicit default-port
+  origins (`https://host:443`, `http://host:80`)
+  refused as non-canonical.
+- 31 new tests; workspace 497 -> 528 tests.

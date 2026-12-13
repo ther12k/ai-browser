@@ -32,11 +32,16 @@ move to a release section when merged via PR.
   origin and the cross-origin flag is contract-only.
   Receive-side binding ties the reply to the exact
   request (viewport, raw epoch, PNG dimensions vs
-  raster scale). 27 new tests (incl. 3 append-only
-  redteam: secret swap changes neither PNG nor
-  provenance, tainted overlay redacted + target
+  raster scale). Loop 2: shared actual-PNG
+  verification for all capture consumers (headless
+  included), coarse mask buckets (64px origin / 256px
+  width / 64px rows, secret-swap identical), merge
+  work budget + stale-ID cleanup, explicit
+  default-port origins refused. 31 new tests (incl. 3
+  append-only redteam: secret swap changes neither PNG
+  nor provenance, tainted overlay redacted + target
   non-actionable, forged origin hard-denied);
-  workspace 497 -> 524 tests.
+  workspace 497 -> 528 tests.
 - Box-sizing bridge locked + structural layout-box
   oracle vs Chromium (step 2, ADR-0071):
   `to_taffy_style` is the only element-style path
