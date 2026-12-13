@@ -40,6 +40,34 @@ move to a release section when merged via PR.
   headless parser, 3 real-renderer E2E incl.
   determinism and corrupted-expectation failure);
   workspace 558 -> 574 tests.
+- Corpus benchmark hardening (Dot #90 loop 1, ADR-0074
+  amendment): offline isolation is now runtime-enforced
+  — `SessionPolicy::restricted_origin` hard-denies
+  navigate/link-click off the fixture origin (no
+  confirmation override; cross-origin fixture now expects
+  `policy_denied`), the renderer spawns with
+  `AI_BROWSER_ALLOWED_ORIGIN` restricting its network
+  client (fetch + redirect hops, proxies off, userinfo
+  refused, invalid origin fails startup), and the
+  sanitizer decodes entity/percent/JS-escape/concat URL
+  spellings and refuses dynamic network APIs. Baseline
+  honesty: `layout_box_max_delta_px` gated vs tolerance
+  and baseline, extra/duplicate boxes lower accuracy,
+  empty expected boxes score 0 and fail, >64 boxes is an
+  explicit failure instead of silent truncation, promote
+  is atomic. Resource caps bind during enumeration
+  (entry budget, 32 files/fixture, symlink refusal) and
+  before reads (`take`-capped task/baseline/server/
+  sanitizer reads); timeout cleanup of the shm directory
+  and confirmation responder is RAII. The task viewport
+  is bound in the renderer before navigating and verified
+  on every snapshot and capture provenance. Two baselines
+  promoted after review (occluded-overlay, scroll-list:
+  one box width 848 -> 728px, the true 800px-viewport
+  geometry; frames/steps unchanged). 9 new tests
+  (net restricted-client, policy restricted-origin, 6
+  corpus unit, timeout-cleanup E2E); workspace 574 ->
+  583 tests.
 - Form controls end-to-end (step 4, ADR-0073):
   `button`, text-like `input`, `textarea`, and `a[href]`
   get a narrow UA style tier below author cascade,

@@ -1,6 +1,6 @@
 # ADR-0074: Sanitized offline corpus + scripted observe-verify-act-verify benchmark
 
-Status: accepted (step 5 of the Gemini sequence, PR #89 scope)
+Status: accepted (step 5 of the Gemini sequence, PR #90)
 Date: 2026-12-13
 
 ## Context
@@ -36,7 +36,8 @@ surfacing as a vague agent failure later.
    high-impact confirmation, below-fold target absent
    from the snapshot, occluded click, hidden target
    absent, readonly typing, and cross-origin click and
-   navigate both requiring confirmation — so the corpus
+   navigate both hard-denied by the restricted-origin
+   policy — so the corpus
    is not a happy-path suite. No HTML is copied from a
    real site and all data is fictional.
 
@@ -129,6 +130,51 @@ surfacing as a vague agent failure later.
    runs the benchmark as its own gate step after the
    Chromium oracle, printing the JSON scorecard to the
    log.
+
+## Amendment — Dot review loop 1 (PR #90, 82/100)
+
+7. **Offline isolation is enforced at runtime, not only
+   scanned.** The sanitizer decodes HTML entities,
+   percent-encoding, and JS string escapes and scans a
+   string-concat-compacted variant, and refuses dynamic
+   network/navigation APIs (`fetch`, `XMLHttpRequest`,
+   `WebSocket`, `sendBeacon`, `eval`, `location` writes,
+   `window.open`, meta refresh, absolute form actions).
+   Behind it, two runtime guards bind the fixture
+   origin: `SessionPolicy::restricted_origin` hard-denies
+   navigate/link-click off-origin in policy (no
+   confirmation can approve it), and the renderer is
+   spawned with `AI_BROWSER_ALLOWED_ORIGIN`, restricting
+   its `TabNetworkClient` so every fetch and redirect
+   hop must stay on the fixture origin (proxies off,
+   userinfo refused, invalid origin fails startup).
+   JS/form/redirect navigation the sanitizer never saw
+   as text still cannot leave the fixture.
+8. **Baseline honesty.** `layout_box_max_delta_px` is
+   gated against the 2px tolerance and against the
+   recorded baseline value; extra/duplicate boxes lower
+   accuracy; an empty expected-box set scores 0 and
+   fails comparison and promotion; more than 64 named
+   boxes is an explicit failure, never a silent prefix.
+   Promotion writes atomically (temp file + rename).
+9. **Resource caps bind before work.** Corpus
+   enumeration runs on an entry budget with the
+   32-files-per-fixture cap enforced while walking;
+   fixture discovery caps during enumeration and refuses
+   symlinks; file reads are metadata-checked and
+   `take`-capped (task, baseline, fixture server,
+   sanitizer) with the total-bytes cap checked before
+   each read. Per-fixture timeout cleanup is RAII: the
+   shared-memory directory and confirmation responder
+   are removed/aborted on drop, including when the
+   timeout drops the run future mid-step.
+10. **Viewport is bound and verified.** The runner
+    resizes the renderer to the task viewport before
+    navigating, and every snapshot (initial, per-step,
+    final, latency samples) plus every capture's
+    provenance must name exactly that viewport —
+    geometry is never measured at the renderer default
+    and compared against an 800x600 baseline.
 
 ## Consequences
 
