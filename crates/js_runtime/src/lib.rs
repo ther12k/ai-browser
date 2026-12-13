@@ -145,6 +145,22 @@ pub enum SyntheticEvent {
     Change {
         target: AgentNodeId,
     },
+    /// Keyboard keydown on the focused target (ADR-0081):
+    /// bubbles like click, carries `key`/`shiftKey`, and
+    /// `preventDefault()` cancels the host default action
+    /// (focus move / activation / submit / dismiss).
+    /// Fire `input`/`change` without setting a value
+    /// (checkbox/radio toggle, ADR-0081): the checked
+    /// state already changed as the click default action.
+    Notify {
+        target: AgentNodeId,
+        event: &'static str,
+    },
+    KeyDown {
+        target: AgentNodeId,
+        key: &'static str,
+        shift: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -828,6 +844,43 @@ impl JsRuntime {
                     report.dom_mutated = true;
                 }
             }
+            SyntheticEvent::Notify { target, event } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if self.fire_simple_event(doc, dom_id, event) {
+                    report.dom_mutated = true;
+                }
+            }
+            SyntheticEvent::KeyDown { target, key, shift } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if let Some(handler) = doc.get_attribute(dom_id, "onkeydown") {
+                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &handler) {
+                        report.dom_mutated = report.dom_mutated || mutated;
+                    }
+                }
+                // keydown bubbles target -> ancestors, path
+                // snapshotted before handlers run (click rule).
+                let mut chain = vec![dom_id];
+                let mut cursor = doc.get(dom_id).parent;
+                while let Some(id) = cursor {
+                    if chain.len() > doc.nodes.len() {
+                        break;
+                    }
+                    chain.push(id);
+                    cursor = doc.get(id).parent;
+                }
+                for node in chain {
+                    if self.invoke_listeners_key(doc, node, "keydown", dom_id, Some((key, shift))) {
+                        report.dom_mutated = true;
+                    }
+                    if self.bridge.propagation_stopped.get() {
+                        break;
+                    }
+                }
+            }
             SyntheticEvent::Change { target } => {
                 let dom_id = doc
                     .lookup_agent_node(target)
@@ -884,58 +937,14 @@ impl JsRuntime {
     /// exclude `type="password"` inputs unconditionally, include every
     /// other named input.)
     fn form_query_string(&self, doc: &Document, form_id: DomNodeId) -> String {
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        // Depth-first pre-order walk = document order (bug
-        // #52): a nested earlier field serializes before a
-        // later direct field. Steps bounded by arena size so
-        // a corrupted children cycle terminates.
-        let mut stack: Vec<DomNodeId> = doc.get(form_id).children.iter().rev().copied().collect();
-        let mut steps = 0usize;
-        while let Some(id) = stack.pop() {
-            steps += 1;
-            if steps > doc.nodes.len() {
-                break;
-            }
-            if id.0 >= doc.nodes.len() {
-                continue;
-            }
-            let children = doc.get(id).children.clone();
-            if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
-                if tag == "input" || tag == "textarea" {
-                    let is_password = attrs
-                        .get("type")
-                        .map(|t| t.as_str() == "password")
-                        .unwrap_or(false);
-                    // Disabled controls are not submitted
-                    // (HTML form data set rule, ADR-0073),
-                    // including via a disabled fieldset;
-                    // readonly controls are submitted.
-                    if !is_password && !doc.is_disabled(id) {
-                        if let Some(name) = attrs.get("name") {
-                            if !name.is_empty() {
-                                // <input> values come from the `value`
-                                // attribute; a <textarea>'s value is its
-                                // text content (the parser stores no
-                                // `value` attribute for it).
-                                let value = doc.get(id).value.clone().unwrap_or_else(|| {
-                                    if tag == "textarea" {
-                                        doc.inner_text(id)
-                                    } else {
-                                        String::new()
-                                    }
-                                });
-                                pairs.push((name.clone(), value));
-                            }
-                        }
-                    }
-                }
-            }
-            // Push children reversed so they pop in document order.
-            stack.extend(children.iter().rev().copied());
-        }
+        // Dot #105 loop3 P2: serialize the ONE shared
+        // collector (dom_css::form_data_entries) that
+        // the renderer also fingerprints for Enter
+        // authorization — submission and approval can
+        // never disagree about the data set.
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for (name, value) in &pairs {
-            serializer.append_pair(name, value);
+        for entry in doc.form_data_entries(form_id) {
+            serializer.append_pair(&entry.name, &entry.value);
         }
         serializer.finish()
     }

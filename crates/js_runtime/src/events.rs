@@ -29,12 +29,15 @@ use crate::JsRuntime;
 /// is built per callback invocation; inline onclick/onsubmit handlers
 /// do not receive one (they keep the Task 20 `this`-binding and no
 /// event argument).
-pub(crate) fn build_event_object(
+/// Event object plus `KeyboardEvent.key` /
+/// `shiftKey` for keydown dispatch (ADR-0081).
+pub(crate) fn build_event_object_key(
     context: &mut Context,
     bridge: *const HostBridge,
     event_type: &str,
     target_handle: JsObject,
     current_target_handle: JsObject,
+    key: Option<(&str, bool)>,
 ) -> JsObject {
     // The `defaultPrevented` getter is built before the
     // `ObjectInitializer` borrows `context` mutably: it needs
@@ -70,6 +73,18 @@ pub(crate) fn build_event_object(
         JsValue::from(JsString::from(event_type)),
         Attribute::all(),
     );
+    if let Some((key, shift)) = key {
+        init.property(
+            js_string!("key"),
+            JsValue::from(JsString::from(key)),
+            Attribute::all(),
+        );
+        init.property(
+            js_string!("shiftKey"),
+            JsValue::from(shift),
+            Attribute::all(),
+        );
+    }
     init.property(
         js_string!("target"),
         JsValue::from(target_handle),
@@ -162,6 +177,17 @@ impl JsRuntime {
         event_type: &str,
         event_target: DomNodeId,
     ) -> bool {
+        self.invoke_listeners_key(doc, target, event_type, event_target, None)
+    }
+
+    pub(crate) fn invoke_listeners_key(
+        &mut self,
+        doc: &mut Document,
+        target: DomNodeId,
+        event_type: &str,
+        event_target: DomNodeId,
+        key: Option<(&str, bool)>,
+    ) -> bool {
         let registry_key = (target, event_type.to_string());
         let listeners = self
             .bridge
@@ -219,12 +245,13 @@ impl JsRuntime {
                 build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), event_target);
             let current_target_handle =
                 build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
-            let event = build_event_object(
+            let event = build_event_object_key(
                 &mut self.context,
                 Rc::as_ptr(&self.bridge),
                 event_type,
                 target_handle,
                 current_target_handle.clone(),
+                key,
             );
             if callback
                 .call(

@@ -342,13 +342,21 @@ fn build_display_list_inner(
         if matches!(b.role, Some(SemanticRole::Checkbox | SemanticRole::Radio))
             && b.checked == Some(true)
         {
-            let inset = (rect.width.min(rect.height) * 0.22).max(2.0);
+            // Marker stays inside the content box
+            // (ADR-0081), not the padding ring.
+            let content = RectF {
+                x: rect.x + (b.content_box.x - b.border_box.x).clamp(0.0, rect.width.max(0.0)),
+                y: rect.y + (b.content_box.y - b.border_box.y).clamp(0.0, rect.height.max(0.0)),
+                width: b.content_box.width.max(0.0),
+                height: b.content_box.height.max(0.0),
+            };
+            let inset = (content.width.min(content.height) * 0.22).max(1.0);
             item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: (rect.width - 2.0 * inset).max(0.0),
-                    height: (rect.height - 2.0 * inset).max(0.0),
+                    x: content.x + inset,
+                    y: content.y + inset,
+                    width: (content.width - 2.0 * inset).max(0.0),
+                    height: (content.height - 2.0 * inset).max(0.0),
                 },
                 color: if b.disabled {
                     dimmed(CHECKED_FILL)
@@ -356,7 +364,7 @@ fn build_display_list_inner(
                     CHECKED_FILL
                 },
                 radius: if matches!(b.role, Some(SemanticRole::Radio)) {
-                    rect.width.min(rect.height) / 2.0
+                    content.width.min(content.height) / 2.0
                 } else {
                     1.0
                 },
@@ -479,9 +487,22 @@ fn build_display_list_inner(
 
         // Select dropdown arrow (two stacked bars forming a
         // simple chevron substitute at small sizes).
-        if matches!(b.role, Some(SemanticRole::Select)) && rect.width > 24.0 {
-            let ax = rect.x + rect.width - 16.0;
-            let ay = rect.y + rect.height / 2.0 - 2.0;
+        // Arrow only when the content box fully contains
+        // it (8x4 plus symmetric 4px insets); undersized
+        // or asymmetric-padding selects paint no arrow
+        // rather than spilling into padding/border.
+        let arrow_inset_x = b.content_box.x - b.border_box.x;
+        let arrow_inset_y = b.content_box.y - b.border_box.y;
+        if matches!(b.role, Some(SemanticRole::Select))
+            && b.content_box.width >= 24.0
+            && b.content_box.height >= 8.0
+            && arrow_inset_x >= 0.0
+            && arrow_inset_y >= 0.0
+            && arrow_inset_x + b.content_box.width <= rect.width + 0.5
+            && arrow_inset_y + b.content_box.height <= rect.height + 0.5
+        {
+            let ax = rect.x + arrow_inset_x + b.content_box.width - 12.0;
+            let ay = rect.y + arrow_inset_y + (b.content_box.height - 4.0) / 2.0;
             item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
                     x: ax,
@@ -540,8 +561,13 @@ fn build_display_list_inner(
                     Some(v) => (v, false),
                     None => (b.placeholder.clone().unwrap_or_default(), true),
                 },
+                // Paint the selected option's label, not
+                // its submitted value (ADR-0081).
                 Some(SemanticRole::Select) => (
-                    b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()),
+                    b.control_label
+                        .clone()
+                        .or_else(|| b.raw_value.clone())
+                        .unwrap_or_else(|| b.raw_name.clone()),
                     false,
                 ),
                 // input[type=submit|button] has no text
@@ -641,6 +667,7 @@ fn build_display_list_inner(
             button_rect,
             ancestor_disabled,
             in_textarea,
+            in_select,
             button_content_inset,
         ) = {
             // Text inside a link paints link-coloured when the
@@ -655,6 +682,7 @@ fn build_display_list_inner(
             let mut button = None;
             let mut ancestor_disabled = false;
             let mut in_textarea = false;
+            let mut in_select = false;
             let mut button_content_inset = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             while let Some(pid) = parent {
                 let p = tree.get(pid);
@@ -680,6 +708,9 @@ fn build_display_list_inner(
                 if matches!(p.role, Some(SemanticRole::TextArea)) {
                     in_textarea = true;
                 }
+                if matches!(p.role, Some(SemanticRole::Select)) {
+                    in_select = true;
+                }
                 parent = p.parent;
             }
             (
@@ -689,13 +720,14 @@ fn build_display_list_inner(
                 button,
                 ancestor_disabled,
                 in_textarea,
+                in_select,
                 button_content_inset,
             )
         };
         // A textarea's text child is its value, which the
         // textarea box itself paints (multiline, clipped);
         // painting the child too would double-draw it.
-        if b.is_text && in_textarea {
+        if b.is_text && (in_textarea || in_select) {
             if !item_ops.is_empty() {
                 sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
                 ops.append(&mut item_ops);
@@ -954,6 +986,115 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn select_arrow_contained_or_absent_when_undersized_asymmetric() {
+        // Dot #105 P2: arrow bars stay inside the content
+        // box; undersized selects paint no arrow.
+        for (style, expect_arrow) in [
+            ("width:160px;height:36px", true),
+            ("width:20px;height:36px", false),
+            ("width:160px;height:6px", false),
+            ("width:160px;height:36px;padding-left:120px", true),
+        ] {
+            let html = format!(
+                "<div style=\"margin:60px\"><select aria-label=\"S\" style=\"{style}\">\
+                 <option value=\"one\"></option></select></div>"
+            );
+            let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+            let tree = SemanticExtractor::layout_document(&doc, viewport());
+            let select = tree
+                .boxes
+                .iter()
+                .find(|b| matches!(b.role, Some(SemanticRole::Select)))
+                .expect("select box");
+            let content = select.content_box;
+            let border = select.border_box;
+            let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+            let bars: Vec<_> = list
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DisplayOp::FillRect { rect, color, .. }
+                        if *color == CONTROL_BORDER && rect.height == 2.0 =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!bars.is_empty(), expect_arrow, "{style}: {bars:?}");
+            for bar in bars {
+                assert!(
+                    bar.x >= content.x - 0.5
+                        && bar.y >= content.y - 0.5
+                        && bar.x + bar.width <= content.x + content.width + 0.5
+                        && bar.y + bar.height <= content.y + content.height + 0.5,
+                    "{style}: bar {bar:?} escapes content {content:?}"
+                );
+            }
+            // Dot #105 loop2 P3: prove it in rasterized
+            // pixels, not only display ops. The empty
+            // option paints no glyphs, so exact
+            // CONTROL_BORDER pixels inside the content
+            // box are the arrow; none may land in the
+            // padding ring or outside the border box.
+            let mut backend = CpuRasterBackend::new().expect("backend");
+            let frame = backend
+                .rasterize(
+                    &list,
+                    RasterTarget {
+                        width: 500,
+                        height: 300,
+                        scale: 1.0,
+                    },
+                )
+                .expect("raster");
+            let arrow_pixel = |x: u32, y: u32| {
+                let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+                frame.pixels[off] == CONTROL_BORDER.r
+                    && frame.pixels[off + 1] == CONTROL_BORDER.g
+                    && frame.pixels[off + 2] == CONTROL_BORDER.b
+            };
+            let in_content = |x: u32, y: u32| {
+                (x as f32) >= content.x + 1.0
+                    && (x as f32) < content.x + content.width - 1.0
+                    && (y as f32) >= content.y + 1.0
+                    && (y as f32) < content.y + content.height - 1.0
+            };
+            let on_border_frame = |x: u32, y: u32| {
+                let (fx, fy) = (x as f32, y as f32);
+                fx >= border.x - 1.0
+                    && fx < border.x + border.width + 1.0
+                    && fy >= border.y - 1.0
+                    && fy < border.y + border.height + 1.0
+                    && (fx < border.x + 2.0
+                        || fx >= border.x + border.width - 2.0
+                        || fy < border.y + 2.0
+                        || fy >= border.y + border.height - 2.0)
+            };
+            let mut inside = 0usize;
+            for y in 0..300 {
+                for x in 0..500 {
+                    if arrow_pixel(x, y) {
+                        if in_content(x, y) {
+                            inside += 1;
+                        } else {
+                            assert!(
+                                on_border_frame(x, y),
+                                "{style}: arrow pixel ({x},{y}) outside content {content:?} / border frame {border:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                inside > 0,
+                expect_arrow,
+                "{style}: rasterized arrow pixels inside content = {inside}"
+            );
+        }
     }
 
     #[test]
@@ -1575,6 +1716,11 @@ mod tests {
                  value=\"WWWWWWWWWW\" style=\"width:60px;font-size:32px;padding:12px;border:3px solid #000000\"></div>",
             ),
             (
+                "select label",
+                "<div style=\"margin:60px\"><select style=\"width:80px;height:60px;padding:12px;border:3px solid #000000;font-size:32px\">\
+                 <option value=\"w\">WWWWWWWWWW</option><option value=\"x\">Other</option></select></div>",
+            ),
+            (
                 "textarea",
                 "<div style=\"margin:60px\"><textarea rows=\"2\" \
                  style=\"width:80px;height:70px;padding:12px;border:3px solid #000000;font-size:32px\">WWWWWWWW\nWWWWWWWW\n\
@@ -1610,7 +1756,11 @@ mod tests {
                 .find(|b| {
                     matches!(
                         b.role,
-                        Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+                        Some(
+                            SemanticRole::TextInput { .. }
+                                | SemanticRole::TextArea
+                                | SemanticRole::Select
+                        )
                     ) || b.control_label.is_some()
                 })
                 .unwrap_or_else(|| panic!("{name} control box"));

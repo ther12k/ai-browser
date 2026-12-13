@@ -2252,3 +2252,36 @@ fn disabled_and_readonly_semantics_cover_fieldset_and_legend() {
     assert!(doc.is_disabled(by_id("aria")), "aria-disabled counts");
     assert!(doc.is_readonly(by_id("note")) && !doc.is_disabled(by_id("note")));
 }
+
+#[test]
+fn form_data_entries_shared_collector_textarea_and_select_empty() {
+    // Dot #105 loop3 P2: one collector for submission
+    // and fingerprint — textarea text fallback is an
+    // entry, no-enabled-option select is NO entry,
+    // enabled empty-value select is name=, password
+    // (any case) never appears.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body><form id=\"f\" action=\"/go\">\
+         <textarea name=\"note\">hello world</textarea>\
+         <select name=\"none\"><option value=\"x\" disabled>X</option></select>\
+         <select name=\"empty\"><option value=\"\">None</option></select>\
+         <input type=\"PASSWORD\" name=\"pw\" value=\"secret\">\
+         <input type=\"checkbox\" name=\"off\" value=\"1\">\
+         <input name=\"q\" value=\"1\"></form></body></html>",
+    );
+    let form = doc.get_element_by_id("f").expect("form");
+    let entries: Vec<(String, String)> = doc
+        .form_data_entries(form)
+        .into_iter()
+        .map(|e| (e.name, e.value))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("note".to_string(), "hello world".to_string()),
+            ("empty".to_string(), String::new()),
+            ("q".to_string(), "1".to_string()),
+        ]
+    );
+}

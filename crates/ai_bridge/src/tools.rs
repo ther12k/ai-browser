@@ -1,4 +1,4 @@
-use ipc_proto::messages::{AgentAction, MouseButton};
+use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton};
 use ipc_proto::types::AgentNodeId;
 use serde_json::{json, Value};
 
@@ -75,6 +75,17 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
                     "delta_x": { "type": "number", "default": 0.0 },
                     "delta_y": { "type": "number", "default": 480.0 }
                 }
+            }),
+        },
+        CanonicalToolDef {
+            name: "press_key".into(),
+            description: "Press Tab, Shift+Tab, Enter, or Escape on the focused element (deterministic keyboard traversal/activation).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "enum": ["tab", "shift_tab", "enter", "escape"] }
+                },
+                "required": ["key"]
             }),
         },
         CanonicalToolDef {
@@ -180,6 +191,16 @@ pub fn parse_agent_action(tool_name: &str, args: &Value) -> Result<AgentAction, 
                     delta_y: delta("delta_y", 480.0)?,
                 })
             }
+        }
+        "press_key" => {
+            let key = match args["key"].as_str() {
+                Some("tab") => KeyboardKey::Tab,
+                Some("shift_tab") => KeyboardKey::ShiftTab,
+                Some("enter") => KeyboardKey::Enter,
+                Some("escape") => KeyboardKey::Escape,
+                _ => return Err("press_key key must be tab|shift_tab|enter|escape".to_string()),
+            };
+            Ok(AgentAction::PressKey { key })
         }
         other => Err(format!("unknown browser tool `{other}`")),
     }

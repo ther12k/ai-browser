@@ -1,4 +1,4 @@
-use ipc_proto::messages::AgentAction;
+use ipc_proto::messages::{AgentAction, KeyboardKey};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
     ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, VisibilityState,
@@ -337,6 +337,129 @@ impl PolicyEngine {
             return PolicyDecision::AutoAllow;
         }
 
+        // PressKey (ADR-0081) acts on the focused node of
+        // the observed snapshot — there is no node id to
+        // forge. A focused password field hard-denies
+        // every key (Enter would submit it, Tab/Escape
+        // would probe focus state the snapshot withholds).
+        // Enter on a text field is a form submission and
+        // Enter on a button/link is an activation, so both
+        // take the same confirmation reasons as the click /
+        // type_text paths; Tab/Shift+Tab/Escape only move
+        // or clear focus and auto-allow.
+        if let AgentAction::PressKey { key } = action {
+            let focused = snapshot.nodes.iter().find(|n| n.focused);
+            if let Some(node) = focused {
+                if matches!(node.role, SemanticRole::TextInput { is_password: true }) {
+                    return PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(
+                        node.id.0,
+                    ));
+                }
+            }
+            let mut reasons = Vec::new();
+            if *key == KeyboardKey::Enter {
+                if let Some(node) = focused {
+                    // Enter activation takes the click
+                    // safeguards: a disabled / occluded /
+                    // non-actionable focused node hard-denies,
+                    // partial occlusion confirms.
+                    if node.disabled
+                        || !node.actionable
+                        || matches!(node.visibility, VisibilityState::FullyOccluded)
+                    {
+                        return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(
+                            node.id.0,
+                        ));
+                    }
+                    if matches!(node.visibility, VisibilityState::PartiallyOccluded) {
+                        reasons.push(RiskReason::PartiallyOccludedTarget);
+                    }
+                    match node.role {
+                        SemanticRole::TextInput { .. } => {
+                            reasons.push(RiskReason::FormSubmission);
+                        }
+                        SemanticRole::Button => {
+                            // Dot #105 loop2 P1: the snapshot
+                            // cannot distinguish a submit
+                            // button from a plain button, so
+                            // Enter on any button confirms as
+                            // a form submission — a neutrally
+                            // labelled submit control ("Go")
+                            // must not auto-allow.
+                            reasons.push(RiskReason::FormSubmission);
+                            let label_lower = node.name.as_untrusted_str().to_lowercase();
+                            if let Some(kw) = self
+                                .policy
+                                .high_impact_keywords
+                                .iter()
+                                .find(|kw| label_lower.contains(kw.as_str()))
+                            {
+                                reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
+                            }
+                        }
+                        SemanticRole::Link => {
+                            let label_lower = node.name.as_untrusted_str().to_lowercase();
+                            if let Some(kw) = self
+                                .policy
+                                .high_impact_keywords
+                                .iter()
+                                .find(|kw| label_lower.contains(kw.as_str()))
+                            {
+                                reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
+                            }
+                            if let Some(href) = &node.href {
+                                if let Ok(dest) = Url::parse(&snapshot.url)
+                                    .and_then(|b| b.join(href.as_untrusted_str()))
+                                {
+                                    if !matches!(dest.scheme(), "http" | "https") {
+                                        return PolicyDecision::HardDeny(
+                                            PolicyViolation::ForbiddenScheme(
+                                                dest.scheme().to_string(),
+                                            ),
+                                        );
+                                    }
+                                    let to = dest.origin().ascii_serialization();
+                                    if let Some(restricted) = &self.policy.restricted_origin {
+                                        if to != *restricted
+                                            || !dest.username().is_empty()
+                                            || dest.password().is_some()
+                                        {
+                                            return PolicyDecision::HardDeny(
+                                                PolicyViolation::RestrictedOrigin,
+                                            );
+                                        }
+                                    }
+                                    // Cross-origin Enter activation
+                                    // confirms like a click.
+                                    if let Ok(base) = Url::parse(&snapshot.url) {
+                                        let from = base.origin().ascii_serialization();
+                                        if from != to && !self.policy.allowed_origins.contains(&to)
+                                        {
+                                            reasons.push(RiskReason::CrossOriginNavigation {
+                                                from_origin: from,
+                                                to_origin: to,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return self.finalize_decision(
+                ApprovalKey {
+                    epoch: snapshot.epoch,
+                    layout_epoch: layout_epoch.unwrap_or(LayoutPaintEpoch(0)),
+                    target_node: focused.map(|n| n.id),
+                    action_kind: "press_key",
+                },
+                format!("PressKey {key:?}"),
+                reasons,
+            );
+        }
+
         let node_map: HashMap<AgentNodeId, &SemanticNode> =
             snapshot.nodes.iter().map(|n| (n.id, n)).collect();
 
@@ -347,7 +470,7 @@ impl PolicyEngine {
             AgentAction::ScrollToNode { node_id } => (*node_id, "scroll_to_node"),
             AgentAction::ScrollContainer { node_id, .. } => (*node_id, "scroll_container"),
             AgentAction::Focus { node_id } => (*node_id, "focus"),
-            AgentAction::ScrollBy { .. } => unreachable!(),
+            AgentAction::ScrollBy { .. } | AgentAction::PressKey { .. } => unreachable!(),
         };
 
         let Some(node) = node_map.get(&target_id).copied() else {
@@ -1282,5 +1405,109 @@ mod tests {
             ),
             PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1))
         );
+    }
+
+    #[test]
+    fn policy_press_key_password_denied_enter_submits_tab_allows() {
+        // ADR-0081: PressKey binds to the focused node.
+        let mut pw = node(true, VisibilityState::Visible);
+        pw.role = SemanticRole::TextInput { is_password: true };
+        pw.focused = true;
+        let snap = snapshot(pw);
+        for key in [KeyboardKey::Tab, KeyboardKey::Enter, KeyboardKey::Escape] {
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            assert_eq!(
+                engine.evaluate_action(DomEpoch(1), &AgentAction::PressKey { key }, &snap),
+                PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(1)),
+                "{key:?} on focused password must hard-deny"
+            );
+        }
+        let mut text = node(true, VisibilityState::Visible);
+        text.role = SemanticRole::TextInput { is_password: false };
+        text.focused = true;
+        let snap = snapshot(text);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &snap,
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+            }
+            other => panic!("Enter in text field confirms submission, got {other:?}"),
+        }
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Tab
+                },
+                &snap
+            ),
+            PolicyDecision::AutoAllow
+        );
+        // Dot #105 P2: Enter safeguards parity with click —
+        // disabled/non-actionable hard-deny, cross-origin
+        // link confirms.
+        let mut disabled = node(true, VisibilityState::Visible);
+        disabled.focused = true;
+        disabled.disabled = true;
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Enter
+                },
+                &snapshot(disabled)
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1))
+        );
+        let mut link = node(true, VisibilityState::Visible);
+        link.role = SemanticRole::Link;
+        link.focused = true;
+        link.href = Some(TaintedText::from_untrusted(
+            "https://other.test/go".to_string(),
+        ));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &snapshot(link),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                req.reasons
+                    .iter()
+                    .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                "{req:?}"
+            ),
+            other => panic!("cross-origin Enter must confirm, got {other:?}"),
+        }
+        // Dot #105 loop2 P1: Enter on a neutrally
+        // labelled button confirms as form submission
+        // (snapshot cannot tell submit from plain).
+        let mut button = node(true, VisibilityState::Visible);
+        button.role = SemanticRole::Button;
+        button.focused = true;
+        button.name = TaintedText::from_untrusted("Go".to_string());
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &snapshot(button),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+            }
+            other => panic!("Enter on button must confirm submission, got {other:?}"),
+        }
     }
 }

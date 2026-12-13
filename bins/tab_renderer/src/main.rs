@@ -164,6 +164,62 @@ fn is_http_url(url: &str) -> bool {
 /// Preconditions the focus target must still satisfy
 /// after a blur handler runs (ADR-0075), mirroring the
 /// main action's validation spec.
+/// Complete policy-relevant activation identity
+/// (Dot #105 loop2 P2): everything Enter approval was
+/// granted for — tag/role, accessible name, href/type/
+/// name/value/checked/disabled, submit overrides, and
+/// the enclosing form (identity, action/method, and a
+/// fingerprint of its submittable fields). A keydown /
+/// click / submit handler that rewrites any of it must
+/// not inherit the approval. Internal only; never
+/// logged or sent over IPC.
+#[derive(Clone, PartialEq)]
+struct ActivationIdentity {
+    tag: Option<String>,
+    role: Option<SemanticRole>,
+    accessible_name: String,
+    href: Option<String>,
+    control_type: Option<String>,
+    name: Option<String>,
+    value_attr: Option<String>,
+    live_value: Option<String>,
+    checked: Option<bool>,
+    disabled: bool,
+    target: Option<String>,
+    formaction: Option<String>,
+    formmethod: Option<String>,
+    submit_control: bool,
+    form: Option<FormIdentity>,
+}
+
+#[derive(Clone, PartialEq)]
+struct FormIdentity {
+    form_node: usize,
+    action: Option<String>,
+    method: Option<String>,
+    /// Per descendant control, in document order.
+    /// Password values are excluded (never submitted);
+    /// their name/type/disabled still fingerprint.
+    fields: Vec<FormFieldIdentity>,
+    /// The exact submitted data set from the ONE
+    /// shared collector (Dot #105 loop3 P2) — same
+    /// entries GET submission serializes, so textarea
+    /// text fallback and select absent-vs-empty are
+    /// represented exactly, not approximated.
+    submitted: Vec<(usize, String, String)>,
+}
+
+#[derive(Clone, PartialEq)]
+struct FormFieldIdentity {
+    node: usize,
+    tag: String,
+    control_type: Option<String>,
+    name: Option<String>,
+    value: String,
+    checked: Option<bool>,
+    disabled: bool,
+}
+
 #[derive(Clone, Copy)]
 struct FocusValidation<'a> {
     is_click: bool,
@@ -1031,38 +1087,13 @@ impl RendererState {
             }
         }
         if let Some(option_value) = select_option {
-            let is_select = matches!(
-                &self.doc.get(dom_id).kind,
-                dom_css::NodeKind::Element { tag, .. } if tag == "select"
-            );
-            let offered = is_select && {
-                let mut stack: Vec<_> = self.doc.get(dom_id).children.to_vec();
-                let mut steps = 0usize;
-                let mut found = false;
-                while let Some(cur) = stack.pop() {
-                    steps += 1;
-                    if steps > self.doc.nodes.len() {
-                        break;
-                    }
-                    if cur.0 >= self.doc.nodes.len() {
-                        continue;
-                    }
-                    if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(cur).kind {
-                        if tag == "option" {
-                            let value = attrs
-                                .get("value")
-                                .cloned()
-                                .unwrap_or_else(|| self.doc.inner_text(cur));
-                            if value == option_value {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    stack.extend(self.doc.get(cur).children.iter().copied());
-                }
-                found
-            };
+            // Enabled options only (ADR-0081): a disabled
+            // option / optgroup option is not selectable.
+            let offered = self
+                .doc
+                .select_options(dom_id)
+                .iter()
+                .any(|(v, _, disabled, _)| v == option_value && !disabled);
             if !offered {
                 return Err(ActionError::InvalidOption(target_id));
             }
@@ -1173,6 +1204,109 @@ impl RendererState {
     /// (the HTML default). Clicking one submits the
     /// enclosing form as the click's default action
     /// unless a handler prevented it (ADR-0073).
+    /// Policy-relevant activation identity of a node:
+    /// role, href, type, label text, submit-ness, and
+    /// enclosing form action/method. Enter re-checks it
+    /// after keydown — a handler that retargets focus or
+    /// rewrites the action must not inherit the approval
+    /// granted for the observed node.
+    fn activation_identity(&self, dom_id: dom_css::DomNodeId) -> ActivationIdentity {
+        let mut form = None;
+        let mut cursor = self.doc.get(dom_id).parent;
+        while let Some(id) = cursor {
+            if matches!(&self.doc.get(id).kind, dom_css::NodeKind::Element { tag, .. } if tag == "form")
+            {
+                form = Some(FormIdentity {
+                    form_node: id.0,
+                    action: self.doc.get_attribute(id, "action"),
+                    method: self.doc.get_attribute(id, "method"),
+                    fields: self.form_fields_fingerprint(id),
+                    submitted: self
+                        .doc
+                        .form_data_entries(id)
+                        .into_iter()
+                        .map(|e| (e.node.0, e.name, e.value))
+                        .collect(),
+                });
+                break;
+            }
+            cursor = self.doc.get(id).parent;
+        }
+        let tag = match &self.doc.get(dom_id).kind {
+            dom_css::NodeKind::Element { tag, .. } => Some(tag.clone()),
+            _ => None,
+        };
+        ActivationIdentity {
+            tag,
+            role: self.doc.get(dom_id).role,
+            accessible_name: self
+                .doc
+                .get_attribute(dom_id, "aria-label")
+                .unwrap_or_else(|| self.doc.inner_text(dom_id)),
+            href: self.doc.get_attribute(dom_id, "href"),
+            control_type: self.doc.get_attribute(dom_id, "type"),
+            name: self.doc.get_attribute(dom_id, "name"),
+            value_attr: self.doc.get_attribute(dom_id, "value"),
+            live_value: self.doc.get(dom_id).value.clone(),
+            checked: self.doc.get(dom_id).checked,
+            disabled: self.doc.is_disabled(dom_id),
+            target: self.doc.get_attribute(dom_id, "target"),
+            formaction: self.doc.get_attribute(dom_id, "formaction"),
+            formmethod: self.doc.get_attribute(dom_id, "formmethod"),
+            submit_control: self.is_submit_control(dom_id),
+            form,
+        }
+    }
+
+    fn form_fields_fingerprint(&self, form_id: dom_css::DomNodeId) -> Vec<FormFieldIdentity> {
+        let mut fields = Vec::new();
+        let mut stack: Vec<dom_css::DomNodeId> = self
+            .doc
+            .get(form_id)
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > self.doc.nodes.len() || id.0 >= self.doc.nodes.len() {
+                continue;
+            }
+            let children = self.doc.get(id).children.clone();
+            if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(id).kind {
+                if matches!(tag.as_str(), "input" | "textarea" | "select" | "button") {
+                    let control_type = attrs.get("type").cloned();
+                    let is_password = control_type
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("password"));
+                    // Both live value and value attribute:
+                    // a handler rewriting either changes
+                    // what would be submitted/observed.
+                    let value = if is_password {
+                        String::new()
+                    } else if tag == "select" {
+                        format!("{}|{:?}", self.doc.select_value(id), self.doc.get(id).value)
+                    } else {
+                        format!("{:?}|{:?}", self.doc.get(id).value, attrs.get("value"))
+                    };
+                    fields.push(FormFieldIdentity {
+                        node: id.0,
+                        tag: tag.clone(),
+                        control_type,
+                        name: attrs.get("name").cloned(),
+                        value,
+                        checked: self.doc.get(id).checked,
+                        disabled: self.doc.is_disabled(id),
+                    });
+                }
+            }
+            stack.extend(children.iter().rev().copied());
+        }
+        fields
+    }
+
     fn is_submit_control(&self, dom_id: dom_css::DomNodeId) -> bool {
         match &self.doc.get(dom_id).kind {
             dom_css::NodeKind::Element { tag, attrs } => {
@@ -1504,6 +1638,517 @@ impl RendererState {
         }
     }
 
+    /// Sequential focus order (ADR-0081): positive
+    /// `tabindex` first (ascending, then document order),
+    /// then document order. Disabled, hidden
+    /// (display/visibility/aria/opacity), clipped and
+    /// occluded controls are skipped; offscreen controls
+    /// stay (Tab reveals them, as a browser does). A
+    /// radio group contributes one stop: the checked
+    /// radio, else the first of the group. Password
+    /// fields are never a Tab stop for the agent.
+    fn sequential_focus_order(&self) -> Vec<AgentNodeId> {
+        let mut candidates: Vec<(i64, usize, AgentNodeId)> = Vec::new();
+        let mut radio_groups: std::collections::HashMap<String, AgentNodeId> =
+            std::collections::HashMap::new();
+        let mut boxes: Vec<_> = self.layout_tree.boxes.iter().collect();
+        boxes.sort_by_key(|b| b.doc_order);
+        for b in boxes {
+            let Some(agent_id) = b.agent_id else { continue };
+            let Some(dom_id) = self.doc.lookup_agent_node(agent_id) else {
+                continue;
+            };
+            let node = self.doc.get(dom_id);
+            let tabindex = self
+                .doc
+                .get_attribute(dom_id, "tabindex")
+                .and_then(|v| v.trim().parse::<i64>().ok());
+            if tabindex.is_some_and(|t| t < 0) {
+                continue;
+            }
+            let focusable_role = matches!(
+                b.role,
+                Some(
+                    SemanticRole::Button
+                        | SemanticRole::Link
+                        | SemanticRole::TextInput { is_password: false }
+                        | SemanticRole::TextArea
+                        | SemanticRole::Checkbox
+                        | SemanticRole::Radio
+                        | SemanticRole::Select
+                )
+            );
+            if !focusable_role && tabindex.is_none() {
+                continue;
+            }
+            if b.disabled || self.doc.is_disabled(dom_id) {
+                continue;
+            }
+            if b.style.display_none
+                || b.style.visibility_hidden
+                || b.style.aria_hidden
+                || b.style.effective_opacity < TaintFilterConfig::default().min_opacity
+            {
+                continue;
+            }
+            match check_actionability_epochs(
+                &self.layout_tree,
+                SnapshotEpochs {
+                    dom: self.epoch,
+                    layout: self.layout_epoch,
+                },
+                agent_id,
+                self.viewport,
+                self.scroll_offset,
+            ) {
+                Actionability::Actionable { .. } | Actionability::Offscreen => {}
+                _ => continue,
+            }
+            if matches!(b.role, Some(SemanticRole::Radio)) {
+                let name = self.doc.get_attribute(dom_id, "name").unwrap_or_default();
+                if !name.is_empty() {
+                    match radio_groups.get(&name) {
+                        None => {
+                            radio_groups.insert(name, agent_id);
+                        }
+                        Some(existing) => {
+                            // Checked radio wins the group stop.
+                            if node.checked == Some(true) {
+                                candidates.retain(|(_, _, id)| id != existing);
+                                radio_groups.insert(name, agent_id);
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let order_key = match tabindex {
+                Some(t) if t > 0 => t,
+                _ => i64::MAX,
+            };
+            candidates.push((order_key, b.doc_order, agent_id));
+        }
+        candidates.sort_by_key(|(t, doc_order, _)| (*t, *doc_order));
+        candidates.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// Agent keyboard action (ADR-0081). Keydown fires
+    /// first on the focused node; `preventDefault()`
+    /// cancels the default. Defaults: Tab/Shift+Tab move
+    /// focus (wrapping, revealing offscreen targets),
+    /// Enter activates button/link/checkbox/radio,
+    /// submits from a text field, inserts a newline in a
+    /// textarea, and advances a select to its next
+    /// enabled option; Escape closes an open dialog
+    /// ancestor (or the topmost open dialog) else blurs.
+    /// A focused password field refuses every key.
+    async fn execute_press_key(
+        &mut self,
+        stream: &mut TcpStream,
+        key: ipc_proto::messages::KeyboardKey,
+    ) -> Result<ActionOutcome, ActionError> {
+        use ipc_proto::messages::KeyboardKey;
+        let focused = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused && n.agent_id.is_some())
+            .map(|n| (n.id, n.agent_id.expect("focused agent id")));
+        if let Some((dom_id, agent_id)) = focused {
+            if matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { is_password: true })
+            ) {
+                return Err(ActionError::SensitiveFieldBlocked(agent_id));
+            }
+        }
+        // Observed activation identity for Enter (Dot
+        // #105 P1): policy approved this focused node;
+        // keydown must not swap it.
+        let observed_activation = if key == KeyboardKey::Enter {
+            focused.map(|(dom_id, agent_id)| (agent_id, self.activation_identity(dom_id)))
+        } else {
+            None
+        };
+        let mut report = EventDispatchReport::default();
+        if let Some((_, agent_id)) = focused {
+            let keydown = self
+                .js
+                .dispatch_synthetic_event(
+                    &mut self.doc,
+                    SyntheticEvent::KeyDown {
+                        target: agent_id,
+                        key: key.dom_key(),
+                        shift: key.shift(),
+                    },
+                )
+                .map_err(|_| {
+                    self.relayout_and_commit();
+                    ActionError::NodeNotFound(agent_id)
+                })?;
+            let prevented = keydown.default_prevented;
+            Self::merge_report(&mut report, keydown);
+            if prevented {
+                let (new_epoch, _) = self.relayout_and_commit();
+                return Ok(ActionOutcome {
+                    new_epoch,
+                    new_layout_epoch: self.layout_epoch,
+                    triggered_navigation: false,
+                    focused_node: focused.map(|(_, id)| id),
+                });
+            }
+            if report.dom_mutated {
+                self.refresh_layout_for_revalidation();
+            }
+        }
+        // Re-resolve focus after keydown handlers.
+        let focused = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused && n.agent_id.is_some())
+            .map(|n| (n.id, n.agent_id.expect("focused agent id")));
+        if let Some((dom_id, agent_id)) = focused {
+            if matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { is_password: true })
+            ) {
+                self.relayout_and_commit();
+                return Err(ActionError::SensitiveFieldBlocked(agent_id));
+            }
+        }
+        if let Some((observed_id, identity)) = &observed_activation {
+            let unchanged = focused.is_some_and(|(dom_id, agent_id)| {
+                agent_id == *observed_id && self.activation_identity(dom_id) == *identity
+            });
+            if !unchanged {
+                self.relayout_and_commit();
+                return Err(ActionError::NodeNotInteractive(*observed_id));
+            }
+            // Revalidate safety state after keydown
+            // (disabled/hidden/removed/password).
+            if report.dom_mutated {
+                self.revalidate_after_handler(*observed_id, true, false, None, false, false)?;
+            }
+        }
+        match key {
+            KeyboardKey::Tab | KeyboardKey::ShiftTab => {
+                let order = self.sequential_focus_order();
+                if !order.is_empty() {
+                    let current = focused.and_then(|(_, id)| order.iter().position(|x| *x == id));
+                    let next = match (current, key) {
+                        (Some(i), KeyboardKey::Tab) => order[(i + 1) % order.len()],
+                        (Some(0), KeyboardKey::ShiftTab) => order[order.len() - 1],
+                        (Some(i), KeyboardKey::ShiftTab) => order[i - 1],
+                        (None, KeyboardKey::Tab) => order[0],
+                        (None, KeyboardKey::ShiftTab) => order[order.len() - 1],
+                        _ => unreachable!(),
+                    };
+                    if focused.map(|(_, id)| id) != Some(next) {
+                        // Reveal before focus validation: an
+                        // offscreen Tab stop scrolls into
+                        // view instead of refusing.
+                        if let Some(box_id) = self
+                            .layout_tree
+                            .boxes
+                            .iter()
+                            .find(|b| b.agent_id == Some(next))
+                            .map(|b| b.id)
+                        {
+                            if !self.box_fully_visible(box_id) {
+                                self.reveal_box(box_id);
+                                self.commit_layout(false);
+                            }
+                        }
+                        let transition = self.dispatch_focus_transition(
+                            next,
+                            FocusValidation {
+                                is_click: false,
+                                is_type: false,
+                                select_option: None,
+                                allow_password: false,
+                            },
+                        );
+                        match transition {
+                            Ok(r) => Self::merge_report(&mut report, r),
+                            Err(err) => {
+                                self.relayout_and_commit();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyboardKey::Escape => {
+                // Close the focused node's open dialog
+                // ancestor, else the last open dialog in
+                // document order, else blur.
+                let mut dialog: Option<dom_css::DomNodeId> = None;
+                if let Some((dom_id, _)) = focused {
+                    let mut cursor = Some(dom_id);
+                    while let Some(id) = cursor {
+                        if matches!(&self.doc.get(id).kind, dom_css::NodeKind::Element { tag, attrs } if tag == "dialog" && attrs.contains_key("open"))
+                        {
+                            dialog = Some(id);
+                            break;
+                        }
+                        cursor = self.doc.get(id).parent;
+                    }
+                }
+                if dialog.is_none() {
+                    dialog = self.doc.nodes.iter().rev().find_map(|n| {
+                        if matches!(&n.kind, dom_css::NodeKind::Element { tag, attrs } if tag == "dialog" && attrs.contains_key("open"))
+                        {
+                            Some(n.id)
+                        } else {
+                            None
+                        }
+                    });
+                }
+                if let Some(dialog_id) = dialog {
+                    self.doc.remove_attribute(dialog_id, "open");
+                    report.dom_mutated = true;
+                }
+                if let Some((_, agent_id)) = focused {
+                    if let Ok(blur) = self.js.dispatch_synthetic_event(
+                        &mut self.doc,
+                        SyntheticEvent::Blur { target: agent_id },
+                    ) {
+                        Self::merge_report(&mut report, blur);
+                    }
+                }
+            }
+            KeyboardKey::Enter => {
+                if let Some((dom_id, agent_id)) = focused {
+                    if self.doc.is_disabled(dom_id) {
+                        self.relayout_and_commit();
+                        return Err(ActionError::NodeDisabled(agent_id));
+                    }
+                    let role = self.doc.get(dom_id).role;
+                    match role {
+                        Some(
+                            SemanticRole::Button
+                            | SemanticRole::Link
+                            | SemanticRole::Checkbox
+                            | SemanticRole::Radio,
+                        ) => {
+                            let checked_before = self.doc.get(dom_id).checked;
+                            let submit_control = self.is_submit_control(dom_id);
+                            let click = self
+                                .js
+                                .dispatch_synthetic_event(
+                                    &mut self.doc,
+                                    SyntheticEvent::Click { target: agent_id },
+                                )
+                                .map_err(|_| {
+                                    self.relayout_and_commit();
+                                    ActionError::NodeNotFound(agent_id)
+                                })?;
+                            let prevented = click.default_prevented;
+                            Self::merge_report(&mut report, click);
+                            if !prevented
+                                && checked_before.is_some()
+                                && self.doc.get(dom_id).checked != checked_before
+                            {
+                                for event in ["input", "change"] {
+                                    if let Ok(r) = self.js.dispatch_synthetic_event(
+                                        &mut self.doc,
+                                        SyntheticEvent::Notify {
+                                            target: agent_id,
+                                            event,
+                                        },
+                                    ) {
+                                        Self::merge_report(&mut report, r);
+                                    }
+                                }
+                            }
+                            if submit_control && !prevented {
+                                // Click-handler safeguards parity:
+                                // a handler that disables/hides/
+                                // retypes the submit control (or
+                                // rewrites the form) stops submit.
+                                if report.dom_mutated {
+                                    let dom_id = self.revalidate_after_handler(
+                                        agent_id, true, false, None, false, false,
+                                    )?;
+                                    if !self.is_submit_control(dom_id)
+                                        || observed_activation.as_ref().is_some_and(
+                                            |(_, identity)| {
+                                                self.activation_identity(dom_id) != *identity
+                                            },
+                                        )
+                                    {
+                                        self.relayout_and_commit();
+                                        return Err(ActionError::NodeNotInteractive(agent_id));
+                                    }
+                                }
+                                if let Ok(r) = self.js.dispatch_synthetic_event(
+                                    &mut self.doc,
+                                    SyntheticEvent::Submit { target: agent_id },
+                                ) {
+                                    Self::merge_report(&mut report, r);
+                                }
+                            }
+                        }
+                        Some(SemanticRole::TextInput { .. }) => {
+                            if report.dom_mutated {
+                                self.revalidate_after_handler(
+                                    agent_id, false, false, None, false, false,
+                                )?;
+                            }
+                            if let Ok(r) = self.js.dispatch_synthetic_event(
+                                &mut self.doc,
+                                SyntheticEvent::Submit { target: agent_id },
+                            ) {
+                                Self::merge_report(&mut report, r);
+                            }
+                        }
+                        Some(SemanticRole::TextArea) => {
+                            if !self.doc.is_readonly(dom_id) {
+                                let mut value = self
+                                    .doc
+                                    .get(dom_id)
+                                    .value
+                                    .clone()
+                                    .unwrap_or_else(|| self.doc.inner_text(dom_id));
+                                value.push('\n');
+                                if let Ok(r) = self.js.dispatch_synthetic_event(
+                                    &mut self.doc,
+                                    SyntheticEvent::Input {
+                                        target: agent_id,
+                                        new_value: value,
+                                    },
+                                ) {
+                                    Self::merge_report(&mut report, r);
+                                }
+                            }
+                        }
+                        Some(SemanticRole::Select) => {
+                            let options = self.doc.select_options(dom_id);
+                            let enabled: Vec<&String> = options
+                                .iter()
+                                .filter(|(_, _, d, _)| !d)
+                                .map(|(v, _, _, _)| v)
+                                .collect();
+                            if !enabled.is_empty() {
+                                let current = self.doc.select_value(dom_id);
+                                let idx = enabled
+                                    .iter()
+                                    .position(|v| **v == current)
+                                    .map(|i| (i + 1) % enabled.len())
+                                    .unwrap_or(0);
+                                let next = enabled[idx].clone();
+                                if let Ok(r) = self.js.dispatch_synthetic_event(
+                                    &mut self.doc,
+                                    SyntheticEvent::Input {
+                                        target: agent_id,
+                                        new_value: next.clone(),
+                                    },
+                                ) {
+                                    Self::merge_report(&mut report, r);
+                                }
+                                if report.dom_mutated {
+                                    self.revalidate_after_handler(
+                                        agent_id,
+                                        false,
+                                        false,
+                                        Some(&next),
+                                        false,
+                                        false,
+                                    )?;
+                                }
+                                if let Ok(r) = self.js.dispatch_synthetic_event(
+                                    &mut self.doc,
+                                    SyntheticEvent::Change { target: agent_id },
+                                ) {
+                                    Self::merge_report(&mut report, r);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Dot #105 loop2 P2: navigation is the
+        // consequential effect of Enter activation, so
+        // re-check the complete identity after click /
+        // submit handlers too — a handler that rewrites
+        // href, form action, or a submitted field value
+        // must not navigate under the old approval. The
+        // focused toggle's own checked flip is the
+        // intended default and is normalised out.
+        if report.requested_navigation.is_some() {
+            if let Some((observed_id, identity)) = &observed_activation {
+                let unchanged = self
+                    .doc
+                    .lookup_agent_node(*observed_id)
+                    .is_some_and(|dom_id| {
+                        let mut current = self.activation_identity(dom_id);
+                        current.checked = identity.checked;
+                        if let (Some(cur_form), Some(obs_form)) =
+                            (&mut current.form, &identity.form)
+                        {
+                            for field in &mut cur_form.fields {
+                                if field.node == dom_id.0 {
+                                    if let Some(obs) =
+                                        obs_form.fields.iter().find(|f| f.node == dom_id.0)
+                                    {
+                                        field.checked = obs.checked;
+                                    }
+                                }
+                            }
+                        }
+                        // Focused toggle's intended flip
+                        // also changes its submitted entry;
+                        // normalise that one node out of
+                        // both data sets.
+                        let mut observed = identity.clone();
+                        if let Some(form) = &mut current.form {
+                            form.submitted.retain(|(node, _, _)| *node != dom_id.0);
+                        }
+                        if let Some(form) = &mut observed.form {
+                            form.submitted.retain(|(node, _, _)| *node != dom_id.0);
+                        }
+                        current == observed
+                    });
+                if !unchanged {
+                    self.relayout_and_commit();
+                    return Err(ActionError::NodeNotInteractive(*observed_id));
+                }
+            }
+        }
+        if let Some(href) = report.requested_navigation {
+            if let Some(url) = resolve_href(&self.doc.url, &href) {
+                if let Some(new_epoch) = self
+                    .navigate_to(stream, &url, None, HistoryMode::Push)
+                    .await
+                {
+                    return Ok(ActionOutcome {
+                        new_epoch,
+                        new_layout_epoch: self.layout_epoch,
+                        triggered_navigation: true,
+                        focused_node: None,
+                    });
+                }
+            }
+        }
+        let (new_epoch, _) = self.relayout_and_commit();
+        let focused_node = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused)
+            .and_then(|n| n.agent_id);
+        Ok(ActionOutcome {
+            new_epoch,
+            new_layout_epoch: self.layout_epoch,
+            triggered_navigation: false,
+            focused_node,
+        })
+    }
+
     async fn execute_action(
         &mut self,
         stream: &mut TcpStream,
@@ -1541,6 +2186,10 @@ impl RendererState {
                 triggered_navigation: false,
                 focused_node: None,
             });
+        }
+
+        if let AgentAction::PressKey { key } = action {
+            return self.execute_press_key(stream, key).await;
         }
 
         // ScrollContainer (PR5): move one overflow scroll
@@ -1709,6 +2358,7 @@ impl RendererState {
             | AgentAction::SelectOption { node_id, .. }
             | AgentAction::Focus { node_id } => *node_id,
             AgentAction::ScrollBy { .. }
+            | AgentAction::PressKey { .. }
             | AgentAction::ScrollToNode { .. }
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
@@ -1833,10 +2483,12 @@ impl RendererState {
             // The focus transition below is the action.
             AgentAction::Focus { .. } => None,
             AgentAction::ScrollBy { .. }
+            | AgentAction::PressKey { .. }
             | AgentAction::ScrollToNode { .. }
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
+        let checked_before = self.doc.get(dom_id).checked;
         let mut main_default_prevented = false;
         if let Some(synthetic) = synthetic {
             // Same lifecycle rule: blur/focus handlers may
@@ -1851,6 +2503,26 @@ impl RendererState {
             };
             main_default_prevented = main_report.default_prevented;
             Self::merge_report(&mut report, main_report);
+        }
+        // Checkbox/radio toggle fires input+change after
+        // click (ADR-0081), only on a real checked change
+        // the click handler did not prevent.
+        if is_click
+            && !main_default_prevented
+            && checked_before.is_some()
+            && self.doc.get(dom_id).checked != checked_before
+        {
+            for event in ["input", "change"] {
+                if let Ok(r) = self.js.dispatch_synthetic_event(
+                    &mut self.doc,
+                    SyntheticEvent::Notify {
+                        target: target_id,
+                        event,
+                    },
+                ) {
+                    Self::merge_report(&mut report, r);
+                }
+            }
         }
         if fires_change {
             if report.dom_mutated {
@@ -3840,5 +4512,386 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    async fn press(
+        state: &mut RendererState,
+        stream: &mut TcpStream,
+        key: ipc_proto::messages::KeyboardKey,
+    ) -> Result<ActionOutcome, ActionError> {
+        state
+            .execute_action(
+                stream,
+                SnapshotEpochs {
+                    dom: state.epoch,
+                    layout: state.layout_epoch,
+                },
+                AgentAction::PressKey { key },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn renderer_keyboard_tab_shift_tab_enter_escape_deterministic() {
+        use ipc_proto::messages::KeyboardKey;
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "keyboard_traversal",
+            "<form><div id=\"log\"></div>\
+             <input id=\"a\" type=\"text\" aria-label=\"Alpha\" style=\"width:160px;height:36px\">\
+             <input id=\"cb\" type=\"checkbox\" aria-label=\"Agree\" style=\"width:24px;height:24px\">\
+             <input type=\"radio\" name=\"s\" aria-label=\"Small\" style=\"width:24px;height:24px\">\
+             <input type=\"radio\" name=\"s\" aria-label=\"Large\" checked style=\"width:24px;height:24px\">\
+             <select id=\"sel\" aria-label=\"Size\" style=\"width:160px;height:36px\">\
+               <option value=\"s\">Small</option><option value=\"m\" selected>Medium</option>\
+               <option value=\"l\" disabled>Large</option><option value=\"xl\">XL</option></select>\
+             <button id=\"go\" type=\"submit\" style=\"width:160px;height:40px\">Go</button></form>\
+             <script>\
+             var log = document.getElementById('log');\
+             document.getElementById('cb').addEventListener('change', function() { log.setText(log.textContent + 'change;'); });\
+             document.getElementById('sel').addEventListener('change', function() { log.setText(log.textContent + 'sel:' + document.getElementById('sel').value + ';'); });\
+             document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); log.setText(log.textContent + 'submit;'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("page script");
+        }
+        state.relayout_and_commit();
+        let alpha = agent_id_named(&state, "Alpha");
+        let agree = agent_id_named(&state, "Agree");
+        let large = agent_id_named(&state, "Large");
+        let size = agent_id_named(&state, "Size");
+        let go = agent_id_named(&state, "Go");
+        // Tab from nothing -> first; radio group stop is
+        // the checked radio only.
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab")
+                .focused_node,
+            Some(alpha)
+        );
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab")
+                .focused_node,
+            Some(agree)
+        );
+        // Enter toggles checkbox + change event.
+        press(&mut state, &mut stream, KeyboardKey::Enter)
+            .await
+            .expect("enter cb");
+        let cb_dom = state.doc.lookup_agent_node(agree).expect("cb");
+        assert_eq!(state.doc.get(cb_dom).checked, Some(true));
+        assert!(state
+            .doc
+            .inner_text(state.doc.get_element_by_id("log").expect("log"))
+            .contains("change;"));
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab")
+                .focused_node,
+            Some(large)
+        );
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab")
+                .focused_node,
+            Some(size)
+        );
+        // Enter on select advances past disabled option.
+        press(&mut state, &mut stream, KeyboardKey::Enter)
+            .await
+            .expect("enter sel");
+        let sel_dom = state.doc.lookup_agent_node(size).expect("sel");
+        assert_eq!(state.doc.select_value(sel_dom), "xl");
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab")
+                .focused_node,
+            Some(go)
+        );
+        assert_eq!(
+            press(&mut state, &mut stream, KeyboardKey::ShiftTab)
+                .await
+                .expect("shift")
+                .focused_node,
+            Some(size)
+        );
+        // Escape blurs.
+        let out = press(&mut state, &mut stream, KeyboardKey::Escape)
+            .await
+            .expect("esc");
+        assert_eq!(out.focused_node, None);
+        // Disabled option refused via SelectOption.
+        let result = state
+            .execute_action(
+                &mut stream,
+                SnapshotEpochs {
+                    dom: state.epoch,
+                    layout: state.layout_epoch,
+                },
+                AgentAction::SelectOption {
+                    node_id: size,
+                    option_value: "l".to_string(),
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::InvalidOption(size));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_press_key_password_refused_and_keydown_prevent_default() {
+        use ipc_proto::messages::KeyboardKey;
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "keyboard_password",
+            "<input id=\"pw\" type=\"password\" aria-label=\"Secret\" autofocus style=\"width:160px;height:36px\">\
+             <input id=\"b\" type=\"text\" aria-label=\"Beta\" style=\"width:160px;height:36px\">",
+        )
+        .await;
+        // Focus password via click path is agent-blocked;
+        // set focus directly to prove renderer defense.
+        let pw = agent_id_named(&state, "Secret");
+        let pw_dom = state.doc.lookup_agent_node(pw).expect("pw");
+        for n in &mut state.doc.nodes {
+            n.focused = n.id == pw_dom;
+        }
+        state.relayout_and_commit();
+        let result = press(&mut state, &mut stream, KeyboardKey::Tab).await;
+        assert_eq!(result.unwrap_err(), ActionError::SensitiveFieldBlocked(pw));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "keyboard_prevent",
+            "<div id=\"log\"></div>\
+             <input id=\"a\" type=\"text\" aria-label=\"Alpha\" style=\"width:160px;height:36px\">\
+             <input id=\"b\" type=\"text\" aria-label=\"Beta\" style=\"width:160px;height:36px\">\
+             <script>document.getElementById('a').addEventListener('keydown', function(e) { \
+               document.getElementById('log').setText(e.key + ':' + e.shiftKey); e.preventDefault(); });</script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("page script");
+        }
+        state.relayout_and_commit();
+        let alpha = agent_id_named(&state, "Alpha");
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab to alpha");
+        let out = press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("prevented tab");
+        assert_eq!(
+            out.focused_node,
+            Some(alpha),
+            "preventDefault stops focus move"
+        );
+        assert_eq!(
+            state
+                .doc
+                .inner_text(state.doc.get_element_by_id("log").expect("log")),
+            "Tab:false"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_keydown_swap_and_click_disable_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 P1/P2: keydown moving focus or
+        // rewriting href must not inherit Enter approval;
+        // click handler disabling submit stops submit.
+        for (name, script) in [
+            (
+                "keydown_focus_swap",
+                "document.getElementById('a').addEventListener('keydown', function() { document.getElementById('b').focus(); });",
+            ),
+            (
+                "keydown_href_swap",
+                "document.getElementById('a').addEventListener('keydown', function() { document.getElementById('a').setAttribute('href', 'https://other.test/'); });",
+            ),
+        ] {
+            let html = format!(
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <button id=\"b\" type=\"button\" aria-label=\"Other\" style=\"width:160px;height:36px\">Other</button>\
+                 <script>{script}\
+                 document.getElementById('a').addEventListener('click', function(e) {{ e.preventDefault(); document.getElementById('log').setText('clicked-a'); }});\
+                 document.getElementById('b').addEventListener('click', function() {{ document.getElementById('log').setText('clicked-b'); }});</script>"
+            );
+            let (mut state, mut stream, shm_dir) = state_with_html(name, &html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to link");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no click may fire"
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "enter_click_disables_submit",
+            "<form><div id=\"log\"></div>\
+             <button id=\"go\" type=\"submit\" aria-label=\"Go\" style=\"width:160px;height:40px\">Go</button></form>\
+             <script>\
+             document.getElementById('go').addEventListener('click', function() { this.setAttribute('disabled', ''); });\
+             document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for s in &scripts {
+            state.js.eval_script(&mut state.doc, s).expect("script");
+        }
+        state.relayout_and_commit();
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab to go");
+        let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+        assert!(result.is_err(), "disabled submit must refuse: {result:?}");
+        assert_eq!(
+            state
+                .doc
+                .inner_text(state.doc.get_element_by_id("log").expect("log")),
+            "",
+            "submit must not fire"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_identity_complete_aria_field_and_click_href_swaps_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 loop2 P2: identity covers accessible
+        // name and submitted field values, and is
+        // re-checked after click handlers before any
+        // navigation.
+        for (name, html) in [
+            (
+                "keydown_aria_label_swap",
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('keydown', function() { this.setAttribute('aria-label', 'Delete account'); });\
+                 document.getElementById('a').addEventListener('click', function(e) { e.preventDefault(); document.getElementById('log').setText('clicked'); });</script>",
+            ),
+            (
+                "keydown_field_value_swap",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <input id=\"amt\" name=\"amt\" value=\"1\" aria-label=\"Amount\" style=\"width:160px;height:36px\"></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('amt').setAttribute('value', '999'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+            (
+                "click_href_swap",
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('click', function() { this.setAttribute('href', 'https://other.test/'); });</script>",
+            ),
+        ] {
+            let (mut state, mut stream, shm_dir) = state_with_html(name, html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to target");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no activation effect may fire"
+            );
+            assert!(
+                !state.doc.url.contains("other.test"),
+                "{name}: must not navigate, url {}",
+                state.doc.url
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_submitted_dataset_textarea_and_select_empty_swaps_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 loop3 P2: fingerprint = shared
+        // submitted data set. Keydown rewriting a
+        // textarea's text (fallback value) or turning a
+        // no-enabled-option select (no entry) into an
+        // enabled empty-value select (name=) must refuse.
+        for (name, html) in [
+            (
+                "keydown_textarea_text_swap",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <textarea id=\"note\" name=\"note\" aria-label=\"Note\">safe</textarea></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('note').setText('999'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+            (
+                "keydown_select_absent_to_empty",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <select id=\"s\" name=\"s\" aria-label=\"S\"><option id=\"o\" value=\"\" disabled>None</option></select></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('o').removeAttribute('disabled'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+        ] {
+            let (mut state, mut stream, shm_dir) = state_with_html(name, html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to target");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no submit may fire"
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
     }
 }

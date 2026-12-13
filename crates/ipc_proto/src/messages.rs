@@ -151,6 +151,41 @@ pub enum AgentAction {
     Focus {
         node_id: AgentNodeId,
     },
+    /// Deterministic keyboard action (ADR-0081): acts on
+    /// the currently focused node (Tab/Shift+Tab move
+    /// focus in sequential focus order, Enter activates /
+    /// submits, Escape dismisses/blurs). No node id is
+    /// carried: the focused node at the observed epoch
+    /// pair is the target, policy-bound before IPC and
+    /// re-checked in the renderer (password hard-deny).
+    PressKey {
+        key: KeyboardKey,
+    },
+}
+
+/// The only keys an agent may press (ADR-0081). Arbitrary
+/// key/text injection stays out of the action contract:
+/// typing goes through `TypeText` with its own policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyboardKey {
+    Tab,
+    ShiftTab,
+    Enter,
+    Escape,
+}
+
+impl KeyboardKey {
+    /// DOM `KeyboardEvent.key` value for this key.
+    pub fn dom_key(self) -> &'static str {
+        match self {
+            KeyboardKey::Tab | KeyboardKey::ShiftTab => "Tab",
+            KeyboardKey::Enter => "Enter",
+            KeyboardKey::Escape => "Escape",
+        }
+    }
+    pub fn shift(self) -> bool {
+        matches!(self, KeyboardKey::ShiftTab)
+    }
 }
 
 /// Sandboxed Tab Renderer -> Privileged Shell / AI Bridge

@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Eight fictional, offline fixtures lock the observe -> verify -> act ->
+Nine fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -18,7 +18,9 @@ closed), `hidden-injection` (hidden/camouflaged/aria-hidden text
 absent from the snapshot and redacted in the frame), `textarea-note`
 (readonly typing refused, multiline value verified), and
 `cross-origin-link` (cross-origin click and navigate both hard-denied
-by the restricted-origin policy; local navigation still works). The
+by the restricted-origin policy; local navigation still works), and
+`form-keyboard` (Tab/Shift+Tab traversal, Enter toggle, radio group
+stop, select value + disabled-option refusal, Escape blur). The
 benchmark session is restricted to the fixture origin in policy and
 in the renderer's network client, so encoded or JS-constructed
 external URLs cannot leave the fixture either.

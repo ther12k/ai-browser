@@ -8,6 +8,18 @@ use crate::arena::{Document, DomNodeId, NodeKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidDatasetName;
 
+/// One entry of a form's submitted data set
+/// (Dot #105 loop3 P2): the single shared collector
+/// below feeds both GET submission serialization and
+/// the renderer's authorization fingerprint, so the
+/// two can never disagree about what would be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormDataEntry {
+    pub node: DomNodeId,
+    pub name: String,
+    pub value: String,
+}
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -751,6 +763,154 @@ impl Document {
             }
         }
         true
+    }
+
+    /// Options of a `<select>` in document order
+    /// (ADR-0081): `(value, label, disabled, selected)`.
+    /// Value defaults to the option text; an option is
+    /// disabled by its own `disabled` or a disabled
+    /// `<optgroup>` ancestor. Bounded walk.
+    pub fn select_options(&self, id: DomNodeId) -> Vec<(String, String, bool, bool)> {
+        let mut out = Vec::new();
+        if id.0 >= self.nodes.len()
+            || !matches!(&self.nodes[id.0].kind, NodeKind::Element { tag, .. } if tag == "select")
+        {
+            return out;
+        }
+        let mut stack: Vec<(DomNodeId, bool)> = self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .map(|c| (*c, false))
+            .collect();
+        let mut steps = 0usize;
+        while let Some((cur, group_disabled)) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() || cur.0 >= self.nodes.len() {
+                continue;
+            }
+            let node = &self.nodes[cur.0];
+            if let NodeKind::Element { tag, attrs } = &node.kind {
+                if tag == "option" {
+                    let label = self.inner_text(cur);
+                    let value = attrs.get("value").cloned().unwrap_or_else(|| label.clone());
+                    out.push((
+                        value,
+                        label,
+                        group_disabled || attrs.contains_key("disabled"),
+                        attrs.contains_key("selected"),
+                    ));
+                    continue;
+                }
+                let disabled =
+                    group_disabled || (tag == "optgroup" && attrs.contains_key("disabled"));
+                stack.extend(node.children.iter().rev().map(|c| (*c, disabled)));
+            }
+        }
+        out
+    }
+
+    /// Current `<select>` value (ADR-0081): the live
+    /// `value` field when it names an enabled option,
+    /// else the `selected` option, else the first
+    /// enabled option, else empty. A stale/disabled
+    /// stored value never surfaces.
+    pub fn select_value(&self, id: DomNodeId) -> String {
+        let options = self.select_options(id);
+        if let Some(stored) = self.nodes.get(id.0).and_then(|n| n.value.clone()) {
+            if options.iter().any(|(v, _, d, _)| *v == stored && !d) {
+                return stored;
+            }
+        }
+        options
+            .iter()
+            .find(|(_, _, d, sel)| *sel && !d)
+            .or_else(|| options.iter().find(|(_, _, d, _)| !d))
+            .map(|(v, _, _, _)| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// Label painted for the current `<select>` value.
+    pub fn select_label(&self, id: DomNodeId) -> String {
+        let value = self.select_value(id);
+        self.select_options(id)
+            .into_iter()
+            .find(|(v, _, d, _)| *v == value && !d)
+            .map(|(_, label, _, _)| label)
+            .unwrap_or_default()
+    }
+
+    /// The form's submitted data set, in document
+    /// order (Dot #105 loop3 P2 — ONE shared collector
+    /// for submission and authorization fingerprinting).
+    /// Rules: descendant input/textarea/select with a
+    /// non-empty name; disabled (incl. fieldset) and
+    /// unchecked checkbox/radio excluded; password
+    /// inputs NEVER included (any case spelling);
+    /// select submits its derived value and contributes
+    /// NO entry when it has no enabled option (an
+    /// enabled empty-value option submits `name=`);
+    /// textarea falls back to its text content when no
+    /// live value is stored.
+    pub fn form_data_entries(&self, form_id: DomNodeId) -> Vec<FormDataEntry> {
+        let mut entries = Vec::new();
+        if form_id.0 >= self.nodes.len() {
+            return entries;
+        }
+        let mut stack: Vec<DomNodeId> = self.nodes[form_id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() || id.0 >= self.nodes.len() {
+                continue;
+            }
+            let children = self.nodes[id.0].children.clone();
+            if let NodeKind::Element { tag, attrs } = &self.nodes[id.0].kind {
+                if matches!(tag.as_str(), "input" | "textarea" | "select") {
+                    let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
+                    let is_password = control_type.as_deref() == Some("password");
+                    let unchecked_toggle = tag == "input"
+                        && matches!(control_type.as_deref(), Some("checkbox" | "radio"))
+                        && self.nodes[id.0].checked != Some(true);
+                    let no_enabled_option = tag == "select"
+                        && !self
+                            .select_options(id)
+                            .iter()
+                            .any(|(_, _, disabled, _)| !disabled);
+                    if !is_password
+                        && !unchecked_toggle
+                        && !no_enabled_option
+                        && !self.is_disabled(id)
+                    {
+                        if let Some(name) = attrs.get("name").filter(|n| !n.is_empty()) {
+                            let value = if tag == "select" {
+                                self.select_value(id)
+                            } else {
+                                self.nodes[id.0].value.clone().unwrap_or_else(|| {
+                                    if tag == "textarea" {
+                                        self.inner_text(id)
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                            };
+                            entries.push(FormDataEntry {
+                                node: id,
+                                name: name.clone(),
+                                value,
+                            });
+                        }
+                    }
+                }
+            }
+            stack.extend(children.iter().rev().copied());
+        }
+        entries
     }
 
     /// Returns the `checked` status of node `id`, or `false` if the

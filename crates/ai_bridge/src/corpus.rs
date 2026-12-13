@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use ipc_proto::messages::{AgentAction, MouseButton};
+use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton};
 use ipc_proto::types::{ObservationEnvelope, ObservedSnapshot, SemanticNode, SemanticRole, TabId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,7 +55,7 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 5-8; the runner allows a little
+/// committed corpus holds 5-9; the runner allows a little
 /// headroom and single-fixture temp corpora in tests.
 pub const MAX_CORPUS_FIXTURES: usize = 16;
 /// Cap on files inside one fixture directory.
@@ -297,6 +297,26 @@ pub enum CorpusStep {
         focused: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked: Option<bool>,
+    },
+    SelectOption {
+        role: CorpusRole,
+        name: String,
+        option_value: String,
+        #[serde(default)]
+        expect: StepExpect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<ConfirmMode>,
+    },
+    /// Deterministic keyboard action on the focused
+    /// node (ADR-0081): tab | shift_tab | enter | escape.
+    PressKey {
+        key: String,
+        #[serde(default)]
+        expect: StepExpect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<ConfirmMode>,
     },
     /// Verified capture at the task viewport: provenance
     /// must be present and epoch-matched (enforced by
@@ -327,6 +347,8 @@ impl CorpusStep {
             CorpusStep::ScrollContainer { .. } => "scroll_container",
             CorpusStep::Navigate { .. } => "navigate",
             CorpusStep::ExpectNode { .. } => "expect_node",
+            CorpusStep::SelectOption { .. } => "select_option",
+            CorpusStep::PressKey { .. } => "press_key",
             CorpusStep::Capture { .. } => "capture",
         }
     }
@@ -339,6 +361,8 @@ impl CorpusStep {
                 | CorpusStep::ScrollToNode { .. }
                 | CorpusStep::ScrollContainer { .. }
                 | CorpusStep::Navigate { .. }
+                | CorpusStep::SelectOption { .. }
+                | CorpusStep::PressKey { .. }
         )
     }
 }
@@ -374,7 +398,10 @@ fn step_allowed_keys(kind: &str) -> Option<&'static [&'static str]> {
             "value_equals",
             "focused",
             "disabled",
+            "checked",
         ]),
+        "select_option" => Some(&["kind", "role", "name", "option_value", "expect", "confirm"]),
+        "press_key" => Some(&["kind", "key", "expect", "confirm"]),
         "capture" => Some(&[
             "kind",
             "expect_flags_contains",
@@ -639,6 +666,7 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 value_equals,
                 focused,
                 disabled,
+                checked,
                 ..
             } => {
                 check_name(index, name)?;
@@ -646,7 +674,8 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                     && (actionable.is_some()
                         || value_equals.is_some()
                         || focused.is_some()
-                        || disabled.is_some())
+                        || disabled.is_some()
+                        || checked.is_some())
                 {
                     return Err(format!(
                         "step {index} expect_node present=false cannot also assert node state"
@@ -655,6 +684,29 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 if let Some(value) = value_equals {
                     check_text(&format!("step {index} value_equals"), value)?;
                 }
+            }
+            CorpusStep::SelectOption {
+                name,
+                option_value,
+                expect,
+                confirm,
+                ..
+            } => {
+                check_name(index, name)?;
+                check_text(&format!("step {index} option_value"), option_value)?;
+                check_expect_confirm(index, expect, *confirm)?;
+            }
+            CorpusStep::PressKey {
+                key,
+                expect,
+                confirm,
+            } => {
+                if !matches!(key.as_str(), "tab" | "shift_tab" | "enter" | "escape") {
+                    return Err(format!(
+                        "step {index} press_key key must be tab|shift_tab|enter|escape"
+                    ));
+                }
+                check_expect_confirm(index, expect, *confirm)?;
             }
             CorpusStep::Capture {
                 expect_flags_contains,
@@ -2889,6 +2941,7 @@ async fn run_step(
             value_equals,
             focused,
             disabled,
+            checked,
         } => {
             let node = find_node(&snapshot, *role, name)?;
             match (present, node) {
@@ -2915,6 +2968,14 @@ async fn run_step(
                             return Err(format!(
                                 "node focused={} but expected {want}",
                                 node.focused
+                            ));
+                        }
+                    }
+                    if let Some(want) = checked {
+                        if node.checked != Some(*want) {
+                            return Err(format!(
+                                "node checked={:?} but expected {want}",
+                                node.checked
                             ));
                         }
                     }
@@ -3087,6 +3148,55 @@ async fn run_step(
                 action,
                 expect,
                 None,
+            )
+            .await
+        }
+        CorpusStep::SelectOption {
+            role,
+            name,
+            option_value,
+            expect,
+            confirm,
+        } => {
+            let Some(node) = find_node(&snapshot, *role, name)? else {
+                return verify_absent(expect);
+            };
+            let action = AgentAction::SelectOption {
+                node_id: node.id,
+                option_value: option_value.clone(),
+            };
+            dispatch_step_action(
+                client,
+                policy,
+                confirm_state,
+                actions,
+                snapshot.epochs(),
+                action,
+                expect,
+                *confirm,
+            )
+            .await
+        }
+        CorpusStep::PressKey {
+            key,
+            expect,
+            confirm,
+        } => {
+            let key = match key.as_str() {
+                "tab" => KeyboardKey::Tab,
+                "shift_tab" => KeyboardKey::ShiftTab,
+                "enter" => KeyboardKey::Enter,
+                _ => KeyboardKey::Escape,
+            };
+            dispatch_step_action(
+                client,
+                policy,
+                confirm_state,
+                actions,
+                snapshot.epochs(),
+                AgentAction::PressKey { key },
+                expect,
+                *confirm,
             )
             .await
         }
@@ -3782,8 +3892,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=8).contains(&fixtures.len()),
-            "corpus must hold 5-8 fixtures, found {}",
+            (5..=9).contains(&fixtures.len()),
+            "corpus must hold 5-9 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {
@@ -3799,6 +3909,8 @@ mod tests {
                         | CorpusStep::Navigate { expect, .. }
                         | CorpusStep::ScrollContainer { expect, .. }
                         | CorpusStep::ScrollToNode { expect, .. }
+                        | CorpusStep::SelectOption { expect, .. }
+                        | CorpusStep::PressKey { expect, .. }
                     if expect.outcome != ExpectedOutcome::Ok
                 )),
                 "{name} must prove at least one expected refusal"
