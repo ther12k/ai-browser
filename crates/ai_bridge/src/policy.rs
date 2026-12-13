@@ -64,6 +64,8 @@ pub enum PolicyViolation {
     StaleSnapshotEpoch { action: u64, latest: u64 },
     #[error("layout/paint epoch mismatch: action={action}, latest={latest}")]
     StaleLayoutPaintEpoch { action: u64, latest: u64 },
+    #[error("snapshot content invalidated at epoch pair dom={dom} layout={layout}; re-observe")]
+    SnapshotContentInvalidated { dom: u64, layout: u64 },
     #[error("per-turn agent action limit ({0}) exceeded")]
     ActionBudgetExceeded(u32),
     #[error("capture viewport {0}x{1} exceeds the raster caps")]
@@ -240,6 +242,12 @@ impl PolicyEngine {
             return PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
                 action: expected.layout.0,
                 latest: observed.layout_epoch.0,
+            });
+        }
+        if !observed.content_valid {
+            return PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: observed.snapshot.epoch.0,
+                layout: observed.layout_epoch.0,
             });
         }
         self.evaluate_action_inner(
@@ -435,6 +443,12 @@ impl PolicyEngine {
             return PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
                 action: expected.layout.0,
                 latest: observed.layout_epoch.0,
+            });
+        }
+        if !observed.content_valid {
+            return PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: observed.snapshot.epoch.0,
+                layout: observed.layout_epoch.0,
             });
         }
         self.evaluate_capture(
@@ -752,6 +766,7 @@ mod tests {
         ObservedSnapshot {
             snapshot: snapshot(node),
             layout_epoch: LayoutPaintEpoch(layout),
+            content_valid: true,
         }
     }
 
@@ -815,6 +830,43 @@ mod tests {
             PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
                 action: 2,
                 latest: 3,
+            })
+        );
+    }
+    #[test]
+    fn policy_invalidated_content_click_and_capture_hard_denied() {
+        // Epoch pair matches, but the content was invalidated
+        // by an epoch-advance notification without a fresh
+        // tree (Dot P2-01): neither action nor capture may
+        // proceed against it.
+        let mut observed = observed(node(true, VisibilityState::Visible), 2);
+        observed.content_valid = false;
+        observed.snapshot.nodes.clear();
+        let pair = SnapshotEpochs {
+            dom: DomEpoch(1),
+            layout: LayoutPaintEpoch(2),
+        };
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                pair,
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: 1,
+                layout: 2,
+            })
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_capture_epochs(pair, &observed, 800, 600, 1.0),
+            PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: 1,
+                layout: 2,
             })
         );
     }

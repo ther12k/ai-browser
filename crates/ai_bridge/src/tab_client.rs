@@ -43,6 +43,7 @@ use crate::subagent::SubagentTabHandle;
 fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
     let _ = tab_id;
     ObservedSnapshot {
+        content_valid: false,
         layout_epoch: LayoutPaintEpoch(0),
         snapshot: SemanticSnapshot {
             epoch: DomEpoch(0),
@@ -61,13 +62,85 @@ fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
     }
 }
 
+/// True when `new` is not older than `current` in either half
+/// of the pair. Epochs only advance, so a publication older in
+/// either half is a delayed duplicate and must never roll the
+/// live pair back (Dot P2-02 on PR #86).
+fn epoch_pair_not_older(new: SnapshotEpochs, current: SnapshotEpochs) -> bool {
+    new.dom.0 >= current.dom.0 && new.layout.0 >= current.layout.0
+}
+
+/// The single publication path for the live snapshot (Dot
+/// P2-02): the reader loop is the only writer, and every
+/// publication is monotonic in both epoch halves. A fresh tree
+/// at the same pair may replace invalidated content; an
+/// invalidated placeholder never replaces valid content at the
+/// same pair.
+pub(crate) fn publish_observed(
+    snapshot_tx: &watch::Sender<ObservedSnapshot>,
+    observed: ObservedSnapshot,
+) {
+    snapshot_tx.send_modify(|current| {
+        let new_pair = observed.epochs();
+        let cur_pair = current.epochs();
+        if !epoch_pair_not_older(new_pair, cur_pair) {
+            return;
+        }
+        if new_pair == cur_pair && current.content_valid && !observed.content_valid {
+            return;
+        }
+        *current = observed;
+    });
+}
+
+/// An epoch-advance notification carries no fresh tree, so it
+/// invalidates rather than relabels (Dot P2-01): nodes,
+/// geometry, and (except for a navigation's own url/title)
+/// identity are cleared and `content_valid` is false until a
+/// real `SemanticTree` at the new pair arrives. Notifications
+/// at or behind the live pair are ignored, so a delayed push
+/// cannot roll epochs back or invalidate fresh content.
+pub(crate) fn invalidate_observed(
+    snapshot_tx: &watch::Sender<ObservedSnapshot>,
+    dom: DomEpoch,
+    layout: LayoutPaintEpoch,
+    url_title: Option<(String, TaintedText)>,
+) {
+    let (url, title) =
+        url_title.unwrap_or_else(|| (String::new(), TaintedText::from_untrusted(String::new())));
+    publish_observed(
+        snapshot_tx,
+        ObservedSnapshot {
+            content_valid: false,
+            layout_epoch: layout,
+            snapshot: SemanticSnapshot {
+                epoch: dom,
+                url,
+                title,
+                viewport: ipc_proto::types::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: Vec::new(),
+                has_opaque_canvas_or_webgl: false,
+            },
+        },
+    );
+}
+
 /// Concrete `SubagentTabHandle` speaking IPC to one sandboxed `tab_renderer`.
 pub struct GatedTabClient {
     tab_id: TabId,
     write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
     pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
     next_request_id: AtomicU64,
-    snapshot_tx: watch::Sender<ObservedSnapshot>,
+    /// Kept so the watch channel stays open for borrowers
+    /// even if the reader task exits; the reader is the only
+    /// writer (Dot P2-02).
+    _snapshot_tx: watch::Sender<ObservedSnapshot>,
     snapshot_rx: watch::Receiver<ObservedSnapshot>,
     modal_tx: mpsc::Sender<ModalPrompt>,
     /// Directory holding `<shm_key>.rgba` frame files, when the caller can
@@ -129,7 +202,7 @@ impl GatedTabClient {
             write_half: Mutex::new(write_half),
             pending,
             next_request_id: AtomicU64::new(1),
-            snapshot_tx,
+            _snapshot_tx: snapshot_tx,
             snapshot_rx,
             modal_tx,
             shm_dir: None,
@@ -447,30 +520,25 @@ async fn reader_loop(
         // messages that are also RPC responses.
         match &msg {
             RendererToShell::SemanticTree(observed) => {
-                let _ = snapshot_tx.send(observed.clone());
+                publish_observed(&snapshot_tx, observed.clone());
             }
             RendererToShell::DomEpochAdvanced {
                 new_epoch,
                 layout_epoch,
                 ..
             } => {
-                snapshot_tx.send_modify(|observed| {
-                    observed.snapshot.epoch = *new_epoch;
-                    observed.layout_epoch = *layout_epoch;
-                });
+                invalidate_observed(&snapshot_tx, *new_epoch, *layout_epoch, None);
             }
             RendererToShell::LayoutPaintEpochAdvanced {
                 epoch,
                 new_layout_epoch,
             } => {
-                // Scroll/resize/reflow without a DOM
-                // mutation: refresh the live pair so a
-                // stale action snapshot hard-denies in
-                // policy before IPC (ADR-0070).
-                snapshot_tx.send_modify(|observed| {
-                    observed.snapshot.epoch = *epoch;
-                    observed.layout_epoch = *new_layout_epoch;
-                });
+                // Scroll/resize/reflow without a DOM mutation:
+                // invalidate the live content at the new pair so
+                // a stale action hard-denies in policy before
+                // IPC, and no stale node is relabeled with the
+                // new layout epoch (ADR-0070, Dot P2-01).
+                invalidate_observed(&snapshot_tx, *epoch, *new_layout_epoch, None);
             }
             RendererToShell::NavigationCommitted {
                 url,
@@ -478,22 +546,22 @@ async fn reader_loop(
                 epoch,
                 layout_epoch,
             } => {
-                snapshot_tx.send_modify(|observed| {
-                    observed.snapshot.url = url.clone();
-                    observed.snapshot.title = title.clone();
-                    observed.snapshot.epoch = *epoch;
-                    observed.layout_epoch = *layout_epoch;
-                });
+                invalidate_observed(
+                    &snapshot_tx,
+                    *epoch,
+                    *layout_epoch,
+                    Some((url.clone(), title.clone())),
+                );
             }
             RendererToShell::ViewportCaptured {
                 epoch,
                 layout_epoch,
                 ..
             } => {
-                snapshot_tx.send_modify(|observed| {
-                    observed.snapshot.epoch = *epoch;
-                    observed.layout_epoch = *layout_epoch;
-                });
+                // A capture at the live pair changes nothing; a
+                // capture naming a newer pair means a push was
+                // missed, so fail safe and invalidate.
+                invalidate_observed(&snapshot_tx, *epoch, *layout_epoch, None);
             }
             _ => {}
         }
@@ -525,13 +593,13 @@ impl SubagentTabHandle for GatedTabClient {
     /// and the caller must fall back to a full snapshot.
     async fn diff_since(
         &self,
-        since_epoch: DomEpoch,
-    ) -> Result<Result<SemanticDiff, DiffError>, String> {
+        since: SnapshotEpochs,
+    ) -> Result<(Result<SemanticDiff, DiffError>, SnapshotEpochs), String> {
         match self
-            .send_request(ShellToRenderer::DiffSemanticTree { since_epoch })
+            .send_request(ShellToRenderer::DiffSemanticTree { since })
             .await?
         {
-            RendererToShell::SemanticDiff(res) => Ok(res),
+            RendererToShell::SemanticDiff { diff, destination } => Ok((diff, destination)),
             other => Err(format!(
                 "unexpected IPC response to DiffSemanticTree: {other:?}"
             )),
@@ -546,10 +614,12 @@ impl SubagentTabHandle for GatedTabClient {
             })
             .await?
         {
-            RendererToShell::SemanticTree(observed) => {
-                let _ = self.snapshot_tx.send(observed.clone());
-                Ok(observed)
-            }
+            // The reader loop already published this tree
+            // through the single monotonic path before
+            // resolving the RPC (Dot P2-02); republishing here
+            // could roll the live pair back behind a push that
+            // arrived in between.
+            RendererToShell::SemanticTree(observed) => Ok(observed),
             other => Err(format!(
                 "unexpected IPC response to GetSemanticTree: {other:?}"
             )),
@@ -577,10 +647,10 @@ impl SubagentTabHandle for GatedTabClient {
                 layout_epoch,
                 som_boxes,
             } => {
-                let _ = self.snapshot_tx.send_modify(|observed| {
-                    observed.snapshot.epoch = epoch;
-                    observed.layout_epoch = layout_epoch;
-                });
+                // No republication here either (Dot P2-02): the
+                // reader handled the epoch pair when the frame
+                // arrived.
+                let _ = (epoch, layout_epoch);
                 let Some(shm_dir) = &self.shm_dir else {
                     let descriptor = serde_json::json!({
                         "shm_key": frame.shm_key,
@@ -715,5 +785,89 @@ impl SubagentTabHandle for GatedTabClient {
                 "unexpected IPC response to PerformAction: {other:?}"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipc_proto::types::{AgentNodeId, Rect, SemanticNode, SemanticRole, VisibilityState};
+
+    fn observed(dom: u64, layout: u64, valid: bool) -> ObservedSnapshot {
+        ObservedSnapshot {
+            content_valid: valid,
+            layout_epoch: LayoutPaintEpoch(layout),
+            snapshot: SemanticSnapshot {
+                epoch: DomEpoch(dom),
+                url: "https://example.test/".to_string(),
+                title: TaintedText::from_untrusted("Example".to_string()),
+                viewport: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 800.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: vec![SemanticNode {
+                    id: AgentNodeId(1),
+                    parent: None,
+                    role: SemanticRole::Button,
+                    name: TaintedText::from_untrusted("Continue".to_string()),
+                    value: None,
+                    href: None,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 120.0,
+                        height: 40.0,
+                    },
+                    visibility: VisibilityState::Visible,
+                    interactive: true,
+                    disabled: false,
+                    focused: false,
+                    checked: None,
+                    actionable: true,
+                    occluded_by: None,
+                }],
+                has_opaque_canvas_or_webgl: false,
+            },
+        }
+    }
+
+    #[test]
+    fn publish_observed_older_pair_never_rolls_back() {
+        // Dot P2-02: a delayed duplicate (either half older)
+        // must not roll the live pair back after a human
+        // scroll advanced it.
+        let (tx, rx) = watch::channel(observed(3, 7, true));
+        publish_observed(&tx, observed(3, 6, true));
+        publish_observed(&tx, observed(2, 9, true));
+        let live = rx.borrow();
+        assert_eq!(live.epochs().dom, DomEpoch(3));
+        assert_eq!(live.epochs().layout, LayoutPaintEpoch(7));
+        assert!(live.content_valid);
+        assert_eq!(live.snapshot.nodes.len(), 1);
+    }
+
+    #[test]
+    fn invalidate_observed_clears_content_at_new_pair() {
+        // Dot P2-01: an epoch-advance notification clears
+        // nodes/geometry instead of relabeling them.
+        let (tx, rx) = watch::channel(observed(3, 7, true));
+        invalidate_observed(&tx, DomEpoch(3), LayoutPaintEpoch(8), None);
+        let live = rx.borrow();
+        assert_eq!(live.epochs().layout, LayoutPaintEpoch(8));
+        assert!(!live.content_valid);
+        assert!(live.snapshot.nodes.is_empty());
+        assert_eq!(live.snapshot.viewport.width, 0.0);
+        assert!(live.snapshot.url.is_empty());
+        drop(live);
+        // A fresh tree at the same pair restores validity; a
+        // delayed invalidation at that pair cannot undo it.
+        publish_observed(&tx, observed(3, 8, true));
+        invalidate_observed(&tx, DomEpoch(3), LayoutPaintEpoch(8), None);
+        let live = rx.borrow();
+        assert!(live.content_valid);
+        assert_eq!(live.snapshot.nodes.len(), 1);
     }
 }

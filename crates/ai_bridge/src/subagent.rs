@@ -105,10 +105,14 @@ pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
     async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
+    /// Diff from the observation at `since`; the returned
+    /// pair is where the diff lands and must equal the pair
+    /// being presented before the diff may be framed
+    /// (Dot P2-03 on PR #86).
     async fn diff_since(
         &self,
-        since_epoch: DomEpoch,
-    ) -> Result<Result<SemanticDiff, DiffError>, String>;
+        since: SnapshotEpochs,
+    ) -> Result<(Result<SemanticDiff, DiffError>, SnapshotEpochs), String>;
     async fn navigate(
         &self,
         policy: &mut PolicyEngine,
@@ -120,6 +124,22 @@ pub trait SubagentTabHandle: Send + Sync {
         expected: SnapshotEpochs,
         action: AgentAction,
     ) -> Result<ObservedSnapshot, String>;
+}
+
+/// A diff may be framed only when it is bound to the exact
+/// observation pair being presented: base is the previous
+/// DOM epoch, and both the diff's new epoch and the
+/// renderer's destination pair equal the current pair
+/// (Dot P2-03 on PR #86). A scroll-only layout advance
+/// between the diff and the snapshot therefore falls back
+/// to a full snapshot instead of framing a mismatched diff.
+fn diff_matches_observation(
+    prev: SnapshotEpochs,
+    current: SnapshotEpochs,
+    diff: &SemanticDiff,
+    destination: SnapshotEpochs,
+) -> bool {
+    diff.base_epoch == prev.dom && diff.new_epoch == current.dom && destination == current
 }
 
 pub struct BrowserSubagent {
@@ -308,8 +328,17 @@ impl BrowserSubagent {
                         && snapshot_survives_this_step(snapshot_index, history.len(), 12)
                         && !prev_observation_truncated =>
                 {
-                    match tab.diff_since(prev_epochs.dom).await {
-                        Ok(Ok(diff)) => (self.framer.frame_diff(&diff), false),
+                    match tab.diff_since(*prev_epochs).await {
+                        Ok((Ok(diff), destination))
+                            if diff_matches_observation(
+                                *prev_epochs,
+                                current_snap.epochs(),
+                                &diff,
+                                destination,
+                            ) =>
+                        {
+                            (self.framer.frame_diff(&diff), false)
+                        }
                         _ => (self.framer.frame_observed_snapshot(&current_snap), true),
                     }
                 }
@@ -645,7 +674,8 @@ fn snapshot_survives_this_step(
 mod tests {
     use super::*;
     use ipc_proto::types::{
-        AgentNodeId, Rect, SemanticNode, SemanticRole, TaintedText, VisibilityState,
+        AgentNodeId, LayoutPaintEpoch, Rect, SemanticNode, SemanticRole, TaintedText,
+        VisibilityState,
     };
 
     fn text_message(role: MessageRole, text: &str) -> ChatMessage {
@@ -807,5 +837,47 @@ mod tests {
             "a diff inside the budget must not carry the marker"
         );
         assert!(!roomy.was_truncated(&framed));
+    }
+    #[test]
+    fn diff_destination_pair_mismatch_rejected() {
+        // Dot P2-03: a diff landing on a different layout
+        // epoch than the observation being presented (a
+        // scroll landed in between) must not be framed.
+        let prev = SnapshotEpochs {
+            dom: DomEpoch(2),
+            layout: LayoutPaintEpoch(5),
+        };
+        let current = SnapshotEpochs {
+            dom: DomEpoch(3),
+            layout: LayoutPaintEpoch(7),
+        };
+        let diff = SemanticDiff {
+            base_epoch: DomEpoch(2),
+            new_epoch: DomEpoch(3),
+            added: Vec::new(),
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert!(diff_matches_observation(prev, current, &diff, current));
+        let scrolled_destination = SnapshotEpochs {
+            dom: DomEpoch(3),
+            layout: LayoutPaintEpoch(6),
+        };
+        assert!(!diff_matches_observation(
+            prev,
+            current,
+            &diff,
+            scrolled_destination
+        ));
+        let wrong_base = SemanticDiff {
+            base_epoch: DomEpoch(1),
+            ..diff.clone()
+        };
+        assert!(!diff_matches_observation(
+            prev,
+            current,
+            &wrong_base,
+            current
+        ));
     }
 }

@@ -1044,6 +1044,7 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     let cx = button.bounds.x + button.bounds.width * 0.5;
     let cy = button.bounds.y + button.bounds.height * 0.5;
     let epoch_before = snap.epoch;
+    let epochs_before = snap.epochs();
 
     // Drain stale pushes from the navigation so the await below only
     // sees post-click events.
@@ -1079,11 +1080,15 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     // 6. The diff since the pre-click epoch must carry the mutation
     // and only the mutation: "After" in updated/added, the untouched
     // static heading absent, nothing removed.
-    let diff = client
-        .diff_since(epoch_before)
+    let (diff, destination) = client
+        .diff_since(epochs_before)
         .await
-        .expect("diff_since RPC must answer")
-        .expect("diff_since must return Ok(diff)");
+        .expect("diff_since RPC must answer");
+    let diff = diff.expect("diff_since must return Ok(diff)");
+    assert_eq!(
+        destination.dom, new_epoch,
+        "diff destination pair must land on the post-click DOM epoch"
+    );
     assert_eq!(diff.base_epoch, epoch_before);
     assert_eq!(diff.new_epoch, new_epoch);
     assert!(
@@ -1453,6 +1458,7 @@ async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
     let cx = button.bounds.x + button.bounds.width * 0.5;
     let cy = button.bounds.y + button.bounds.height * 0.5;
     let epoch_before = snap.epoch;
+    let epochs_before = snap.epochs();
 
     // Drain stale pushes from the navigation so the await below only
     // sees post-click events.
@@ -1487,11 +1493,15 @@ async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
 
     // 6. The diff since the pre-click epoch must report the removal
     // of #old and the addition of the new "NewBtn" button.
-    let diff = client
-        .diff_since(epoch_before)
+    let (diff, destination) = client
+        .diff_since(epochs_before)
         .await
-        .expect("diff_since RPC must answer")
-        .expect("diff_since must return Ok(diff)");
+        .expect("diff_since RPC must answer");
+    let diff = diff.expect("diff_since must return Ok(diff)");
+    assert_eq!(
+        destination.dom, new_epoch,
+        "diff destination pair must land on the post-click DOM epoch"
+    );
     assert_eq!(diff.base_epoch, epoch_before);
     assert_eq!(diff.new_epoch, new_epoch);
     assert!(
@@ -6209,6 +6219,7 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
         snap.layout_epoch.0
     );
     let action_epoch = snap.epoch;
+    let action_layout_epoch = snap.layout_epoch;
 
     // 5. A FramePresented for the action epoch must arrive on the push
     // channel. Bounded wait only as a failure detector: on current
@@ -6216,7 +6227,11 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match push_rx.recv().await {
-                Some(RendererToShell::FramePresented { epoch, .. }) => break epoch,
+                Some(RendererToShell::FramePresented {
+                    epoch,
+                    layout_epoch,
+                    ..
+                }) => break (epoch, layout_epoch),
                 Some(_) => continue,
                 None => panic!("push channel closed before FramePresented"),
             }
@@ -6225,8 +6240,21 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     .await
     .expect("FramePresented after scroll-by timed out: desktop would keep stale pixels");
     assert_eq!(
-        frame_epoch, action_epoch,
-        "presented frame must carry the post-scroll epoch"
+        frame_epoch.0, action_epoch,
+        "presented frame must carry the post-scroll DOM epoch"
+    );
+    // Dot P3-02: the DOM epoch alone cannot distinguish
+    // pre/post-scroll; the frame's layout epoch must be the
+    // post-scroll one, strictly past the pre-action pair.
+    assert_eq!(
+        frame_epoch.1, action_layout_epoch,
+        "presented frame must carry the post-scroll layout epoch"
+    );
+    assert!(
+        frame_epoch.1 .0 > epochs_before.layout.0,
+        "frame layout epoch {} must advance past pre-scroll {}",
+        frame_epoch.1 .0,
+        epochs_before.layout.0
     );
     assert!(
         modal_rx.try_recv().is_err(),

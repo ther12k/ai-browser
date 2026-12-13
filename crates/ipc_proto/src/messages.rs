@@ -1,6 +1,6 @@
 use crate::types::{
     AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId, SemanticDiff,
-    ShmFrameDescriptor, TabId, TaintedText,
+    ShmFrameDescriptor, SnapshotEpochs, TabId, TaintedText,
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +60,9 @@ pub enum ShellToRenderer {
         max_nodes: u32,
     },
     DiffSemanticTree {
-        since_epoch: DomEpoch,
+        /// Full epoch pair of the observation the diff is
+        /// based on (Dot P2-03 on PR #86).
+        since: SnapshotEpochs,
     },
     CaptureViewport {
         /// When true, renderer returns bounding boxes for GPU Set-of-Mark badges.
@@ -151,7 +153,13 @@ pub enum AgentAction {
 pub enum RendererToShell {
     // --- RPC Responses (paired with RequestId) ---
     SemanticTree(ObservedSnapshot),
-    SemanticDiff(Result<SemanticDiff, DiffError>),
+    SemanticDiff {
+        diff: Result<SemanticDiff, DiffError>,
+        /// Epoch pair the diff lands on; the caller frames the
+        /// diff only when this equals the pair of the
+        /// observation it is about to present.
+        destination: SnapshotEpochs,
+    },
     ActionResult(Result<ActionOutcome, ActionError>),
     ViewportCaptured {
         frame: ShmFrameDescriptor,

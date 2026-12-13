@@ -59,6 +59,13 @@ pub struct SnapshotEpochs {
 pub struct ObservedSnapshot {
     pub snapshot: SemanticSnapshot,
     pub layout_epoch: LayoutPaintEpoch,
+    /// True only when `snapshot`'s nodes/geometry were extracted
+    /// at exactly this epoch pair. An epoch-advance notification
+    /// without a fresh tree publishes `false` with cleared
+    /// content (Dot P2-01 on PR #86): stale nodes must never be
+    /// relabeled with a newer epoch. Policy hard-denies actions
+    /// and captures against invalidated content.
+    pub content_valid: bool,
 }
 
 impl ObservedSnapshot {

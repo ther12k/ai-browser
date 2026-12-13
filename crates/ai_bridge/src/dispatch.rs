@@ -280,3 +280,96 @@ pub fn dispatch_gated_capture(
         PolicyDecision::RequireConfirmation(_) => Err(DispatchError::UserRejected),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::SessionPolicy;
+    use crate::tab_client::invalidate_observed;
+    use ipc_proto::messages::MouseButton;
+    use ipc_proto::types::{
+        AgentNodeId, Rect, SemanticNode, SemanticRole, TaintedText, VisibilityState,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn observed(layout: u64) -> ObservedSnapshot {
+        ObservedSnapshot {
+            content_valid: true,
+            layout_epoch: LayoutPaintEpoch(layout),
+            snapshot: SemanticSnapshot {
+                epoch: DomEpoch(1),
+                url: "https://example.test/".to_string(),
+                title: TaintedText::from_untrusted("Example".to_string()),
+                viewport: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 800.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: vec![SemanticNode {
+                    id: AgentNodeId(1),
+                    parent: None,
+                    role: SemanticRole::Button,
+                    name: TaintedText::from_untrusted("Continue".to_string()),
+                    value: None,
+                    href: None,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 120.0,
+                        height: 40.0,
+                    },
+                    visibility: VisibilityState::PartiallyOccluded,
+                    interactive: true,
+                    disabled: false,
+                    focused: false,
+                    checked: None,
+                    actionable: true,
+                    occluded_by: Some(AgentNodeId(2)),
+                }],
+                has_opaque_canvas_or_webgl: false,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn modal_human_scroll_invalidates_pending_confirmation() {
+        // Dot P3-01: a human scroll while the confirmation
+        // modal is open advances the layout epoch and
+        // invalidates the content; approving afterwards must
+        // deny and never send IPC.
+        let (snap_tx, snap_rx) = watch::channel(observed(5));
+        let (modal_tx, mut modal_rx) = mpsc::channel(1);
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent);
+        let dispatch = tokio::spawn(async move {
+            let mut policy = PolicyEngine::new(SessionPolicy::default());
+            dispatch_gated_action_epochs(
+                &mut policy,
+                SnapshotEpochs {
+                    dom: DomEpoch(1),
+                    layout: LayoutPaintEpoch(5),
+                },
+                AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &snap_rx,
+                &modal_tx,
+                move |_msg| sent_flag.store(true, Ordering::SeqCst),
+            )
+            .await
+        });
+        let prompt = modal_rx.recv().await.expect("confirmation modal");
+        invalidate_observed(&snap_tx, DomEpoch(1), LayoutPaintEpoch(6), None);
+        prompt.responder.send(true).expect("approve modal");
+        let result = dispatch.await.expect("dispatch task");
+        assert!(
+            matches!(result, Err(DispatchError::Denied(_))),
+            "scroll during modal must deny, got {result:?}"
+        );
+        assert!(!sent.load(Ordering::SeqCst), "IPC must never be sent");
+    }
+}

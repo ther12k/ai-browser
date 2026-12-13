@@ -1316,19 +1316,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         payload: RendererToShell::SemanticTree(ObservedSnapshot {
                             snapshot: snap,
                             layout_epoch: state.layout_epoch,
+                            content_valid: true,
                         }),
                     },
                 )
                 .await?;
             }
-            ShellToRenderer::DiffSemanticTree { since_epoch } => {
-                let diff = state.history.diff_since(since_epoch);
+            ShellToRenderer::DiffSemanticTree { since } => {
+                let diff = state.history.diff_since(since.dom);
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
                         tab_id,
                         request_id: req_id,
-                        payload: RendererToShell::SemanticDiff(diff),
+                        payload: RendererToShell::SemanticDiff {
+                            diff,
+                            destination: ipc_proto::types::SnapshotEpochs {
+                                dom: state.epoch,
+                                layout: state.layout_epoch,
+                            },
+                        },
                     },
                 )
                 .await?;

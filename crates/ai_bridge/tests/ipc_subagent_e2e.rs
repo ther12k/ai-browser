@@ -115,6 +115,7 @@ async fn mock_renderer(
                     payload: RendererToShell::SemanticTree(ObservedSnapshot {
                         snapshot: snapshot(epoch, &url),
                         layout_epoch: LayoutPaintEpoch(epoch.0),
+                        content_valid: true,
                     }),
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
@@ -220,7 +221,8 @@ async fn mock_renderer(
                     }
                 }
             }
-            ShellToRenderer::DiffSemanticTree { since_epoch } => {
+            ShellToRenderer::DiffSemanticTree { since } => {
+                let since_epoch = since.dom;
                 let epoch = *shared_epoch.lock().expect("mock epoch lock");
                 let floor = *diff_floor.lock().expect("mock diff floor lock");
                 // Expired when the requested epoch was evicted from the
@@ -243,7 +245,13 @@ async fn mock_renderer(
                 let reply = IpcEnvelope {
                     tab_id,
                     request_id: req_id,
-                    payload: RendererToShell::SemanticDiff(result),
+                    payload: RendererToShell::SemanticDiff {
+                        diff: result,
+                        destination: ipc_proto::types::SnapshotEpochs {
+                            dom: epoch,
+                            layout: LayoutPaintEpoch(epoch.0),
+                        },
+                    },
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
                     break;
@@ -1293,21 +1301,28 @@ async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_
 
     // --- Direct diff_since checks on the same client (post-run epoch 4) ---
     let expired = client
-        .diff_since(DomEpoch(0))
+        .diff_since(ipc_proto::types::SnapshotEpochs {
+            dom: DomEpoch(0),
+            layout: LayoutPaintEpoch(0),
+        })
         .await
         .expect("diff_since RPC must answer");
     assert!(
         matches!(
-            expired,
+            expired.0,
             Err(ipc_proto::messages::DiffError::EpochExpired { .. })
         ),
         "diff_since(DomEpoch(0)) must return EpochExpired, got: {expired:?}"
     );
     let fresh = client
-        .diff_since(DomEpoch(4))
+        .diff_since(ipc_proto::types::SnapshotEpochs {
+            dom: DomEpoch(4),
+            layout: LayoutPaintEpoch(4),
+        })
         .await
         .expect("diff_since RPC must answer");
-    let diff = fresh.expect("recent epoch must return Ok(diff)");
+    assert_eq!(fresh.1.dom, DomEpoch(4));
+    let diff = fresh.0.expect("recent epoch must return Ok(diff)");
     assert_eq!(diff.base_epoch, DomEpoch(4));
     assert_eq!(diff.new_epoch, DomEpoch(4));
     assert!(
