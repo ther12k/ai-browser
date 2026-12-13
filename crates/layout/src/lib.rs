@@ -60,6 +60,7 @@ mod tests {
             placeholder: None,
             control_label: None,
             raw_href: None,
+            raw_form_action: None,
             interactive: false,
             disabled: false,
             readonly: false,

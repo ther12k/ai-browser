@@ -868,6 +868,7 @@ fn redteam_readonly_typing_hard_denied_by_policy() {
         snapshot: make_snapshot(1, "https://bank.example/", vec![node]),
         layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
         readonly_nodes: vec![AgentNodeId(7)],
+        form_actions: Vec::new(),
         content_valid: true,
     };
     let epochs = ipc_proto::types::SnapshotEpochs {
@@ -1003,6 +1004,90 @@ fn redteam_deserialized_noncanonical_origin_and_fine_region_hard_denied_by_polic
         engine.evaluate_frame_provenance(&prov, epochs, "https://bank.example/"),
         PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
             ipc_proto::types::ProvenanceError::RegionNotCoarse
+        ))
+    );
+}
+
+// --- ADR-0082 navigation/history destination gate (append-only) ---
+
+#[test]
+fn redteam_blocked_origin_link_form_and_history_hard_denied() {
+    // A blocked origin must hard-deny on every
+    // navigation path, not only explicit Navigate:
+    // a page-authored link, a GET form action, and a
+    // session-history entry pointing at the blocked
+    // origin all refuse before IPC, with no
+    // confirmation path around the deny.
+    let mut session = SessionPolicy::default();
+    session
+        .blocked_origins
+        .insert("https://evil.example".to_string());
+
+    let mut link = make_node(1, SemanticRole::Link, "Continue");
+    link.href = Some(TaintedText::from_untrusted(
+        "https://evil.example/steal".to_string(),
+    ));
+    let snap = make_snapshot(1, "https://bank.example/", vec![link]);
+    let mut engine = PolicyEngine::new(session.clone());
+    assert_eq!(
+        engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &snap,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+            "https://evil.example".to_string()
+        ))
+    );
+
+    let submit = make_node(1, SemanticRole::Button, "Go");
+    let observed_form = ipc_proto::types::ObservedSnapshot {
+        snapshot: make_snapshot(1, "https://bank.example/", vec![submit]),
+        layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        content_valid: true,
+        readonly_nodes: Vec::new(),
+        form_actions: vec![(
+            AgentNodeId(1),
+            TaintedText::from_untrusted("https://evil.example/collect".to_string()),
+        )],
+    };
+    let mut engine = PolicyEngine::new(session.clone());
+    assert_eq!(
+        engine.evaluate_action_epochs(
+            ipc_proto::types::SnapshotEpochs {
+                dom: DomEpoch(1),
+                layout: ipc_proto::types::LayoutPaintEpoch(1),
+            },
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &observed_form,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+            "https://evil.example".to_string()
+        ))
+    );
+
+    let observed = ipc_proto::types::ObservedSnapshot {
+        snapshot: make_snapshot(1, "https://bank.example/account", Vec::new()),
+        layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        content_valid: true,
+        readonly_nodes: Vec::new(),
+        form_actions: Vec::new(),
+    };
+    let mut engine = PolicyEngine::new(session);
+    assert_eq!(
+        engine.evaluate_history_traversal(
+            "go_back",
+            Some("https://evil.example/steal"),
+            &observed,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+            "https://evil.example".to_string()
         ))
     );
 }

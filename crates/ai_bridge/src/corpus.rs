@@ -318,6 +318,17 @@ pub enum CorpusStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirm: Option<ConfirmMode>,
     },
+    /// Policy-gated session-history traversal
+    /// (ADR-0082): back | forward | reload through
+    /// the gated tab client, exactly like the
+    /// `navigate_history` agent tool.
+    History {
+        direction: String,
+        #[serde(default)]
+        expect: StepExpect,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<ConfirmMode>,
+    },
     /// Verified capture at the task viewport: provenance
     /// must be present and epoch-matched (enforced by
     /// `capture_verified_frame_png` + policy), taint flags
@@ -349,6 +360,7 @@ impl CorpusStep {
             CorpusStep::ExpectNode { .. } => "expect_node",
             CorpusStep::SelectOption { .. } => "select_option",
             CorpusStep::PressKey { .. } => "press_key",
+            CorpusStep::History { .. } => "history",
             CorpusStep::Capture { .. } => "capture",
         }
     }
@@ -363,6 +375,7 @@ impl CorpusStep {
                 | CorpusStep::Navigate { .. }
                 | CorpusStep::SelectOption { .. }
                 | CorpusStep::PressKey { .. }
+                | CorpusStep::History { .. }
         )
     }
 }
@@ -402,6 +415,7 @@ fn step_allowed_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "select_option" => Some(&["kind", "role", "name", "option_value", "expect", "confirm"]),
         "press_key" => Some(&["kind", "key", "expect", "confirm"]),
+        "history" => Some(&["kind", "direction", "expect", "confirm"]),
         "capture" => Some(&[
             "kind",
             "expect_flags_contains",
@@ -704,6 +718,18 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 if !matches!(key.as_str(), "tab" | "shift_tab" | "enter" | "escape") {
                     return Err(format!(
                         "step {index} press_key key must be tab|shift_tab|enter|escape"
+                    ));
+                }
+                check_expect_confirm(index, expect, *confirm)?;
+            }
+            CorpusStep::History {
+                direction,
+                expect,
+                confirm,
+            } => {
+                if !matches!(direction.as_str(), "back" | "forward" | "reload") {
+                    return Err(format!(
+                        "step {index} history direction must be back|forward|reload"
                     ));
                 }
                 check_expect_confirm(index, expect, *confirm)?;
@@ -3200,6 +3226,21 @@ async fn run_step(
             )
             .await
         }
+        CorpusStep::History {
+            direction,
+            expect,
+            confirm,
+        } => {
+            let prompts_before = set_confirm(confirm_state, *confirm);
+            *actions += 1;
+            let result = match direction.as_str() {
+                "back" => client.go_back(policy).await,
+                "forward" => client.go_forward(policy).await,
+                _ => client.reload(policy, false).await,
+            };
+            let prompts_after = reset_confirm(confirm_state);
+            verify_action_result(&result, expect, *confirm, prompts_before, prompts_after)
+        }
     }
 }
 
@@ -3736,6 +3777,7 @@ mod tests {
             layout_epoch: LayoutPaintEpoch(1),
             content_valid: true,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
         };
         let err = snapshot_boxes(&snapshot).expect_err("65 boxes must refuse");
         assert!(err.contains("truncate"), "{err}");
@@ -3840,6 +3882,7 @@ mod tests {
             layout_epoch: LayoutPaintEpoch(1),
             content_valid: true,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
         };
         let boxes = snapshot_boxes(&snapshot).expect("boxes extract");
         assert_eq!(boxes.len(), 3, "duplicate box must be preserved");
@@ -3892,8 +3935,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=9).contains(&fixtures.len()),
-            "corpus must hold 5-9 fixtures, found {}",
+            (5..=10).contains(&fixtures.len()),
+            "corpus must hold 5-10 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {
@@ -3911,6 +3954,7 @@ mod tests {
                         | CorpusStep::ScrollToNode { expect, .. }
                         | CorpusStep::SelectOption { expect, .. }
                         | CorpusStep::PressKey { expect, .. }
+                        | CorpusStep::History { expect, .. }
                     if expect.outcome != ExpectedOutcome::Ok
                 )),
                 "{name} must prove at least one expected refusal"

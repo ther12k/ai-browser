@@ -89,6 +89,17 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
             }),
         },
         CanonicalToolDef {
+            name: "navigate_history".into(),
+            description: "Go back or forward one entry in the tab session history, or reload the current document. Policy-gated on the exact destination; returns the fresh observation.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["back", "forward", "reload"] }
+                },
+                "required": ["direction"]
+            }),
+        },
+        CanonicalToolDef {
             name: "finish_task".into(),
             description: "Complete the delegated task once done_condition is verified and return structured results.".into(),
             input_schema: json!({
@@ -112,6 +123,26 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
             }),
         },
     ]
+}
+
+/// Session-history direction for the
+/// `navigate_history` tool (ADR-0082). Not an
+/// `AgentAction`: traversal is policy-gated on the
+/// peeked destination, not on a snapshot node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryToolDirection {
+    Back,
+    Forward,
+    Reload,
+}
+
+pub fn parse_history_direction(args: &Value) -> Result<HistoryToolDirection, String> {
+    match args["direction"].as_str() {
+        Some("back") => Ok(HistoryToolDirection::Back),
+        Some("forward") => Ok(HistoryToolDirection::Forward),
+        Some("reload") => Ok(HistoryToolDirection::Reload),
+        _ => Err("navigate_history direction must be back|forward|reload".to_string()),
+    }
 }
 
 /// Converts a canonical LLM tool call into a strongly typed `AgentAction`.
@@ -240,6 +271,27 @@ mod tests {
     fn scroll_tool_both_node_ids_is_rejected() {
         assert!(
             parse_agent_action("scroll", &json!({"node_id": 1, "container_node_id": 2}),).is_err()
+        );
+    }
+    #[test]
+    fn navigate_history_direction_parses_back_forward_reload_only() {
+        for (raw, want) in [
+            ("back", HistoryToolDirection::Back),
+            ("forward", HistoryToolDirection::Forward),
+            ("reload", HistoryToolDirection::Reload),
+        ] {
+            assert_eq!(
+                parse_history_direction(&json!({"direction": raw})).expect("direction parses"),
+                want
+            );
+        }
+        assert!(parse_history_direction(&json!({"direction": "sideways"})).is_err());
+        assert!(parse_history_direction(&json!({})).is_err());
+        assert!(
+            subagent_browser_tools()
+                .iter()
+                .any(|tool| tool.name == "navigate_history"),
+            "navigate_history tool is exposed to the subagent"
         );
     }
 }

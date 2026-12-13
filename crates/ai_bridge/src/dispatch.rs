@@ -240,6 +240,66 @@ pub async fn dispatch_gated_navigate(
     }
 }
 
+/// Evaluates a session-history traversal / reload
+/// (ADR-0082) with the same live modal confirmation
+/// flow as Navigate. `target` is the exact URL the
+/// renderer peeked and `message` already carries it
+/// as `expected_target`, so even the AutoAllow path
+/// cannot be retargeted by a history change between
+/// peek and dispatch; after a modal approval the
+/// live observed snapshot is re-evaluated, so a DOM
+/// or layout mutation while the modal was open
+/// denies instead of replaying the approval.
+pub async fn dispatch_gated_history(
+    policy: &mut PolicyEngine,
+    action_kind: &'static str,
+    target: Option<String>,
+    message: ShellToRenderer,
+    latest_snapshot_rx: &watch::Receiver<ObservedSnapshot>,
+    modal_tx: &mpsc::Sender<ModalPrompt>,
+    ipc_send: impl FnOnce(ShellToRenderer),
+) -> Result<(), DispatchError> {
+    let initial_decision = {
+        let observed = latest_snapshot_rx.borrow();
+        policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
+    };
+    match initial_decision {
+        PolicyDecision::AutoAllow => {
+            ipc_send(message);
+            Ok(())
+        }
+        PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
+        PolicyDecision::RequireConfirmation(req) => {
+            let approval_key = req.approval_key.clone();
+            let (tx, rx) = oneshot::channel();
+            modal_tx
+                .send(ModalPrompt {
+                    request: req,
+                    responder: tx,
+                })
+                .await
+                .map_err(|_| DispatchError::UiUnavailable)?;
+            let approved = rx.await.map_err(|_| DispatchError::UiUnavailable)?;
+            if !approved {
+                return Err(DispatchError::UserRejected);
+            }
+            policy.record_user_approval(approval_key);
+            let live_decision = {
+                let observed = latest_snapshot_rx.borrow();
+                policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
+            };
+            match live_decision {
+                PolicyDecision::AutoAllow => {
+                    ipc_send(message);
+                    Ok(())
+                }
+                PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
+                PolicyDecision::RequireConfirmation(_) => Err(DispatchError::UserRejected),
+            }
+        }
+    }
+}
+
 /// Evaluates a `CaptureFramePng` against the live snapshot
 /// (same zero-TOCTOU pattern as actions): policy must allow
 /// it at dispatch time or the IPC message is never sent.
@@ -297,6 +357,7 @@ mod tests {
         ObservedSnapshot {
             content_valid: true,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(1),

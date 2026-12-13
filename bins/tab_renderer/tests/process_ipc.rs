@@ -898,7 +898,10 @@ async fn session_history_back_forward_and_reload_work_across_pages() {
 
     // 4. Reload re-fetches /page2 (load 2) and advances DomEpoch,
     // without pushing a duplicate history entry.
-    let snap = client.reload(false).await.expect("reload page2");
+    let snap = client
+        .reload(&mut policy, false)
+        .await
+        .expect("reload page2");
     assert!(
         snap.url.ends_with("/page2"),
         "reload must stay on /page2, got {}",
@@ -922,7 +925,7 @@ async fn session_history_back_forward_and_reload_work_across_pages() {
     );
 
     // 5. GoBack returns to /page1.
-    let snap = client.go_back().await.expect("go back to page1");
+    let snap = client.go_back(&mut policy).await.expect("go back to page1");
     assert!(
         snap.url.ends_with("/page1"),
         "go_back must return to /page1, got {}",
@@ -941,7 +944,10 @@ async fn session_history_back_forward_and_reload_work_across_pages() {
 
     // 6. GoForward re-fetches /page2 (load 3) — traversing does not
     // push a new entry, so the next GoForward is at the end.
-    let snap = client.go_forward().await.expect("go forward to page2");
+    let snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("go forward to page2");
     assert!(
         snap.url.ends_with("/page2"),
         "go_forward must return to /page2, got {}",
@@ -962,7 +968,7 @@ async fn session_history_back_forward_and_reload_work_across_pages() {
     // (the renderer answers immediately with the current document),
     // not time out — and must not fetch /page2 again (still load 3).
     let started = Instant::now();
-    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_forward())
+    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_forward(&mut policy))
         .await
         .expect("go_forward at end of history must return, not time out")
         .expect("go_forward at end of history must return Ok");
@@ -1185,7 +1191,7 @@ async fn session_history_failed_go_back_keeps_cursor_on_displayed_page() {
     // still return promptly.
     fail_page1.store(true, Ordering::SeqCst);
     let started = Instant::now();
-    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_back())
+    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_back(&mut policy))
         .await
         .expect("go_back with a failing target must return, not time out")
         .expect("go_back with a failing target must return Ok");
@@ -1214,7 +1220,10 @@ async fn session_history_failed_go_back_keeps_cursor_on_displayed_page() {
     // not the failed Back target. Before the fix the cursor had
     // already moved to /page1, so Reload re-fetched /page1, failed,
     // and /page2 stayed at load 1.
-    let snap = client.reload(false).await.expect("reload page2");
+    let snap = client
+        .reload(&mut policy, false)
+        .await
+        .expect("reload page2");
     assert!(
         snap.url.ends_with("/page2"),
         "reload after a failed go_back must stay on /page2, got {}",
@@ -1281,7 +1290,10 @@ async fn session_history_go_back_to_about_blank_restores_blank_page() {
 
     // 4. GoBack to the seeded blank entry: the document itself must
     // become about:blank (title "New Tab", the seeded heading).
-    let snap = client.go_back().await.expect("go back to about:blank");
+    let snap = client
+        .go_back(&mut policy)
+        .await
+        .expect("go back to about:blank");
     assert_eq!(
         snap.url, "about:blank",
         "go_back to the seed must restore the blank page, got {}",
@@ -1305,7 +1317,10 @@ async fn session_history_go_back_to_about_blank_restores_blank_page() {
 
     // 5. GoForward returns to /page1 — the cursor really moved onto
     // the blank entry instead of staying put.
-    let snap = client.go_forward().await.expect("go forward to page1");
+    let snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("go forward to page1");
     assert!(
         snap.url.ends_with("/page1"),
         "go_forward from blank must return to /page1, got {}",
@@ -6328,21 +6343,27 @@ async fn navigation_resets_scroll_and_history_traversal_restores_it() {
         snap.scroll_offset
     );
 
-    let snap = client.go_back().await.expect("go back to page1");
+    let snap = client.go_back(&mut policy).await.expect("go back to page1");
     assert_eq!(
         snap.scroll_offset,
         (0.0, 300.0),
         "history traversal must restore page1's saved offset, got {:?}",
         snap.scroll_offset
     );
-    let snap = client.reload(false).await.expect("reload page1");
+    let snap = client
+        .reload(&mut policy, false)
+        .await
+        .expect("reload page1");
     assert_eq!(
         snap.scroll_offset,
         (0.0, 300.0),
         "reload must keep the reader's place, got {:?}",
         snap.scroll_offset
     );
-    let snap = client.go_forward().await.expect("go forward to page2");
+    let snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("go forward to page2");
     assert_eq!(
         snap.scroll_offset,
         (0.0, 0.0),
@@ -6821,5 +6842,152 @@ async fn form_controls_e2e_observe_click_type_submit_verify_frame() {
     shutdown_renderer(&client, &mut child).await;
     drop(client);
     http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (ADR-0082): history traversal is policy-gated
+/// on the exact peeked target across two real origins —
+/// cross-origin back/forward confirm (rejection leaves
+/// the document untouched), a blocked-origin history
+/// entry hard-denies, a diff base from before the
+/// traversal refuses with NavigationChanged, and a
+/// failed Navigate fetch answers promptly with an
+/// error instead of hanging.
+#[tokio::test]
+async fn history_traversal_cross_origin_confirms_blocked_denies_and_failed_navigate_errors() {
+    let page = |title: &str| {
+        format!(
+            "<!DOCTYPE html><html><head><title>{title}</title></head><body>\
+             <h1>{title}</h1></body></html>"
+        )
+    };
+    let listener_a = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind origin A");
+    let port_a = listener_a.local_addr().expect("addr A").port();
+    let server_a = tokio::spawn(serve_test_page(listener_a, page("Origin A Page")));
+    let listener_b = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind origin B");
+    let port_b = listener_b.local_addr().expect("addr B").port();
+    let server_b = tokio::spawn(serve_test_page(listener_b, page("Origin B Page")));
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("history_policy").await;
+    // Modal responder: approve only while the flag is
+    // set; the test flips it between phases and every
+    // phase is synchronized by awaiting the gated call.
+    let approve = Arc::new(AtomicBool::new(true));
+    let approve_flag = Arc::clone(&approve);
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(approve_flag.load(Ordering::SeqCst));
+        }
+    });
+
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin_a.clone());
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &format!("{origin_a}/page"))
+        .await
+        .expect("navigate origin A");
+    let snap_b = client
+        .navigate(&mut policy, &format!("{origin_b}/page"))
+        .await
+        .expect("cross-origin navigate approved by modal");
+    assert!(snap_b.url.starts_with(&origin_b), "on B: {}", snap_b.url);
+    let epochs_before_back = snap_b.epochs();
+    let navigation_before_back = snap_b.navigation_id;
+
+    // Cross-origin GoBack with the modal rejecting:
+    // error, and the displayed document stays on B.
+    approve.store(false, Ordering::SeqCst);
+    let rejected = client.go_back(&mut policy).await;
+    assert!(
+        rejected.is_err(),
+        "rejected cross-origin go_back must error, got {rejected:?}"
+    );
+    let still_b = client.snapshot(false).await.expect("snapshot after reject");
+    assert!(
+        still_b.url.starts_with(&origin_b),
+        "rejected traversal must not move, got {}",
+        still_b.url
+    );
+
+    // Approved cross-origin GoBack lands on A; the
+    // pre-traversal diff base now refuses.
+    approve.store(true, Ordering::SeqCst);
+    let snap_a = client
+        .go_back(&mut policy)
+        .await
+        .expect("approved cross-origin go_back");
+    assert!(snap_a.url.starts_with(&origin_a), "on A: {}", snap_a.url);
+    assert_ne!(
+        snap_a.navigation_id, navigation_before_back,
+        "traversal is a new navigation generation"
+    );
+    let (diff, _destination, _destination_navigation) = client
+        .diff_since(epochs_before_back, navigation_before_back)
+        .await
+        .expect("diff RPC answers");
+    assert!(
+        matches!(
+            diff,
+            Err(ipc_proto::messages::DiffError::NavigationChanged { .. })
+                | Err(ipc_proto::messages::DiffError::EpochExpired { .. })
+        ),
+        "diff base from before traversal must refuse, got {diff:?}"
+    );
+
+    // Forward to B (approved), then a fresh policy
+    // that blocks A hard-denies GoBack with no modal.
+    let snap_b = client
+        .go_forward(&mut policy)
+        .await
+        .expect("approved cross-origin go_forward");
+    assert!(snap_b.url.starts_with(&origin_b), "on B: {}", snap_b.url);
+    let mut blocked_session = SessionPolicy::default();
+    blocked_session.allowed_origins.insert(origin_b.clone());
+    blocked_session.blocked_origins.insert(origin_a.clone());
+    let mut blocked_policy = PolicyEngine::new(blocked_session);
+    let denied = client.go_back(&mut blocked_policy).await;
+    let denied = denied.expect_err("blocked-origin history target must deny");
+    assert!(
+        denied.contains("blocked"),
+        "denial must name the block: {denied}"
+    );
+    let still_b = client.snapshot(false).await.expect("snapshot after deny");
+    assert!(
+        still_b.url.starts_with(&origin_b),
+        "blocked traversal must not move, got {}",
+        still_b.url
+    );
+
+    // Failed Navigate fetch: explicit error, promptly.
+    let dead_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dead origin");
+    let dead_port = dead_listener.local_addr().expect("dead addr").port();
+    drop(dead_listener);
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.navigate(&mut policy, &format!("http://127.0.0.1:{dead_port}/page")),
+    )
+    .await
+    .expect("failed navigate must return, not hang");
+    let failed = failed.expect_err("failed navigate must error");
+    assert!(
+        failed.contains("failed to fetch"),
+        "error must name the fetch failure: {failed}"
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server_a.abort();
+    server_b.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }

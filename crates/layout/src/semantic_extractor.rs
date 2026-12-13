@@ -35,6 +35,54 @@ use std::collections::HashMap;
 /// gate through the container's name.
 pub const SYNTHETIC_SCROLL_AGENT_ID_BASE: u32 = 0x8000_0000;
 
+/// GET form destination a node would submit to
+/// (ADR-0082), mirroring `js_runtime`'s Submit
+/// dispatch exactly: only submit controls
+/// (`input[type=submit]`, `button` not
+/// button/reset) and implicit-submission text inputs
+/// inside an enclosing GET form with an `action`
+/// navigate; POST forms never submit, and a form
+/// without `action` does not navigate in this
+/// codebase, so both expose `None`. Ancestor walk is
+/// bounded by the arena size (cycle-safe).
+fn raw_form_action(doc: &Document, id: DomNodeId) -> Option<String> {
+    let node = doc.get(id);
+    let NodeKind::Element { tag, attrs } = &node.kind else {
+        return None;
+    };
+    let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
+    let submits = match tag.as_str() {
+        "input" => {
+            control_type.as_deref() == Some("submit")
+                || matches!(
+                    node.role,
+                    Some(SemanticRole::TextInput { is_password: false })
+                )
+        }
+        "button" => !matches!(control_type.as_deref(), Some("button") | Some("reset")),
+        _ => false,
+    };
+    if !submits {
+        return None;
+    }
+    let mut cursor = node.parent;
+    for _ in 0..=doc.nodes.len() {
+        let form_id = cursor?;
+        let form = doc.get(form_id);
+        if matches!(&form.kind, NodeKind::Element { tag, .. } if tag == "form") {
+            let is_post = doc
+                .get_attribute(form_id, "method")
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
+            if is_post {
+                return None;
+            }
+            return doc.get_attribute(form_id, "action");
+        }
+        cursor = form.parent;
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractOptions {
     pub viewport_only: bool,
@@ -1389,6 +1437,7 @@ impl SemanticExtractor {
                     _ => None,
                 },
                 raw_href,
+                raw_form_action: raw_form_action(doc, node.id),
                 interactive,
                 disabled,
                 readonly: doc.is_readonly(node.id),
@@ -2277,5 +2326,52 @@ mod tests {
             .filter_map(|b| b.oracle_id.as_deref())
             .collect();
         assert_eq!(ids, ["good-id_1"]);
+    }
+    #[test]
+    fn form_action_only_for_submitting_nodes_of_get_forms() {
+        // ADR-0082: the snapshot destination mirrors
+        // js_runtime Submit exactly — submit controls
+        // and implicit-submission text inputs of a GET
+        // form with an action; POST, action-less,
+        // plain-button, password, and textarea nodes
+        // expose nothing.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test/page",
+            "<form action=\"/search\" method=\"get\">\
+             <input type=\"text\" aria-label=\"Query\">\
+             <input type=\"password\" aria-label=\"Secret\">\
+             <textarea aria-label=\"Note\"></textarea>\
+             <button type=\"submit\">Go</button>\
+             <button type=\"button\">Plain</button>\
+             <input type=\"submit\" value=\"Send\">\
+             </form>\
+             <form action=\"/post\" method=\"post\">\
+             <button type=\"submit\">Post</button>\
+             </form>\
+             <form method=\"get\">\
+             <button type=\"submit\">NoAction</button>\
+             </form>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let actions: Vec<Option<&str>> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| b.raw_form_action.as_deref())
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                Some("/search"),
+                None,
+                None,
+                Some("/search"),
+                None,
+                Some("/search"),
+                None,
+                None,
+            ],
+            "interactive boxes in document order"
+        );
     }
 }

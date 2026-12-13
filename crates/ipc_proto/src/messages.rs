@@ -21,8 +21,24 @@ pub enum ShellToRenderer {
     Reload {
         bypass_cache: bool,
     },
-    GoBack,
-    GoForward,
+    /// Reveal the exact history entry a traversal
+    /// would land on, without moving (ADR-0082): the
+    /// shell policy-gates that target before any
+    /// GoBack/GoForward is sent.
+    PeekHistory {
+        direction: HistoryDirection,
+    },
+    /// Traverse back. `expected_target` is the URL
+    /// policy approved from `PeekHistory`; the
+    /// renderer refuses to move (answers with the
+    /// current document) when history changed since
+    /// the peek, so approval cannot be retargeted.
+    GoBack {
+        expected_target: Option<String>,
+    },
+    GoForward {
+        expected_target: Option<String>,
+    },
     ResizeViewport {
         width: u32,
         height: u32,
@@ -106,6 +122,13 @@ pub enum ShellToRenderer {
         expected_layout_epoch: LayoutPaintEpoch,
         action: AgentAction,
     },
+}
+
+/// Session-history traversal direction (ADR-0082).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryDirection {
+    Back,
+    Forward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +244,24 @@ pub enum RendererToShell {
         timed_out: bool,
         in_flight_requests: u32,
     },
+    /// Answer to `PeekHistory` (ADR-0082): the entry
+    /// a traversal would land on (`None` at the
+    /// bound), bound to the navigation/epoch pair it
+    /// was read at so a stale peek cannot gate a
+    /// newer document's history.
+    HistoryTarget {
+        direction: HistoryDirection,
+        url: Option<String>,
+        navigation_id: NavigationId,
+        epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
+    },
+    /// A `Navigate` fetch failed (ADR-0082): the RPC
+    /// is answered explicitly instead of hanging
+    /// until timeout or silently staying. Carries no
+    /// URL/error text — page-derived strings never
+    /// ride this reply.
+    NavigationFailed,
 
     // --- Unsolicited Push Events (request_id = None) ---
     NavigationCommitted {

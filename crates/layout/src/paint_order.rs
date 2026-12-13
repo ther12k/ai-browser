@@ -81,6 +81,10 @@ pub struct LayoutBox {
     /// `<button>`, whose text child paints instead.
     pub control_label: Option<String>,
     pub raw_href: Option<String>,
+    /// Raw GET form `action` for submitting nodes
+    /// (ADR-0082), computed in the extractor; surfaced
+    /// tainted/truncated in `ObservedSnapshot::form_actions`.
+    pub raw_form_action: Option<String>,
     pub interactive: bool,
     /// Effective disabled state (ADR-0073): own
     /// `disabled`/`aria-disabled`, or a disabled

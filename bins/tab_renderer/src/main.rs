@@ -7,8 +7,8 @@ use compositor::shm::ShmFrameStore;
 use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, IpcEnvelope,
-    MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
+    ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
+    IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, NavigationId,
@@ -385,6 +385,36 @@ impl RendererState {
             .collect();
         boxes.sort_by_key(|(doc_order, _)| *doc_order);
         boxes.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// GET form destinations by submitting node
+    /// (ADR-0082), in document order, tainted and
+    /// truncated like `href`: the policy-only sidecar
+    /// `ObservedSnapshot::form_actions`.
+    fn form_actions(&self) -> Vec<(AgentNodeId, TaintedText)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let action = b.raw_form_action.as_deref()?;
+                if action.trim().is_empty() {
+                    return None;
+                }
+                b.agent_id.map(|id| {
+                    (
+                        b.doc_order,
+                        id,
+                        TaintedText::from_untrusted(action.chars().take(512).collect()),
+                    )
+                })
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes
+            .into_iter()
+            .map(|(_, id, action)| (id, action))
+            .collect()
     }
 
     /// Relayout after a DOM mutation: both epochs advance.
@@ -2686,9 +2716,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.push_layout_epoch_advanced(&mut stream).await;
             }
             ShellToRenderer::Navigate { url } => {
-                let _ = state
+                // ADR-0082: a failed fetch answers the
+                // RPC explicitly (NavigationFailed)
+                // instead of leaving the caller hanging
+                // until its timeout. The document and
+                // history are untouched on failure
+                // (navigate_to commits only after a
+                // successful fetch).
+                if state
                     .navigate_to(&mut stream, &url, req_id, HistoryMode::Push)
-                    .await;
+                    .await
+                    .is_none()
+                {
+                    if let Some(req_id) = req_id {
+                        let _ = write_frame(
+                            &mut stream,
+                            &IpcEnvelope {
+                                tab_id,
+                                request_id: Some(req_id),
+                                payload: RendererToShell::NavigationFailed,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            ShellToRenderer::PeekHistory { direction } => {
+                // ADR-0082: reveal the exact traversal
+                // target without moving, bound to the
+                // current navigation/epoch pair, so the
+                // shell can policy-gate it before any
+                // GoBack/GoForward is sent.
+                let url = match direction {
+                    HistoryDirection::Back => state.nav_history.peek_back(),
+                    HistoryDirection::Forward => state.nav_history.peek_forward(),
+                }
+                .map(str::to_string);
+                let _ = write_frame(
+                    &mut stream,
+                    &IpcEnvelope {
+                        tab_id,
+                        request_id: req_id,
+                        payload: RendererToShell::HistoryTarget {
+                            direction,
+                            url,
+                            navigation_id: state.navigation_id,
+                            epoch: state.epoch,
+                            layout_epoch: state.layout_epoch,
+                        },
+                    },
+                )
+                .await;
             }
             ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -2710,6 +2788,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (ADR-0073), in document order, so policy
                 // can hard-deny typing before IPC.
                 let readonly_nodes = state.readonly_node_ids();
+                let form_actions = state.form_actions();
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -2721,6 +2800,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 layout_epoch: state.layout_epoch,
                                 content_valid: true,
                                 readonly_nodes,
+                                form_actions,
                             },
                             navigation_id: state.navigation_id,
                         },
@@ -2968,7 +3048,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     HumanOutcome::Nothing => {}
                 }
             }
-            ShellToRenderer::GoBack => {
+            ShellToRenderer::GoBack { expected_target } => {
+                // ADR-0082 TOCTOU guard: policy approved
+                // the peeked target; if history changed
+                // since the peek, refuse to move and
+                // answer with the current document.
+                if state.nav_history.peek_back().map(str::to_string) != expected_target {
+                    state
+                        .send_navigation_committed_reply(&mut stream, req_id)
+                        .await;
+                    continue;
+                }
                 // Replay the previous history entry without pushing a
                 // new one (Traverse). Peek first, fetch second, move
                 // the cursor only after the navigation succeeds
@@ -3021,7 +3111,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::GoForward => {
+            ShellToRenderer::GoForward { expected_target } => {
+                // ADR-0082 TOCTOU guard, mirror of GoBack.
+                if state.nav_history.peek_forward().map(str::to_string) != expected_target {
+                    state
+                        .send_navigation_committed_reply(&mut stream, req_id)
+                        .await;
+                    continue;
+                }
                 // Mirror of GoBack: peek, fetch, move the cursor only
                 // on success; restore about:blank locally (it can
                 // only be a forward target if the stack was built

@@ -89,6 +89,18 @@ pub struct ObservedSnapshot {
     /// Agent ids of readonly `input`/`textarea` nodes in
     /// `snapshot`, in document order.
     pub readonly_nodes: Vec<AgentNodeId>,
+    /// GET form destinations by submitting node
+    /// (ADR-0082), in document order: submit controls
+    /// and implicit-submission text inputs inside a
+    /// GET form with an `action`, mirroring the exact
+    /// destination `js_runtime` navigates to. A
+    /// policy-only sidecar like `readonly_nodes` —
+    /// tainted and truncated like `href`, gated
+    /// (blocked/restricted/cross-origin) before IPC,
+    /// never framed for the model. POST forms never
+    /// submit and contribute no entry.
+    #[serde(default)]
+    pub form_actions: Vec<(AgentNodeId, TaintedText)>,
 }
 
 impl ObservedSnapshot {

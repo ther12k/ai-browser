@@ -1,7 +1,8 @@
 use ipc_proto::messages::{AgentAction, KeyboardKey};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
-    ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, VisibilityState,
+    ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, TaintedText,
+    VisibilityState,
 };
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -188,6 +189,72 @@ impl PolicyEngine {
         self.granted_approvals.insert(key);
     }
 
+    /// The one destination gate every navigation path
+    /// shares (ADR-0082): explicit Navigate, link
+    /// click, Enter-on-link, form submission, and
+    /// history traversal all resolve their destination
+    /// and pass it here, so no path can skip the
+    /// blocked-origin hard deny the others enforce.
+    /// Returns the hard deny, or appends confirmation
+    /// reasons (cross-origin, long-query exfiltration)
+    /// and returns `None`.
+    fn destination_gate(
+        &self,
+        dest: &Url,
+        from_origin: Option<&str>,
+        reasons: &mut Vec<RiskReason>,
+    ) -> Option<PolicyViolation> {
+        if !matches!(dest.scheme(), "http" | "https") {
+            return Some(PolicyViolation::ForbiddenScheme(dest.scheme().to_string()));
+        }
+        let to_origin = dest.origin().ascii_serialization();
+        if self.policy.blocked_origins.contains(&to_origin) {
+            return Some(PolicyViolation::BlockedOrigin(to_origin));
+        }
+        if let Some(restricted) = &self.policy.restricted_origin {
+            if to_origin != *restricted || !dest.username().is_empty() || dest.password().is_some()
+            {
+                return Some(PolicyViolation::RestrictedOrigin);
+            }
+        }
+        let is_cross_origin = from_origin
+            .map(|from| from != to_origin && !self.policy.allowed_origins.contains(&to_origin))
+            .unwrap_or(false);
+        if is_cross_origin {
+            reasons.push(RiskReason::CrossOriginNavigation {
+                from_origin: from_origin.unwrap_or_default().to_string(),
+                to_origin,
+            });
+            if let Some(query) = dest.query() {
+                if query.len() > self.policy.max_unconfirmed_query_len {
+                    reasons.push(RiskReason::SuspectedUrlExfiltration {
+                        query_len: query.len(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Gate a page-authored destination (`href` /
+    /// form `action`) resolved against the snapshot
+    /// URL. An unresolvable destination cannot
+    /// navigate in the renderer either
+    /// (`resolve_href` returns `None`), so it adds no
+    /// reason; a resolvable non-http(s) scheme
+    /// hard-denies exactly like an explicit Navigate.
+    fn page_destination_gate(
+        &self,
+        snapshot_url: &str,
+        raw_destination: &str,
+        reasons: &mut Vec<RiskReason>,
+    ) -> Option<PolicyViolation> {
+        let base = Url::parse(snapshot_url).ok()?;
+        let dest = base.join(raw_destination).ok()?;
+        let from_origin = base.origin().ascii_serialization();
+        self.destination_gate(&dest, Some(&from_origin), reasons)
+    }
+
     pub fn evaluate_navigate(
         &mut self,
         target_url: &str,
@@ -198,57 +265,22 @@ impl PolicyEngine {
                 self.policy.max_actions_per_turn,
             ));
         }
-
         let parsed = match Url::parse(target_url) {
             Ok(u) => u,
             Err(_) => {
                 return PolicyDecision::HardDeny(PolicyViolation::ForbiddenScheme("invalid".into()))
             }
         };
-
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return PolicyDecision::HardDeny(PolicyViolation::ForbiddenScheme(
-                parsed.scheme().to_string(),
-            ));
-        }
-
-        let to_origin = parsed.origin().ascii_serialization();
-        if self.policy.blocked_origins.contains(&to_origin) {
-            return PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(to_origin));
-        }
-        if let Some(restricted) = &self.policy.restricted_origin {
-            if to_origin != *restricted
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-            {
-                return PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin);
-            }
-        }
-
-        let mut reasons = Vec::new();
         let from_origin = current_snapshot
             .and_then(|s| Url::parse(&s.url).ok())
             .map(|u| u.origin().ascii_serialization())
             .or_else(|| self.policy.task_origin.clone());
-
-        let is_cross_origin = from_origin
-            .as_deref()
-            .map(|from| from != to_origin && !self.policy.allowed_origins.contains(&to_origin))
-            .unwrap_or(false);
-
-        if is_cross_origin {
-            reasons.push(RiskReason::CrossOriginNavigation {
-                from_origin: from_origin.unwrap_or_default(),
-                to_origin: to_origin.clone(),
-            });
+        let mut reasons = Vec::new();
+        if let Some(violation) =
+            self.destination_gate(&parsed, from_origin.as_deref(), &mut reasons)
+        {
+            return PolicyDecision::HardDeny(violation);
         }
-
-        if let Some(q) = parsed.query() {
-            if is_cross_origin && q.len() > self.policy.max_unconfirmed_query_len {
-                reasons.push(RiskReason::SuspectedUrlExfiltration { query_len: q.len() });
-            }
-        }
-
         let epoch = current_snapshot.map(|s| s.epoch).unwrap_or(DomEpoch(0));
         self.finalize_decision(
             ApprovalKey {
@@ -258,6 +290,72 @@ impl PolicyEngine {
                 action_kind: "navigate",
             },
             format!("Navigate to {target_url}"),
+            reasons,
+        )
+    }
+
+    /// Evaluate a session-history traversal or reload
+    /// (ADR-0082) against the exact target the
+    /// renderer peeked (`None` at the history bound —
+    /// a no-op that still consumes budget) and the
+    /// live observed snapshot. The destination gate
+    /// is the same one Navigate uses: a blocked or
+    /// restricted-escape history entry hard-denies, a
+    /// cross-origin entry confirms, and the approval
+    /// binds the epoch pair so a mutation while the
+    /// modal is open cannot replay it. `about:blank`
+    /// is the seeded local document — no fetch, no
+    /// origin — and auto-allows within budget.
+    pub fn evaluate_history_traversal(
+        &mut self,
+        action_kind: &'static str,
+        target_url: Option<&str>,
+        observed: &ObservedSnapshot,
+    ) -> PolicyDecision {
+        if self.actions_this_turn >= self.policy.max_actions_per_turn {
+            return PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(
+                self.policy.max_actions_per_turn,
+            ));
+        }
+        if !observed.content_valid {
+            return PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: observed.snapshot.epoch.0,
+                layout: observed.layout_epoch.0,
+            });
+        }
+        let mut reasons = Vec::new();
+        if let Some(target) = target_url {
+            if target != "about:blank" {
+                let parsed = match Url::parse(target) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        return PolicyDecision::HardDeny(PolicyViolation::ForbiddenScheme(
+                            "invalid".into(),
+                        ))
+                    }
+                };
+                let from_origin = Url::parse(&observed.snapshot.url)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .or_else(|| self.policy.task_origin.clone());
+                if let Some(violation) =
+                    self.destination_gate(&parsed, from_origin.as_deref(), &mut reasons)
+                {
+                    return PolicyDecision::HardDeny(violation);
+                }
+            }
+        }
+        self.finalize_decision(
+            ApprovalKey {
+                epoch: observed.snapshot.epoch,
+                layout_epoch: observed.layout_epoch,
+                target_node: None,
+                action_kind,
+            },
+            format!(
+                "History {action_kind} to {}",
+                target_url.unwrap_or("(history bound)")
+            ),
             reasons,
         )
     }
@@ -272,12 +370,14 @@ impl PolicyEngine {
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
     ) -> PolicyDecision {
-        // Legacy path carries no readonly set; it also
-        // cannot name a layout epoch, so live dispatch
-        // through it fails closed at the renderer
-        // (ADR-0070) and readonly typing is still refused
-        // there (`NodeReadOnly`, ADR-0073).
-        self.evaluate_action_inner(expected_epoch, None, action, snapshot, &[])
+        // Legacy path carries no readonly/form-action
+        // sidecars; it also cannot name a layout epoch,
+        // so live dispatch through it fails closed at
+        // the renderer (ADR-0070) and readonly typing
+        // is still refused there (`NodeReadOnly`,
+        // ADR-0073). Form destinations are gated on
+        // the live epochs path (ADR-0082).
+        self.evaluate_action_inner(expected_epoch, None, action, snapshot, &[], &[])
     }
 
     /// Evaluate an action against the full epoch pair the
@@ -309,6 +409,7 @@ impl PolicyEngine {
             action,
             &observed.snapshot,
             &observed.readonly_nodes,
+            &observed.form_actions,
         )
     }
 
@@ -319,7 +420,16 @@ impl PolicyEngine {
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
         readonly_nodes: &[AgentNodeId],
+        form_actions: &[(AgentNodeId, TaintedText)],
     ) -> PolicyDecision {
+        // ADR-0082 sidecar lookup: the GET destination
+        // this node would submit to, if any.
+        let form_action_for = |id: AgentNodeId| {
+            form_actions
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .map(|(_, action)| action)
+        };
         if self.actions_this_turn >= self.policy.max_actions_per_turn {
             return PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(
                 self.policy.max_actions_per_turn,
@@ -377,6 +487,15 @@ impl PolicyEngine {
                     match node.role {
                         SemanticRole::TextInput { .. } => {
                             reasons.push(RiskReason::FormSubmission);
+                            if let Some(action) = form_action_for(node.id) {
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    action.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
+                                }
+                            }
                         }
                         SemanticRole::Button => {
                             // Dot #105 loop2 P1: the snapshot
@@ -396,6 +515,15 @@ impl PolicyEngine {
                             {
                                 reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
                             }
+                            if let Some(action) = form_action_for(node.id) {
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    action.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
+                                }
+                            }
                         }
                         SemanticRole::Link => {
                             let label_lower = node.name.as_untrusted_str().to_lowercase();
@@ -408,39 +536,12 @@ impl PolicyEngine {
                                 reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
                             }
                             if let Some(href) = &node.href {
-                                if let Ok(dest) = Url::parse(&snapshot.url)
-                                    .and_then(|b| b.join(href.as_untrusted_str()))
-                                {
-                                    if !matches!(dest.scheme(), "http" | "https") {
-                                        return PolicyDecision::HardDeny(
-                                            PolicyViolation::ForbiddenScheme(
-                                                dest.scheme().to_string(),
-                                            ),
-                                        );
-                                    }
-                                    let to = dest.origin().ascii_serialization();
-                                    if let Some(restricted) = &self.policy.restricted_origin {
-                                        if to != *restricted
-                                            || !dest.username().is_empty()
-                                            || dest.password().is_some()
-                                        {
-                                            return PolicyDecision::HardDeny(
-                                                PolicyViolation::RestrictedOrigin,
-                                            );
-                                        }
-                                    }
-                                    // Cross-origin Enter activation
-                                    // confirms like a click.
-                                    if let Ok(base) = Url::parse(&snapshot.url) {
-                                        let from = base.origin().ascii_serialization();
-                                        if from != to && !self.policy.allowed_origins.contains(&to)
-                                        {
-                                            reasons.push(RiskReason::CrossOriginNavigation {
-                                                from_origin: from,
-                                                to_origin: to,
-                                            });
-                                        }
-                                    }
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    href.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
                                 }
                             }
                         }
@@ -560,31 +661,30 @@ impl PolicyEngine {
                 }
 
                 if let Some(href) = &node.href {
-                    if let (Ok(base), Ok(dest)) = (
-                        Url::parse(&snapshot.url),
-                        Url::parse(&snapshot.url).and_then(|b| b.join(href.as_untrusted_str())),
+                    if let Some(violation) = self.page_destination_gate(
+                        &snapshot.url,
+                        href.as_untrusted_str(),
+                        &mut reasons,
                     ) {
-                        if !matches!(dest.scheme(), "http" | "https") {
-                            return PolicyDecision::HardDeny(PolicyViolation::ForbiddenScheme(
-                                dest.scheme().to_string(),
-                            ));
-                        }
-                        let from = base.origin().ascii_serialization();
-                        let to = dest.origin().ascii_serialization();
-                        if let Some(restricted) = &self.policy.restricted_origin {
-                            if to != *restricted
-                                || !dest.username().is_empty()
-                                || dest.password().is_some()
-                            {
-                                return PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin);
-                            }
-                        }
-                        if from != to && !self.policy.allowed_origins.contains(&to) {
-                            reasons.push(RiskReason::CrossOriginNavigation {
-                                from_origin: from,
-                                to_origin: to,
-                            });
-                        }
+                        return PolicyDecision::HardDeny(violation);
+                    }
+                }
+                // Clicking a submit control is a form
+                // submission (ADR-0082): the snapshot now
+                // names the GET destination, so it
+                // confirms like Enter/TypeText+Enter and
+                // passes the same destination gate — a
+                // neutrally labelled submit button must
+                // not auto-allow a cross-origin or
+                // blocked-origin submission.
+                if let Some(action) = form_action_for(node.id) {
+                    reasons.push(RiskReason::FormSubmission);
+                    if let Some(violation) = self.page_destination_gate(
+                        &snapshot.url,
+                        action.as_untrusted_str(),
+                        &mut reasons,
+                    ) {
+                        return PolicyDecision::HardDeny(violation);
                     }
                 }
             }
@@ -593,6 +693,15 @@ impl PolicyEngine {
             } => {
                 if *press_enter {
                     reasons.push(RiskReason::FormSubmission);
+                    if let Some(action) = form_action_for(node.id) {
+                        if let Some(violation) = self.page_destination_gate(
+                            &snapshot.url,
+                            action.as_untrusted_str(),
+                            &mut reasons,
+                        ) {
+                            return PolicyDecision::HardDeny(violation);
+                        }
+                    }
                 }
                 if looks_like_sensitive_secret(text) {
                     reasons.push(RiskReason::SensitiveTextPayload);
@@ -1092,6 +1201,7 @@ mod tests {
             layout_epoch: LayoutPaintEpoch(layout),
             content_valid: true,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
         }
     }
 
@@ -1509,5 +1619,274 @@ mod tests {
             }
             other => panic!("Enter on button must confirm submission, got {other:?}"),
         }
+    }
+    fn observed_snapshot(url: &str) -> ObservedSnapshot {
+        ObservedSnapshot {
+            snapshot: SemanticSnapshot {
+                epoch: DomEpoch(1),
+                url: url.to_string(),
+                title: TaintedText::from_untrusted("Page".to_string()),
+                viewport: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 800.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: Vec::new(),
+                has_opaque_canvas_or_webgl: false,
+            },
+            layout_epoch: LayoutPaintEpoch(1),
+            content_valid: true,
+            readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
+        }
+    }
+
+    fn observed_with_form(node: SemanticNode, action: &str) -> ObservedSnapshot {
+        let mut observed = observed_snapshot("https://example.test/");
+        observed.snapshot.nodes = vec![node];
+        observed.form_actions = vec![(
+            AgentNodeId(1),
+            TaintedText::from_untrusted(action.to_string()),
+        )];
+        observed
+    }
+
+    fn epochs() -> SnapshotEpochs {
+        SnapshotEpochs {
+            dom: DomEpoch(1),
+            layout: LayoutPaintEpoch(1),
+        }
+    }
+
+    #[test]
+    fn destination_gate_blocked_origin_link_and_form_hard_denied() {
+        // ADR-0082 regression: link click / Enter /
+        // form submit previously skipped the
+        // blocked-origin hard deny that Navigate
+        // enforced.
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://blocked.test".to_string());
+        let mut link = node(true, VisibilityState::Visible);
+        link.role = SemanticRole::Link;
+        link.focused = true;
+        link.href = Some(TaintedText::from_untrusted(
+            "https://blocked.test/go".to_string(),
+        ));
+        let snap = snapshot(link);
+        let mut engine = PolicyEngine::new(session.clone());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                "https://blocked.test".to_string()
+            ))
+        );
+        let mut engine = PolicyEngine::new(session.clone());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Enter,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                "https://blocked.test".to_string()
+            ))
+        );
+        // Form submission to a blocked origin, via
+        // click, TypeText+Enter, and Enter alike.
+        let mut submit = node(true, VisibilityState::Visible);
+        submit.focused = true;
+        let snap = observed_with_form(submit, "https://blocked.test/submit");
+        for action in [
+            AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+        ] {
+            let mut engine = PolicyEngine::new(session.clone());
+            assert_eq!(
+                engine.evaluate_action_epochs(epochs(), &action, &snap),
+                PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                    "https://blocked.test".to_string()
+                )),
+                "{action:?} to a blocked form action must hard-deny"
+            );
+        }
+        let mut input = node(true, VisibilityState::Visible);
+        input.role = SemanticRole::TextInput { is_password: false };
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs(),
+                &AgentAction::TypeText {
+                    node_id: AgentNodeId(1),
+                    text: "query".to_string(),
+                    clear_first: true,
+                    press_enter: true,
+                },
+                &observed_with_form(input, "https://blocked.test/submit"),
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                "https://blocked.test".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn destination_gate_cross_origin_form_submit_confirms_with_both_reasons() {
+        let mut submit = node(true, VisibilityState::Visible);
+        submit.name = TaintedText::from_untrusted("Go".to_string());
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &observed_with_form(submit, "https://other.test/submit"),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+                assert!(
+                    req.reasons
+                        .iter()
+                        .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                    "{req:?}"
+                );
+            }
+            other => panic!("cross-origin submit click must confirm, got {other:?}"),
+        }
+        // Same-origin submit click still confirms as a
+        // form submission (neutral label, ADR-0082).
+        let mut submit = node(true, VisibilityState::Visible);
+        submit.name = TaintedText::from_untrusted("Go".to_string());
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &observed_with_form(submit, "/submit"),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert_eq!(req.reasons, vec![RiskReason::FormSubmission]);
+            }
+            other => panic!("same-origin submit click must confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_traversal_same_origin_and_bound_auto_allow_cross_origin_confirms() {
+        let observed = observed_snapshot("https://example.test/page2");
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "go_back",
+                Some("https://example.test/page1"),
+                &observed,
+            ),
+            PolicyDecision::AutoAllow
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal("go_forward", None, &observed),
+            PolicyDecision::AutoAllow,
+            "history bound is a no-op within budget"
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal("go_back", Some("about:blank"), &observed),
+            PolicyDecision::AutoAllow
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_history_traversal(
+            "go_back",
+            Some("https://other.test/page1"),
+            &observed,
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert_eq!(req.approval_key.action_kind, "go_back");
+                assert_eq!(req.approval_key.epoch, DomEpoch(1));
+                assert_eq!(req.approval_key.layout_epoch, LayoutPaintEpoch(1));
+                assert!(
+                    req.reasons
+                        .iter()
+                        .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                    "{req:?}"
+                );
+            }
+            other => panic!("cross-origin history target must confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_traversal_blocked_restricted_and_invalidated_hard_denied() {
+        let observed = observed_snapshot("https://example.test/page2");
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://blocked.test".to_string());
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "go_back",
+                Some("https://blocked.test/page1"),
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                "https://blocked.test".to_string()
+            ))
+        );
+        let mut session = SessionPolicy::default();
+        session.restricted_origin = Some("https://example.test".to_string());
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "go_forward",
+                Some("https://other.test/page3"),
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin)
+        );
+        // Invalidated content (epoch advance without a
+        // fresh tree) denies even a same-origin target.
+        let mut invalidated = observed_snapshot("https://example.test/page2");
+        invalidated.content_valid = false;
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "reload",
+                Some("https://example.test/page2"),
+                &invalidated,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::SnapshotContentInvalidated {
+                dom: 1,
+                layout: 1,
+            })
+        );
+        // Budget binds history like every other action.
+        let mut session = SessionPolicy::default();
+        session.max_actions_per_turn = 0;
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_history_traversal("go_back", None, &observed),
+            PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(0))
+        );
     }
 }
