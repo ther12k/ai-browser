@@ -41,6 +41,7 @@ pub async fn dispatch_gated_action(
         PolicyDecision::AutoAllow => {
             ipc_send(ShellToRenderer::PerformAction {
                 expected_epoch,
+                gate: policy.navigation_gate(Some(&latest_snapshot_rx.borrow().url)),
                 // Legacy DOM-only dispatch cannot name a
                 // layout epoch; 0 never matches a live
                 // renderer (starts at 1), so this path fails
@@ -80,6 +81,7 @@ pub async fn dispatch_gated_action(
                     ipc_send(ShellToRenderer::PerformAction {
                         expected_epoch,
                         expected_layout_epoch: LayoutPaintEpoch(0),
+                        gate: policy.navigation_gate(Some(&latest_snapshot_rx.borrow().url)),
                         action,
                     });
                     Ok(())
@@ -115,6 +117,7 @@ pub async fn dispatch_gated_action_epochs(
             ipc_send(ShellToRenderer::PerformAction {
                 expected_epoch: expected.dom,
                 expected_layout_epoch: expected.layout,
+                gate: policy.navigation_gate(Some(&latest_snapshot_rx.borrow().snapshot.url)),
                 action,
             });
             Ok(())
@@ -147,6 +150,8 @@ pub async fn dispatch_gated_action_epochs(
                     ipc_send(ShellToRenderer::PerformAction {
                         expected_epoch: expected.dom,
                         expected_layout_epoch: expected.layout,
+                        gate: policy
+                            .navigation_gate(Some(&latest_snapshot_rx.borrow().snapshot.url)),
                         action,
                     });
                     Ok(())
@@ -203,7 +208,10 @@ pub async fn dispatch_gated_navigate(
 
     match initial_decision {
         PolicyDecision::AutoAllow => {
-            ipc_send(ShellToRenderer::Navigate { url });
+            ipc_send(ShellToRenderer::Navigate {
+                gate: policy.navigation_gate(Some(&latest_snapshot_rx.borrow().snapshot.url)),
+                url,
+            });
             Ok(())
         }
         PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
@@ -230,7 +238,11 @@ pub async fn dispatch_gated_navigate(
             };
             match live_decision {
                 PolicyDecision::AutoAllow => {
-                    ipc_send(ShellToRenderer::Navigate { url });
+                    ipc_send(ShellToRenderer::Navigate {
+                        gate: policy
+                            .navigation_gate(Some(&latest_snapshot_rx.borrow().snapshot.url)),
+                        url,
+                    });
                     Ok(())
                 }
                 PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),

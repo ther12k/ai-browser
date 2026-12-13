@@ -650,12 +650,14 @@ impl GatedTabClient {
                 "go_back",
                 ShellToRenderer::GoBack {
                     expected_target: target.clone(),
+                    gate: policy.navigation_gate(Some(&envelope.url)),
                 },
             ),
             HistoryDirection::Forward => (
                 "go_forward",
                 ShellToRenderer::GoForward {
                     expected_target: target.clone(),
+                    gate: policy.navigation_gate(Some(&envelope.url)),
                 },
             ),
         };
@@ -701,6 +703,7 @@ impl GatedTabClient {
                 bypass_cache,
                 expected_url: target,
                 expected_navigation: envelope.navigation_id,
+                gate: policy.navigation_gate(Some(&envelope.url)),
             },
         )
         .await

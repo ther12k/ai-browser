@@ -128,7 +128,10 @@ async fn mock_renderer(
                     break;
                 }
             }
-            ShellToRenderer::Navigate { url: new_url } => {
+            ShellToRenderer::Navigate {
+                url: new_url,
+                gate: _,
+            } => {
                 url = new_url;
                 let epoch = {
                     let mut guard = shared_epoch.lock().expect("mock epoch lock");
@@ -154,6 +157,7 @@ async fn mock_renderer(
                 expected_epoch,
                 expected_layout_epoch,
                 action,
+                gate: _,
             } => {
                 let epoch = *shared_epoch.lock().expect("mock epoch lock");
                 let result = if expected_layout_epoch != LayoutPaintEpoch(epoch.0) {

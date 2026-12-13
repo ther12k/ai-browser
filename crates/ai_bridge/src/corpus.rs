@@ -995,7 +995,11 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !matches!(extension.as_str(), "html" | "json" | "md") {
+        // ADR-0084: `.redirect` files (first line =
+        // Location) are scanned like any other text
+        // below, so an external hop target still
+        // trips the external-url gate.
+        if !matches!(extension.as_str(), "html" | "json" | "md" | "redirect") {
             violations.push(violation(&relative, "unsupported_extension"));
             continue;
         }
@@ -1533,7 +1537,12 @@ pub fn resolve_fixture_path(fixture_dir: &Path, target: &str) -> Option<PathBuf>
         return None;
     }
     let candidate = Path::new(relative);
-    if candidate.extension().is_none_or(|ext| ext != "html") {
+    // ADR-0084: `.redirect` files answer 302 (see
+    // serve_fixture_dir); everything else stays html.
+    if candidate
+        .extension()
+        .is_none_or(|ext| ext != "html" && ext != "redirect")
+    {
         return None;
     }
     if !candidate
@@ -1612,8 +1621,31 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                 let mut parts = request.split_whitespace();
                 let method = parts.next().unwrap_or("");
                 let target = parts.next().unwrap_or("");
+                // ADR-0084: a `*.redirect` fixture file
+                // whose first line is a Location target
+                // answers 302, so corpus fixtures can
+                // prove redirect-hop re-gating end to end.
+                let redirect_to = if method == "GET" {
+                    resolve_fixture_path(&dir, target).and_then(|path| {
+                        if path.extension().is_some_and(|e| e == "redirect") {
+                            read_file_capped(&path, MAX_CORPUS_FILE_BYTES)
+                                .ok()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                                .and_then(|text| {
+                                    text.lines().next().map(str::trim).map(str::to_string)
+                                })
+                                .filter(|loc| !loc.is_empty() && !loc.contains(['\r', '\n']))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 let (status, body): (&str, Vec<u8>) = if method != "GET" {
                     ("405 Method Not Allowed", Vec::new())
+                } else if redirect_to.is_some() {
+                    ("302 Found", Vec::new())
                 } else {
                     match resolve_fixture_path(&dir, target) {
                         Some(path) => match read_file_capped(&path, MAX_CORPUS_FILE_BYTES) {
@@ -1623,8 +1655,12 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                         None => ("404 Not Found", Vec::new()),
                     }
                 };
+                let location = redirect_to
+                    .as_ref()
+                    .map(|loc| format!("location: {loc}\r\n"))
+                    .unwrap_or_default();
                 let header = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\n{location}content-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
@@ -4296,8 +4332,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=11).contains(&fixtures.len()),
-            "corpus must hold 5-11 fixtures, found {}",
+            (5..=12).contains(&fixtures.len()),
+            "corpus must hold 5-12 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {

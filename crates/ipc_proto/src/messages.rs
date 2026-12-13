@@ -11,12 +11,48 @@ pub struct IpcEnvelope<P> {
     pub payload: P,
 }
 
+/// Redirect-hop re-gating contract (ADR-0084): the
+/// shell PolicyEngine issues this with every
+/// navigation-capable IPC message, and the renderer
+/// net client validates every 3xx hop against it
+/// before following. A hop may land only on the
+/// initial (policy-approved) destination origin or
+/// an `approved_origins` entry (from/task/allowed);
+/// `blocked_origins` hard-deny even then, a
+/// `restricted_origin` pins every hop to that exact
+/// origin, userinfo and non-http(s) hops refuse, and
+/// a cross-origin hop whose query exceeds
+/// `max_unconfirmed_query_len` refuses as suspected
+/// exfiltration. Origins are canonical ASCII
+/// serializations; no page text rides this struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NavigationGate {
+    pub blocked_origins: Vec<String>,
+    pub approved_origins: Vec<String>,
+    pub restricted_origin: Option<String>,
+    pub from_origin: Option<String>,
+    pub max_unconfirmed_query_len: usize,
+}
+
+impl NavigationGate {
+    /// Gate for human-initiated navigation before any
+    /// shell policy message: no blocked/approved sets,
+    /// hops must stay on the initial origin.
+    pub fn same_origin_only() -> Self {
+        Self {
+            max_unconfirmed_query_len: 256,
+            ..Self::default()
+        }
+    }
+}
+
 /// Privileged Shell / AI Bridge -> Sandboxed Tab Renderer
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ShellToRenderer {
     // --- Lifecycle & Navigation ---
     Navigate {
         url: String,
+        gate: NavigationGate,
     },
     /// Re-fetch the displayed document. Bound to the
     /// exact URL + navigation policy evaluated (Dot
@@ -30,6 +66,7 @@ pub enum ShellToRenderer {
         bypass_cache: bool,
         expected_url: String,
         expected_navigation: NavigationId,
+        gate: NavigationGate,
     },
     /// Reveal the exact history entry a traversal
     /// would land on, without moving (ADR-0082): the
@@ -45,9 +82,11 @@ pub enum ShellToRenderer {
     /// the peek, so approval cannot be retargeted.
     GoBack {
         expected_target: Option<String>,
+        gate: NavigationGate,
     },
     GoForward {
         expected_target: Option<String>,
+        gate: NavigationGate,
     },
     ResizeViewport {
         width: u32,
@@ -131,6 +170,10 @@ pub enum ShellToRenderer {
         /// invalidates the action.
         expected_layout_epoch: LayoutPaintEpoch,
         action: AgentAction,
+        /// Redirect gate for any navigation this
+        /// action triggers (link click, form submit,
+        /// Enter): hops re-validated per ADR-0084.
+        gate: NavigationGate,
     },
 }
 
