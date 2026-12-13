@@ -579,10 +579,13 @@ impl GatedTabClient {
     /// the target bound into the message as
     /// `expected_target`. Returns the fresh
     /// ObservationEnvelope afterwards. The renderer
-    /// always answers with `NavigationCommitted` —
-    /// after traversing, or immediately with the
-    /// current document at a bound / on a failed
-    /// re-fetch — so this never hangs on a no-op.
+    /// answers `NavigationCommitted` after traversing
+    /// (or immediately with the current document at a
+    /// bound / about:blank no-op) and
+    /// `NavigationFailed` when the traversal/reload
+    /// fetch fails (Dot #107 loop2 P1) — surfaced as
+    /// `Err` below, document and cursor preserved
+    /// renderer-side for a retry. Never hangs.
     async fn gated_history(
         &self,
         policy: &mut PolicyEngine,

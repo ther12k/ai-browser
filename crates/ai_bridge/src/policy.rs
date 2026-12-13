@@ -7,6 +7,21 @@ use ipc_proto::types::{
 use std::collections::{HashMap, HashSet};
 use url::Url;
 
+/// Encoded length of `text` under
+/// `application/x-www-form-urlencoded` (space -> `+`,
+/// alphanumerics and `* - . _` literal, else `%XX`) —
+/// byte-identical to `dom_css`'s submission encoder,
+/// so policy can bound the final GET query a
+/// TypeText+Enter will submit (Dot #107 loop2 P2).
+fn form_urlencode_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' | b' ' => 1,
+            _ => 3,
+        })
+        .sum()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     AutoAllow,
@@ -737,6 +752,39 @@ impl PolicyEngine {
                             &mut reasons,
                         ) {
                             return PolicyDecision::HardDeny(violation);
+                        }
+                        // Dot #107 loop2 P2: the sidecar URL
+                        // was built from the snapshot value;
+                        // the renderer submits the NEW value
+                        // (append, or replace with
+                        // clear_first). Bound the final query
+                        // by snapshot query + encoded typed
+                        // text (an upper bound both ways) so
+                        // a value that only crosses the
+                        // exfiltration threshold after typing
+                        // + encoding still confirms.
+                        if !reasons
+                            .iter()
+                            .any(|r| matches!(r, RiskReason::SuspectedUrlExfiltration { .. }))
+                        {
+                            if let (Ok(base), Ok(dest)) = (
+                                Url::parse(&snapshot.url),
+                                Url::parse(&snapshot.url)
+                                    .and_then(|b| b.join(action.as_untrusted_str())),
+                            ) {
+                                let to_origin = dest.origin().ascii_serialization();
+                                let cross_origin = base.origin().ascii_serialization() != to_origin
+                                    && !self.policy.allowed_origins.contains(&to_origin);
+                                let final_query_len =
+                                    dest.query().map_or(0, str::len) + form_urlencode_len(text);
+                                if cross_origin
+                                    && final_query_len > self.policy.max_unconfirmed_query_len
+                                {
+                                    reasons.push(RiskReason::SuspectedUrlExfiltration {
+                                        query_len: final_query_len,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1893,6 +1941,62 @@ mod tests {
                 "final GET query must warn: {req:?}"
             ),
             other => panic!("long-query submit click must confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn type_text_enter_final_query_crossing_threshold_after_encoding_confirms() {
+        // Dot #107 loop2 P2: the snapshot submission URL
+        // carries the OLD field value (query 202 bytes,
+        // under the 256 threshold); TypeText+Enter
+        // submits the new value. 30 '/' encode to 90
+        // bytes, so the final query crosses only after
+        // typing + encoding — the exfiltration warning
+        // must still fire.
+        let mut input = node(true, VisibilityState::Visible);
+        input.role = SemanticRole::TextInput { is_password: false };
+        let snapshot_url = format!("https://other.test/submit?q={}", "a".repeat(200));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::TypeText {
+                node_id: AgentNodeId(1),
+                text: "/".repeat(30),
+                clear_first: false,
+                press_enter: true,
+            },
+            &observed_with_form(input.clone(), &snapshot_url),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                req.reasons.iter().any(|r| matches!(
+                    r,
+                    RiskReason::SuspectedUrlExfiltration { query_len } if *query_len > 256
+                )),
+                "typed+encoded final query must warn: {req:?}"
+            ),
+            other => panic!("TypeText+Enter long final query must confirm, got {other:?}"),
+        }
+        // Short typed text stays under the threshold: no
+        // exfiltration reason (form/cross-origin still
+        // confirm as before).
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::TypeText {
+                node_id: AgentNodeId(1),
+                text: "hi".to_string(),
+                clear_first: false,
+                press_enter: true,
+            },
+            &observed_with_form(input, &snapshot_url),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                !req.reasons
+                    .iter()
+                    .any(|r| matches!(r, RiskReason::SuspectedUrlExfiltration { .. })),
+                "short final query must not warn: {req:?}"
+            ),
+            other => panic!("TypeText+Enter must confirm, got {other:?}"),
         }
     }
 

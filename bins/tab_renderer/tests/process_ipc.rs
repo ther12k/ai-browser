@@ -1188,13 +1188,15 @@ async fn session_history_failed_go_back_keeps_cursor_on_displayed_page() {
 
     // 4. Break /page1, then GoBack: the re-fetch fails, so the
     // displayed page must stay /page2 (load 1) and the call must
-    // still return promptly.
+    // still return promptly — as Err (Dot #107 loop2 P1:
+    // NavigationFailed, never old-document success).
     fail_page1.store(true, Ordering::SeqCst);
     let started = Instant::now();
-    let snap = tokio::time::timeout(Duration::from_secs(5), client.go_back(&mut policy))
+    let result = tokio::time::timeout(Duration::from_secs(5), client.go_back(&mut policy))
         .await
-        .expect("go_back with a failing target must return, not time out")
-        .expect("go_back with a failing target must return Ok");
+        .expect("go_back with a failing target must return, not time out");
+    assert!(result.is_err(), "failed go_back must error, got {result:?}");
+    let snap = client.snapshot(false).await.expect("snapshot");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "failed go_back must return promptly, took {:?}",
@@ -7084,6 +7086,127 @@ async fn reload_after_back_redirect_fetches_evaluated_document_url() {
         vec!["/final".to_string()],
         "reload must fetch the evaluated URL B first, never entry A"
     );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Dot #107 loop2 P1: a Back/Forward/Reload whose
+/// fetch fails must surface as an error (NavigationFailed
+/// under the same request id), never as a successful
+/// snapshot of the old document. Document and history
+/// cursor are preserved, so each retry traverses the
+/// same target once the origin recovers.
+#[tokio::test]
+async fn history_fetch_failure_errors_preserves_document_and_cursor_retry_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let fail_path = Arc::new(std::sync::Mutex::new(String::new()));
+    let server = {
+        let fail_path = Arc::clone(&fail_path);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let fail_path = Arc::clone(&fail_path);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if *fail_path.lock().expect("fail lock") == path {
+                        // Drop the connection unanswered: the
+                        // fetch fails at transport level.
+                        return;
+                    }
+                    let title = path.trim_start_matches('/');
+                    let html = format!(
+                        "<!DOCTYPE html><html><head><title>{title}</title></head>\
+                         <body><h1>{title}</h1></body></html>"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("history_fetch_fail").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut policy = PolicyEngine::new(SessionPolicy::default());
+    for page in ["a", "b", "c"] {
+        client
+            .navigate(&mut policy, &format!("{origin}/{page}"))
+            .await
+            .expect("navigate");
+    }
+    // Back to /b fails: error, still on /c, cursor unmoved.
+    *fail_path.lock().expect("fail lock") = "/b".to_string();
+    assert!(
+        client.go_back(&mut policy).await.is_err(),
+        "failed Back fetch must error, not report the old document as success"
+    );
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after failed back");
+    assert_eq!(snap.url, format!("{origin}/c"), "document preserved");
+    *fail_path.lock().expect("fail lock") = String::new();
+    let snap = client.go_back(&mut policy).await.expect("retry back");
+    assert_eq!(
+        snap.url,
+        format!("{origin}/b"),
+        "retry traverses same target"
+    );
+    // Forward to /c fails the same way.
+    *fail_path.lock().expect("fail lock") = "/c".to_string();
+    assert!(
+        client.go_forward(&mut policy).await.is_err(),
+        "failed Forward fetch must error"
+    );
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after failed forward");
+    assert_eq!(snap.url, format!("{origin}/b"), "document preserved");
+    *fail_path.lock().expect("fail lock") = String::new();
+    let snap = client.go_forward(&mut policy).await.expect("retry forward");
+    assert_eq!(snap.url, format!("{origin}/c"));
+    // Reload of /c fails: error, document preserved, retry ok.
+    *fail_path.lock().expect("fail lock") = "/c".to_string();
+    assert!(
+        client.reload(&mut policy, false).await.is_err(),
+        "failed Reload fetch must error"
+    );
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after failed reload");
+    assert_eq!(snap.url, format!("{origin}/c"), "document preserved");
+    *fail_path.lock().expect("fail lock") = String::new();
+    let snap = client
+        .reload(&mut policy, false)
+        .await
+        .expect("retry reload");
+    assert_eq!(snap.url, format!("{origin}/c"));
 
     shutdown_renderer(&client, &mut child).await;
     drop(client);

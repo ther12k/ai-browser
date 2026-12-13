@@ -776,6 +776,34 @@ impl RendererState {
     /// caller (which awaits `NavigationCommitted`) never hangs. Only
     /// sends when `response_id` is `Some` — an unsolicited history
     /// message has no waiter to resolve.
+    /// Dot #107 loop2 P1: a history traversal / reload
+    /// whose fetch failed answers `NavigationFailed`
+    /// under the same request id — never a committed
+    /// reply carrying the old document, which the shell
+    /// read as success. Document and history cursor are
+    /// untouched (navigate_to commits only after a
+    /// successful fetch; the cursor moves only after
+    /// that), so a retry traverses the same target.
+    /// Bounds, about:blank, and TOCTOU mismatches are
+    /// no-ops and keep the committed reply below.
+    async fn send_navigation_failed_reply(
+        &self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) {
+        if let Some(req_id) = response_id {
+            let _ = write_frame(
+                stream,
+                &IpcEnvelope {
+                    tab_id: self.tab_id,
+                    request_id: Some(req_id),
+                    payload: RendererToShell::NavigationFailed,
+                },
+            )
+            .await;
+        }
+    }
+
     async fn send_navigation_committed_reply(
         &self,
         stream: &mut TcpStream,
@@ -3128,8 +3156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let moved = state.nav_history.go_back();
                             debug_assert_eq!(moved, Some(target.as_str()));
                         } else {
+                            // Fetch failed: NavigationFailed,
+                            // document + cursor preserved.
                             state
-                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .send_navigation_failed_reply(&mut stream, req_id)
                                 .await;
                         }
                     }
@@ -3179,8 +3209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let moved = state.nav_history.go_forward();
                             debug_assert_eq!(moved, Some(target.as_str()));
                         } else {
+                            // Fetch failed: NavigationFailed,
+                            // document + cursor preserved.
                             state
-                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .send_navigation_failed_reply(&mut stream, req_id)
                                 .await;
                         }
                     }
@@ -3234,8 +3266,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                         .is_none()
                     {
+                        // Reload fetch failed: NavigationFailed,
+                        // document + cursor preserved.
                         state
-                            .send_navigation_committed_reply(&mut stream, req_id)
+                            .send_navigation_failed_reply(&mut stream, req_id)
                             .await;
                     }
                 } else {

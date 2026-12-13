@@ -69,8 +69,16 @@ failed Navigate fetch never answered its RPC.
 5. **NavigationFailed.** A failed Navigate fetch
    answers its RPC explicitly — no hang until
    timeout, no silent stay on the old document.
-   History re-fetch failure keeps the existing
-   stay-on-current-document semantics.
+   Dot loop2 P1: Back/Forward/Reload fetch failure
+   answers `NavigationFailed` under the same request
+   id too (the shell surfaces `Err`), with document
+   and history cursor preserved for a retry; only
+   bounds, `about:blank`, and target-mismatch no-ops
+   answer committed with the current document.
+   TypeText+Enter policy bounds the final GET query
+   by the snapshot query plus the encoded typed text,
+   so a value crossing the exfiltration threshold
+   only after typing still warns.
 6. **Corpus.** `history` step kind
    (back/forward/reload) and a `navigation-history`
    fixture: cross-origin link denial, link
