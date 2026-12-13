@@ -221,6 +221,31 @@ fn resolve_href(base_url: &str, href: &str) -> Option<String> {
 
 impl RendererState {
     fn new(tab_id: TabId, shm_dir: PathBuf) -> Self {
+        Self::new_with_net(
+            tab_id,
+            shm_dir,
+            TabNetworkClient::new("AiBrowser/0.1 (Rust; SandboxedRenderer)").unwrap(),
+        )
+    }
+
+    /// Offline-corpus renderer (ADR-0074, Dot #90 loop 1
+    /// P2-01): the network client is restricted to the
+    /// one fixture origin, so JS/form/redirect navigation
+    /// constructed at runtime cannot fetch off-origin even
+    /// if the corpus sanitizer never saw the URL text.
+    fn new_restricted(
+        tab_id: TabId,
+        shm_dir: PathBuf,
+        allowed_origin: &str,
+    ) -> Result<Self, net::NetError> {
+        let net = TabNetworkClient::new_restricted(
+            "AiBrowser/0.1 (Rust; SandboxedRenderer)",
+            allowed_origin,
+        )?;
+        Ok(Self::new_with_net(tab_id, shm_dir, net))
+    }
+
+    fn new_with_net(tab_id: TabId, shm_dir: PathBuf, net: TabNetworkClient) -> Self {
         let viewport = Rect {
             x: 0.0,
             y: 0.0,
@@ -257,7 +282,7 @@ impl RendererState {
 
         Self {
             tab_id,
-            net: TabNetworkClient::new("AiBrowser/0.1 (Rust; SandboxedRenderer)").unwrap(),
+            net,
             doc,
             layout_tree,
             extractor,
@@ -1871,7 +1896,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(tab_id = tab_id.0, %ipc_addr, "tab_renderer starting (sandboxed worker)");
     let mut stream = TcpStream::connect(&ipc_addr).await?;
-    let mut state = RendererState::new(tab_id, shm_dir);
+    // Offline-corpus guard: when the operator names an
+    // allowed fixture origin, outbound fetches are
+    // restricted to it. An invalid value fails startup —
+    // never a silent fall back to unrestricted fetching.
+    let mut state = match env::var("AI_BROWSER_ALLOWED_ORIGIN") {
+        Ok(origin) if !origin.is_empty() => RendererState::new_restricted(tab_id, shm_dir, &origin)
+            .map_err(|err| format!("AI_BROWSER_ALLOWED_ORIGIN refused: {err}"))?,
+        _ => RendererState::new(tab_id, shm_dir),
+    };
 
     loop {
         let env: IpcEnvelope<ShellToRenderer> = match read_frame(&mut stream).await {

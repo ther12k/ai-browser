@@ -135,6 +135,65 @@ async fn corpus_benchmark_is_deterministic_across_runs() {
 }
 
 #[tokio::test]
+async fn corpus_benchmark_timeout_cleans_shared_memory() {
+    // Dot #90 loop 1 P2-03: a per-fixture timeout drops
+    // the run future mid-step; the shared-memory
+    // directory must still be removed (RAII guard), not
+    // leaked into the temp dir.
+    let temp =
+        std::env::temp_dir().join(format!("ai_browser_corpus_timeout_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let fixture_copy = temp.join("timeout-fixture");
+    std::fs::create_dir_all(&fixture_copy).expect("mkdir temp fixture");
+    let source = corpus_dir().join("login-form");
+    std::fs::copy(source.join("page.html"), fixture_copy.join("page.html"))
+        .expect("copy fixture page");
+    let task_json = std::fs::read_to_string(source.join("task.json")).expect("read task");
+    std::fs::write(
+        fixture_copy.join("task.json"),
+        task_json.replace("login-form", "timeout-fixture"),
+    )
+    .expect("write renamed task");
+    let baseline_json =
+        std::fs::read_to_string(source.join("baseline.json")).expect("read baseline");
+    std::fs::write(
+        fixture_copy.join("baseline.json"),
+        baseline_json.replace("login-form", "timeout-fixture"),
+    )
+    .expect("write renamed baseline");
+
+    let mut options = options();
+    // Far below one debug-build capture (~0.9s), so the
+    // timeout fires with the renderer spawned and the
+    // shm directory created.
+    options.fixture_timeout = std::time::Duration::from_millis(300);
+    let report = run_corpus_benchmark(&temp, &options)
+        .await
+        .expect("benchmark runs against timeout corpus");
+    let fixture = &report.fixtures[0];
+    assert_eq!(fixture.verdict, "fail");
+    assert!(
+        fixture
+            .failures
+            .iter()
+            .any(|failure| failure.contains("timed out")),
+        "failure must name the timeout: {:?}",
+        fixture.failures
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+        .expect("read temp dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("ai_browser_corpus_timeout-fixture_"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "timeout must clean the shm directory, left: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
 async fn corpus_benchmark_corrupted_expectation_fails_naming_fixture_and_step() {
     // Copy one fixture to a temp corpus and break one
     // step expectation: the run must fail, naming the

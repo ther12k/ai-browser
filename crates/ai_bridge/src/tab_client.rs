@@ -402,6 +402,34 @@ impl GatedTabClient {
         })
     }
 
+    /// Resize the renderer viewport (fire-and-forget, like
+    /// `shutdown`: the renderer answers with a
+    /// `LayoutPaintEpochAdvanced` push, not an RPC reply).
+    /// Ordering is the synchronization: IPC frames are
+    /// handled sequentially, so a snapshot requested after
+    /// this write observes the new geometry — callers
+    /// that bind a viewport (corpus benchmark, ADR-0074)
+    /// verify `snapshot.viewport` against it.
+    pub async fn resize_viewport(&self, width: u32, height: u32) -> Result<(), String> {
+        if self.is_disconnected() {
+            return Err("renderer IPC disconnected".to_string());
+        }
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: None,
+            payload: ShellToRenderer::ResizeViewport {
+                width,
+                height,
+                scale_factor: 1.0,
+            },
+        };
+        let mut writer = self.write_half.lock().await;
+        write_frame(&mut *writer, &envelope).await.map_err(|err| {
+            self.disconnected.store(true, Ordering::Release);
+            format!("ipc resize viewport write failed: {err}")
+        })
+    }
+
     /// Send an unsolicited human pointer click to the renderer
     /// (fire-and-forget): the renderer sends no RPC reply to
     /// `HumanPointerClick`, so no waiter is registered — the resulting

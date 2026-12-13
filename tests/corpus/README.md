@@ -17,8 +17,11 @@ Fixtures: `login-form` (password typing refused), `search-results`
 closed), `hidden-injection` (hidden/camouflaged/aria-hidden text
 absent from the snapshot and redacted in the frame), `textarea-note`
 (readonly typing refused, multiline value verified), and
-`cross-origin-link` (cross-origin click and navigate both require
-confirmation and are rejected; local navigation still works).
+`cross-origin-link` (cross-origin click and navigate both hard-denied
+by the restricted-origin policy; local navigation still works). The
+benchmark session is restricted to the fixture origin in policy and
+in the renderer's network client, so encoded or JS-constructed
+external URLs cannot leave the fixture either.
 
 Run it headless:
 

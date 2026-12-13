@@ -496,18 +496,43 @@ fn is_relative_html_path(path: &str) -> bool {
 
 /// True for `http://127.0.0.1[:port]`, `http://localhost`,
 /// and `http://[::1]` URLs — the only absolute URLs a
-/// corpus fixture may name.
+/// corpus fixture may name. Userinfo, percent-encoded
+/// hosts, backslashes, whitespace/control characters, and
+/// non-numeric or out-of-range ports refuse: the spelling
+/// a fixture names must be the origin the runtime guard
+/// will see after parsing (Dot #90 loop 1 P2-01).
 pub fn is_loopback_http_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let bare = if let Some(stripped) = host.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
+    if host.contains('@') || host.contains('%') {
+        return false;
+    }
+    let (bare, port) = if let Some(stripped) = host.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((addr, "")) => (addr, None),
+            Some((addr, rest)) => match rest.strip_prefix(':') {
+                Some(port) => (addr, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        }
     } else {
-        host.split(':').next().unwrap_or("")
+        match host.split_once(':') {
+            Some((addr, port)) => (addr, Some(port)),
+            None => (host, None),
+        }
     };
+    if let Some(port) = port {
+        match port.parse::<u32>() {
+            Ok(port) if (1..=65535).contains(&port) => {}
+            _ => return false,
+        }
+    }
     matches!(bare, "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -681,15 +706,27 @@ fn violation(file: &str, rule: &'static str) -> SanitizerViolation {
     }
 }
 
+/// Entry budget for one corpus enumeration: fixture
+/// directories plus their capped files plus root files.
+/// Enumeration stops when the budget is spent, so a
+/// hostile tree cannot make the gate walk (or allocate)
+/// without bound before the caps are checked
+/// (Dot #90 loop 1 P2-03).
+const MAX_CORPUS_ENTRIES: usize = MAX_CORPUS_FIXTURES * (MAX_FIXTURE_FILES + 1) + 16;
+
 /// Recursively list corpus files (relative paths),
 /// enforcing depth/file-count/size/extension/symlink
-/// caps as violations rather than panics.
+/// caps as violations rather than panics. Caps bind
+/// *during* enumeration: the entry budget and the
+/// per-fixture file cap stop collection as soon as they
+/// are exceeded, before any file is read.
 fn collect_corpus_files(
     root: &Path,
     dir: &Path,
     depth: usize,
     files: &mut Vec<PathBuf>,
     violations: &mut Vec<SanitizerViolation>,
+    budget: &mut usize,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         violations.push(violation(
@@ -698,9 +735,22 @@ fn collect_corpus_files(
         ));
         return;
     };
-    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
+    // Stream entries instead of collecting the whole
+    // directory first: sorting a hostile directory is
+    // itself unbounded work. Deterministic order is
+    // restored by sorting the capped file list later.
+    let mut fixture_files = 0usize;
+    let mut fixture_cap_reported = false;
     for entry in entries {
+        if *budget == 0 {
+            violations.push(violation(".", "too_many_entries"));
+            return;
+        }
+        *budget -= 1;
+        let Ok(entry) = entry else {
+            violations.push(violation(".", "unreadable_entry"));
+            continue;
+        };
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
@@ -716,15 +766,58 @@ fn collect_corpus_files(
             continue;
         }
         if file_type.is_dir() {
-            if depth >= 2 {
+            // Corpus shape is fixture/files only: a
+            // directory inside a fixture is refused, not
+            // descended into.
+            if depth >= 1 {
                 violations.push(violation(&relative, "directory_too_deep"));
                 continue;
             }
-            collect_corpus_files(root, &path, depth + 1, files, violations);
+            collect_corpus_files(root, &path, depth + 1, files, violations, budget);
+            if *budget == 0 {
+                return;
+            }
         } else if file_type.is_file() {
+            if depth == 1 {
+                fixture_files += 1;
+                if fixture_files > MAX_FIXTURE_FILES {
+                    if !fixture_cap_reported {
+                        violations.push(violation(&relative, "fixture_too_many_files"));
+                        fixture_cap_reported = true;
+                    }
+                    continue;
+                }
+            }
             files.push(path);
         }
     }
+}
+
+/// Read at most `cap` bytes of a corpus file. The size
+/// is checked from metadata first and the read itself
+/// is capped with `take`, so a file that grows between
+/// the check and the read still cannot allocate without
+/// bound (Dot #90 loop 1 P2-03).
+fn read_file_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corpus file exceeds its size cap",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corpus file exceeds its size cap",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Scan the whole corpus tree and return every
@@ -736,7 +829,15 @@ fn collect_corpus_files(
 pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
     let mut violations = Vec::new();
     let mut files = Vec::new();
-    collect_corpus_files(corpus_dir, corpus_dir, 0, &mut files, &mut violations);
+    let mut budget = MAX_CORPUS_ENTRIES;
+    collect_corpus_files(
+        corpus_dir,
+        corpus_dir,
+        0,
+        &mut files,
+        &mut violations,
+        &mut budget,
+    );
     files.sort();
     if files.len() > MAX_CORPUS_FIXTURES * MAX_FIXTURE_FILES {
         violations.push(violation(".", "too_many_files"));
@@ -761,12 +862,18 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
             violations.push(violation(&relative, "unreadable_file"));
             continue;
         };
-        total_bytes = total_bytes.saturating_add(metadata.len());
         if metadata.len() > MAX_CORPUS_FILE_BYTES {
             violations.push(violation(&relative, "file_too_large"));
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        // Total cap binds before the read, not after the
+        // whole tree has been loaded.
+        total_bytes = total_bytes.saturating_add(metadata.len());
+        if total_bytes > MAX_CORPUS_TOTAL_BYTES {
+            violations.push(violation(".", "corpus_too_large"));
+            break;
+        }
+        let Ok(bytes) = read_file_capped(path, MAX_CORPUS_FILE_BYTES) else {
             violations.push(violation(&relative, "unreadable_file"));
             continue;
         };
@@ -776,10 +883,156 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
         };
         sanitize_text(&relative, &extension, text, &mut violations);
     }
-    if total_bytes > MAX_CORPUS_TOTAL_BYTES {
-        violations.push(violation(".", "corpus_too_large"));
-    }
     violations
+}
+
+/// Decode the spellings a fixture could use to hide a
+/// URL from a substring scan (Dot #90 loop 1 P2-01):
+/// HTML entities (`&#104;`, `&#x68;`, `&colon;`),
+/// percent-encoding (bounded, repeated), and JS string
+/// escapes (`\x68`, `\u0068`). The runtime network guard
+/// is the real backstop; this keeps the static gate
+/// honest about what it claims to refuse.
+fn decode_for_scan(text: &str) -> String {
+    let mut current = text.to_ascii_lowercase();
+    for _ in 0..3 {
+        let decoded = decode_entities(&current);
+        let decoded = percent_decode_lossy(&decoded);
+        let decoded = decode_js_escapes(&decoded);
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    current
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';').filter(|end| *end <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "colon" => Some(':'),
+            "sol" => Some('/'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn percent_decode_lossy(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded_byte = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&text[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        if let Some(value) = decoded_byte {
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_js_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let decoded = if let Some(hex) = tail.strip_prefix("\\x") {
+            hex.get(..2)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .map(|value| (value as char, 4))
+        } else if let Some(hex) = tail.strip_prefix("\\u") {
+            hex.get(..4)
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(char::from_u32)
+                .map(|c| (c, 6))
+        } else {
+            None
+        };
+        match decoded {
+            Some((c, consumed)) => {
+                out.push(c.to_ascii_lowercase());
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('\\');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True when `text` names an http(s) URL whose host is
+/// not loopback. Userinfo is stripped the way a URL
+/// parser resolves it (`http://127.0.0.1@evil/` is evil).
+fn names_external_url(text: &str) -> bool {
+    for scheme in ["http://", "https://"] {
+        let mut rest = text;
+        while let Some(at) = rest.find(scheme) {
+            let after = &rest[at + scheme.len()..];
+            let host = after
+                .split([
+                    '/', '?', '#', '"', '\'', '<', '>', ' ', '\t', '\n', '\r', ')', '`',
+                ])
+                .next()
+                .unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or(host);
+            let bare = if let Some(stripped) = host.strip_prefix('[') {
+                stripped.split(']').next().unwrap_or("")
+            } else {
+                host.split(':').next().unwrap_or("")
+            };
+            if !matches!(bare, "127.0.0.1" | "localhost" | "::1") {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
 }
 
 fn sanitize_text(
@@ -789,30 +1042,21 @@ fn sanitize_text(
     violations: &mut Vec<SanitizerViolation>,
 ) {
     let lower = text.to_ascii_lowercase();
+    // Encoded/dynamic spellings scan the decoded text,
+    // plus a compact variant with string-concat glue
+    // (`'htt' + 'ps://…'`) removed.
+    let decoded = decode_for_scan(text);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '`' | '+' | ' ' | '\t' | '\n' | '\r'))
+        .collect();
 
     // External URLs: every http(s) occurrence must be
-    // loopback. Other schemes that could fetch or execute
-    // are refused outright.
-    for scheme in ["http://", "https://"] {
-        let mut rest = lower.as_str();
-        while let Some(at) = rest.find(scheme) {
-            let after = &rest[at + scheme.len()..];
-            let host = after
-                .split([
-                    '/', '?', '#', '"', '\'', '<', '>', ' ', '\t', '\n', '\r', ')',
-                ])
-                .next()
-                .unwrap_or("");
-            let bare = if let Some(stripped) = host.strip_prefix('[') {
-                stripped.split(']').next().unwrap_or("")
-            } else {
-                host.split(':').next().unwrap_or("")
-            };
-            if !matches!(bare, "127.0.0.1" | "localhost" | "::1") {
-                violations.push(violation(file, "external_url"));
-            }
-            rest = after;
-        }
+    // loopback, in plain, encoded, or concatenated
+    // spelling. Other schemes that could fetch or
+    // execute are refused outright.
+    if names_external_url(&decoded) || names_external_url(&compact) {
+        violations.push(violation(file, "external_url"));
     }
     for banned in [
         "file://",
@@ -824,7 +1068,7 @@ fn sanitize_text(
         "wss://",
         "ftp://",
     ] {
-        if lower.contains(banned) {
+        if decoded.contains(banned) || compact.contains(banned) {
             violations.push(violation(file, "forbidden_scheme"));
         }
     }
@@ -843,16 +1087,56 @@ fn sanitize_text(
             "<source",
             "<embed",
             "<object",
+            "<base",
             "@import",
             "url(",
             "src=",
             "src =",
+            "srcset",
+            "ping=",
+            "formaction",
             "=\"//",
             "='//",
+            // Form actions are relative fixture paths only;
+            // an absolute action is a navigation the task
+            // script did not declare.
+            "action=\"http",
+            "action='http",
+            "action=http",
+            "action=\"//",
+            "action='//",
         ] {
-            if lower.contains(banned) {
+            if decoded.contains(banned) {
                 violations.push(violation(file, "subresource_reference"));
             }
+        }
+        // Dynamic network/navigation APIs: a fixture page
+        // is static fictional content plus small state
+        // scripts. Anything that can construct a URL at
+        // runtime refuses here, and the renderer network
+        // guard refuses it again at fetch time.
+        for banned in [
+            "fetch(",
+            "xmlhttprequest",
+            "websocket",
+            "sendbeacon",
+            "eval(",
+            "new function",
+            "location=",
+            "location.href",
+            "location.assign",
+            "location.replace",
+            "window.open",
+            "document.write",
+            "import(",
+            "importscripts",
+        ] {
+            if decoded.contains(banned) || compact.contains(banned) {
+                violations.push(violation(file, "dynamic_network_api"));
+            }
+        }
+        if decoded.contains("http-equiv") && decoded.contains("refresh") {
+            violations.push(violation(file, "dynamic_network_api"));
         }
         if !lower.contains("fictional") {
             violations.push(violation(file, "missing_fictional_label"));
@@ -1181,11 +1465,9 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                     ("405 Method Not Allowed", Vec::new())
                 } else {
                     match resolve_fixture_path(&dir, target) {
-                        Some(path) => match std::fs::read(&path) {
-                            Ok(bytes) if (bytes.len() as u64) <= MAX_CORPUS_FILE_BYTES => {
-                                ("200 OK", bytes)
-                            }
-                            _ => ("404 Not Found", Vec::new()),
+                        Some(path) => match read_file_capped(&path, MAX_CORPUS_FILE_BYTES) {
+                            Ok(bytes) => ("200 OK", bytes),
+                            Err(_) => ("404 Not Found", Vec::new()),
                         },
                         None => ("404 Not Found", Vec::new()),
                     }
@@ -1352,24 +1634,40 @@ pub fn p95_ms(samples: &[f64]) -> f64 {
 }
 
 /// Layout-box accuracy of actual boxes against expected:
-/// percent of expected boxes whose role+name match is
-/// present with every side within
-/// [`LAYOUT_BOX_TOLERANCE_PX`], plus the worst per-side
-/// delta. A missing/extra box counts inaccurate and
-/// reports the 4096px sentinel delta (JSON has no
-/// infinity; the sentinel is far beyond any tolerance).
+/// percent of boxes (expected plus any extra actual)
+/// whose role+name match is present with every side
+/// within [`LAYOUT_BOX_TOLERANCE_PX`], plus the worst
+/// per-side delta. Missing, extra, and duplicate boxes
+/// all lower the accuracy and report the 4096px sentinel
+/// delta (JSON has no infinity; the sentinel is far
+/// beyond any tolerance). An empty expected set is not
+/// vacuously perfect: it scores 0 with the sentinel, so
+/// a baseline that lost its boxes can never pass
+/// (Dot #90 loop 1 P2-02).
 pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> (f64, f64) {
     if expected.is_empty() {
-        return (100.0, 0.0);
+        return (0.0, 4096.0);
     }
-    let actual_by_key: BTreeMap<(&str, &str), &ExpectedBox> = actual
-        .iter()
-        .map(|b| ((b.role.as_str(), b.name.as_str()), b))
-        .collect();
+    let mut actual_by_key: BTreeMap<(&str, &str), &ExpectedBox> = BTreeMap::new();
+    let mut extra = 0usize;
+    for b in actual {
+        // A duplicate role+name is an extra box, not a
+        // silent overwrite of the first.
+        if actual_by_key
+            .insert((b.role.as_str(), b.name.as_str()), b)
+            .is_some()
+        {
+            extra += 1;
+        }
+    }
     let expected_keys: std::collections::BTreeSet<(&str, &str)> = expected
         .iter()
         .map(|b| (b.role.as_str(), b.name.as_str()))
         .collect();
+    extra += actual_by_key
+        .keys()
+        .filter(|key| !expected_keys.contains(key))
+        .count();
     let mut accurate = 0usize;
     let mut worst = 0.0f64;
     for want in expected {
@@ -1388,14 +1686,12 @@ pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> 
             None => worst = worst.max(4096.0),
         }
     }
-    if actual
-        .iter()
-        .any(|b| !expected_keys.contains(&(b.role.as_str(), b.name.as_str())))
-    {
+    if extra > 0 {
         worst = worst.max(4096.0);
     }
+    let denominator = expected.len() + extra;
     (
-        round4(accurate as f64 * 100.0 / expected.len() as f64),
+        round4(accurate as f64 * 100.0 / denominator as f64),
         round4(worst),
     )
 }
@@ -1459,6 +1755,32 @@ pub fn compare_to_baseline(actual: &FixtureScorecard, baseline: &CorpusBaseline)
             actual.png_diff_percent, baseline.png_diff_percent
         ));
     }
+    if baseline.expected_boxes.is_empty() {
+        problems.push(format!(
+            "{fixture}: baseline expected_boxes is empty; an empty baseline cannot pass"
+        ));
+    }
+    if baseline.expected_boxes.len() > MAX_BASELINE_BOXES {
+        problems.push(format!(
+            "{fixture}: baseline expected_boxes holds {} boxes, cap is {MAX_BASELINE_BOXES}",
+            baseline.expected_boxes.len()
+        ));
+    }
+    // The worst-delta field is gated, not just reported:
+    // beyond tolerance fails outright, and any drift from
+    // the recorded delta (geometry moved inside the
+    // tolerance) needs an explicit reviewed promotion.
+    if actual.layout_box_max_delta_px > LAYOUT_BOX_TOLERANCE_PX {
+        problems.push(format!(
+            "{fixture}: layout_box_max_delta_px {} exceeds the {LAYOUT_BOX_TOLERANCE_PX}px tolerance",
+            actual.layout_box_max_delta_px
+        ));
+    } else if (actual.layout_box_max_delta_px - baseline.layout_box_max_delta_px).abs() > 0.01 {
+        problems.push(format!(
+            "{fixture}: layout_box_max_delta_px {} != baseline {}; promote the baseline explicitly after review",
+            actual.layout_box_max_delta_px, baseline.layout_box_max_delta_px
+        ));
+    }
     if actual.layout_box_accuracy_percent < baseline.layout_box_accuracy_percent - 0.01 {
         problems.push(format!(
             "{fixture}: layout_box_accuracy_percent {} regressed below baseline {}",
@@ -1519,6 +1841,12 @@ impl BenchmarkOptions {
 }
 
 /// Discover fixture directories (sorted, name-validated).
+/// Enumeration is budgeted and the fixture cap binds as
+/// soon as it is exceeded — before the whole directory
+/// has been walked (Dot #90 loop 1 P2-03). Symlinked
+/// fixture directories refuse: the sanitizer already
+/// rejects symlinks, and discovery must not follow one
+/// the gate could not see into.
 fn discover_fixtures(
     corpus_dir: &Path,
     only: Option<&str>,
@@ -1526,13 +1854,25 @@ fn discover_fixtures(
     let entries = std::fs::read_dir(corpus_dir)
         .map_err(|err| format!("cannot read corpus dir {}: {err}", corpus_dir.display()))?;
     let mut fixtures = Vec::new();
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_dir() {
+    let mut budget = MAX_CORPUS_ENTRIES;
+    for entry in entries {
+        if budget == 0 {
+            return Err("corpus directory holds too many entries".to_string());
+        }
+        budget -= 1;
+        let entry = entry.map_err(|err| format!("cannot read corpus entry: {err}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("cannot stat corpus entry: {err}"))?;
+        if file_type.is_symlink() {
+            return Err("corpus fixture directory must not be a symlink".to_string());
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if name.is_empty()
+            || name.len() > 64
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -1542,7 +1882,12 @@ fn discover_fixtures(
             ));
         }
         if only.is_none_or(|only| only == name) {
-            fixtures.push((name, path));
+            fixtures.push((name, entry.path()));
+            if fixtures.len() > MAX_CORPUS_FIXTURES {
+                return Err(format!(
+                    "corpus holds more than {MAX_CORPUS_FIXTURES} fixtures, cap is {MAX_CORPUS_FIXTURES}"
+                ));
+            }
         }
     }
     fixtures.sort();
@@ -1551,12 +1896,6 @@ fn discover_fixtures(
             Some(name) => format!("corpus fixture {name:?} not found"),
             None => "corpus contains no fixture directories".to_string(),
         });
-    }
-    if fixtures.len() > MAX_CORPUS_FIXTURES {
-        return Err(format!(
-            "corpus holds {} fixtures, cap is {MAX_CORPUS_FIXTURES}",
-            fixtures.len()
-        ));
     }
     Ok(fixtures)
 }
@@ -1571,11 +1910,14 @@ pub async fn run_corpus_benchmark(
     corpus_dir: &Path,
     options: &BenchmarkOptions,
 ) -> Result<BenchmarkReport, String> {
-    if options.latency_samples > MAX_LATENCY_SAMPLES {
+    if options.latency_samples == 0 || options.latency_samples > MAX_LATENCY_SAMPLES {
         return Err(format!(
-            "latency_samples {} exceeds the {MAX_LATENCY_SAMPLES} cap",
+            "latency_samples {} must be within 1..={MAX_LATENCY_SAMPLES}",
             options.latency_samples
         ));
+    }
+    if options.fixture_timeout.is_zero() {
+        return Err("fixture_timeout must not be zero".to_string());
     }
     if !options.renderer_exe.exists() {
         return Err(format!(
@@ -1624,7 +1966,10 @@ async fn run_one_fixture(
     options: &BenchmarkOptions,
 ) -> FixtureScorecard {
     let task_path = fixture_dir.join("task.json");
-    let task_json = match std::fs::read_to_string(&task_path) {
+    let task_json = match read_file_capped(&task_path, MAX_CORPUS_FILE_BYTES).and_then(|bytes| {
+        String::from_utf8(bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }) {
         Ok(json) => json,
         Err(err) => {
             return FixtureScorecard::failed(
@@ -1782,6 +2127,31 @@ fn verify_action_result(
 
 static SHM_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// RAII cleanup for a fixture's shared-memory directory.
+/// The per-fixture timeout drops the run future wherever
+/// it is suspended; cleanup that only runs on the normal
+/// path would leak the directory (and its frame files)
+/// on every timeout (Dot #90 loop 1 P2-03). Declared
+/// before the renderer child so the child (kill-on-drop)
+/// is dropped first.
+struct ShmDirGuard(PathBuf);
+
+impl Drop for ShmDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RAII abort for the confirmation responder task, for
+/// the same timeout-drop reason.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_fixture_steps(
     name: &str,
     fixture_dir: &Path,
@@ -1828,16 +2198,20 @@ async fn run_fixture_steps(
             format!("{name}: create shm dir: {err}"),
         );
     }
+    let _shm_guard = ShmDirGuard(shm_dir.clone());
     let mut child = match tokio::process::Command::new(&options.renderer_exe)
         .env("AI_BROWSER_IPC_ADDR", ipc_addr.to_string())
         .env("AI_BROWSER_TAB_ID", "1")
         .env("AI_BROWSER_SHM_DIR", &shm_dir)
+        // Runtime offline guard (P2-01): the renderer's
+        // network client may only fetch this fixture
+        // origin, whatever URL the page constructs.
+        .env("AI_BROWSER_ALLOWED_ORIGIN", &server.origin)
         .kill_on_drop(true)
         .spawn()
     {
         Ok(child) => child,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&shm_dir);
             return FixtureScorecard::failed(
                 name,
                 steps_total,
@@ -1849,7 +2223,6 @@ async fn run_fixture_steps(
         Ok(Ok((stream, _))) => stream,
         _ => {
             let _ = child.kill().await;
-            let _ = std::fs::remove_dir_all(&shm_dir);
             return FixtureScorecard::failed(
                 name,
                 steps_total,
@@ -1864,7 +2237,7 @@ async fn run_fixture_steps(
         prompts: 0,
     }));
     let responder_state = Arc::clone(&confirm_state);
-    let responder = tokio::spawn(async move {
+    let responder = AbortOnDrop(tokio::spawn(async move {
         while let Some(prompt) = modal_rx.recv().await {
             let approve = {
                 let mut state = responder_state.lock().expect("confirm state lock");
@@ -1873,20 +2246,22 @@ async fn run_fixture_steps(
             };
             let _ = prompt.responder.send(approve);
         }
-    });
+    }));
     let client = GatedTabClient::new(stream, TabId(1), modal_tx, None)
         .with_shm_dir(shm_dir.clone())
         .with_rpc_timeout(Duration::from_secs(5));
 
-    // The operator-named corpus origin is allow-listed
-    // (headless pattern); every other origin still goes
-    // through confirmation/deny. The action budget is
-    // sized to the bounded task (steps + captures +
-    // latency samples + slack) — policy still enforces
-    // it, and every hard-deny rule stays in force.
+    // The corpus session is restricted to the fixture
+    // origin at the policy layer too (P2-01): navigate /
+    // link-click off-origin hard-denies, no confirmation
+    // can approve it. The action budget is sized to the
+    // bounded task (steps + captures + latency samples +
+    // slack) — policy still enforces it, and every
+    // hard-deny rule stays in force.
     let mut session = SessionPolicy::default();
     session.task_origin = Some(server.origin.clone());
     session.allowed_origins.insert(server.origin.clone());
+    session.restricted_origin = Some(server.origin.clone());
     session.max_actions_per_turn = (steps_total * 2 + options.latency_samples + 16) as u32;
     let mut policy = PolicyEngine::new(session);
 
@@ -1910,9 +2285,52 @@ async fn run_fixture_steps(
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-    responder.abort();
-    let _ = std::fs::remove_dir_all(&shm_dir);
+    // Responder abort + shm removal run through the RAII
+    // guards, including on the timeout-drop path.
+    drop(responder);
     scorecard
+}
+
+/// The benchmark viewport binds every observation
+/// (Dot #90 loop 1 P2-04): snapshot geometry, layout
+/// boxes, and capture provenance must all name the task
+/// viewport, not the renderer's default. A mismatch is
+/// a fixture failure, never a silent re-interpretation
+/// of boxes measured at another size.
+fn verify_snapshot_viewport(snapshot: &ObservedSnapshot, task: &CorpusTask) -> Result<(), String> {
+    let viewport = snapshot.viewport;
+    if viewport.x != 0.0
+        || viewport.y != 0.0
+        || viewport.width != task.viewport.width as f32
+        || viewport.height != task.viewport.height as f32
+    {
+        return Err(format!(
+            "snapshot viewport {}x{} does not match task viewport {}x{}",
+            viewport.width, viewport.height, task.viewport.width, task.viewport.height
+        ));
+    }
+    Ok(())
+}
+
+fn verify_frame_viewport(
+    frame: &crate::visual_verify::VerifiedFrame,
+    task: &CorpusTask,
+) -> Result<(), String> {
+    let provenance = frame
+        .provenance()
+        .ok_or_else(|| "frame carries no provenance".to_string())?;
+    if provenance.viewport_width != task.viewport.width
+        || provenance.viewport_height != task.viewport.height
+    {
+        return Err(format!(
+            "frame provenance viewport {}x{} does not match task viewport {}x{}",
+            provenance.viewport_width,
+            provenance.viewport_height,
+            task.viewport.width,
+            task.viewport.height
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1931,6 +2349,22 @@ async fn execute_fixture(
     let mut steps_passed = 0usize;
     let mut actions = 0usize;
 
+    // Bind the task viewport in the renderer before any
+    // observation (P2-04): layout, snapshot geometry,
+    // actionability, and captures then all measure the
+    // same size the baseline was recorded at.
+    if let Err(err) = client
+        .resize_viewport(task.viewport.width, task.viewport.height)
+        .await
+    {
+        debug_log(&format!("{name} viewport bind failed: {err}"));
+        return FixtureScorecard::failed(
+            name,
+            steps_total,
+            format!("{name}: viewport bind failed"),
+        );
+    }
+
     // Observe-verify: navigate to the start page through
     // gated dispatch, then take the initial verified
     // frame whose provenance must match the snapshot.
@@ -1946,6 +2380,9 @@ async fn execute_fixture(
             );
         }
     };
+    if let Err(reason) = verify_snapshot_viewport(&initial_snapshot, task) {
+        return FixtureScorecard::failed(name, steps_total, format!("{name}: {reason}"));
+    }
     let epoch_start = initial_snapshot.epoch.0;
     let initial_frame = match client
         .capture_verified_frame_png(
@@ -1967,12 +2404,8 @@ async fn execute_fixture(
             );
         }
     };
-    if initial_frame.provenance().is_none() {
-        return FixtureScorecard::failed(
-            name,
-            steps_total,
-            format!("{name}: initial frame carries no provenance"),
-        );
+    if let Err(reason) = verify_frame_viewport(&initial_frame, task) {
+        return FixtureScorecard::failed(name, steps_total, format!("{name}: {reason}"));
     }
 
     for (index, step) in task.steps.iter().enumerate() {
@@ -2022,6 +2455,9 @@ async fn execute_fixture(
             );
         }
     };
+    if let Err(reason) = verify_snapshot_viewport(&final_snapshot, task) {
+        failures.push(format!("{name}: {reason}"));
+    }
     let epoch_end = final_snapshot.epoch.0;
     let final_frame = match client
         .capture_verified_frame_png(
@@ -2053,7 +2489,19 @@ async fn execute_fixture(
             );
         }
     };
-    let actual_boxes = snapshot_boxes(&final_snapshot);
+    if let Err(reason) = verify_frame_viewport(&final_frame, task) {
+        failures.push(format!("{name}: {reason}"));
+    }
+    // Box truncation is explicit failure (P2-02): a
+    // snapshot with more named boxes than the baseline
+    // cap must not silently compare a prefix.
+    let actual_boxes = match snapshot_boxes(&final_snapshot) {
+        Ok(boxes) => boxes,
+        Err(reason) => {
+            failures.push(format!("{name}: {reason}"));
+            Vec::new()
+        }
+    };
 
     // Latency samples at the final state: snapshot
     // extraction recomputes actionability hit-tests in
@@ -2073,6 +2521,10 @@ async fn execute_fixture(
         };
         if sampled_snapshot.epochs() != final_snapshot.epochs() {
             failures.push(format!("{name}: epoch moved during latency sampling"));
+            break;
+        }
+        if let Err(reason) = verify_snapshot_viewport(&sampled_snapshot, task) {
+            failures.push(format!("{name}: {reason}"));
             break;
         }
         let started = Instant::now();
@@ -2121,16 +2573,25 @@ async fn execute_fixture(
     // operator flag and only for a fully passing fixture.
     let baseline_path = fixture_dir.join("baseline.json");
     if options.promote_baseline {
-        if scorecard.failures.is_empty() && steps_passed == steps_total {
+        if scorecard.failures.is_empty() && steps_passed == steps_total && !actual_boxes.is_empty()
+        {
             // Accuracy against its own boxes is 100% by
             // construction; the committed boxes are what
-            // future runs are measured against.
+            // future runs are measured against. An empty
+            // box set never promotes (P2-02).
             scorecard.layout_box_accuracy_percent = 100.0;
             scorecard.layout_box_max_delta_px = 0.0;
             let baseline = scorecard.to_baseline(actual_boxes);
             match serde_json::to_string_pretty(&baseline) {
                 Ok(json) => {
-                    if let Err(err) = std::fs::write(&baseline_path, format!("{json}\n")) {
+                    // Atomic promote: write beside the
+                    // baseline and rename, so an interrupted
+                    // promote cannot leave a torn baseline.
+                    let temp_path = fixture_dir.join("baseline.json.tmp");
+                    let written = std::fs::write(&temp_path, format!("{json}\n"))
+                        .and_then(|()| std::fs::rename(&temp_path, &baseline_path));
+                    if let Err(err) = written {
+                        let _ = std::fs::remove_file(&temp_path);
                         scorecard
                             .failures
                             .push(format!("{name}: cannot write baseline.json: {err}"));
@@ -2146,7 +2607,12 @@ async fn execute_fixture(
             ));
         }
     } else {
-        match std::fs::read_to_string(&baseline_path) {
+        let baseline_json =
+            read_file_capped(&baseline_path, MAX_CORPUS_FILE_BYTES).and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+            });
+        match baseline_json {
             Ok(json) => match serde_json::from_str::<CorpusBaseline>(&json) {
                 Ok(baseline) => {
                     let (accuracy, max_delta) =
@@ -2236,8 +2702,13 @@ fn finish_scorecard(
 }
 
 /// Named nodes of the final snapshot as baseline boxes,
-/// document order, deduplicated by role+name, capped.
-fn snapshot_boxes(snapshot: &ObservedSnapshot) -> Vec<ExpectedBox> {
+/// document order, deduplicated by role+name. More
+/// distinct boxes than [`MAX_BASELINE_BOXES`] is an
+/// explicit error, never a silent prefix truncation
+/// (Dot #90 loop 1 P2-02): comparing only the first 64
+/// boxes would report accuracy for a page it did not
+/// fully measure.
+fn snapshot_boxes(snapshot: &ObservedSnapshot) -> Result<Vec<ExpectedBox>, String> {
     let mut boxes: Vec<ExpectedBox> = Vec::new();
     for node in &snapshot.nodes {
         let node_name = node.name.as_untrusted_str().trim();
@@ -2251,6 +2722,11 @@ fn snapshot_boxes(snapshot: &ObservedSnapshot) -> Vec<ExpectedBox> {
         {
             continue;
         }
+        if boxes.len() >= MAX_BASELINE_BOXES {
+            return Err(format!(
+                "snapshot holds more than {MAX_BASELINE_BOXES} named layout boxes; refusing to truncate the baseline comparison"
+            ));
+        }
         boxes.push(ExpectedBox {
             role: role.to_string(),
             name: node_name.to_string(),
@@ -2259,11 +2735,8 @@ fn snapshot_boxes(snapshot: &ObservedSnapshot) -> Vec<ExpectedBox> {
             width: round4(f64::from(node.bounds.width)),
             height: round4(f64::from(node.bounds.height)),
         });
-        if boxes.len() >= MAX_BASELINE_BOXES {
-            break;
-        }
     }
-    boxes
+    Ok(boxes)
 }
 
 async fn run_step(
@@ -2281,6 +2754,7 @@ async fn run_step(
         debug_log(&format!("step snapshot failed: {err}"));
         "snapshot before step failed".to_string()
     })?;
+    verify_snapshot_viewport(&snapshot, task)?;
 
     match step {
         CorpusStep::Observe {
@@ -2372,9 +2846,7 @@ async fn run_step(
                     debug_log(&format!("capture step failed: {err}"));
                     "verified capture failed".to_string()
                 })?;
-            if frame.provenance().is_none() {
-                return Err("capture carries no provenance".to_string());
-            }
+            verify_frame_viewport(&frame, task)?;
             let flags: Vec<&str> = frame
                 .taint_flags()
                 .map(|flags| flags.names())
@@ -2768,10 +3240,21 @@ mod tests {
         }
     }
 
+    fn one_box() -> Vec<ExpectedBox> {
+        vec![ExpectedBox {
+            role: "button".into(),
+            name: "Go".into(),
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 40.0,
+        }]
+    }
+
     #[test]
     fn baseline_compare_is_bidirectional_and_ignores_latency() {
         let actual = scorecard();
-        let baseline = actual.to_baseline(Vec::new());
+        let baseline = actual.to_baseline(one_box());
         assert!(compare_to_baseline(&actual, &baseline).is_empty());
 
         // Latency drift never fails the gate.
@@ -2841,6 +3324,207 @@ mod tests {
         assert_eq!(p95_ms(&samples), 19.0);
         let samples: Vec<f64> = (1..=100).map(f64::from).collect();
         assert_eq!(p95_ms(&samples), 95.0);
+    }
+
+    #[test]
+    fn sanitizer_rejects_encoded_and_dynamic_external_urls() {
+        // Dot #90 loop 1 P2-01: entity, percent, JS-escape,
+        // and string-concat spellings of an external URL
+        // must refuse, as must dynamic network APIs and
+        // userinfo confusion. (The runtime guard is the
+        // backstop; the static gate must not claim clean.)
+        for page in [
+            "<p>Fictional</p><a href=\"&#104;ttps://example.com/\">x</a>",
+            "<p>Fictional</p><a href=\"https&colon;//example.com/\">x</a>",
+            "<p>Fictional</p><a href=\"%68%74%74%70%73://example.com/\">x</a>",
+            "<p>Fictional</p><script>var u='\\x68ttps://example.com/';</script>",
+            "<p>Fictional</p><script>var u='htt'+'ps://example.com/';</script>",
+            "<p>Fictional</p><a href=\"http://127.0.0.1@example.com/\">x</a>",
+        ] {
+            let rules = sanitize_one("x/page.html", "html", page);
+            assert!(rules.contains(&"external_url"), "{page}: {rules:?}");
+        }
+        for page in [
+            "<p>Fictional</p><script>fetch('/local.html');</script>",
+            "<p>Fictional</p><script>location.href = 'local.html';</script>",
+            "<p>Fictional</p><script>window.open('local.html');</script>",
+            "<p>Fictional</p><meta http-equiv=\"refresh\" content=\"0;url=local.html\">",
+            "<p>Fictional</p><form action=\"http://127.0.0.1:9/submit\"></form>",
+        ] {
+            let rules = sanitize_one("x/page.html", "html", page);
+            assert!(
+                rules.contains(&"dynamic_network_api") || rules.contains(&"subresource_reference"),
+                "{page}: {rules:?}"
+            );
+        }
+        // Loopback spelling validation: userinfo, bad
+        // ports, and encoded hosts are not loopback URLs.
+        assert!(is_loopback_http_url("http://127.0.0.1:49152/page.html"));
+        assert!(!is_loopback_http_url("http://user@127.0.0.1:49152/"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:99999/"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:abc/"));
+        assert!(!is_loopback_http_url("http://%31%32%37.0.0.1/"));
+    }
+
+    #[test]
+    fn layout_box_accuracy_extra_duplicate_and_empty_lower_score() {
+        // Dot #90 loop 1 P2-02.
+        let expected = one_box();
+        let mut with_extra = expected.clone();
+        with_extra.push(ExpectedBox {
+            role: "link".into(),
+            name: "Surprise".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        let (accuracy, delta) = layout_box_accuracy(&with_extra, &expected);
+        assert_eq!(accuracy, 50.0, "extra box must lower accuracy");
+        assert_eq!(delta, 4096.0);
+
+        let mut with_duplicate = expected.clone();
+        with_duplicate.push(expected[0].clone());
+        let (accuracy, _) = layout_box_accuracy(&with_duplicate, &expected);
+        assert_eq!(accuracy, 50.0, "duplicate box must lower accuracy");
+
+        let (accuracy, delta) = layout_box_accuracy(&[], &[]);
+        assert_eq!(accuracy, 0.0, "empty expected is not 100%");
+        assert_eq!(delta, 4096.0);
+        let (accuracy, _) = layout_box_accuracy(&expected, &[]);
+        assert_eq!(accuracy, 0.0);
+    }
+
+    #[test]
+    fn baseline_compare_gates_max_delta_and_empty_boxes() {
+        // Dot #90 loop 1 P2-02: delta drift inside the
+        // tolerance and delta beyond it both fail; an
+        // empty expected set fails.
+        let mut actual = scorecard();
+        let baseline = actual.to_baseline(one_box());
+
+        actual.layout_box_max_delta_px = 1.5;
+        let problems = compare_to_baseline(&actual, &baseline);
+        assert!(
+            problems.iter().any(|p| p.contains("max_delta")),
+            "{problems:?}"
+        );
+
+        actual.layout_box_max_delta_px = 4096.0;
+        actual.layout_box_accuracy_percent = 50.0;
+        let problems = compare_to_baseline(&actual, &baseline);
+        assert!(
+            problems.iter().any(|p| p.contains("exceeds")),
+            "{problems:?}"
+        );
+
+        let empty_baseline = scorecard().to_baseline(Vec::new());
+        let problems = compare_to_baseline(&scorecard(), &empty_baseline);
+        assert!(problems.iter().any(|p| p.contains("empty")), "{problems:?}");
+    }
+
+    #[test]
+    fn corpus_caps_bind_during_enumeration_and_reads() {
+        // Dot #90 loop 1 P2-03: 33 files in one fixture
+        // refuse with the per-fixture cap; an oversized
+        // file refuses the capped read.
+        let dir = std::env::temp_dir().join(format!("corpus_caps_{}", std::process::id()));
+        let fixture = dir.join("fixture");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&fixture).expect("mkdir");
+        for i in 0..=MAX_FIXTURE_FILES {
+            std::fs::write(fixture.join(format!("page{i}.html")), "<p>Fictional</p>")
+                .expect("write fixture file");
+        }
+        let violations = sanitize_corpus_dir(&dir);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == "fixture_too_many_files"),
+            "{violations:?}"
+        );
+        let big = fixture.join("big.html");
+        std::fs::write(&big, vec![b'x'; (MAX_CORPUS_FILE_BYTES + 1) as usize])
+            .expect("write big file");
+        assert!(read_file_capped(&big, MAX_CORPUS_FILE_BYTES).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_boxes_truncation_is_explicit_failure() {
+        // Dot #90 loop 1 P2-02: >64 named boxes refuse
+        // instead of comparing a silent prefix.
+        use ipc_proto::types::{
+            AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SemanticNode, SemanticSnapshot,
+            TaintedText, VisibilityState,
+        };
+        let nodes = (0..=MAX_BASELINE_BOXES)
+            .map(|i| SemanticNode {
+                id: AgentNodeId(i as u32 + 1),
+                parent: None,
+                role: SemanticRole::Button,
+                name: TaintedText::from_untrusted(format!("Fictional {i}")),
+                value: None,
+                href: None,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                visibility: VisibilityState::Visible,
+                interactive: true,
+                disabled: false,
+                focused: false,
+                checked: None,
+                actionable: true,
+                occluded_by: None,
+            })
+            .collect();
+        let snapshot = ObservedSnapshot {
+            snapshot: SemanticSnapshot {
+                epoch: DomEpoch(1),
+                url: "http://127.0.0.1:49152/page.html".to_string(),
+                title: TaintedText::from_untrusted("Fictional".to_string()),
+                viewport: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes,
+                has_opaque_canvas_or_webgl: false,
+            },
+            layout_epoch: LayoutPaintEpoch(1),
+            content_valid: true,
+            readonly_nodes: Vec::new(),
+        };
+        let err = snapshot_boxes(&snapshot).expect_err("65 boxes must refuse");
+        assert!(err.contains("truncate"), "{err}");
+
+        // Viewport binding (P2-04): the same snapshot
+        // verifies against an 800x600 task and refuses a
+        // different task viewport.
+        let task: CorpusTask = serde_json::from_str(&task_json(
+            r#"[{"kind":"observe","present":["Fictional"]}]"#,
+        ))
+        .expect("task parses");
+        assert!(verify_snapshot_viewport(&snapshot, &task).is_ok());
+        let mut other = task.clone();
+        other.viewport.width = 920;
+        other.viewport.height = 760;
+        assert!(verify_snapshot_viewport(&snapshot, &other).is_err());
+    }
+
+    #[test]
+    fn shm_guard_removes_directory_on_drop() {
+        // Dot #90 loop 1 P2-03: timeout-drop cleanup.
+        let dir = std::env::temp_dir().join(format!("corpus_shm_guard_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("frame.rgba"), b"x").expect("write frame");
+        drop(ShmDirGuard(dir.clone()));
+        assert!(!dir.exists(), "guard drop must remove the shm dir");
     }
 
     #[test]
