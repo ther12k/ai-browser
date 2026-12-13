@@ -127,7 +127,10 @@ async fn corpus_benchmark_is_deterministic_across_runs() {
     assert_eq!(a.epoch_end, b.epoch_end);
     assert_eq!(a.initial_frame_sha256, b.initial_frame_sha256);
     assert_eq!(a.frame_sha256, b.frame_sha256);
-    assert_eq!(a.png_diff_percent, b.png_diff_percent);
+    assert_eq!(
+        a.initial_to_final_png_change_percent,
+        b.initial_to_final_png_change_percent
+    );
     assert_eq!(a.layout_box_accuracy_percent, b.layout_box_accuracy_percent);
     assert_eq!(a.layout_box_max_delta_px, b.layout_box_max_delta_px);
     assert_eq!(a.taint_flags, b.taint_flags);
