@@ -73,6 +73,13 @@ pub struct LayoutBox {
     /// `raw_name` (aria-label / initial text) must never
     /// resurrect as a stale placeholder after clearing.
     pub placeholder: Option<String>,
+    /// Painted label of an `input[type=submit|button]`
+    /// (value attribute, `"Submit"` default for submit):
+    /// the control has no text child, so the box itself
+    /// paints it, clipped to its content box (Dot #89
+    /// loop 2 P3). `None` for every other box, including
+    /// `<button>`, whose text child paints instead.
+    pub control_label: Option<String>,
     pub raw_href: Option<String>,
     pub interactive: bool,
     /// Effective disabled state (ADR-0073): own

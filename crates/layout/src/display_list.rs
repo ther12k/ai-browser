@@ -544,6 +544,11 @@ fn build_display_list_inner(
                     b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()),
                     false,
                 ),
+                // input[type=submit|button] has no text
+                // child: the box paints its label directly
+                // (Dot #89 loop 2 P3), under the same
+                // content-box clip as a value.
+                Some(SemanticRole::Button) => (b.control_label.clone().unwrap_or_default(), false),
                 _ => (String::new(), false),
             }
         };
@@ -820,12 +825,12 @@ fn build_display_list_inner(
                 height: button_content_inset.3,
             })
         } else if !b.is_text
-            && matches!(
+            && (matches!(
                 b.role,
                 Some(
                     SemanticRole::TextInput { .. } | SemanticRole::TextArea | SemanticRole::Select
                 )
-            )
+            ) || (matches!(b.role, Some(SemanticRole::Button)) && b.control_label.is_some()))
         {
             Some(RectF {
                 x: rect.x + inset_left,
@@ -851,7 +856,7 @@ fn build_display_list_inner(
                 font_size: b.style.font_size_px,
                 line_height: b.style.font_size_px * b.paint.line_height_mult,
                 color: to_rgba8(color, opacity),
-                align: if button_rect.is_some() {
+                align: if button_rect.is_some() || b.control_label.is_some() {
                     TextAlign::Center
                 } else if b.is_text && !leaf_fills_parent {
                     // Position already encodes text-align (above).
@@ -1543,5 +1548,38 @@ mod tests {
             .filter(|op| matches!(op, DisplayOp::PopClip))
             .count();
         assert_eq!(pushes, pops, "clip stack balanced");
+    }
+
+    #[test]
+    fn display_list_submit_and_button_input_labels_paint_clipped() {
+        // Dot #89 loop 2 P3: input[type=submit|button]
+        // has no text child, so the box paints its label
+        // directly, centered and clipped to the content
+        // box; submit defaults to "Submit".
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<input type=\"submit\" value=\"Send now\" style=\"width:60px\">\
+             <input type=\"button\" value=\"WWWWWWWWWW\" style=\"width:60px\">\
+             <input type=\"submit\">",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let texts = text_ops(&list);
+        assert!(texts.contains(&"Send now".to_string()), "{texts:?}");
+        assert!(texts.contains(&"Submit".to_string()), "{texts:?}");
+        // The over-wide button label paints whole under
+        // the content-box PushClip; the raster clip, not
+        // string trimming, keeps glyphs inside.
+        assert!(texts.contains(&"WWWWWWWWWW".to_string()), "{texts:?}");
+        let label_idx = list
+            .ops
+            .iter()
+            .position(|op| matches!(op, DisplayOp::Text { text, .. } if text.starts_with('W')))
+            .expect("label op");
+        assert!(
+            matches!(list.ops[label_idx - 1], DisplayOp::PushClip { .. }),
+            "label paints under a content-box clip: {:?}",
+            &list.ops[label_idx - 1..=label_idx]
+        );
     }
 }

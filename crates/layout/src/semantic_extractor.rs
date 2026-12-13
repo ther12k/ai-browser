@@ -1322,6 +1322,25 @@ impl SemanticExtractor {
                     NodeKind::Element { attrs, .. } => attrs.get("placeholder").cloned(),
                     _ => None,
                 },
+                control_label: match &node.kind {
+                    NodeKind::Element { tag, attrs } if tag == "input" => {
+                        let input_type = attrs
+                            .get("type")
+                            .map(|t| t.trim().to_ascii_lowercase())
+                            .unwrap_or_else(|| "text".to_string());
+                        match input_type.as_str() {
+                            "submit" => Some(
+                                node.value
+                                    .clone()
+                                    .or_else(|| attrs.get("value").cloned())
+                                    .unwrap_or_else(|| "Submit".to_string()),
+                            ),
+                            "button" => node.value.clone().or_else(|| attrs.get("value").cloned()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
                 raw_href,
                 interactive,
                 disabled,

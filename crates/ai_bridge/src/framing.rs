@@ -48,10 +48,6 @@ impl NonceFramer {
 
     /// One node's compact line, shared by `frame_snapshot` and
     /// `frame_diff` so both observations render a node identically.
-    fn node_line(&self, node: &SemanticNode) -> String {
-        self.node_line_readonly(node, false)
-    }
-
     fn node_line_readonly(&self, node: &SemanticNode, readonly: bool) -> String {
         // Actionability metadata is ours, not page data
         // (PR4): `actionable` for interactive nodes and
@@ -157,6 +153,19 @@ impl NonceFramer {
     /// added nodes as `+ [#id] ...`, updated nodes as `~ [#id] ...`,
     /// removed nodes as `- [#id]`.
     pub fn frame_diff(&self, diff: &SemanticDiff) -> String {
+        self.frame_observed_diff(diff, &[])
+    }
+
+    /// `frame_diff` carrying the destination snapshot's
+    /// readonly set (Dot #89 loop 2 P3): a node that
+    /// became readonly must keep `readonly=true` in the
+    /// diff observation, exactly as in a full snapshot,
+    /// or the model plans typing the policy will refuse.
+    pub fn frame_observed_diff(
+        &self,
+        diff: &SemanticDiff,
+        readonly_nodes: &[ipc_proto::types::AgentNodeId],
+    ) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str(&self.open_tag);
         out.push('\n');
@@ -176,7 +185,11 @@ impl NonceFramer {
             .map(|n| ("+", n))
             .chain(diff.updated.iter().map(|n| ("~", n)))
         {
-            let line = format!("{} {}\n", prefix, self.node_line(node));
+            let line = format!(
+                "{} {}\n",
+                prefix,
+                self.node_line_readonly(node, readonly_nodes.contains(&node.id))
+            );
             if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
                 out.push_str(Self::TRUNCATED_MARKER);
                 out.push('\n');

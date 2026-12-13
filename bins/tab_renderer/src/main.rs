@@ -144,6 +144,17 @@ enum HistoryMode {
     },
 }
 
+/// Outcome of a human-takeover click/key that the main
+/// loop must finish: either the mutation is already
+/// committed (push epoch + frame), a navigation href
+/// was requested (navigate; on failure commit + push),
+/// or nothing happened (no push).
+enum HumanOutcome {
+    Committed,
+    Navigation(String),
+    Nothing,
+}
+
 /// True when `url` is an absolute http/https URL (the only schemes
 /// the renderer fetches).
 fn is_http_url(url: &str) -> bool {
@@ -308,6 +319,34 @@ impl RendererState {
         self.layout_tree.layout_epoch = self.layout_epoch;
         self.layout_tree
             .apply_container_scroll(&self.container_scroll);
+        // Persist the clamped offsets (Dot #89 loop 2
+        // P3): paint clamps a stale offset from a taller
+        // layout, but the stored map must not keep the
+        // out-of-range value, or a later relayout that
+        // grows the content again would resurrect a
+        // scroll position the user never chose.
+        let clamped: Vec<(AgentNodeId, (f32, f32))> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter(|b| b.is_scroll_container())
+            .filter_map(|b| {
+                b.agent_id
+                    .filter(|id| self.container_scroll.contains_key(id))
+                    .map(|id| (id, b.clamped_scroll_offset()))
+            })
+            .collect();
+        for (id, offset) in clamped {
+            self.container_scroll.insert(id, offset);
+            if let Some(b) = self
+                .layout_tree
+                .boxes
+                .iter_mut()
+                .find(|b| b.agent_id == Some(id) && b.is_scroll_container())
+            {
+                b.scroll_offset = offset;
+            }
+        }
         // Scroll preservation with clamping (ADR-0073):
         // container offsets are re-applied above (paint
         // clamps each to its extent), and the document
@@ -805,15 +844,20 @@ impl RendererState {
         is_type: bool,
         select_option: Option<&str>,
         geometry: bool,
+        // Human takeover may click/focus a password
+        // field; the agent never may.
+        allow_password: bool,
     ) -> Result<dom_css::DomNodeId, ActionError> {
         let dom_id = self
             .doc
             .lookup_agent_node(target_id)
             .ok_or(ActionError::NodeNotFound(target_id))?;
-        if matches!(
-            self.doc.get(dom_id).role,
-            Some(SemanticRole::TextInput { is_password: true })
-        ) {
+        if !allow_password
+            && matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { is_password: true })
+            )
+        {
             return Err(ActionError::SensitiveFieldBlocked(target_id));
         }
         if !geometry {
@@ -974,9 +1018,17 @@ impl RendererState {
         is_type: bool,
         select_option: Option<&str>,
         geometry: bool,
+        allow_password: bool,
     ) -> Result<dom_css::DomNodeId, ActionError> {
         self.refresh_layout_for_revalidation();
-        match self.validate_action_target(target_id, is_click, is_type, select_option, geometry) {
+        match self.validate_action_target(
+            target_id,
+            is_click,
+            is_type,
+            select_option,
+            geometry,
+            allow_password,
+        ) {
             Ok(dom_id) => Ok(dom_id),
             Err(err) => {
                 self.relayout_and_commit();
@@ -1193,6 +1245,167 @@ impl RendererState {
             && (clipped.x - vp.x).abs() < 0.5
             && (clipped.y - vp.y).abs() < 0.5;
         x_visible && y_visible && unclipped
+    }
+
+    /// Human takeover click on `target` (already
+    /// hit-tested by the caller): the same handler-stage
+    /// revalidation as agent actions (Dot #89 loop 2
+    /// P2-02) — a blur/focus handler that disables,
+    /// hides, removes, or occludes the target stops the
+    /// click, and a click handler that invalidates the
+    /// submit control stops the submit default action.
+    /// Every error path after a handler ran commits the
+    /// mutation (P2-01). Password fields may be clicked
+    /// by the human.
+    fn human_pointer_click(&mut self, target: AgentNodeId) -> HumanOutcome {
+        let mut report = match self.dispatch_focus_transition(target) {
+            Ok(report) => report,
+            Err(_) => {
+                self.relayout_and_commit();
+                return HumanOutcome::Committed;
+            }
+        };
+        if report.dom_mutated
+            && self
+                .revalidate_after_handler(target, true, false, None, true, true)
+                .is_err()
+        {
+            // Revalidation already committed the mutation.
+            return HumanOutcome::Committed;
+        }
+        let submit_control = self
+            .doc
+            .lookup_agent_node(target)
+            .is_some_and(|dom_id| self.is_submit_control(dom_id));
+        let click_report = match self
+            .js
+            .dispatch_synthetic_event(&mut self.doc, SyntheticEvent::Click { target })
+        {
+            Ok(report) => report,
+            Err(_) => {
+                self.relayout_and_commit();
+                return HumanOutcome::Committed;
+            }
+        };
+        let default_prevented = click_report.default_prevented;
+        Self::merge_report(&mut report, click_report);
+        if submit_control && !default_prevented {
+            if report.dom_mutated {
+                match self.revalidate_after_handler(target, true, false, None, false, true) {
+                    Ok(dom_id) if self.is_submit_control(dom_id) => {}
+                    Ok(_) => {
+                        self.relayout_and_commit();
+                        return HumanOutcome::Committed;
+                    }
+                    Err(_) => return HumanOutcome::Committed,
+                }
+            }
+            if let Ok(submit_report) = self
+                .js
+                .dispatch_synthetic_event(&mut self.doc, SyntheticEvent::Submit { target })
+            {
+                Self::merge_report(&mut report, submit_report);
+            }
+        }
+        if let Some(href) = report.requested_navigation {
+            return HumanOutcome::Navigation(href);
+        }
+        self.relayout_and_commit();
+        HumanOutcome::Committed
+    }
+
+    /// Human takeover key on the focused node. Typing
+    /// and Backspace act only on text inputs/textareas
+    /// (Dot #89 loop 2 P3 role guard — a focused button,
+    /// link, or generic node must not gain a value);
+    /// password fields are allowed for the human.
+    /// Readonly/disabled fields refuse typing; Enter in
+    /// a readonly single-line field still submits, as in
+    /// a browser, and Enter in a textarea inserts a
+    /// newline instead of submitting. Error paths after
+    /// a dispatch commit the mutation (P2-01).
+    fn human_key_input(&mut self, key: &str) -> HumanOutcome {
+        let Some((dom_id, target)) = self
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.focused && n.agent_id.is_some())
+            .map(|n| (n.id, n.agent_id.expect("focused node has an agent id")))
+        else {
+            return HumanOutcome::Nothing;
+        };
+        if self.doc.is_disabled(dom_id) {
+            return HumanOutcome::Nothing;
+        }
+        let role = self.doc.get(dom_id).role;
+        let is_text_input = matches!(role, Some(SemanticRole::TextInput { .. }));
+        let is_textarea = matches!(role, Some(SemanticRole::TextArea));
+        if !is_text_input && !is_textarea {
+            return HumanOutcome::Nothing;
+        }
+        let readonly = self.doc.is_readonly(dom_id);
+        let current_value = |state: &RendererState| {
+            state.doc.get(dom_id).value.clone().unwrap_or_else(|| {
+                if is_textarea {
+                    state.doc.inner_text(dom_id)
+                } else {
+                    String::new()
+                }
+            })
+        };
+        let dispatch_input = |state: &mut RendererState, value: String| {
+            match state.js.dispatch_synthetic_event(
+                &mut state.doc,
+                SyntheticEvent::Input {
+                    target,
+                    new_value: value,
+                },
+            ) {
+                Ok(_) | Err(_) => {
+                    // Commit on success and on error alike:
+                    // an input handler may have mutated
+                    // before the dispatch reported failure.
+                    state.relayout_and_commit();
+                    HumanOutcome::Committed
+                }
+            }
+        };
+        match key {
+            "Enter" if is_text_input => {
+                match self
+                    .js
+                    .dispatch_synthetic_event(&mut self.doc, SyntheticEvent::Submit { target })
+                {
+                    Ok(report) => match report.requested_navigation {
+                        Some(href) => HumanOutcome::Navigation(href),
+                        None => {
+                            self.relayout_and_commit();
+                            HumanOutcome::Committed
+                        }
+                    },
+                    Err(_) => {
+                        self.relayout_and_commit();
+                        HumanOutcome::Committed
+                    }
+                }
+            }
+            "Enter" if is_textarea && !readonly => {
+                let mut value = current_value(self);
+                value.push('\n');
+                dispatch_input(self, value)
+            }
+            "Backspace" if !readonly => {
+                let mut value = current_value(self);
+                value.pop();
+                dispatch_input(self, value)
+            }
+            _ if key.chars().count() == 1 && !readonly => {
+                let mut value = current_value(self);
+                value.push_str(key);
+                dispatch_input(self, value)
+            }
+            _ => HumanOutcome::Nothing,
+        }
     }
 
     async fn execute_action(
@@ -1423,6 +1636,7 @@ impl RendererState {
             matches!(action, AgentAction::TypeText { .. }),
             select_option.as_deref(),
             true,
+            false,
         )?;
 
         // Dispatch order (ADR-0073), after every refusal
@@ -1450,7 +1664,18 @@ impl RendererState {
         // before the main event (Dot #89 P2-01) and only
         // then compute the synthetic event/value from the
         // post-handler document.
-        let mut report = self.dispatch_focus_transition(target_id)?;
+        // Lifecycle error paths commit too (Dot #89 loop
+        // 2 P2-01): a blur handler may have mutated the
+        // DOM before the focus dispatch fails (e.g. it
+        // removed the target), and the published epoch
+        // must never lag the document.
+        let mut report = match self.dispatch_focus_transition(target_id) {
+            Ok(report) => report,
+            Err(err) => {
+                self.relayout_and_commit();
+                return Err(err);
+            }
+        };
         if report.dom_mutated {
             dom_id = self.revalidate_after_handler(
                 target_id,
@@ -1458,6 +1683,7 @@ impl RendererState {
                 is_type,
                 select_option.as_deref(),
                 true,
+                false,
             )?;
         }
         let submit_control = is_click && self.is_submit_control(dom_id);
@@ -1506,10 +1732,16 @@ impl RendererState {
 
         let mut main_default_prevented = false;
         if let Some(synthetic) = synthetic {
-            let main_report = self
-                .js
-                .dispatch_synthetic_event(&mut self.doc, synthetic)
-                .map_err(|_| ActionError::NodeNotFound(target_id))?;
+            // Same lifecycle rule: blur/focus handlers may
+            // already have mutated before this dispatch
+            // fails, so commit before returning the error.
+            let main_report = match self.js.dispatch_synthetic_event(&mut self.doc, synthetic) {
+                Ok(report) => report,
+                Err(_) => {
+                    self.relayout_and_commit();
+                    return Err(ActionError::NodeNotFound(target_id));
+                }
+            };
             main_default_prevented = main_report.default_prevented;
             Self::merge_report(&mut report, main_report);
         }
@@ -1520,6 +1752,7 @@ impl RendererState {
                     is_click,
                     is_type,
                     select_option.as_deref(),
+                    false,
                     false,
                 )?;
             }
@@ -1541,6 +1774,7 @@ impl RendererState {
                     is_click,
                     is_type,
                     select_option.as_deref(),
+                    false,
                     false,
                 )?;
                 // A handler may have retyped the control;
@@ -1863,63 +2097,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 // Human Take Over click: hit-test the paint list at the
-                // pointer position and dispatch a real Click on whatever
-                // interactive box is on top — the same onclick path the
-                // AI's PerformAction uses, including link navigation.
+                // pointer position; the topmost box wins, as in a real
+                // browser — an overlay swallows the click, and a
+                // span/text inside a button resolves to the button.
+                // A disabled control does not fire. Dispatch,
+                // handler-stage revalidation, and epoch commits live
+                // in `human_pointer_click` (Dot #89 loop 2).
                 let paint_list =
                     build_paint_list(&state.layout_tree, state.viewport, state.scroll_offset);
-                // PR4: the topmost box wins, as in a real
-                // browser — an overlay swallows the click,
-                // and a span/text inside a button resolves
-                // to the button. A disabled control does
-                // not fire.
                 if let Some(hit) = hit_test_topmost(&paint_list, x, y) {
                     let resolved = interactive_ancestor(&state.layout_tree, hit.box_id)
                         .filter(|b| !b.disabled)
                         .and_then(|b| b.agent_id);
                     if let Some(target) = resolved {
-                        // Same focus order as agent actions
-                        // (ADR-0073): blur(old) -> focus ->
-                        // click -> submit default action.
-                        let _ = state.dispatch_focus_transition(target);
-                        let submit_control = state
-                            .doc
-                            .lookup_agent_node(target)
-                            .is_some_and(|dom_id| state.is_submit_control(dom_id));
-                        let click_report = state.js.dispatch_synthetic_event(
-                            &mut state.doc,
-                            SyntheticEvent::Click { target },
-                        );
-                        let click_report = click_report.map(|mut report| {
-                            if submit_control && !report.default_prevented {
-                                if let Ok(submit_report) = state.js.dispatch_synthetic_event(
-                                    &mut state.doc,
-                                    SyntheticEvent::Submit { target },
-                                ) {
-                                    RendererState::merge_report(&mut report, submit_report);
-                                }
+                        match state.human_pointer_click(target) {
+                            HumanOutcome::Committed => {
+                                state.push_epoch_advanced(&mut stream).await;
+                                state.push_frame_presented(&mut stream).await;
                             }
-                            report
-                        });
-                        if let Ok(report) = click_report {
-                            // Link click: resolve the href and navigate
-                            // via the shared helper. Any other outcome
-                            // (plain click, unresolvable href, failed
-                            // fetch) falls through to relayout + pushes.
-                            let mut navigated = false;
-                            if let Some(href) = report.requested_navigation {
+                            HumanOutcome::Navigation(href) => {
+                                let mut navigated = false;
                                 if let Some(url) = resolve_href(&state.doc.url, &href) {
                                     navigated = state
                                         .navigate_to(&mut stream, &url, None, HistoryMode::Push)
                                         .await
                                         .is_some();
                                 }
+                                if !navigated {
+                                    state.relayout_and_commit();
+                                    state.push_epoch_advanced(&mut stream).await;
+                                    state.push_frame_presented(&mut stream).await;
+                                }
                             }
-                            if !navigated {
-                                state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream).await;
-                                state.push_frame_presented(&mut stream).await;
-                            }
+                            HumanOutcome::Nothing => {}
                         }
                     }
                 }
@@ -1946,100 +2156,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.push_frame_presented(&mut stream).await;
             }
             ShellToRenderer::HumanKeyInput { key, modifiers: _ } => {
-                // Human Take Over typing: acts on the currently focused
-                // node, whatever it is. Unlike AI PerformAction, human
-                // typing is permitted on password fields during Take
-                // Over, so no role check is applied here.
-                if let Some((dom_id, target)) = state
-                    .doc
-                    .nodes
-                    .iter()
-                    .find(|n| n.focused && n.agent_id.is_some())
-                    .map(|n| (n.id, n.agent_id.expect("focused node has an agent id")))
-                {
-                    // Readonly/disabled fields refuse human
-                    // typing too (ADR-0073); Enter in a
-                    // readonly field still submits, as in a
-                    // browser. A disabled field cannot hold
-                    // focus, so a stale focused flag on one
-                    // ignores every key.
-                    let human_disabled = state.doc.is_disabled(dom_id);
-                    let human_readonly = state.doc.is_readonly(dom_id);
-                    let current_value = |state: &RendererState| {
-                        state.doc.get(dom_id).value.clone().unwrap_or_else(|| {
-                            if matches!(state.doc.get(dom_id).role, Some(SemanticRole::TextArea)) {
-                                state.doc.inner_text(dom_id)
-                            } else {
-                                String::new()
-                            }
-                        })
-                    };
-                    match key.as_str() {
-                        "Enter" if !human_disabled => {
-                            // Submit the enclosing form (if any): a
-                            // resolvable http/https navigation runs via
-                            // the shared helper, otherwise relayout +
-                            // pushes like a plain key press.
-                            if let Ok(report) = state.js.dispatch_synthetic_event(
-                                &mut state.doc,
-                                SyntheticEvent::Submit { target },
-                            ) {
-                                let mut navigated = false;
-                                if let Some(href) = report.requested_navigation {
-                                    if let Some(url) = resolve_href(&state.doc.url, &href) {
-                                        navigated = state
-                                            .navigate_to(&mut stream, &url, None, HistoryMode::Push)
-                                            .await
-                                            .is_some();
-                                    }
-                                }
-                                if !navigated {
-                                    state.relayout_and_commit();
-                                    state.push_epoch_advanced(&mut stream).await;
-                                    state.push_frame_presented(&mut stream).await;
-                                }
-                            }
-                        }
-                        "Backspace" if !human_disabled && !human_readonly => {
-                            let mut value = current_value(&state);
-                            value.pop();
-                            if state
-                                .js
-                                .dispatch_synthetic_event(
-                                    &mut state.doc,
-                                    SyntheticEvent::Input {
-                                        target,
-                                        new_value: value,
-                                    },
-                                )
-                                .is_ok()
-                            {
-                                state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream).await;
-                                state.push_frame_presented(&mut stream).await;
-                            }
-                        }
-                        _ if key.chars().count() == 1 && !human_disabled && !human_readonly => {
-                            let mut value = current_value(&state);
-                            value.push_str(&key);
-                            if state
-                                .js
-                                .dispatch_synthetic_event(
-                                    &mut state.doc,
-                                    SyntheticEvent::Input {
-                                        target,
-                                        new_value: value,
-                                    },
-                                )
-                                .is_ok()
-                            {
-                                state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream).await;
-                                state.push_frame_presented(&mut stream).await;
-                            }
-                        }
-                        _ => {}
+                // Human Take Over typing on the focused node:
+                // role guard, readonly/disabled refusal, Enter
+                // submit/newline, and epoch commits live in
+                // `human_key_input` (Dot #89 loop 2). Human
+                // typing is permitted on password fields.
+                match state.human_key_input(&key) {
+                    HumanOutcome::Committed => {
+                        state.push_epoch_advanced(&mut stream).await;
+                        state.push_frame_presented(&mut stream).await;
                     }
+                    HumanOutcome::Navigation(href) => {
+                        let mut navigated = false;
+                        if let Some(url) = resolve_href(&state.doc.url, &href) {
+                            navigated = state
+                                .navigate_to(&mut stream, &url, None, HistoryMode::Push)
+                                .await
+                                .is_some();
+                        }
+                        if !navigated {
+                            state.relayout_and_commit();
+                            state.push_epoch_advanced(&mut stream).await;
+                            state.push_frame_presented(&mut stream).await;
+                        }
+                    }
+                    HumanOutcome::Nothing => {}
                 }
             }
             ShellToRenderer::GoBack => {
@@ -3320,6 +3461,207 @@ mod tests {
             state.doc.inner_text(log),
             "",
             "change/submit blocked after readonly mutation"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_lifecycle_error_after_mutation_commits_epoch() {
+        // Dot #89 loop 2 P2-01: the blur handler removes
+        // the click target, so the focus dispatch fails
+        // after a mutation — the error path must still
+        // commit exactly one epoch.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "lifecycle_error_epoch",
+            "<form><button id=\"go\">Send</button>\
+             <input id=\"a\" type=\"text\" placeholder=\"First\"></form>\
+             <script>\
+             var a = document.getElementById('a');\
+             a.addEventListener('blur', function() { document.getElementById('go').remove(); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        let first = agent_id_named(&state, "First");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Focus { node_id: first },
+            )
+            .await
+            .expect("focus first field");
+        let go = agent_id_named(&state, "Send");
+        let epoch = state.epoch;
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: go,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, ActionError::NodeNotFound(id) if id == go)
+                || matches!(err, ActionError::NodeOccluded { target, .. } if target == go),
+            "target removed mid-lifecycle: {err:?}"
+        );
+        assert_eq!(
+            state.epoch.0,
+            epoch.0 + 1,
+            "mutation committed on the lifecycle error path"
+        );
+        assert_eq!(
+            state.history.latest().expect("snapshot").epoch,
+            state.epoch,
+            "published snapshot names the committed epoch"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_human_click_revalidates_after_handlers() {
+        // Dot #89 loop 2 P2-02: human takeover gets the
+        // same handler-stage revalidation as the agent —
+        // a focus handler disabling the target stops the
+        // click, and a click handler disabling the submit
+        // control stops the submit default action.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "human_revalidate",
+            "<form id=\"f\"><div id=\"log\"></div>\
+             <button id=\"go\" type=\"submit\">Send</button>\
+             <button id=\"self\" type=\"submit\">Self</button></form>\
+             <script>\
+             var log = document.getElementById('log');\
+             var go = document.getElementById('go');\
+             go.addEventListener('focus', function() { go.setAttribute('disabled', ''); });\
+             go.addEventListener('click', function() { log.setText(log.textContent + 'click;'); });\
+             var self = document.getElementById('self');\
+             self.addEventListener('click', function() { self.setAttribute('disabled', ''); log.setText(log.textContent + 'self;'); });\
+             document.getElementById('f').addEventListener('submit', function(e) { e.preventDefault(); log.setText(log.textContent + 'submit;'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        let go = agent_id_named(&state, "Send");
+        let epoch = state.epoch;
+        assert!(matches!(
+            state.human_pointer_click(go),
+            HumanOutcome::Committed
+        ));
+        assert_eq!(state.epoch.0, epoch.0 + 1, "refusal commits the mutation");
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(state.doc.inner_text(log), "", "human click/submit blocked");
+
+        let self_id = agent_id_named(&state, "Self");
+        assert!(matches!(
+            state.human_pointer_click(self_id),
+            HumanOutcome::Committed
+        ));
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(
+            state.doc.inner_text(log),
+            "self;",
+            "click ran, submit blocked after self-disable"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_human_typing_role_guard_and_textarea_enter() {
+        // Dot #89 loop 2 P3: typing acts only on text
+        // fields; Enter in a textarea inserts a newline.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "human_typing_guard",
+            "<button id=\"b\" autofocus>Press</button>\
+             <textarea id=\"t\" placeholder=\"Note\">hi</textarea>",
+        )
+        .await;
+        let epoch = state.epoch;
+        assert!(matches!(state.human_key_input("x"), HumanOutcome::Nothing));
+        assert!(matches!(
+            state.human_key_input("Backspace"),
+            HumanOutcome::Nothing
+        ));
+        assert_eq!(state.epoch, epoch, "guarded keys do not commit");
+        let button = state.doc.get_element_by_id("b").expect("button");
+        assert!(
+            state.doc.get(button).value.is_none(),
+            "button gains no value"
+        );
+
+        // Focus the textarea, then Enter + typing.
+        let note = agent_id_named(&state, "Note");
+        assert!(matches!(
+            state.human_pointer_click(note),
+            HumanOutcome::Committed
+        ));
+        assert!(matches!(
+            state.human_key_input("Enter"),
+            HumanOutcome::Committed
+        ));
+        assert!(matches!(
+            state.human_key_input("!"),
+            HumanOutcome::Committed
+        ));
+        let textarea = state.doc.get_element_by_id("t").expect("textarea");
+        assert_eq!(
+            state.doc.get(textarea).value.as_deref(),
+            Some("hi\n!"),
+            "textarea Enter is a newline, not a submit"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_persisted_container_scroll_clamped_on_commit() {
+        // Dot #89 loop 2 P3: a stored container offset
+        // past the content extent is clamped in the map
+        // itself, not only at paint time.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "scroll_persist_clamp",
+            "<div aria-label=\"Feed\" style=\"width:200px;height:50px;overflow:auto\">\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let container = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.is_scroll_container())
+            .and_then(|b| b.agent_id)
+            .expect("scroll container");
+        state.container_scroll.insert(container, (0.0, 10_000.0));
+        state.relayout_and_commit();
+        let stored = state
+            .container_scroll
+            .get(&container)
+            .copied()
+            .expect("stored");
+        assert!(
+            stored.1 > 0.0 && stored.1 < 200.0,
+            "stored offset clamped to the extent: {stored:?}"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
