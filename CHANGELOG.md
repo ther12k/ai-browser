@@ -19,7 +19,12 @@ move to a release section when merged via PR.
   guarded to Linux (`kill -0` elsewhere). Oracle mean
   fields renamed `mean_per_side_delta_px` /
   `mean_of_fixture_mean_per_side_delta_px`. Tests
-  594 -> 597.
+  594 -> 597. Fix loop 1 (Dot 89): oracle cleanup
+  verifies the process group is actually gone after
+  kill + reap (no false success), `kill -0` failure
+  other than ESRCH is not proof of death, and the
+  raster form-clip test proves all four sides
+  (input, submit label, textarea). Tests 597 -> 599.
 ### Changed
 - Epoch/diff identity binding + focus-lifecycle
   revalidation (ADR-0075, Gemini sequence step #91):

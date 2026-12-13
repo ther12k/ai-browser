@@ -34,12 +34,16 @@ The review packet also omitted actual p95 numbers.
    could-not-compute sentinel, now also an explicit
    failure) fail the gate outright on either side.
 
-2. **Form clipping is proven in pixels.** A raster test
-   renders an over-wide text-input value and submit label
-   and asserts no glyph pixel lands right of either
-   control while glyphs still paint inside the content
-   box — the rasterizer honouring the #89 PushClip, not
-   just the op existing.
+2. **Form clipping is proven in pixels, on all four
+   sides.** A raster test renders an over-wide text-input
+   value, an over-wide centered submit label, and an
+   overflowing textarea, each inset from every frame
+   edge, and asserts no glyph pixel lands outside the
+   border box on the left, right, top, or bottom while
+   glyphs still paint inside the content box — the
+   rasterizer honouring the #89 PushClip, not just the
+   op existing. (Fix loop 1, Dot 89: the first version
+   only checked the right side.)
 
 3. **Oracle subprocess cleanup runs on every path.**
    `run_chromium_with_limits` kills the process group,
@@ -49,12 +53,21 @@ The review packet also omitted actual p95 numbers.
    descendants with closed pipes that would otherwise
    leak. Cleanup failure is fail-closed even when the
    run succeeded; on failure the original error is kept
-   and the cleanup error appended.
+   and the cleanup error appended. Cleanup success is
+   never reported on the kill signal alone (fix loop 1,
+   Dot 89 P2-01): the leader must be reaped (bounded,
+   wait errors fail) and the whole process group then
+   verified gone via `kill -0 -- -pgid` (bounded);
+   a group still alive, or one whose death cannot be
+   verified, is a cleanup error.
 
-4. **`/proc` is Linux-only.** The descendant-liveness
-   probe uses `/proc/<pid>` under
-   `cfg(target_os = "linux")` and `kill -0` on other
-   Unixes.
+4. **`/proc` is Linux-only, and a failed probe is not
+   proof of death.** The descendant-liveness probe uses
+   `/proc/<pid>` under `cfg(target_os = "linux")` and
+   `kill -0` on other Unixes. Only ESRCH ("No such
+   process") / NotFound counts as gone; EPERM or any
+   other probe failure is unknown and fails closed
+   (fix loop 1, Dot 89 P3).
 
 5. **Mean-delta fields say what they average.** The
    per-fixture field is `mean_per_side_delta_px` (mean
