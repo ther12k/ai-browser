@@ -56,6 +56,12 @@ pub enum PolicyViolation {
     BlockedOrigin(String),
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
+    /// `TypeText` into a readonly input/textarea
+    /// (ADR-0073): hard-deny before IPC, mirroring the
+    /// renderer's `NodeReadOnly`. Click/focus on the same
+    /// node are not denied by this rule.
+    #[error("target node #{0} is readonly; typing is refused")]
+    ReadOnlyField(u32),
     #[error("target node #{0} missing from current verified snapshot")]
     UnknownNode(u32),
     #[error("target node #{0} is not interactive, disabled, or occluded")]
@@ -242,7 +248,12 @@ impl PolicyEngine {
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
     ) -> PolicyDecision {
-        self.evaluate_action_inner(expected_epoch, None, action, snapshot)
+        // Legacy path carries no readonly set; it also
+        // cannot name a layout epoch, so live dispatch
+        // through it fails closed at the renderer
+        // (ADR-0070) and readonly typing is still refused
+        // there (`NodeReadOnly`, ADR-0073).
+        self.evaluate_action_inner(expected_epoch, None, action, snapshot, &[])
     }
 
     /// Evaluate an action against the full epoch pair the
@@ -273,6 +284,7 @@ impl PolicyEngine {
             Some(observed.layout_epoch),
             action,
             &observed.snapshot,
+            &observed.readonly_nodes,
         )
     }
 
@@ -282,6 +294,7 @@ impl PolicyEngine {
         layout_epoch: Option<LayoutPaintEpoch>,
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
+        readonly_nodes: &[AgentNodeId],
     ) -> PolicyDecision {
         if self.actions_this_turn >= self.policy.max_actions_per_turn {
             return PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(
@@ -319,6 +332,23 @@ impl PolicyEngine {
 
         if matches!(node.role, SemanticRole::TextInput { is_password: true }) {
             return PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(target_id.0));
+        }
+        // Readonly typing hard-denies here, before any
+        // confirmation modal (ADR-0073); the renderer
+        // re-checks at dispatch. Click/focus/scroll on a
+        // readonly node fall through to the normal rules.
+        if matches!(action, AgentAction::TypeText { .. }) && readonly_nodes.contains(&target_id) {
+            return PolicyDecision::HardDeny(PolicyViolation::ReadOnlyField(target_id.0));
+        }
+        // Typing only lands in a text field (ADR-0073);
+        // the renderer re-checks the same rule.
+        if matches!(action, AgentAction::TypeText { .. })
+            && !matches!(
+                node.role,
+                SemanticRole::TextInput { .. } | SemanticRole::TextArea
+            )
+        {
+            return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
         }
         if node.disabled
             || matches!(node.visibility, VisibilityState::FullyOccluded)
@@ -868,6 +898,7 @@ mod tests {
             snapshot: snapshot(node),
             layout_epoch: LayoutPaintEpoch(layout),
             content_valid: true,
+            readonly_nodes: Vec::new(),
         }
     }
 
@@ -1116,6 +1147,69 @@ mod tests {
             PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
                 ProvenanceError::ViewportTooLarge
             ))
+        );
+    }
+    #[test]
+    fn policy_readonly_typing_hard_denied_click_and_focus_allowed() {
+        // ADR-0073: readonly typing denies in policy,
+        // before IPC; click/focus on the same node pass.
+        let mut input = node(true, VisibilityState::Visible);
+        input.role = SemanticRole::TextInput { is_password: false };
+        let mut observed_snap = observed(input, 1);
+        observed_snap.readonly_nodes = vec![AgentNodeId(1)];
+        let epochs = SnapshotEpochs {
+            dom: DomEpoch(1),
+            layout: LayoutPaintEpoch(1),
+        };
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs,
+                &AgentAction::TypeText {
+                    node_id: AgentNodeId(1),
+                    text: "hello".to_string(),
+                    clear_first: false,
+                    press_enter: false,
+                },
+                &observed_snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::ReadOnlyField(1))
+        );
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs,
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &observed_snap,
+            ),
+            PolicyDecision::AutoAllow
+        );
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs,
+                &AgentAction::Focus {
+                    node_id: AgentNodeId(1),
+                },
+                &observed_snap,
+            ),
+            PolicyDecision::AutoAllow
+        );
+        // Typing into a non-text control also denies.
+        let button_observed = observed(node(true, VisibilityState::Visible), 1);
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs,
+                &AgentAction::TypeText {
+                    node_id: AgentNodeId(1),
+                    text: "hello".to_string(),
+                    clear_first: false,
+                    press_enter: false,
+                },
+                &button_observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1))
         );
     }
 }

@@ -48,7 +48,7 @@ impl NonceFramer {
 
     /// One node's compact line, shared by `frame_snapshot` and
     /// `frame_diff` so both observations render a node identically.
-    fn node_line(&self, node: &SemanticNode) -> String {
+    fn node_line_readonly(&self, node: &SemanticNode, readonly: bool) -> String {
         // Actionability metadata is ours, not page data
         // (PR4): `actionable` for interactive nodes and
         // `occluded_by=#id` carry no page text — the
@@ -65,14 +65,19 @@ impl NonceFramer {
             .occluded_by
             .map(|id| format!(" occluded_by=#{}", id.0))
             .unwrap_or_default();
+        // Readonly is our metadata (ADR-0073), like
+        // `actionable`: it tells the model typing will be
+        // refused without carrying any page text.
+        let readonly = if readonly { " readonly=true" } else { "" };
         format!(
-            "[#{}] role={:?} vis={:?} interactive={}{}{} name=\"{}\"{}{}",
+            "[#{}] role={:?} vis={:?} interactive={}{}{}{} name=\"{}\"{}{}",
             node.id.0,
             node.role,
             node.visibility,
             node.interactive,
             actionable,
             occluded_by,
+            readonly,
             self.scrub_tainted(&node.name),
             node.value
                 .as_ref()
@@ -90,18 +95,23 @@ impl NonceFramer {
     /// not page data, so they ride outside the tainted
     /// node lines exactly like the DOM epoch already did.
     pub fn frame_observed_snapshot(&self, observed: &ObservedSnapshot) -> String {
-        self.frame_snapshot_inner(&observed.snapshot, Some(observed.layout_epoch))
+        self.frame_snapshot_inner(
+            &observed.snapshot,
+            Some(observed.layout_epoch),
+            &observed.readonly_nodes,
+        )
     }
 
     /// Serializes a snapshot into compact, framed text safe to pass as a tool result.
     pub fn frame_snapshot(&self, snapshot: &SemanticSnapshot) -> String {
-        self.frame_snapshot_inner(snapshot, None)
+        self.frame_snapshot_inner(snapshot, None, &[])
     }
 
     fn frame_snapshot_inner(
         &self,
         snapshot: &SemanticSnapshot,
         layout_epoch: Option<LayoutPaintEpoch>,
+        readonly_nodes: &[ipc_proto::types::AgentNodeId],
     ) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str(&self.open_tag);
@@ -118,7 +128,10 @@ impl NonceFramer {
         ));
 
         for node in &snapshot.nodes {
-            let line = format!("{}\n", self.node_line(node));
+            let line = format!(
+                "{}\n",
+                self.node_line_readonly(node, readonly_nodes.contains(&node.id))
+            );
 
             if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
                 out.push_str(Self::TRUNCATED_MARKER);
@@ -140,6 +153,19 @@ impl NonceFramer {
     /// added nodes as `+ [#id] ...`, updated nodes as `~ [#id] ...`,
     /// removed nodes as `- [#id]`.
     pub fn frame_diff(&self, diff: &SemanticDiff) -> String {
+        self.frame_observed_diff(diff, &[])
+    }
+
+    /// `frame_diff` carrying the destination snapshot's
+    /// readonly set (Dot #89 loop 2 P3): a node that
+    /// became readonly must keep `readonly=true` in the
+    /// diff observation, exactly as in a full snapshot,
+    /// or the model plans typing the policy will refuse.
+    pub fn frame_observed_diff(
+        &self,
+        diff: &SemanticDiff,
+        readonly_nodes: &[ipc_proto::types::AgentNodeId],
+    ) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str(&self.open_tag);
         out.push('\n');
@@ -159,7 +185,11 @@ impl NonceFramer {
             .map(|n| ("+", n))
             .chain(diff.updated.iter().map(|n| ("~", n)))
         {
-            let line = format!("{} {}\n", prefix, self.node_line(node));
+            let line = format!(
+                "{} {}\n",
+                prefix,
+                self.node_line_readonly(node, readonly_nodes.contains(&node.id))
+            );
             if out.len() + line.len() + self.close_tag.len() + 32 > self.max_total_bytes {
                 out.push_str(Self::TRUNCATED_MARKER);
                 out.push('\n');

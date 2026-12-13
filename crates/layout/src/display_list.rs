@@ -84,6 +84,36 @@ const PLACEHOLDER_COLOR: Rgba = Rgba {
     b: 117,
     a: 1.0,
 };
+/// Readonly input/textarea fill (ADR-0073): a fixed
+/// blue-grey, distinct from the white editable fill and
+/// from the dimmed disabled fill.
+const READONLY_FILL: Rgba8 = Rgba8 {
+    r: 243,
+    g: 244,
+    b: 246,
+    a: 255,
+};
+/// Disabled text colour (ADR-0073): fixed grey, the
+/// deterministic dimming every disabled control gets.
+const DISABLED_TEXT_COLOR: Rgba = Rgba {
+    r: 128,
+    g: 128,
+    b: 128,
+    a: 1.0,
+};
+
+/// Disabled fill dimming (ADR-0073): each channel moves
+/// halfway to white — a fixed factor, so the same page
+/// always paints the same disabled pixels.
+fn dimmed(color: Rgba8) -> Rgba8 {
+    let channel = |c: u8| ((u16::from(c) + 255) / 2) as u8;
+    Rgba8 {
+        r: channel(color.r),
+        g: channel(color.g),
+        b: channel(color.b),
+        a: color.a,
+    }
+}
 
 /// Collapse a clip stack deeper than the raster cap by
 /// intersecting the outermost entries into one square
@@ -270,6 +300,14 @@ fn build_display_list_inner(
         // default control appearance for interactive boxes.
         let fill = match b.paint.background_color {
             Some(bg) if bg.a > 0.0 => Some(to_rgba8(bg, opacity)),
+            _ if b.readonly
+                && matches!(
+                    b.role,
+                    Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+                ) =>
+            {
+                Some(READONLY_FILL)
+            }
             _ => match b.role {
                 Some(SemanticRole::Button) => Some(CONTROL_FILL),
                 Some(
@@ -281,7 +319,8 @@ fn build_display_list_inner(
                 ) => Some(INPUT_FILL),
                 _ => None,
             },
-        };
+        }
+        .map(|color| if b.disabled { dimmed(color) } else { color });
         if let Some(color) = fill {
             let fill_radius = if matches!(b.role, Some(SemanticRole::Radio)) {
                 rect.width.min(rect.height) / 2.0
@@ -311,7 +350,11 @@ fn build_display_list_inner(
                     width: (rect.width - 2.0 * inset).max(0.0),
                     height: (rect.height - 2.0 * inset).max(0.0),
                 },
-                color: CHECKED_FILL,
+                color: if b.disabled {
+                    dimmed(CHECKED_FILL)
+                } else {
+                    CHECKED_FILL
+                },
                 radius: if matches!(b.role, Some(SemanticRole::Radio)) {
                     rect.width.min(rect.height) / 2.0
                 } else {
@@ -327,6 +370,7 @@ fn build_display_list_inner(
         let css_border = b.border_widths.iter().any(|w| *w > 0.0);
         if css_border {
             let color = to_rgba8(b.paint.border_color.unwrap_or(b.style.text_color), opacity);
+            let color = if b.disabled { dimmed(color) } else { color };
             let [top, right, bottom, left] = b.border_widths;
             if top == right && right == bottom && bottom == left {
                 item_ops.push(DisplayOp::StrokeRect {
@@ -398,13 +442,38 @@ fn build_display_list_inner(
             };
             item_ops.push(DisplayOp::StrokeRect {
                 rect: rect_f(rect),
-                color: if b.focused {
+                color: if b.focused && !b.disabled {
                     CHECKED_FILL
+                } else if b.disabled {
+                    dimmed(CONTROL_BORDER)
                 } else {
                     CONTROL_BORDER
                 },
-                width: if b.focused { 2.0 } else { 1.0 },
+                width: if b.focused && !b.disabled { 2.0 } else { 1.0 },
                 radius: border_radius,
+            });
+        }
+
+        // Focus ring (ADR-0073): painted also when an
+        // author/UA CSS border exists (the branch above
+        // only runs without one) and for links, as a 2px
+        // stroke just outside the border box — layout
+        // never moves for focus. A disabled control never
+        // shows a ring, even with a stale focused flag.
+        if b.focused
+            && !b.disabled
+            && ((css_border && is_control) || matches!(b.role, Some(SemanticRole::Link)))
+        {
+            item_ops.push(DisplayOp::StrokeRect {
+                rect: RectF {
+                    x: rect.x - 1.0,
+                    y: rect.y - 1.0,
+                    width: rect.width + 2.0,
+                    height: rect.height + 2.0,
+                },
+                color: CHECKED_FILL,
+                width: 2.0,
+                radius: if radius > 0.0 { radius + 1.0 } else { 3.0 },
             });
         }
 
@@ -456,19 +525,94 @@ fn build_display_list_inner(
                     } else {
                         match b.raw_value.clone().filter(|v| !v.is_empty()) {
                             Some(v) => (v, false),
-                            None => (b.raw_name.clone(), true),
+                            // Only the explicit placeholder
+                            // attribute paints for an empty
+                            // value; raw_name (aria-label /
+                            // initial textarea text) would
+                            // resurrect stale content after
+                            // clearing (Dot #89 P2-03).
+                            None => (b.placeholder.clone().unwrap_or_default(), true),
                         }
                     }
                 }
-                Some(SemanticRole::TextArea | SemanticRole::Select) => (
+                Some(SemanticRole::TextArea) => match b.raw_value.clone().filter(|v| !v.is_empty())
+                {
+                    Some(v) => (v, false),
+                    None => (b.placeholder.clone().unwrap_or_default(), true),
+                },
+                Some(SemanticRole::Select) => (
                     b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()),
                     false,
                 ),
+                // input[type=submit|button] has no text
+                // child: the box paints its label directly
+                // (Dot #89 loop 2 P3), under the same
+                // content-box clip as a value.
+                Some(SemanticRole::Button) => (b.control_label.clone().unwrap_or_default(), false),
                 _ => (String::new(), false),
             }
         };
-        let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
+        // Control value clipping (ADR-0073): a value paints
+        // only inside the content box, estimated with the
+        // same 0.55em char width as layout. A focused
+        // input shows the tail of its value (where typing
+        // lands), an unfocused one the head; a textarea
+        // preserves `\n` lines, clips each line to the
+        // content width, and shows the last lines when
+        // focused, the first otherwise. Password dots are
+        // fixed-length before clipping, so clipping can
+        // never reveal the real length.
+        let is_textarea = !b.is_text && matches!(b.role, Some(SemanticRole::TextArea));
+        let is_text_input =
+            !b.is_text && matches!(b.role, Some(SemanticRole::TextInput { is_password: false }));
+        let caret_candidate = b.focused && !b.disabled && (is_textarea || is_text_input);
+        let char_w = (b.style.font_size_px * 0.55).max(1.0);
+        let max_chars = ((b.content_box.width.max(0.0)) / char_w).floor() as usize;
+        let text = if is_textarea {
+            let line_h = b.style.font_size_px * b.paint.line_height_mult;
+            let max_lines = if line_h > 0.0 {
+                ((b.content_box.height.max(0.0)) / line_h).floor() as usize
+            } else {
+                0
+            }
+            .max(1);
+            let mut lines: Vec<String> = raw_text
+                .split('\n')
+                .map(|line| {
+                    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                    normalized.chars().take(max_chars.max(1)).collect()
+                })
+                .collect();
+            if lines.len() > max_lines {
+                lines = if b.focused && !is_placeholder {
+                    lines.split_off(lines.len() - max_lines)
+                } else {
+                    lines.truncate(max_lines);
+                    lines
+                };
+            }
+            lines.join("\n")
+        } else if !b.is_text
+            && matches!(
+                b.role,
+                Some(SemanticRole::TextInput { .. } | SemanticRole::Select)
+            )
+        {
+            let normalized = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let chars: Vec<char> = normalized.chars().collect();
+            if chars.len() > max_chars.max(1) {
+                if b.focused && !is_placeholder && is_text_input {
+                    chars[chars.len() - max_chars.max(1)..].iter().collect()
+                } else {
+                    chars[..max_chars.max(1)].iter().collect()
+                }
+            } else {
+                normalized
+            }
+        } else {
+            raw_text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        if text.is_empty() && !caret_candidate {
             if !item_ops.is_empty() {
                 sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
                 ops.append(&mut item_ops);
@@ -490,7 +634,15 @@ fn build_display_list_inner(
             }
             continue;
         }
-        let (is_link_text, link_underline, in_heading, button_rect) = {
+        let (
+            is_link_text,
+            link_underline,
+            in_heading,
+            button_rect,
+            ancestor_disabled,
+            in_textarea,
+            button_content_inset,
+        ) = {
             // Text inside a link paints link-coloured when the
             // cascade left it at the default text colour, and
             // underlined unless CSS said otherwise on the
@@ -501,6 +653,9 @@ fn build_display_list_inner(
             let mut link_underline = false;
             let mut heading = false;
             let mut button = None;
+            let mut ancestor_disabled = false;
+            let mut in_textarea = false;
+            let mut button_content_inset = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             while let Some(pid) = parent {
                 let p = tree.get(pid);
                 if matches!(p.role, Some(SemanticRole::Link)) {
@@ -512,11 +667,41 @@ fn build_display_list_inner(
                 }
                 if matches!(p.role, Some(SemanticRole::Button)) {
                     button = paint_rect_by_box.get(&pid).copied().or(Some(p.border_box));
+                    button_content_inset = (
+                        (p.content_box.x - p.border_box.x).max(0.0),
+                        (p.content_box.y - p.border_box.y).max(0.0),
+                        p.content_box.width.max(0.0),
+                        p.content_box.height.max(0.0),
+                    );
+                }
+                if p.disabled && matches!(p.role, Some(SemanticRole::Button | SemanticRole::Link)) {
+                    ancestor_disabled = true;
+                }
+                if matches!(p.role, Some(SemanticRole::TextArea)) {
+                    in_textarea = true;
                 }
                 parent = p.parent;
             }
-            (link, link_underline, heading, button)
+            (
+                link,
+                link_underline,
+                heading,
+                button,
+                ancestor_disabled,
+                in_textarea,
+                button_content_inset,
+            )
         };
+        // A textarea's text child is its value, which the
+        // textarea box itself paints (multiline, clipped);
+        // painting the child too would double-draw it.
+        if b.is_text && in_textarea {
+            if !item_ops.is_empty() {
+                sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
+                ops.append(&mut item_ops);
+            }
+            continue;
+        }
         let mut color = b.style.text_color;
         let mut underline = b.paint.underline;
         if is_link_text {
@@ -527,6 +712,9 @@ fn build_display_list_inner(
         }
         if is_placeholder {
             color = PLACEHOLDER_COLOR;
+        }
+        if b.disabled || ancestor_disabled {
+            color = DISABLED_TEXT_COLOR;
         }
         // Wrap width: the laid-out text leaf. Since PR2 a
         // short text leaf is shrink-wrapped and positioned by
@@ -565,8 +753,16 @@ fn build_display_list_inner(
                 (parent_right - rect.x).max(rect.width).max(1.0)
             }
         } else {
-            (rect.width - 12.0).max(1.0)
+            // Control value: clipped to the content box
+            // (ADR-0073), not a fixed inset guess.
+            b.content_box.width.max(1.0)
         };
+        // Content-box insets in viewport space: the stored
+        // content/border boxes share a space, so their
+        // difference is the border+padding inset wherever
+        // the box paints.
+        let inset_left = (b.content_box.x - b.border_box.x).clamp(0.0, rect.width.max(0.0));
+        let inset_top = (b.content_box.y - b.border_box.y).clamp(0.0, rect.height.max(0.0));
         let (mut tx, ty) = if let Some(btn) = button_rect {
             (
                 btn.x,
@@ -574,10 +770,12 @@ fn build_display_list_inner(
             )
         } else if b.is_text {
             (rect.x, rect.y)
+        } else if is_textarea {
+            (rect.x + inset_left, rect.y + inset_top)
         } else {
             (
-                rect.x + 6.0,
-                rect.y + (rect.height - b.style.font_size_px * 1.25) / 2.0,
+                rect.x + inset_left,
+                rect.y + (rect.height - b.style.font_size_px * b.paint.line_height_mult) / 2.0,
             )
         };
         if b.is_text && raw_text.starts_with(char::is_whitespace) {
@@ -612,29 +810,104 @@ fn build_display_list_inner(
         } else {
             max_width
         };
-        item_ops.push(DisplayOp::Text {
-            x: tx,
-            y: ty,
-            max_width,
-            text: text.chars().take(4096).collect(),
-            font_size: b.style.font_size_px,
-            line_height: b.style.font_size_px * b.paint.line_height_mult,
-            color: to_rgba8(color, opacity),
-            align: if button_rect.is_some() {
-                TextAlign::Center
-            } else if b.is_text && !leaf_fills_parent {
-                // Position already encodes text-align (above).
-                TextAlign::Left
+        // Content-box clip enforcement (Dot #89 P2-02):
+        // the 0.55em estimate only trims the string; real
+        // glyphs can be wider, so the rasterizer clip —
+        // not the estimate — guarantees value/button text
+        // and the caret never paint outside the content
+        // box. Balanced Push/Pop inside this item's ops,
+        // nested under the item clip stack.
+        let content_clip = if let Some(btn) = button_rect {
+            Some(RectF {
+                x: btn.x + button_content_inset.0,
+                y: btn.y + button_content_inset.1,
+                width: button_content_inset.2,
+                height: button_content_inset.3,
+            })
+        } else if !b.is_text
+            && (matches!(
+                b.role,
+                Some(
+                    SemanticRole::TextInput { .. } | SemanticRole::TextArea | SemanticRole::Select
+                )
+            ) || (matches!(b.role, Some(SemanticRole::Button)) && b.control_label.is_some()))
+        {
+            Some(RectF {
+                x: rect.x + inset_left,
+                y: rect.y + inset_top,
+                width: b.content_box.width.max(0.0),
+                height: b.content_box.height.max(0.0),
+            })
+        } else {
+            None
+        };
+        if let Some(clip) = content_clip {
+            item_ops.push(DisplayOp::PushClip {
+                rect: clip,
+                radius: 0.0,
+            });
+        }
+        if !text.is_empty() {
+            item_ops.push(DisplayOp::Text {
+                x: tx,
+                y: ty,
+                max_width,
+                text: text.chars().take(4096).collect(),
+                font_size: b.style.font_size_px,
+                line_height: b.style.font_size_px * b.paint.line_height_mult,
+                color: to_rgba8(color, opacity),
+                align: if button_rect.is_some() || b.control_label.is_some() {
+                    TextAlign::Center
+                } else if b.is_text && !leaf_fills_parent {
+                    // Position already encodes text-align (above).
+                    TextAlign::Left
+                } else {
+                    match b.paint.text_align {
+                        TextAlignValue::Left => TextAlign::Left,
+                        TextAlignValue::Center => TextAlign::Center,
+                        TextAlignValue::Right => TextAlign::Right,
+                    }
+                },
+                bold: b.paint.bold || in_heading,
+                underline,
+            });
+        }
+        // Caret (ADR-0073): 1px at the end of the clipped
+        // value (textarea: end of its last visible line),
+        // only while focused and enabled. Never for
+        // password fields — even a fixed-dot caret would
+        // signal focus state the snapshot withholds.
+        // Placeholder text is not a value, so the caret
+        // sits at the content start.
+        if caret_candidate {
+            let line_h = b.style.font_size_px * b.paint.line_height_mult;
+            let (caret_line, caret_chars) = if is_placeholder {
+                (0usize, 0usize)
+            } else if is_textarea {
+                let lines: Vec<&str> = text.split('\n').collect();
+                (
+                    lines.len().saturating_sub(1),
+                    lines.last().map(|line| line.chars().count()).unwrap_or(0),
+                )
             } else {
-                match b.paint.text_align {
-                    TextAlignValue::Left => TextAlign::Left,
-                    TextAlignValue::Center => TextAlign::Center,
-                    TextAlignValue::Right => TextAlign::Right,
-                }
-            },
-            bold: b.paint.bold || in_heading,
-            underline,
-        });
+                (0usize, text.chars().count())
+            };
+            let caret_x =
+                tx + (caret_chars as f32 * char_w).min((b.content_box.width - 1.0).max(0.0));
+            item_ops.push(DisplayOp::FillRect {
+                rect: RectF {
+                    x: caret_x,
+                    y: ty + caret_line as f32 * line_h,
+                    width: 1.0,
+                    height: line_h,
+                },
+                color: to_rgba8(b.style.text_color, opacity),
+                radius: 0.0,
+            });
+        }
+        if content_clip.is_some() {
+            item_ops.push(DisplayOp::PopClip);
+        }
         if !item_ops.is_empty() {
             sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
             ops.append(&mut item_ops);
@@ -1031,5 +1304,282 @@ mod tests {
         );
         let dark_inside = (0..60).any(|x| (0..40).any(|y| pixel(x, y)[0] < 100));
         assert!(dark_inside, "text still paints inside the clip");
+    }
+    fn focused_doc(html: &str, id: &str) -> dom_css::Document {
+        let mut doc = dom_css::Document::parse_simple_html("https://example.test", html);
+        let node = doc.get_element_by_id(id).expect("focused node");
+        doc.get_mut(node).focused = true;
+        doc
+    }
+
+    #[test]
+    fn display_list_disabled_and_readonly_paint_deterministically() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<button disabled>Pay</button><input id=\"ro\" type=\"text\" value=\"fixed\" readonly>\
+             <input type=\"text\" value=\"free\">",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        // Disabled button text is the fixed grey.
+        let pay = list.ops.iter().find_map(|op| match op {
+            DisplayOp::Text { text, color, .. } if text == "Pay" => Some(*color),
+            _ => None,
+        });
+        assert_eq!(
+            pay,
+            Some(Rgba8 {
+                r: 128,
+                g: 128,
+                b: 128,
+                a: 255
+            }),
+            "disabled text grey: {:?}",
+            list.ops
+        );
+        // Disabled fill is dimmed halfway to white;
+        // readonly fill is the fixed blue-grey.
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::FillRect { color, .. }
+                    if *color == Rgba8 { r: 247, g: 247, b: 247, a: 255 }
+            )),
+            "dimmed disabled fill: {:?}",
+            list.ops
+        );
+        assert!(
+            list.ops.iter().any(
+                |op| matches!(op, DisplayOp::FillRect { color, .. } if *color == READONLY_FILL)
+            ),
+            "readonly fill: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn display_list_caret_only_when_focused_and_value_clips_to_content_box() {
+        // size=5: content width 36.667px = 5 chars at the
+        // 0.55em estimate. Focused shows the tail with a
+        // caret after it; unfocused shows the head, no caret.
+        let html = "<input id=\"f\" type=\"text\" size=\"5\" value=\"abcdefghij\">";
+        let doc = focused_doc(html, "f");
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert_eq!(text_ops(&list), ["fghij"], "focused tail: {:?}", list.ops);
+        let caret = list.ops.iter().find_map(|op| match op {
+            DisplayOp::FillRect { rect, .. } if rect.width == 1.0 => Some(*rect),
+            _ => None,
+        });
+        let caret = caret.expect("focused caret paints");
+        assert!(
+            (caret.x - (3.0 + 5.0 * 13.333_334 * 0.55)).abs() < 1.01,
+            "caret after clipped tail (integer-rounded layout): {caret:?}"
+        );
+
+        let doc = dom_css::Document::parse_simple_html("https://example.test", html);
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert_eq!(text_ops(&list), ["abcde"], "unfocused head: {:?}", list.ops);
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::FillRect { rect, .. } if rect.width == 1.0)),
+            "no caret without focus: {:?}",
+            list.ops
+        );
+
+        // Empty focused field still shows the caret at the
+        // content start; a focused password never does.
+        let doc = focused_doc("<input id=\"e\" type=\"text\">", "e");
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::FillRect { rect, .. } if rect.width == 1.0 && (rect.x - 3.0).abs() < 0.01)),
+            "empty-field caret at content start: {:?}",
+            list.ops
+        );
+        let doc = focused_doc(
+            "<input id=\"p\" type=\"password\" value=\"secretsecret\">",
+            "p",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            !list
+                .ops
+                .iter()
+                .any(|op| matches!(op, DisplayOp::FillRect { rect, .. } if rect.width == 1.0)),
+            "password caret would leak focus/length state: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn display_list_textarea_preserves_newlines_without_double_paint() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<textarea cols=\"20\" rows=\"3\">line one\nline two</textarea>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert_eq!(
+            text_ops(&list),
+            ["line one\nline two"],
+            "multiline value paints once: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn display_list_focus_ring_paints_over_author_css_border() {
+        let doc = focused_doc(
+            "<button id=\"b\" style=\"border:3px solid #ff0000\">Pay</button>",
+            "b",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            list.ops.iter().any(|op| matches!(
+                op,
+                DisplayOp::StrokeRect { rect, color, width, .. }
+                    if *color == CHECKED_FILL && *width == 2.0 && rect.x == -1.0 && rect.y == -1.0
+            )),
+            "focus ring outside the author border: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn display_list_cleared_textarea_never_repaints_initial_text() {
+        // Dot #89 P2-03: clearing a textarea (value =
+        // Some("")) must not resurrect its initial text
+        // via raw_name; only an explicit placeholder
+        // paints for an empty value.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<textarea id=\"t\" cols=\"20\" rows=\"2\">initial secret</textarea>",
+        );
+        let node = doc.get_element_by_id("t").expect("textarea");
+        doc.get_mut(node).value = Some(String::new());
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            text_ops(&list).is_empty(),
+            "cleared textarea paints nothing: {:?}",
+            list.ops
+        );
+        // With a placeholder, the placeholder — not the
+        // initial text — paints after clearing.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<textarea id=\"t\" placeholder=\"Write here\">initial</textarea>",
+        );
+        let node = doc.get_element_by_id("t").expect("textarea");
+        doc.get_mut(node).value = Some(String::new());
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert_eq!(text_ops(&list), ["Write here"]);
+        // Same for an input whose aria-label is its name.
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<input id=\"i\" type=\"text\" aria-label=\"Full name\" value=\"Rizky\">",
+        );
+        let node = doc.get_element_by_id("i").expect("input");
+        doc.get_mut(node).value = Some(String::new());
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        assert!(
+            text_ops(&list).is_empty(),
+            "aria-label is not a placeholder: {:?}",
+            list.ops
+        );
+    }
+
+    #[test]
+    fn display_list_control_value_paints_under_content_box_clip() {
+        // Dot #89 P2-02: value text + caret are wrapped
+        // in a PushClip exactly at the content box, so
+        // glyphs wider than the 0.55em estimate cannot
+        // paint outside it; push/pop stay balanced.
+        let doc = focused_doc(
+            "<input id=\"f\" type=\"text\" size=\"5\" value=\"WWWWWWWWWW\">",
+            "f",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let box_ = tree
+            .boxes
+            .iter()
+            .find(|b| matches!(b.role, Some(SemanticRole::TextInput { .. })))
+            .expect("input box");
+        let clip_idx = list
+            .ops
+            .iter()
+            .position(|op| {
+                matches!(op, DisplayOp::PushClip { rect, .. }
+                if (rect.x - box_.content_box.x).abs() < 0.01
+                    && (rect.width - box_.content_box.width).abs() < 0.01
+                    && (rect.height - box_.content_box.height).abs() < 0.01)
+            })
+            .expect("content-box PushClip present");
+        let text_idx = list
+            .ops
+            .iter()
+            .position(|op| matches!(op, DisplayOp::Text { .. }))
+            .expect("value text");
+        let pop_idx = list
+            .ops
+            .iter()
+            .rposition(|op| matches!(op, DisplayOp::PopClip))
+            .expect("PopClip");
+        assert!(clip_idx < text_idx && text_idx < pop_idx, "clip wraps text");
+        let pushes = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::PushClip { .. }))
+            .count();
+        let pops = list
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DisplayOp::PopClip))
+            .count();
+        assert_eq!(pushes, pops, "clip stack balanced");
+    }
+
+    #[test]
+    fn display_list_submit_and_button_input_labels_paint_clipped() {
+        // Dot #89 loop 2 P3: input[type=submit|button]
+        // has no text child, so the box paints its label
+        // directly, centered and clipped to the content
+        // box; submit defaults to "Submit".
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<input type=\"submit\" value=\"Send now\" style=\"width:60px\">\
+             <input type=\"button\" value=\"WWWWWWWWWW\" style=\"width:60px\">\
+             <input type=\"submit\">",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let texts = text_ops(&list);
+        assert!(texts.contains(&"Send now".to_string()), "{texts:?}");
+        assert!(texts.contains(&"Submit".to_string()), "{texts:?}");
+        // The over-wide button label paints whole under
+        // the content-box PushClip; the raster clip, not
+        // string trimming, keeps glyphs inside.
+        assert!(texts.contains(&"WWWWWWWWWW".to_string()), "{texts:?}");
+        let label_idx = list
+            .ops
+            .iter()
+            .position(|op| matches!(op, DisplayOp::Text { text, .. } if text.starts_with('W')))
+            .expect("label op");
+        assert!(
+            matches!(list.ops[label_idx - 1], DisplayOp::PushClip { .. }),
+            "label paints under a content-box clip: {:?}",
+            &list.ops[label_idx - 1..=label_idx]
+        );
     }
 }

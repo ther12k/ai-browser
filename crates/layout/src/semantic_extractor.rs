@@ -104,6 +104,101 @@ fn anonymous_line_container_style(
     wrapper
 }
 
+/// Parse a count attribute (`size`/`cols`/`rows`) with a
+/// default and a hard cap (ADR-0073): missing/invalid
+/// values take the HTML default, out-of-range values
+/// clamp — a hostile `size="999999"` cannot mint a
+/// gigantic box.
+fn attr_count(
+    attrs: &std::collections::HashMap<String, String>,
+    name: &str,
+    default: u32,
+    max: u32,
+) -> u32 {
+    attrs
+        .get(name)
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .map(|value| value.clamp(1, i64::from(max)) as u32)
+        .unwrap_or(default)
+}
+
+/// Intrinsic *content* size of the form controls in
+/// scope (ADR-0073), or `None` when the box sizes from
+/// its children / the legacy leaf default. Deterministic
+/// formula, using the same 0.55em text estimator as text
+/// leaves so layout and paint agree:
+///
+/// - `button` (inline-level, empty): `0 x line-height`;
+///   a button with text shrink-wraps that text through
+///   the normal inline layout, and a block button fills
+///   its container — neither needs an override.
+/// - `input[type=submit|button]`: value text (submit
+///   defaults to `"Submit"`) x line-height.
+/// - text-like `input` (incl. password): `size` chars
+///   (default 20, cap 200) x line-height. Value and
+///   placeholder never change the width.
+/// - `textarea`: `cols` chars (default 20, cap 200) x
+///   `rows` lines (default 2, cap 100).
+/// - `a[href]`: `None` — inline shrink-wrap of its text;
+///   authored width/height stay ignored for non-replaced
+///   inline boxes (existing rule in `build_node`).
+///
+/// Checkbox/radio/select are out of scope and keep the
+/// legacy empty-leaf default. The caller adds
+/// padding/border according to `box-sizing`, so the
+/// border box is `content + padding + border` in both
+/// modes; authored width/height always win per axis and
+/// min/max still apply in taffy.
+fn form_control_intrinsic_content_size(
+    node: &dom_css::DomNode,
+    res: &ResolvedStyle,
+) -> Option<(f32, f32)> {
+    let NodeKind::Element { tag, attrs } = &node.kind else {
+        return None;
+    };
+    let char_w = res.font_size_px * 0.55;
+    let line_h = res.font_size_px * res.parsed.line_height.unwrap_or(1.25);
+    match tag.as_str() {
+        "button" => {
+            if node.children.is_empty() && res.parsed.display.is_inline_level() {
+                Some((0.0, line_h))
+            } else {
+                None
+            }
+        }
+        "input" => {
+            let input_type = attrs
+                .get("type")
+                .map(|t| t.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_string());
+            match input_type.as_str() {
+                "submit" | "button" => {
+                    let label = attrs.get("value").cloned().unwrap_or_else(|| {
+                        if input_type == "submit" {
+                            "Submit".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                    let (text_w, _) = text_size_estimate(&label, res.font_size_px);
+                    Some((text_w, line_h))
+                }
+                "hidden" | "checkbox" | "radio" => None,
+                _ => {
+                    let size = attr_count(attrs, "size", 20, 200);
+                    Some((size as f32 * char_w, line_h))
+                }
+            }
+        }
+        "textarea" => {
+            let cols = attr_count(attrs, "cols", 20, 200);
+            let rows = attr_count(attrs, "rows", 2, 100);
+            Some((cols as f32 * char_w, rows as f32 * line_h))
+        }
+        _ => None,
+    }
+}
+
 impl SemanticExtractor {
     pub fn new(taint_cfg: TaintFilterConfig) -> Self {
         Self { taint_cfg }
@@ -547,31 +642,57 @@ impl SemanticExtractor {
                 };
             } else if matches!(node.kind, NodeKind::Text(_)) {
                 // Sized by the measure function below.
+            } else if let Some((content_w, content_h)) =
+                form_control_intrinsic_content_size(node, res)
+            {
+                // Intrinsic form-control sizing (ADR-0073):
+                // the CSS size written here is the content
+                // size under `content-box` and content +
+                // padding + border under `border-box` (the
+                // UA default for controls), so the border
+                // box is the documented formula in both
+                // modes. Percentage padding cannot be
+                // resolved before layout and contributes 0
+                // to the formula; authored width/height
+                // win per axis, min/max apply in taffy.
+                let px = |spec: crate::style_parser::LengthSpec| match spec {
+                    crate::style_parser::LengthSpec::Px(value) => value,
+                    _ => 0.0,
+                };
+                let border = res.parsed.effective_border_width();
+                let extra_w = px(res.parsed.padding[1])
+                    + px(res.parsed.padding[3])
+                    + px(border[1])
+                    + px(border[3]);
+                let extra_h = px(res.parsed.padding[0])
+                    + px(res.parsed.padding[2])
+                    + px(border[0])
+                    + px(border[2]);
+                let css_size = |content: f32, extra: f32| {
+                    if res.parsed.box_sizing == crate::style_parser::BoxSizingValue::BorderBox {
+                        content + extra
+                    } else {
+                        content
+                    }
+                };
+                if res.parsed.width.is_none() {
+                    style.size.width = taffy::Dimension::Length(css_size(content_w, extra_w));
+                }
+                if res.parsed.height.is_none() {
+                    style.size.height = taffy::Dimension::Length(css_size(content_h, extra_h));
+                }
             } else if children.is_empty() {
-                // Sized leaf elements with no explicit size and no children
-                // (e.g. an empty <button> or <input>) get a usable default
-                // instead of collapsing to 0x0. The 120x36
-                // override is a CSS width/height value, not
-                // a border-box promise: it is written into
-                // `style.size` after `to_taffy_style`, so the
-                // element's own `box-sizing` still applies —
-                // `content-box` (the initial) adds authored
-                // padding/border on top of 120x36, while
-                // `border-box` keeps the border box at
-                // 120x36. ADR-0071 locks that semantics with
-                // tests; intrinsic control sizing replaces
-                // the numbers themselves in a later step.
+                // Legacy empty-leaf default for the controls
+                // out of ADR-0073 scope (checkbox/radio/
+                // select): 120x36 as a CSS width/height
+                // value, so the element's own `box-sizing`
+                // still applies (ADR-0071). Button/input/
+                // textarea size intrinsically above; a link
+                // shrink-wraps its text and an empty link
+                // is honestly zero-area.
                 let is_interactive = matches!(
                     node.role,
-                    Some(
-                        SemanticRole::Button
-                            | SemanticRole::Link
-                            | SemanticRole::TextInput { .. }
-                            | SemanticRole::TextArea
-                            | SemanticRole::Checkbox
-                            | SemanticRole::Radio
-                            | SemanticRole::Select
-                    )
+                    Some(SemanticRole::Checkbox | SemanticRole::Radio | SemanticRole::Select)
                 );
                 if is_interactive {
                     if res.parsed.width.is_none() {
@@ -979,7 +1100,10 @@ impl SemanticExtractor {
                                 | SemanticRole::Select
                         )
                     );
-                    let is_disabled = attrs.contains_key("disabled");
+                    // Effective disabled (ADR-0073): own
+                    // attribute, aria-disabled, or a
+                    // disabled fieldset ancestor.
+                    let is_disabled = doc.is_disabled(node.id);
                     let top = tag == "dialog" && attrs.contains_key("open");
                     // Controls the display list paints with a
                     // default opaque fill (keep in step with
@@ -1166,6 +1290,26 @@ impl SemanticExtractor {
             } else {
                 (node.agent_id, node.role, raw_name)
             };
+            // A textarea's initial value is its text
+            // content (the parser stores no `value`
+            // attribute for it); surface it as the value
+            // so snapshot/paint agree before any typing
+            // (ADR-0073). After typing, `node.value` wins.
+            let raw_value = node.value.clone().or_else(|| {
+                if matches!(
+                    &node.kind,
+                    NodeKind::Element { tag, .. } if tag == "textarea"
+                ) {
+                    let text = doc.inner_text(node.id);
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(text)
+                    }
+                } else {
+                    None
+                }
+            });
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -1173,10 +1317,34 @@ impl SemanticExtractor {
                 agent_id,
                 role,
                 raw_name,
-                raw_value: node.value.clone(),
+                raw_value,
+                placeholder: match &node.kind {
+                    NodeKind::Element { attrs, .. } => attrs.get("placeholder").cloned(),
+                    _ => None,
+                },
+                control_label: match &node.kind {
+                    NodeKind::Element { tag, attrs } if tag == "input" => {
+                        let input_type = attrs
+                            .get("type")
+                            .map(|t| t.trim().to_ascii_lowercase())
+                            .unwrap_or_else(|| "text".to_string());
+                        match input_type.as_str() {
+                            "submit" => Some(
+                                node.value
+                                    .clone()
+                                    .or_else(|| attrs.get("value").cloned())
+                                    .unwrap_or_else(|| "Submit".to_string()),
+                            ),
+                            "button" => node.value.clone().or_else(|| attrs.get("value").cloned()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
                 raw_href,
                 interactive,
                 disabled,
+                readonly: doc.is_readonly(node.id),
                 focused: node.focused,
                 checked: node.checked,
                 border_box,
@@ -1778,7 +1946,7 @@ mod tests {
         let mut html = String::from("<div style=\"width:128px\">");
         for i in 0..600 {
             html.push_str(&format!(
-                "<button aria-label=\"B{i}\" style=\"width:4px; height:4px\"></button>"
+                "<button aria-label=\"B{i}\" style=\"width:4px; height:4px; padding:0; border:0\"></button>"
             ));
         }
         html.push_str("</div>");
@@ -1859,36 +2027,187 @@ mod tests {
         assert!((spans[0].height - 64.0).abs() < 0.01);
     }
 
-    fn empty_button_border_box(box_sizing: &str) -> Rect {
-        let html = format!(
-            "<button style=\"display:block; padding:10px; border:2px solid #000000; box-sizing:{box_sizing}\"></button>"
-        );
-        let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+    fn control_box(html: &str, role: SemanticRole) -> Rect {
+        let doc = dom_css::Document::parse_simple_html("https://example.test", html);
         let tree = SemanticExtractor::layout_document(&doc, viewport());
         tree.boxes
             .iter()
-            .find(|b| b.role == Some(SemanticRole::Button))
-            .expect("button box")
+            .find(|b| b.role == Some(role))
+            .expect("control box")
             .border_box
     }
 
     #[test]
-    fn empty_leaf_default_size_is_content_box_by_default() {
-        // ADR-0071: the 120x36 leaf override is a CSS
-        // width/height value. Initial content-box adds
-        // padding (20) and border (4) on top.
-        let rect = empty_button_border_box("content-box");
-        assert!((rect.width - 144.0).abs() < 0.01, "width {rect:?}");
-        assert!((rect.height - 60.0).abs() < 0.01, "height {rect:?}");
+    fn empty_button_intrinsic_size_same_border_box_in_both_box_sizing_modes() {
+        // ADR-0073 replaces the ADR-0071 120x36 leaf
+        // override for form controls: an empty inline
+        // button is padding (20) + border (4) wide and
+        // line-height (13.333*1.25) + padding + border
+        // tall, identically under author content-box and
+        // border-box — the formula is the border box.
+        for mode in ["content-box", "border-box"] {
+            let rect = control_box(
+                &format!(
+                    "<button style=\"padding:10px; border:2px solid #000000; box-sizing:{mode}\"></button>"
+                ),
+                SemanticRole::Button,
+            );
+            assert!((rect.width - 24.0).abs() < 0.51, "{mode} width {rect:?}");
+            assert!(
+                (rect.height - (13.333_334 * 1.25 + 24.0)).abs() < 0.51,
+                "{mode} height {rect:?}"
+            );
+        }
     }
 
     #[test]
-    fn empty_leaf_default_size_respects_border_box() {
-        // Same override under border-box: the border box
-        // itself is 120x36, padding/border inside it.
-        let rect = empty_button_border_box("border-box");
-        assert!((rect.width - 120.0).abs() < 0.01, "width {rect:?}");
-        assert!((rect.height - 36.0).abs() < 0.01, "height {rect:?}");
+    fn form_control_intrinsic_sizing_is_deterministic() {
+        // UA font 13.333px, char 0.55em = 7.333px;
+        // taffy rounds layout to integer px, hence the
+        // 0.51 tolerance on the exact formula values.
+        // line-height 16.667px (ADR-0073 formulas).
+        let button = control_box("<button>Pay</button>", SemanticRole::Button);
+        assert!((button.width - 36.0).abs() < 0.51, "button {button:?}");
+        assert!((button.height - 20.667).abs() < 0.51, "button {button:?}");
+
+        let input10 = control_box(
+            "<input type=\"text\" size=\"10\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        let input30 = control_box(
+            "<input type=\"text\" size=\"30\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!((input10.width - 79.333).abs() < 0.51, "size10 {input10:?}");
+        assert!((input30.width - 226.0).abs() < 0.51, "size30 {input30:?}");
+        assert!(
+            ((input30.width - input10.width) - 20.0 * 13.333_334 * 0.55).abs() < 0.51,
+            "size delta is exactly 20 chars"
+        );
+        assert!((input10.height - 20.667).abs() < 0.51, "input {input10:?}");
+
+        // Default size=20; value/placeholder never resize.
+        let input_default = control_box(
+            "<input type=\"text\" value=\"a very long value that must not resize the field\" placeholder=\"Name\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!(
+            (input_default.width - 152.667).abs() < 0.51,
+            "default {input_default:?}"
+        );
+
+        // size is capped at 200 chars.
+        let input_capped = control_box(
+            "<input type=\"text\" size=\"99999\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!(
+            (input_capped.width - (200.0 * 13.333_334 * 0.55 + 6.0)).abs() < 0.51,
+            "capped {input_capped:?}"
+        );
+
+        let textarea = control_box(
+            "<textarea cols=\"10\" rows=\"3\">hello</textarea>",
+            SemanticRole::TextArea,
+        );
+        assert!(
+            (textarea.width - 79.333).abs() < 0.51,
+            "textarea {textarea:?}"
+        );
+        assert!(
+            (textarea.height - 56.0).abs() < 0.51,
+            "textarea {textarea:?}"
+        );
+
+        // Submit label sizes the control; absent value
+        // defaults to "Submit".
+        let submit = control_box("<input type=\"submit\" value=\"Go\">", SemanticRole::Button);
+        assert!((submit.width - 20.667).abs() < 0.51, "submit {submit:?}");
+        let submit_default = control_box("<input type=\"submit\">", SemanticRole::Button);
+        assert!(
+            (submit_default.width - 50.0).abs() < 0.51,
+            "submit default {submit_default:?}"
+        );
+
+        // Link shrink-wraps its text (16px inherited font).
+        let link = control_box("<a href=\"/next\">Go</a>", SemanticRole::Link);
+        assert!((link.width - 17.6).abs() < 0.51, "link {link:?}");
+        assert!((link.height - 20.0).abs() < 0.51, "link {link:?}");
+    }
+
+    #[test]
+    fn form_control_author_size_and_min_max_win_over_intrinsic() {
+        let explicit = control_box(
+            "<input type=\"text\" size=\"10\" style=\"width:50px; height:44px\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!((explicit.width - 50.0).abs() < 0.51, "{explicit:?}");
+        assert!((explicit.height - 44.0).abs() < 0.51, "{explicit:?}");
+
+        let min_clamped = control_box(
+            "<input type=\"text\" size=\"10\" style=\"min-width:120px\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!((min_clamped.width - 120.0).abs() < 0.51, "{min_clamped:?}");
+
+        let max_clamped = control_box(
+            "<textarea cols=\"40\" rows=\"2\" style=\"max-width:100px\"></textarea>",
+            SemanticRole::TextArea,
+        );
+        assert!((max_clamped.width - 100.0).abs() < 0.51, "{max_clamped:?}");
+
+        // Author content-box + padding/border: the border
+        // box is still content + padding + border.
+        let content_box = control_box(
+            "<input type=\"text\" size=\"10\" style=\"box-sizing:content-box; padding:10px; border:2px solid #000000\">",
+            SemanticRole::TextInput { is_password: false },
+        );
+        assert!(
+            (content_box.width - (10.0 * 13.333_334 * 0.55 + 24.0)).abs() < 0.51,
+            "{content_box:?}"
+        );
+    }
+
+    #[test]
+    fn fieldset_disabled_propagates_with_legend_exception_and_readonly_flagged() {
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<fieldset disabled><legend><button>Legend</button></legend>\
+             <button>Inside</button><input type=\"text\" readonly>\
+             <textarea readonly>note</textarea><a href=\"/x\">Link</a></fieldset>\
+             <button disabled>Own</button>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let by_name = |name: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| b.raw_name.contains(name) && b.interactive)
+                .unwrap_or_else(|| panic!("box {name}"))
+        };
+        assert!(!by_name("Legend").disabled, "first legend stays enabled");
+        assert!(by_name("Inside").disabled, "fieldset disables button");
+        assert!(by_name("Own").disabled, "own disabled attribute");
+        assert!(!by_name("Link").disabled, "link is not a form control");
+        let input = tree
+            .boxes
+            .iter()
+            .find(|b| matches!(b.role, Some(SemanticRole::TextInput { .. })))
+            .expect("input box");
+        assert!(input.disabled && input.readonly, "input {input:?}");
+        let textarea = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::TextArea))
+            .expect("textarea box");
+        assert!(
+            textarea.disabled && textarea.readonly,
+            "textarea {textarea:?}"
+        );
+        assert_eq!(
+            textarea.raw_value.as_deref(),
+            Some("note"),
+            "textarea initial value is its text content"
+        );
     }
 
     #[test]

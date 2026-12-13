@@ -95,7 +95,8 @@ by PR6 (LayoutPaintEpoch + scroll-clip actionability), 0071
 by step 2 (box-sizing bridge + structural layout-box
 oracle vs Chromium), 0072 by step 3 (VerifiedFrame
 provenance + deterministic tainted-region redaction),
-so the next free number is 0073.
+0073 by step 4 (form controls end-to-end),
+so the next free number is 0074.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 

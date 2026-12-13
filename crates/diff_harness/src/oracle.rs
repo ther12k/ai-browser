@@ -113,6 +113,10 @@ pub const ORACLE_EXCLUDED_FIXTURES: &[(&str, &str)] = &[
         "semantic-equivalence fixture, not a layout-geometry case",
     ),
     (
+        "form_controls_states",
+        "intrinsic form-control sizing (size/cols attrs, button text) is font-metric dependent; form_controls covers CSS-determined geometry",
+    ),
+    (
         "inline_separator",
         "inline whitespace collapsing; text-metric dependent",
     ),

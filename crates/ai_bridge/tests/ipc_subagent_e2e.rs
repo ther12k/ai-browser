@@ -116,6 +116,7 @@ async fn mock_renderer(
                         snapshot: snapshot(epoch, &url),
                         layout_epoch: LayoutPaintEpoch(epoch.0),
                         content_valid: true,
+                        readonly_nodes: Vec::new(),
                     }),
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {

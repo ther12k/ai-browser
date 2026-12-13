@@ -68,9 +68,31 @@ pub struct LayoutBox {
     pub role: Option<SemanticRole>,
     pub raw_name: String,
     pub raw_value: Option<String>,
+    /// Explicit `placeholder` attribute (input/textarea):
+    /// the only text paint may show for an empty value.
+    /// `raw_name` (aria-label / initial text) must never
+    /// resurrect as a stale placeholder after clearing.
+    pub placeholder: Option<String>,
+    /// Painted label of an `input[type=submit|button]`
+    /// (value attribute, `"Submit"` default for submit):
+    /// the control has no text child, so the box itself
+    /// paints it, clipped to its content box (Dot #89
+    /// loop 2 P3). `None` for every other box, including
+    /// `<button>`, whose text child paints instead.
+    pub control_label: Option<String>,
     pub raw_href: Option<String>,
     pub interactive: bool,
+    /// Effective disabled state (ADR-0073): own
+    /// `disabled`/`aria-disabled`, or a disabled
+    /// `fieldset` ancestor (first-`legend` exception) —
+    /// computed once in the extractor via
+    /// `dom_css::Document::is_disabled`.
     pub disabled: bool,
+    /// Readonly input/textarea (ADR-0073): focusable and
+    /// clickable, typing refused. Painted with a distinct
+    /// fill; carried to policy via
+    /// `ObservedSnapshot::readonly_nodes`.
+    pub readonly: bool,
     pub focused: bool,
     pub checked: Option<bool>,
 

@@ -337,7 +337,11 @@ impl BrowserSubagent {
                                 destination,
                             ) =>
                         {
-                            (self.framer.frame_diff(&diff), false)
+                            (
+                                self.framer
+                                    .frame_observed_diff(&diff, &current_snap.readonly_nodes),
+                                false,
+                            )
                         }
                         _ => (self.framer.frame_observed_snapshot(&current_snap), true),
                     }
@@ -838,6 +842,31 @@ mod tests {
         );
         assert!(!roomy.was_truncated(&framed));
     }
+    #[test]
+    fn framed_diff_carries_readonly_metadata() {
+        // Dot #89 loop 2 P3: diff observations must name
+        // readonly nodes like full snapshots do.
+        let framer = NonceFramer::new_for_turn(16_384);
+        let diff = SemanticDiff {
+            base_epoch: DomEpoch(2),
+            new_epoch: DomEpoch(3),
+            added: Vec::new(),
+            updated: vec![test_node(1, "Locked"), test_node(2, "Open")],
+            removed: Vec::new(),
+        };
+        let framed = framer.frame_observed_diff(&diff, &[AgentNodeId(1)]);
+        let locked = framed
+            .lines()
+            .find(|line| line.contains("[#1]"))
+            .expect("locked line");
+        assert!(locked.contains("readonly=true"), "{locked}");
+        let open = framed
+            .lines()
+            .find(|line| line.contains("[#2]"))
+            .expect("open line");
+        assert!(!open.contains("readonly=true"), "{open}");
+    }
+
     #[test]
     fn diff_destination_pair_mismatch_rejected() {
         // Dot P2-03: a diff landing on a different layout

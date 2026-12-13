@@ -853,3 +853,77 @@ fn redteam_forged_provenance_origin_hard_denied_by_policy() {
         PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(_))
     ));
 }
+
+#[test]
+fn redteam_readonly_typing_hard_denied_by_policy() {
+    // ADR-0073: typing into a readonly field is denied
+    // in policy before IPC, even though the node is
+    // visible and actionable for click/focus.
+    let node = make_node(
+        7,
+        SemanticRole::TextInput { is_password: false },
+        "Locked",
+    );
+    let observed = ipc_proto::types::ObservedSnapshot {
+        snapshot: make_snapshot(1, "https://bank.example/", vec![node]),
+        layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        readonly_nodes: vec![AgentNodeId(7)],
+        content_valid: true,
+    };
+    let epochs = ipc_proto::types::SnapshotEpochs {
+        dom: DomEpoch(1),
+        layout: ipc_proto::types::LayoutPaintEpoch(1),
+    };
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    assert_eq!(
+        engine.evaluate_action_epochs(
+            epochs,
+            &AgentAction::TypeText {
+                node_id: AgentNodeId(7),
+                text: "overwrite".to_string(),
+                clear_first: true,
+                press_enter: false,
+            },
+            &observed,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::ReadOnlyField(7))
+    );
+}
+
+#[test]
+fn redteam_fieldset_disabled_control_not_actionable_in_snapshot() {
+    // ADR-0073: a control inside <fieldset disabled>
+    // surfaces disabled + non-actionable in the snapshot
+    // (policy therefore denies it); the first legend's
+    // control stays actionable.
+    let doc = dom_css::Document::parse_simple_html(
+        "https://bank.example/",
+        "<fieldset disabled><legend><button>Legend</button></legend>\
+         <button>Transfer</button></fieldset>",
+    );
+    let viewport = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+    let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
+    let snap = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default())
+        .extract(
+            &tree,
+            DomEpoch(0),
+            "https://bank.example/".to_string(),
+            "Bank",
+            viewport,
+            (0.0, 0.0),
+            layout::semantic_extractor::ExtractOptions { viewport_only: true, max_nodes: 256 },
+        );
+    let transfer = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Transfer"))
+        .expect("transfer button in snapshot");
+    assert!(transfer.disabled, "fieldset-disabled surfaces disabled");
+    assert!(!transfer.actionable, "fieldset-disabled is non-actionable");
+    let legend = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Legend"))
+        .expect("legend button in snapshot");
+    assert!(!legend.disabled && legend.actionable, "legend exception stays actionable");
+}

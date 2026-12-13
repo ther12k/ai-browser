@@ -2183,3 +2183,72 @@ fn overflow_invalid_value_keeps_cascade_winner() {
         "invalid overflow values must not erase the winner"
     );
 }
+
+#[test]
+fn ua_form_control_tier_applies_below_author_cascade() {
+    use crate::style_parser::{
+        cascaded_style, BoxSizingValue, LengthSpec, Stylesheet, UA_CONTROL_FONT_SIZE_PX,
+    };
+    use std::collections::HashMap;
+    let empty = Stylesheet::parse("");
+    // Unstyled controls get the UA tier (ADR-0073).
+    let button = cascaded_style("button", &HashMap::new(), &empty, 1280.0);
+    assert_eq!(button.box_sizing, BoxSizingValue::BorderBox);
+    assert_eq!(button.padding[1], LengthSpec::Px(6.0));
+    assert_eq!(button.border_width, [LengthSpec::Px(1.0); 4]);
+    assert_eq!(button.border_style_enabled, [true; 4]);
+    assert_eq!(button.font_size_px, Some(UA_CONTROL_FONT_SIZE_PX));
+    let input = cascaded_style("input", &HashMap::new(), &empty, 1280.0);
+    assert_eq!(input.padding[1], LengthSpec::Px(2.0));
+    // Hidden/checkbox inputs and plain elements get no tier.
+    let mut hidden_attrs = HashMap::new();
+    hidden_attrs.insert("type".to_string(), "hidden".to_string());
+    let hidden = cascaded_style("input", &hidden_attrs, &empty, 1280.0);
+    assert_eq!(hidden.box_sizing, BoxSizingValue::ContentBox);
+    assert_eq!(hidden.border_style_enabled, [false; 4]);
+    let div = cascaded_style("div", &HashMap::new(), &empty, 1280.0);
+    assert_eq!(div.box_sizing, BoxSizingValue::ContentBox);
+    assert_eq!(div.font_size_px, None);
+
+    // Any author declaration wins over the tier, per side.
+    let sheet = Stylesheet::parse(
+        "button { padding-left: 20px; box-sizing: content-box; font-size: 20px; border: none; }",
+    );
+    let styled = cascaded_style("button", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(styled.padding[3], LengthSpec::Px(20.0));
+    assert_eq!(
+        styled.padding[1],
+        LengthSpec::Px(6.0),
+        "UA right padding remains"
+    );
+    assert_eq!(styled.box_sizing, BoxSizingValue::ContentBox);
+    assert_eq!(styled.font_size_px, Some(20.0));
+    assert_eq!(styled.border_style_enabled, [false; 4]);
+}
+
+#[test]
+fn disabled_and_readonly_semantics_cover_fieldset_and_legend() {
+    let doc = Document::parse_simple_html(
+        "https://example.test",
+        "<fieldset disabled><legend><span><button id=\"legend-btn\">L</button></span></legend>\
+         <button id=\"inside\">I</button><input id=\"ro\" type=\"text\" readonly>\
+         <a id=\"link\" href=\"/x\">Link</a></fieldset>\
+         <fieldset disabled><legend>first</legend><legend><button id=\"second-legend\">S</button></legend></fieldset>\
+         <button id=\"aria\" aria-disabled=\"true\">A</button>\
+         <textarea id=\"note\" readonly>text</textarea>",
+    );
+    let by_id = |id: &str| doc.get_element_by_id(id).expect("element");
+    assert!(!doc.is_disabled(by_id("legend-btn")), "first legend exempt");
+    assert!(doc.is_disabled(by_id("inside")), "fieldset propagates");
+    assert!(doc.is_disabled(by_id("ro")) && doc.is_readonly(by_id("ro")));
+    assert!(
+        !doc.is_disabled(by_id("link")),
+        "link is not a form control"
+    );
+    assert!(
+        doc.is_disabled(by_id("second-legend")),
+        "only the first legend is exempt"
+    );
+    assert!(doc.is_disabled(by_id("aria")), "aria-disabled counts");
+    assert!(doc.is_readonly(by_id("note")) && !doc.is_disabled(by_id("note")));
+}

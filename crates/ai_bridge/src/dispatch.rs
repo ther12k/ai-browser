@@ -296,6 +296,7 @@ mod tests {
     fn observed(layout: u64) -> ObservedSnapshot {
         ObservedSnapshot {
             content_valid: true,
+            readonly_nodes: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(1),

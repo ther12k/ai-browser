@@ -2,8 +2,8 @@
   "fixture": "occlusion",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "8df715f6e881751a6a029272b44af81cbdb5c0761ad5e3dff3d83e2327812526",
-  "rgba_sha256": "dbc7783783e2f4619bbdc14be868b132e49c9b84d9ba34ac4fcf14991d40dae1",
+  "png_sha256": "2fd5c30a5cdc98417d7660d3664cf8083bd71d4aa6e06fb56db3afa02bfea46d",
+  "rgba_sha256": "2d475fafba06e5f9838469f28fa1040a1172139ef3ae3a80bf6c50e059a546c9",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [

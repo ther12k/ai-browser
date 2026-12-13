@@ -113,7 +113,28 @@ impl Document {
             parser.process(chunk.into());
             rest = tail;
         }
-        parser.finish()
+        let mut doc = parser.finish();
+        // Autofocus (ADR-0073): the first connected,
+        // enabled element carrying `autofocus` starts
+        // focused, as in a browser. No focus event fires
+        // for it here — page scripts run after parsing in
+        // the renderer and observe the focused state.
+        let autofocus = doc.nodes.iter().find_map(|node| match &node.kind {
+            NodeKind::Element { attrs, .. }
+                if attrs.contains_key("autofocus")
+                    && doc.is_connected(node.id)
+                    && !doc.is_disabled(node.id) =>
+            {
+                Some(node.id)
+            }
+            _ => None,
+        });
+        if let Some(id) = autofocus {
+            for node in &mut doc.nodes {
+                node.focused = node.id == id;
+            }
+        }
+        doc
     }
 }
 
