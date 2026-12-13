@@ -527,6 +527,112 @@ mod tests {
     }
 
     #[test]
+    fn diff_since_observed_real_layout_and_readonly_changes_surface() {
+        // ADR-0079 proof on the real pipeline (parse ->
+        // layout -> extract -> commit_observed), not
+        // synthetic snapshots: a layout-only advance
+        // (same DOM epoch, viewport resize moves a
+        // percentage-width input) and a readonly-only
+        // mutation must both surface as updated nodes
+        // in diff_since_observed.
+        use ipc_proto::types::{LayoutPaintEpoch, NavigationId, SnapshotEpochs};
+        let mut doc = dom_css::Document::parse_simple_html(
+            "https://example.test",
+            "<input id=\"f\" type=\"text\" value=\"x\" style=\"width:50%\">",
+        );
+        let extractor = SemanticExtractor::new(TaintFilterConfig::default());
+        let snap_at = |doc: &dom_css::Document, epoch: u64, width: f32| {
+            let vp = Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height: 600.0,
+            };
+            let tree = SemanticExtractor::layout_document(doc, vp);
+            let readonly: Vec<AgentNodeId> = tree
+                .boxes
+                .iter()
+                .filter(|b| b.readonly)
+                .filter_map(|b| b.agent_id)
+                .collect();
+            let snap = extractor.extract(
+                &tree,
+                DomEpoch(epoch),
+                "https://example.test".into(),
+                "T",
+                vp,
+                (0.0, 0.0),
+                ExtractOptions {
+                    viewport_only: false,
+                    max_nodes: 256,
+                },
+            );
+            (snap, readonly)
+        };
+        let mut history = SemanticHistory::new(8);
+        let (snap, ro) = snap_at(&doc, 3, 800.0);
+        let input_id = snap
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, SemanticRole::TextInput { .. }))
+            .map(|n| n.id)
+            .expect("input node");
+        let base_width = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == input_id)
+            .expect("input")
+            .bounds
+            .width;
+        history.commit_observed(snap, LayoutPaintEpoch(5), NavigationId(1), ro);
+
+        // Layout-only: same DOM epoch, narrower viewport.
+        let (snap, ro) = snap_at(&doc, 3, 400.0);
+        history.commit_observed(snap, LayoutPaintEpoch(6), NavigationId(1), ro);
+        let diff = history
+            .diff_since_observed(
+                SnapshotEpochs {
+                    dom: DomEpoch(3),
+                    layout: LayoutPaintEpoch(5),
+                },
+                NavigationId(1),
+            )
+            .expect("layout-only diff");
+        let updated = diff
+            .updated
+            .iter()
+            .find(|n| n.id == input_id)
+            .expect("layout-only change surfaces the input");
+        assert!(
+            updated.bounds.width < base_width - 50.0,
+            "resized width {} vs base {base_width}",
+            updated.bounds.width
+        );
+
+        // Readonly-only: same geometry, attribute flips.
+        let field = doc.get_element_by_id("f").expect("field");
+        doc.set_attribute(field, "readonly".to_string(), String::new());
+        let (snap, ro) = snap_at(&doc, 4, 400.0);
+        assert_eq!(ro, vec![input_id], "readonly ids from real layout");
+        let report = history.commit_observed(snap, LayoutPaintEpoch(7), NavigationId(1), ro);
+        assert!(report.changed && report.interactive_nodes_changed);
+        let diff = history
+            .diff_since_observed(
+                SnapshotEpochs {
+                    dom: DomEpoch(3),
+                    layout: LayoutPaintEpoch(6),
+                },
+                NavigationId(1),
+            )
+            .expect("readonly-only diff");
+        assert_eq!(
+            diff.updated.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![input_id],
+            "readonly-only change surfaces exactly the input"
+        );
+    }
+
+    #[test]
     fn margin_auto_max_width_card_centers_in_viewport() {
         // example.com card shape: max-width + margin auto must
         // centre horizontally via taffy, not hug the left edge.

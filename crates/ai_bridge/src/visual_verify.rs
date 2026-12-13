@@ -103,6 +103,12 @@ pub struct FrameLlmMetadata {
 pub fn verify_provenanced_capture(
     provenanced: &ProvenancedCapture,
 ) -> Result<(), VisualVerifyError> {
+    verify_provenanced_capture_inner(provenanced)
+}
+
+fn verify_provenanced_capture_inner(
+    provenanced: &ProvenancedCapture,
+) -> Result<(), VisualVerifyError> {
     let ProvenancedCapture {
         capture,
         provenance,
@@ -151,6 +157,40 @@ fn verify_capture_bytes(capture: &CapturedFramePng) -> Result<(), VisualVerifyEr
     Ok(())
 }
 
+/// A provenanced capture that has passed
+/// [`verify_provenanced_capture`] (ADR-0079). The
+/// fields are private and the only constructor is
+/// [`VerifiedProvenancedCapture::verify`], so holding
+/// one is proof of verification — the just-verified
+/// fast path no longer relies on caller discipline:
+/// an unverified capture cannot be wrapped, in this
+/// crate or any other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedProvenancedCapture {
+    provenanced: ProvenancedCapture,
+}
+
+impl VerifiedProvenancedCapture {
+    /// Verify integrity (provenance consistency, epoch
+    /// agreement, PNG caps/checksum/decode/dimensions)
+    /// and wrap the capture as verified.
+    pub fn verify(provenanced: ProvenancedCapture) -> Result<Self, VisualVerifyError> {
+        verify_provenanced_capture_inner(&provenanced)?;
+        Ok(Self { provenanced })
+    }
+
+    pub fn as_capture(&self) -> &ProvenancedCapture {
+        &self.provenanced
+    }
+
+    /// Unwrap for consumers that need the plain capture
+    /// (the verification already happened; unwrapping
+    /// cannot un-verify the bytes that were checked).
+    pub fn into_capture(self) -> ProvenancedCapture {
+        self.provenanced
+    }
+}
+
 impl VerifiedFrame {
     /// Verify a gated capture reply with provenance
     /// (ADR-0072): integrity as in
@@ -168,24 +208,22 @@ impl VerifiedFrame {
         // includes `verify_capture_bytes` (sha256 +
         // decode); routing through `from_capture` ran
         // both a second time for no extra assurance.
-        verify_provenanced_capture(&provenanced)?;
-        Ok(Self::from_verified_provenanced_capture(provenanced))
+        Ok(Self::from_verified_provenanced_capture(
+            VerifiedProvenancedCapture::verify(provenanced)?,
+        ))
     }
 
-    /// Build from a capture the caller has *just*
-    /// verified with [`verify_provenanced_capture`]
-    /// (ADR-0077). Crate-private so the only caller is
-    /// `capture_verified_frame_png`, immediately after
-    /// `capture_frame_png` ran the shared verification
-    /// and the provenance policy gate — the agent path
-    /// pays sha256 + decode once, not twice. External
-    /// callers must use
-    /// [`VerifiedFrame::from_provenanced_capture`].
-    pub(crate) fn from_verified_provenanced_capture(provenanced: ProvenancedCapture) -> Self {
+    /// Build from an already-verified capture
+    /// (ADR-0077/0079): the token type is the proof, so
+    /// this constructor cannot be reached with
+    /// unverified bytes. `capture_verified_frame_png`
+    /// uses it so the agent path pays sha256 + decode
+    /// once, not twice.
+    pub fn from_verified_provenanced_capture(verified: VerifiedProvenancedCapture) -> Self {
         let ProvenancedCapture {
             capture,
             provenance,
-        } = provenanced;
+        } = verified.into_capture();
         Self {
             png: capture.png,
             epoch: capture.epoch,

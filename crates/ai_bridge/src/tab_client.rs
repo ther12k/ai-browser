@@ -303,6 +303,25 @@ impl GatedTabClient {
         viewport_height: u32,
         scale: f32,
     ) -> Result<ProvenancedCapture, String> {
+        Ok(self
+            .capture_verified_provenanced(policy, expected, viewport_width, viewport_height, scale)
+            .await?
+            .into_capture())
+    }
+
+    /// [`GatedTabClient::capture_frame_png`] keeping the
+    /// verification token (ADR-0079), so
+    /// `capture_verified_frame_png` builds the frame
+    /// from proof of verification instead of re-running
+    /// sha256 + decode or trusting caller discipline.
+    async fn capture_verified_provenanced(
+        &self,
+        policy: &mut PolicyEngine,
+        expected: SnapshotEpochs,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> Result<crate::visual_verify::VerifiedProvenancedCapture, String> {
         let snapshot_url = self.snapshot_rx.borrow().snapshot.url.clone();
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
@@ -338,15 +357,17 @@ impl GatedTabClient {
                 // integrity verification as the verified
                 // path (dimensions + checksum + decode),
                 // so headless/plain consumers of this
-                // method are protected identically.
-                crate::visual_verify::verify_provenanced_capture(&provenanced)
-                    .map_err(|err| format!("capture integrity verification failed: {err}"))?;
+                // method are protected identically. The
+                // token carries that proof (ADR-0079).
+                let verified =
+                    crate::visual_verify::VerifiedProvenancedCapture::verify(provenanced)
+                        .map_err(|err| format!("capture integrity verification failed: {err}"))?;
                 match policy.evaluate_frame_provenance(
-                    &provenanced.provenance,
+                    &verified.as_capture().provenance,
                     expected,
                     &snapshot_url,
                 ) {
-                    crate::policy::PolicyDecision::AutoAllow => Ok(provenanced),
+                    crate::policy::PolicyDecision::AutoAllow => Ok(verified),
                     crate::policy::PolicyDecision::HardDeny(violation) => {
                         Err(format!("frame provenance denied by policy: {violation}"))
                     }
@@ -364,10 +385,9 @@ impl GatedTabClient {
     /// [`GatedTabClient::capture_frame_png`] wrapped as a
     /// [`crate::visual_verify::VerifiedFrame`] for the
     /// visual-diff hook (PR5). Integrity verification
-    /// runs exactly once, inside `capture_frame_png`
-    /// (ADR-0077): the crate-private constructor trusts
-    /// that just-completed verification instead of
-    /// re-running sha256 + decode.
+    /// runs exactly once (ADR-0077) and the frame is
+    /// built from the verification token (ADR-0079),
+    /// never from an unverified capture.
     pub async fn capture_verified_frame_png(
         &self,
         policy: &mut PolicyEngine,
@@ -377,7 +397,7 @@ impl GatedTabClient {
         scale: f32,
     ) -> Result<crate::visual_verify::VerifiedFrame, String> {
         let capture = self
-            .capture_frame_png(policy, expected, viewport_width, viewport_height, scale)
+            .capture_verified_provenanced(policy, expected, viewport_width, viewport_height, scale)
             .await?;
         Ok(crate::visual_verify::VerifiedFrame::from_verified_provenanced_capture(capture))
     }
