@@ -6,6 +6,40 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Sanitized offline corpus + scripted headless
+  benchmark (step 5, ADR-0074): eight fictional
+  fixtures under `tests/corpus/` (login-form,
+  search-results, confirm-dialog, scroll-list,
+  occluded-overlay, hidden-injection, textarea-note,
+  cross-origin-link), each proving at least one
+  expected refusal (password, disabled, rejected
+  confirmation, below-fold absent, occluded, hidden
+  absent, readonly, cross-origin). A sanitization gate
+  in the new `ai_bridge::corpus` module refuses
+  external URLs, subresource references, credential /
+  email / phone / card patterns, oversized files, and
+  unlabeled pages before any renderer spawns, reporting
+  file + rule only. `browser_shell --headless
+  --benchmark --corpus tests/corpus` serves each
+  fixture from a loopback-only, traversal-proof,
+  GET-`.html`-only server and runs observe-verify-act-
+  verify steps through the real `GatedTabClient`,
+  gated dispatch, `PolicyEngine`, and `VerifiedFrame`
+  provenance — no LLM, no benchmark bypass, explicit
+  per-step confirmation approval only. The JSON
+  scorecard (steps, actions, epochs, frame hashes, PNG
+  diff percent, layout-box accuracy vs baseline boxes
+  at the 2px oracle tolerance, taint flags, redactions,
+  capture/hit-test latency p95 reported but not gated)
+  must match each committed `baseline.json` in both
+  directions; promotion is an explicit local flag CI
+  never passes. Baseline: 8/8 fixtures, 52/52 steps,
+  score 100, layout-box accuracy 100% everywhere. CI
+  gains a corpus benchmark gate step after the
+  Chromium oracle. 16 new tests (12 corpus unit, 1
+  headless parser, 3 real-renderer E2E incl.
+  determinism and corrupted-expectation failure);
+  workspace 558 -> 574 tests.
 - Form controls end-to-end (step 4, ADR-0073):
   `button`, text-like `input`, `textarea`, and `a[href]`
   get a narrow UA style tier below author cascade,
