@@ -2,8 +2,8 @@
   "fixture": "form_controls",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "ef5889b66449abeda6ba19ff6628408d82681c7fd20fa4541218bf1fc6e42202",
-  "rgba_sha256": "ebbe711c347280dc4f8b77a30ea46e832e706baa347ec9d91040fcbd536fc9bb",
+  "png_sha256": "8ed4b1b8371eece514d6d50a49807f50f058d851c6eaadd1c74b8da82f8c4242",
+  "rgba_sha256": "51d956c8ae17e91bed66364eebbe1b2dcb024745b81d49d8084ae2bfca2d33cd",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -13,7 +13,7 @@
       "name": "Display name",
       "x": 60.0,
       "y": 60.0,
-      "width": 92.0,
+      "width": 96.0,
       "height": 18.0
     },
     {
@@ -29,7 +29,7 @@
       "id": 3,
       "role": "Text",
       "name": "PIN",
-      "x": 429.0,
+      "x": 425.0,
       "y": 80.0,
       "width": 23.0,
       "height": 18.0
@@ -53,5 +53,5 @@
       "height": 40.0
     }
   ],
-  "snapshot": "1 Text \"Display name\" 60.0,60.0 92.0x18.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 60.0,86.0 360.0x36.0 actionable=true occluded_by=-\n3 Text \"PIN\" 429.0,80.0 23.0x18.0 actionable=false occluded_by=-\n4 TextInput { is_password: true } \"\" 60.0,144.0 360.0x36.0 actionable=true occluded_by=-\n5 Button \"Join standup\" 60.0,196.0 180.0x40.0 actionable=true occluded_by=-"
+  "snapshot": "1 Text \"Display name\" 60.0,60.0 96.0x18.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 60.0,86.0 360.0x36.0 actionable=true occluded_by=-\n3 Text \"PIN\" 425.0,80.0 23.0x18.0 actionable=false occluded_by=-\n4 TextInput { is_password: true } \"\" 60.0,144.0 360.0x36.0 actionable=true occluded_by=-\n5 Button \"Join standup\" 60.0,196.0 180.0x40.0 actionable=true occluded_by=-"
 }

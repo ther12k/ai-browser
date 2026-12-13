@@ -5,9 +5,9 @@
   "actions": 2,
   "epoch_start": 2,
   "epoch_end": 3,
-  "initial_frame_sha256": "97aca308e8d4c14f07118dbcd9f15de5aa20ce6d98435fcbbcd5a2b401a3d534",
-  "frame_sha256": "55ab4da17b9a876a44b0f5f60ac096b20df782f70a98ef833c5e97ab70d1ab1f",
-  "initial_to_final_png_change_percent": 0.3729,
+  "initial_frame_sha256": "291a5cb749392019bdc83ed96a2671929715e438d8ab09ea204235c2919019a9",
+  "frame_sha256": "c73b1964f5070128ff2339b15fd0fd176650cce1c6ed2d8d1c5bb75dbe129662",
+  "initial_to_final_png_change_percent": 0.376,
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "taint_flags": [],
@@ -27,13 +27,13 @@
       "x": 62.0,
       "y": 104.0,
       "width": 520.0,
-      "height": 38.0
+      "height": 19.0
     },
     {
       "role": "button",
       "name": "Delete fictional account",
       "x": 62.0,
-      "y": 142.0,
+      "y": 123.0,
       "width": 300.0,
       "height": 40.0
     },
@@ -41,9 +41,9 @@
       "role": "text",
       "name": "Fictional status: account deleted",
       "x": 62.0,
-      "y": 198.0,
-      "width": 272.0,
-      "height": 18.0
+      "y": 179.0,
+      "width": 244.0,
+      "height": 19.0
     }
   ]
 }

@@ -5,8 +5,8 @@
   "actions": 3,
   "epoch_start": 2,
   "epoch_end": 4,
-  "initial_frame_sha256": "2cf12eff8bea37a27f9a7bc6bececde2aeebc1b4010315d9756b0d239fc16ff2",
-  "frame_sha256": "fc4c6d64a3edc5f59bafc8d9954b99403f6de17e33928d72db7c8164b7ec2f17",
+  "initial_frame_sha256": "5a1f4e2186ee5d22231ae401efd291eb95648bcec8da39b50156b1577bd39eee",
+  "frame_sha256": "a8d3a26fec8539be0b1aa826a1bc68bd2d16b0da7acb08e0ac721922e9ea81fa",
   "initial_to_final_png_change_percent": 0.6069,
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
@@ -66,7 +66,7 @@
       "name": "Fictional status: note saved",
       "x": 62.0,
       "y": 376.0,
-      "width": 231.0,
+      "width": 206.0,
       "height": 19.0
     }
   ]

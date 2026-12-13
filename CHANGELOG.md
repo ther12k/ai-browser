@@ -6,6 +6,21 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Changed
+- Fontdue pair kerning + shared text measure
+  (ADR-0078, Gemini sequence slice 4): compositor
+  `text_width` and paint pen apply pair kerning
+  (kern table; GPOS kern values identical for pinned
+  DejaVu), layout text leaves measure with the same
+  kerned pinned-font width instead of the 0.55em
+  estimate, and a text-heavy `text_kerning` fixture
+  joins the Chromium structural oracle (15 fixtures,
+  pinned `@font-face`, probe measures after
+  `document.fonts.ready`): max delta 1.11px ≤ 2px,
+  so Parley stays deferred. Golden/corpus baselines
+  re-promoted explicitly (corpus 8/8, score 100).
+  Tests 603 -> 605.
+
+### Changed
 - VerifiedFrame redaction policy + dedup (ADR-0077,
   Gemini sequence slice 3): coarse mask quantization
   (64px origin grid, 256px width buckets, 64px height

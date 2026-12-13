@@ -1,0 +1,17 @@
+<!DOCTYPE html><html><head><title>Text Kerning</title><style>
+@font-face { font-family: "DejaVu Sans"; src: url("../../../../crates/compositor/assets/DejaVuSans.ttf"); }
+body { margin: 0; font-family: "DejaVu Sans", sans-serif; }
+.panel { width: 640px; height: 220px; margin: 32px; padding: 24px; background-color: #fafafa; }
+.row { display: flex; }
+.head { display: inline-block; font-size: 28px; line-height: 1.214; margin: 0 0 16px 0; color: #222222; }
+.body { display: inline-block; font-size: 16px; line-height: 1.25; margin: 0 0 16px 0; color: #222222; }
+.tag { display: inline-block; font-size: 16px; line-height: 1.25; margin: 0 10px 10px 0; padding: 6px; background-color: #dde8f5; }
+.small { display: inline-block; font-size: 12px; line-height: 1.25; margin: 0; color: #444444; }
+</style></head><body>
+<div class="panel" data-oracle="panel">
+<div class="row"><span class="head" data-oracle="kern-head">AVATAR Wave</span></div>
+<div class="row"><span class="body" data-oracle="kern-body">AVATAR Wave To Yo ffi office fluff — 1,234.56</span></div>
+<div class="row"><span class="tag" data-oracle="tag-av">AV</span><span class="tag" data-oracle="tag-to">To</span><span class="tag" data-oracle="tag-yo">Yo</span><span class="tag" data-oracle="tag-wave">Wave</span></div>
+<div class="row"><span class="small" data-oracle="kern-small">Typography AVATAR Wave To Yo, kerning pairs at small size</span></div>
+</div>
+</body></html>

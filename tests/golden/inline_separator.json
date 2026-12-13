@@ -2,8 +2,8 @@
   "fixture": "inline_separator",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "1200f32bdf262039cb9348bb550c47b7d83ff3cfb73ce17372e17fb67488ed13",
-  "rgba_sha256": "5106899ec3e29afaafe38ee85f4640c3814c471df5c574a8a347d98e5650206a",
+  "png_sha256": "f9430f9a5ba52bf86e3a79779ce0ddcf96638f3334701ed4f1228e2a48d5af83",
+  "rgba_sha256": "b4b43941956324656e78946d34d5f60a5aaad7ca8a38ae285829f9ee2c1126e3",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -29,7 +29,7 @@
       "id": 3,
       "role": "Text",
       "name": "beta",
-      "x": 187.0,
+      "x": 183.0,
       "y": 92.0,
       "width": 122.0,
       "height": 46.0
@@ -38,7 +38,7 @@
       "id": 4,
       "role": "Text",
       "name": "gamma",
-      "x": 318.0,
+      "x": 310.0,
       "y": 92.0,
       "width": 122.0,
       "height": 46.0
@@ -94,7 +94,7 @@
       "name": "one",
       "x": 56.0,
       "y": 220.0,
-      "width": 26.0,
+      "width": 30.0,
       "height": 20.0
     },
     {
@@ -103,18 +103,18 @@
       "name": "two",
       "x": 91.0,
       "y": 220.0,
-      "width": 27.0,
+      "width": 29.0,
       "height": 20.0
     },
     {
       "id": 12,
       "role": "Text",
       "name": "three",
-      "x": 126.0,
+      "x": 125.0,
       "y": 220.0,
-      "width": 44.0,
+      "width": 42.0,
       "height": 20.0
     }
   ],
-  "snapshot": "1 Text \"Spaced tags keep the source separator gap:\" 56.0,56.0 520.0x20.0 actionable=false occluded_by=-\n2 Text \"alpha\" 56.0,92.0 122.0x46.0 actionable=false occluded_by=-\n3 Text \"beta\" 187.0,92.0 122.0x46.0 actionable=false occluded_by=-\n4 Text \"gamma\" 318.0,92.0 122.0x46.0 actionable=false occluded_by=-\n5 Text \"Unspaced tags stay flush:\" 56.0,138.0 520.0x20.0 actionable=false occluded_by=-\n6 Text \"delta\" 56.0,174.0 122.0x46.0 actionable=false occluded_by=-\n7 Text \"epsilon\" 178.0,174.0 122.0x46.0 actionable=false occluded_by=-\n8 Text \"zeta\" 300.0,174.0 122.0x46.0 actionable=false occluded_by=-\n9 Text \"one two three\" 56.0,220.0 520.0x20.0 actionable=false occluded_by=-\n10 Text \"one\" 56.0,220.0 26.0x20.0 actionable=false occluded_by=-\n11 Text \"two\" 91.0,220.0 27.0x20.0 actionable=false occluded_by=-\n12 Text \"three\" 126.0,220.0 44.0x20.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Spaced tags keep the source separator gap:\" 56.0,56.0 520.0x20.0 actionable=false occluded_by=-\n2 Text \"alpha\" 56.0,92.0 122.0x46.0 actionable=false occluded_by=-\n3 Text \"beta\" 183.0,92.0 122.0x46.0 actionable=false occluded_by=-\n4 Text \"gamma\" 310.0,92.0 122.0x46.0 actionable=false occluded_by=-\n5 Text \"Unspaced tags stay flush:\" 56.0,138.0 520.0x20.0 actionable=false occluded_by=-\n6 Text \"delta\" 56.0,174.0 122.0x46.0 actionable=false occluded_by=-\n7 Text \"epsilon\" 178.0,174.0 122.0x46.0 actionable=false occluded_by=-\n8 Text \"zeta\" 300.0,174.0 122.0x46.0 actionable=false occluded_by=-\n9 Text \"one two three\" 56.0,220.0 520.0x20.0 actionable=false occluded_by=-\n10 Text \"one\" 56.0,220.0 30.0x20.0 actionable=false occluded_by=-\n11 Text \"two\" 91.0,220.0 29.0x20.0 actionable=false occluded_by=-\n12 Text \"three\" 125.0,220.0 42.0x20.0 actionable=false occluded_by=-"
 }

@@ -5,9 +5,9 @@
   "actions": 3,
   "epoch_start": 2,
   "epoch_end": 4,
-  "initial_frame_sha256": "26975be58fab6de3b8988a87db8d8734821c7f18df9e4ab22fc43b6148a26413",
-  "frame_sha256": "446ee157bb813edb9625d782eced30b584eea9d4647a66197af6d75f0f9bbeb8",
-  "initial_to_final_png_change_percent": 0.5665,
+  "initial_frame_sha256": "4d56320c61c235f772e7641732d8ff5e601410bf56680a2e23d3b340dabb8b33",
+  "frame_sha256": "4dd2875df147a0020e99d0812af096e40170d847177025a71af0b598dec8887f",
+  "initial_to_final_png_change_percent": 0.566,
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "taint_flags": [
@@ -69,7 +69,7 @@
       "name": "Fictional status: welcome fictional-user",
       "x": 62.0,
       "y": 316.0,
-      "width": 330.0,
+      "width": 292.0,
       "height": 19.0
     }
   ]

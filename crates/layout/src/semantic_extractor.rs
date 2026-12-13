@@ -6,12 +6,13 @@ use crate::paint_order::{
     PaintStyle, PositionKind, OPAQUE_SURFACE_MIN_ALPHA,
 };
 use crate::style_parser::{
-    cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, text_size_estimate,
-    to_taffy_style, DisplayValue, PositionValue, ResolvedStyle,
+    cascaded_style, parse_stylesheets_with_diagnostics, resolve_style, to_taffy_style,
+    DisplayValue, PositionValue, ResolvedStyle,
 };
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
 };
+use compositor::raster::measure_text_width;
 use dom_css::CssDiagnostics;
 use dom_css::{Document, DomNodeId, NodeKind};
 use ipc_proto::types::{
@@ -125,8 +126,9 @@ fn attr_count(
 /// Intrinsic *content* size of the form controls in
 /// scope (ADR-0073), or `None` when the box sizes from
 /// its children / the legacy leaf default. Deterministic
-/// formula, using the same 0.55em text estimator as text
-/// leaves so layout and paint agree:
+/// formula: label text uses the kerned pinned-font
+/// measure (ADR-0078) so layout and paint agree;
+/// `size`/`cols` keep the 0.55em average-char width:
 ///
 /// - `button` (inline-level, empty): `0 x line-height`;
 ///   a button with text shrink-wraps that text through
@@ -180,7 +182,7 @@ fn form_control_intrinsic_content_size(
                             String::new()
                         }
                     });
-                    let (text_w, _) = text_size_estimate(&label, res.font_size_px);
+                    let text_w = measure_text_width(&label, res.font_size_px);
                     Some((text_w, line_h))
                 }
                 "hidden" | "checkbox" | "radio" => None,
@@ -758,8 +760,13 @@ impl SemanticExtractor {
             let Some(ctx) = context else {
                 return taffy::Size::ZERO;
             };
-            let (text_w, line_h) = text_size_estimate(&ctx.text, ctx.font_size_px);
-            let line_h = line_h / 1.25 * ctx.line_height_mult;
+            // Real pinned-font advances + pair kerning
+            // (ADR-0078), the same measure paint uses, so
+            // intrinsic text width matches Chromium within
+            // the oracle threshold instead of the old
+            // 0.55em average-char estimate.
+            let text_w = measure_text_width(&ctx.text, ctx.font_size_px);
+            let line_h = ctx.font_size_px * ctx.line_height_mult;
             let avail_w = known.width.or(match available.width {
                 taffy::AvailableSpace::Definite(w) => Some(w),
                 // Min-content width is the longest word:
@@ -770,21 +777,22 @@ impl SemanticExtractor {
                 taffy::AvailableSpace::MinContent => Some(
                     ctx.text
                         .split_whitespace()
-                        .map(|word| word.chars().count() as f32 * ctx.font_size_px * 0.55)
+                        .map(|word| measure_text_width(word, ctx.font_size_px))
                         .fold(0.0f32, f32::max),
                 ),
                 taffy::AvailableSpace::MaxContent => None,
             });
             match avail_w {
                 Some(w) if w > 0.0 && text_w > w => {
-                    // Greedy word wrap estimate, mirroring
-                    // the rasterizer's line breaking.
-                    let char_w = ctx.font_size_px * 0.55;
+                    // Greedy word wrap with the real kerned
+                    // measure, mirroring the rasterizer's
+                    // line breaking.
+                    let space_w = measure_text_width(" ", ctx.font_size_px);
                     let mut lines = 1.0f32;
                     let mut line_w = 0.0f32;
                     for word in ctx.text.split_whitespace() {
-                        let word_w = word.chars().count() as f32 * char_w;
-                        let sep = if line_w > 0.0 { char_w } else { 0.0 };
+                        let word_w = measure_text_width(word, ctx.font_size_px);
+                        let sep = if line_w > 0.0 { space_w } else { 0.0 };
                         if line_w > 0.0 && line_w + sep + word_w > w {
                             lines += 1.0;
                             line_w = word_w;
@@ -2062,12 +2070,13 @@ mod tests {
 
     #[test]
     fn form_control_intrinsic_sizing_is_deterministic() {
-        // UA font 13.333px, char 0.55em = 7.333px;
-        // taffy rounds layout to integer px, hence the
-        // 0.51 tolerance on the exact formula values.
+        // UA font 13.333px; size/cols char 0.55em =
+        // 7.333px, button label is the kerned pinned-font
+        // measure (ADR-0078). Taffy rounds layout to
+        // integer px, hence the 0.51 tolerance.
         // line-height 16.667px (ADR-0073 formulas).
         let button = control_box("<button>Pay</button>", SemanticRole::Button);
-        assert!((button.width - 36.0).abs() < 0.51, "button {button:?}");
+        assert!((button.width - 38.0).abs() < 0.51, "button {button:?}");
         assert!((button.height - 20.667).abs() < 0.51, "button {button:?}");
 
         let input10 = control_box(
@@ -2122,16 +2131,16 @@ mod tests {
         // Submit label sizes the control; absent value
         // defaults to "Submit".
         let submit = control_box("<input type=\"submit\" value=\"Go\">", SemanticRole::Button);
-        assert!((submit.width - 20.667).abs() < 0.51, "submit {submit:?}");
+        assert!((submit.width - 24.0).abs() < 0.51, "submit {submit:?}");
         let submit_default = control_box("<input type=\"submit\">", SemanticRole::Button);
         assert!(
-            (submit_default.width - 50.0).abs() < 0.51,
+            (submit_default.width - 53.0).abs() < 0.51,
             "submit default {submit_default:?}"
         );
 
         // Link shrink-wraps its text (16px inherited font).
         let link = control_box("<a href=\"/next\">Go</a>", SemanticRole::Link);
-        assert!((link.width - 17.6).abs() < 0.51, "link {link:?}");
+        assert!((link.width - 22.0).abs() < 0.51, "link {link:?}");
         assert!((link.height - 20.0).abs() < 0.51, "link {link:?}");
     }
 

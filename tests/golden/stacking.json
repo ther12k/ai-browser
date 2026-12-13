@@ -2,8 +2,8 @@
   "fixture": "stacking",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "2b0916497cf7ff5b31f8edc3b0c2615b9ff281865074cf6bdaaa3200aa2b1186",
-  "rgba_sha256": "1b71d55b6ac0237ed7fc1d34ea8d13f12ac6535bc936ac1f7a14a90716722d94",
+  "png_sha256": "a5ab70c7c3cf8be34df97c6f3250a3c26f5fca84c7a83dcb2b36f8483c4f2827",
+  "rgba_sha256": "537e5a65695d6366d07db1a1af982b41209ee001317e1c18e7a1f0ca63f8f2ff",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
