@@ -107,12 +107,17 @@ impl SemanticHistory {
     }
 
     pub fn diff_since(&self, since_epoch: DomEpoch) -> Result<SemanticDiff, DiffError> {
-        self.diff_since_observed(
+        // Legacy epoch-only path (bare-layout unit tests):
+        // unknown navigation on both sides is its whole
+        // contract. The observed path below refuses
+        // NavigationId(0) outright (Dot P3 on PR #93).
+        self.diff_since_inner(
             SnapshotEpochs {
                 dom: since_epoch,
                 layout: LayoutPaintEpoch(since_epoch.0),
             },
             NavigationId(0),
+            true,
         )
     }
 
@@ -128,12 +133,26 @@ impl SemanticHistory {
         since: SnapshotEpochs,
         since_navigation: NavigationId,
     ) -> Result<SemanticDiff, DiffError> {
+        self.diff_since_inner(since, since_navigation, false)
+    }
+
+    fn diff_since_inner(
+        &self,
+        since: SnapshotEpochs,
+        since_navigation: NavigationId,
+        allow_unknown_navigation: bool,
+    ) -> Result<SemanticDiff, DiffError> {
         let Some(latest) = self.ring.back() else {
             return Err(DiffError::EpochExpired {
                 oldest_available: DomEpoch(0),
             });
         };
-        if since_navigation != latest.navigation_id {
+        // Unknown identity never binds an observed diff
+        // (Dot P3 on PR #93): fall back to a full snapshot
+        // instead of matching NavigationId(0) == (0).
+        if (!allow_unknown_navigation && since_navigation == NavigationId(0))
+            || since_navigation != latest.navigation_id
+        {
             return Err(DiffError::NavigationChanged {
                 base: since_navigation,
                 current: latest.navigation_id,
@@ -151,7 +170,17 @@ impl SemanticHistory {
         let Some(base) = self
             .ring
             .iter()
-            .find(|e| e.snapshot.epoch == since.dom && e.layout_epoch == since.layout)
+            // The base ENTRY itself must belong to the
+            // claimed navigation (Dot P2-02 on PR #93):
+            // an epoch pair committed by a previous
+            // document (same-URL reload race) is not a
+            // valid base even when the latest entry and
+            // the claim agree on the new navigation.
+            .find(|e| {
+                e.navigation_id == since_navigation
+                    && e.snapshot.epoch == since.dom
+                    && e.layout_epoch == since.layout
+            })
         else {
             let oldest_available = self.ring.front().map_or(DomEpoch(0), |e| e.snapshot.epoch);
             return Err(DiffError::EpochExpired { oldest_available });
@@ -370,5 +399,74 @@ mod tests {
                 current: NavigationId(2),
             })
         );
+    }
+
+    #[test]
+    fn diff_since_observed_old_document_epoch_pair_refused() {
+        // Dot P2-02: same-URL reload race — the claimed
+        // base pair exists in the ring but was committed
+        // by the PREVIOUS document, while claim and
+        // latest agree on the new navigation. The old
+        // entry must not serve as the diff base.
+        let mut history = SemanticHistory::new(8);
+        history.commit_observed(snap(3, 0.0), LayoutPaintEpoch(5), NavigationId(1), vec![]);
+        history.commit_observed(snap(4, 0.0), LayoutPaintEpoch(6), NavigationId(2), vec![]);
+        assert!(matches!(
+            history.diff_since_observed(
+                SnapshotEpochs {
+                    dom: DomEpoch(3),
+                    layout: LayoutPaintEpoch(5)
+                },
+                NavigationId(2),
+            ),
+            Err(DiffError::EpochExpired { .. })
+        ));
+    }
+
+    #[test]
+    fn diff_since_observed_unknown_navigation_refused() {
+        // Dot P3: NavigationId(0) is unknown and must
+        // fail closed to a full snapshot, never match.
+        let mut history = SemanticHistory::new(8);
+        history.commit_observed(snap(3, 0.0), LayoutPaintEpoch(5), NavigationId(1), vec![]);
+        history.commit_observed(snap(4, 0.0), LayoutPaintEpoch(6), NavigationId(1), vec![]);
+        assert!(matches!(
+            history.diff_since_observed(
+                SnapshotEpochs {
+                    dom: DomEpoch(3),
+                    layout: LayoutPaintEpoch(5)
+                },
+                NavigationId(0),
+            ),
+            Err(DiffError::NavigationChanged {
+                base: NavigationId(0),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn diff_since_observed_readonly_removal_surfaces_update() {
+        // Losing readonly (field unlocks) is a diff
+        // update just like gaining it.
+        let mut history = SemanticHistory::new(8);
+        history.commit_observed(
+            snap(3, 0.0),
+            LayoutPaintEpoch(5),
+            NavigationId(1),
+            vec![AgentNodeId(1)],
+        );
+        history.commit_observed(snap(4, 0.0), LayoutPaintEpoch(6), NavigationId(1), vec![]);
+        let diff = history
+            .diff_since_observed(
+                SnapshotEpochs {
+                    dom: DomEpoch(3),
+                    layout: LayoutPaintEpoch(5),
+                },
+                NavigationId(1),
+            )
+            .expect("diff");
+        assert_eq!(diff.updated.len(), 1);
+        assert_eq!(diff.updated[0].id, AgentNodeId(1));
     }
 }

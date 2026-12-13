@@ -100,6 +100,26 @@ impl ObservedSnapshot {
     }
 }
 
+/// One observation envelope (ADR-0075, Dot P2-01 on
+/// PR #93): the snapshot and the navigation identity it
+/// was extracted under, taken from the SAME renderer
+/// response. Callers must never pair a snapshot with a
+/// navigation id re-read afterwards — a same-URL reload
+/// landing between the two reads would bind the old
+/// document's nodes to the new navigation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationEnvelope {
+    pub observed: ObservedSnapshot,
+    pub navigation_id: NavigationId,
+}
+
+impl std::ops::Deref for ObservationEnvelope {
+    type Target = ObservedSnapshot;
+    fn deref(&self) -> &ObservedSnapshot {
+        &self.observed
+    }
+}
+
 impl std::ops::Deref for ObservedSnapshot {
     type Target = SemanticSnapshot;
 

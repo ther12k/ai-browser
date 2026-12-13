@@ -28,8 +28,8 @@ use ipc_proto::messages::{
     ShellToRenderer,
 };
 use ipc_proto::types::{
-    DomEpoch, LayoutPaintEpoch, NavigationId, ObservedSnapshot, RequestId, SemanticDiff,
-    SemanticSnapshot, SnapshotEpochs, TabId, TaintedText,
+    DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
+    SemanticDiff, SemanticSnapshot, SnapshotEpochs, TabId, TaintedText,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -154,11 +154,6 @@ pub struct GatedTabClient {
     /// of registering a waiter that can never be resolved (Task 07 gap:
     /// a dead renderer previously left pending RPCs hanging).
     disconnected: Arc<AtomicBool>,
-    /// Current navigation identity (ADR-0075), updated by
-    /// the reader before it resolves the RPC that carried
-    /// it, so a snapshot caller can bind its observation
-    /// to exactly one document generation.
-    navigation_id: Arc<AtomicU64>,
     /// Bound on awaiting a single RPC response. On expiry the waiter is
     /// removed from `pending` (no leak) and the caller gets a timeout
     /// error; the client stays usable — a timeout is not a disconnect.
@@ -233,8 +228,6 @@ impl GatedTabClient {
         let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
-        let navigation_id = Arc::new(AtomicU64::new(0));
-        let reader_navigation_id = Arc::clone(&navigation_id);
         let reader_pending = Arc::clone(&pending);
         let reader_snapshot_tx = snapshot_tx.clone();
         let reader_push_tx = push_tx.clone();
@@ -246,7 +239,6 @@ impl GatedTabClient {
                 reader_snapshot_tx,
                 reader_push_tx,
                 reader_disconnected,
-                reader_navigation_id,
             )
             .await;
         });
@@ -261,7 +253,6 @@ impl GatedTabClient {
             modal_tx,
             shm_dir: None,
             disconnected,
-            navigation_id,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
     }
@@ -534,7 +525,10 @@ impl GatedTabClient {
     /// after traversing, or immediately with the current document at
     /// a history bound / on a non-HTTP URL — so this never hangs on a
     /// no-op traversal.
-    async fn navigate_history(&self, payload: ShellToRenderer) -> Result<ObservedSnapshot, String> {
+    async fn navigate_history(
+        &self,
+        payload: ShellToRenderer,
+    ) -> Result<ObservationEnvelope, String> {
         match self.send_request(payload).await? {
             RendererToShell::NavigationCommitted { .. } => self.snapshot(false).await,
             other => Err(format!(
@@ -544,19 +538,19 @@ impl GatedTabClient {
     }
 
     /// Go back one entry in the tab's session history.
-    pub async fn go_back(&self) -> Result<ObservedSnapshot, String> {
+    pub async fn go_back(&self) -> Result<ObservationEnvelope, String> {
         self.navigate_history(ShellToRenderer::GoBack).await
     }
 
     /// Go forward one entry in the tab's session history.
-    pub async fn go_forward(&self) -> Result<ObservedSnapshot, String> {
+    pub async fn go_forward(&self) -> Result<ObservationEnvelope, String> {
         self.navigate_history(ShellToRenderer::GoForward).await
     }
 
     /// Re-fetch the current document. `bypass_cache` is accepted for
     /// API compatibility; the renderer holds no cache, so it is
     /// ignored there.
-    pub async fn reload(&self, bypass_cache: bool) -> Result<ObservedSnapshot, String> {
+    pub async fn reload(&self, bypass_cache: bool) -> Result<ObservationEnvelope, String> {
         self.navigate_history(ShellToRenderer::Reload { bypass_cache })
             .await
     }
@@ -619,7 +613,6 @@ async fn reader_loop(
     snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
-    navigation_id: Arc<AtomicU64>,
 ) {
     loop {
         let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
@@ -639,11 +632,7 @@ async fn reader_loop(
         // Keep the live snapshot current for zero-TOCTOU dispatch, even for
         // messages that are also RPC responses.
         match &msg {
-            RendererToShell::SemanticTree {
-                observed,
-                navigation_id: nav,
-            } => {
-                navigation_id.store(nav.0, Ordering::Release);
+            RendererToShell::SemanticTree { observed, .. } => {
                 publish_observed(&snapshot_tx, observed.clone());
             }
             RendererToShell::DomEpochAdvanced {
@@ -669,9 +658,8 @@ async fn reader_loop(
                 title,
                 epoch,
                 layout_epoch,
-                navigation_id: nav,
+                ..
             } => {
-                navigation_id.store(nav.0, Ordering::Release);
                 invalidate_observed(
                     &snapshot_tx,
                     *epoch,
@@ -713,10 +701,6 @@ impl SubagentTabHandle for GatedTabClient {
         self.tab_id
     }
 
-    fn navigation_id(&self) -> NavigationId {
-        NavigationId(self.navigation_id.load(Ordering::Acquire))
-    }
-
     /// Ask the renderer for the `SemanticDiff` since `since_epoch`.
     /// The outer `Err` is a transport/RPC failure; the inner `Err`
     /// (`DiffError::EpochExpired`) means the ring evicted that epoch
@@ -751,7 +735,7 @@ impl SubagentTabHandle for GatedTabClient {
         }
     }
 
-    async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String> {
+    async fn snapshot(&self, viewport_only: bool) -> Result<ObservationEnvelope, String> {
         match self
             .send_request(ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -764,7 +748,17 @@ impl SubagentTabHandle for GatedTabClient {
             // resolving the RPC (Dot P2-02); republishing here
             // could roll the live pair back behind a push that
             // arrived in between.
-            RendererToShell::SemanticTree { observed, .. } => Ok(observed),
+            // Snapshot and navigation identity come from
+            // this one response (Dot P2-01 on PR #93): no
+            // separate re-read can pair old nodes with a
+            // newer same-URL reload.
+            RendererToShell::SemanticTree {
+                observed,
+                navigation_id,
+            } => Ok(ObservationEnvelope {
+                observed,
+                navigation_id,
+            }),
             other => Err(format!(
                 "unexpected IPC response to GetSemanticTree: {other:?}"
             )),
@@ -865,7 +859,7 @@ impl SubagentTabHandle for GatedTabClient {
         &self,
         policy: &mut PolicyEngine,
         url: &str,
-    ) -> Result<ObservedSnapshot, String> {
+    ) -> Result<ObservationEnvelope, String> {
         // Capture the dispatcher-approved message; it is only written to the
         // wire after dispatch returns Ok (denied/rejected => never sent).
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
@@ -900,7 +894,7 @@ impl SubagentTabHandle for GatedTabClient {
         policy: &mut PolicyEngine,
         expected: SnapshotEpochs,
         action: AgentAction,
-    ) -> Result<ObservedSnapshot, String> {
+    ) -> Result<ObservationEnvelope, String> {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();

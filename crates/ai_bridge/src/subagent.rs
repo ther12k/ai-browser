@@ -1,6 +1,6 @@
 use ipc_proto::messages::{AgentAction, DiffError};
 use ipc_proto::types::{
-    DomEpoch, NavigationId, ObservedSnapshot, SemanticDiff, SnapshotEpochs, TabId,
+    DomEpoch, NavigationId, ObservationEnvelope, SemanticDiff, SnapshotEpochs, TabId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,14 +105,11 @@ pub struct SubagentArtifact {
 #[async_trait::async_trait]
 pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
-    /// Navigation identity of the latest observation
-    /// (ADR-0075); unknown (`NavigationId(0)`) for handles
-    /// that cannot name one, which fails diff binding
-    /// closed to a full snapshot.
-    fn navigation_id(&self) -> NavigationId {
-        NavigationId(0)
-    }
-    async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String>;
+    /// Snapshot + navigation identity as ONE envelope
+    /// from a single renderer response (Dot P2-01 on
+    /// PR #93); there is deliberately no separate
+    /// navigation re-read on this trait.
+    async fn snapshot(&self, viewport_only: bool) -> Result<ObservationEnvelope, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
     /// Diff from the observation at `since`; the returned
     /// pair is where the diff lands and must equal the pair
@@ -134,13 +131,13 @@ pub trait SubagentTabHandle: Send + Sync {
         &self,
         policy: &mut PolicyEngine,
         url: &str,
-    ) -> Result<ObservedSnapshot, String>;
+    ) -> Result<ObservationEnvelope, String>;
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
         expected: SnapshotEpochs,
         action: AgentAction,
-    ) -> Result<ObservedSnapshot, String>;
+    ) -> Result<ObservationEnvelope, String>;
 }
 
 /// A diff may be framed only when it is bound to the exact
@@ -162,7 +159,8 @@ fn diff_matches_observation(
     // Same navigation end to end (ADR-0075): a same-URL
     // reload reallocates node ids, so its diff can never
     // be framed against the previous document.
-    prev_navigation == current_navigation
+    prev_navigation != NavigationId(0)
+        && prev_navigation == current_navigation
         && destination_navigation == current_navigation
         && diff.base_epoch == prev.dom
         && diff.new_epoch == current.dom
@@ -347,7 +345,7 @@ impl BrowserSubagent {
             // predicts the post-push, post-trim state and falls back
             // to a full snapshot in the same turn the reference
             // would be trimmed.
-            let current_navigation = tab.navigation_id();
+            let current_navigation = current_snap.navigation_id;
             let (observation, is_snapshot) = match &last_observed {
                 Some((prev_epochs, prev_url, prev_navigation))
                     if *prev_url == current_snap.url
@@ -580,7 +578,7 @@ impl BrowserSubagent {
     async fn await_if_user_taken_over(
         &mut self,
         tab: &dyn SubagentTabHandle,
-        current_snap: &mut ObservedSnapshot,
+        current_snap: &mut ObservationEnvelope,
     ) -> Result<(), SubagentStatus> {
         let mut paused_once = false;
         loop {
@@ -957,6 +955,29 @@ mod tests {
             &wrong_base,
             current,
             NavigationId(1)
+        ));
+        // Same-URL reload race (Dot P3 on PR #93): URL
+        // and epochs line up but the navigation changed,
+        // so the diff must not be framed.
+        assert!(!diff_matches_observation(
+            prev,
+            NavigationId(1),
+            current,
+            NavigationId(2),
+            &diff,
+            current,
+            NavigationId(2)
+        ));
+        // Unknown identity never binds (Dot P3): 0 == 0
+        // is not a match, fall back to a full snapshot.
+        assert!(!diff_matches_observation(
+            prev,
+            NavigationId(0),
+            current,
+            NavigationId(0),
+            &diff,
+            current,
+            NavigationId(0)
         ));
     }
 }

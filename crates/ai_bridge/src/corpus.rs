@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use ipc_proto::messages::{AgentAction, MouseButton};
-use ipc_proto::types::{ObservedSnapshot, SemanticNode, SemanticRole, TabId};
+use ipc_proto::types::{ObservationEnvelope, ObservedSnapshot, SemanticNode, SemanticRole, TabId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2118,7 +2118,7 @@ fn outcome_name(outcome: ExpectedOutcome) -> &'static str {
 /// including that a confirmation modal fired exactly
 /// when the step declared one.
 fn verify_action_result(
-    result: &Result<ObservedSnapshot, String>,
+    result: &Result<ObservationEnvelope, String>,
     expect: &StepExpect,
     confirm: Option<ConfirmMode>,
     prompts_before: usize,
