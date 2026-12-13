@@ -333,13 +333,12 @@ fn submit_excludes_password_inputs_from_query() {
 }
 
 #[test]
-fn submit_post_form_does_not_navigate() {
-    // Review 1/3 on PR #4: a form asking for POST must never be
-    // sent as a GET — its field values would leak into the URL
-    // and history. POST submission is unsupported, so the form
-    // does not submit at all: no navigation, no query string.
-    // The onsubmit handler still runs (it is a script handler,
-    // not the submission itself).
+fn submit_post_form_reports_post_not_navigation() {
+    // ADR-0085 (supersedes Review 1/3 on PR #4): a POST
+    // form submits as a real POST — reported as a form
+    // post with the encoded body, never as a GET
+    // navigation whose URL would leak field values
+    // into history. The onsubmit handler still runs.
     let mut doc = doc_with(
         "<html><body>\
          <form id=\"f\" action=\"/results\" method=\"post\" onsubmit=\"document.getElementById('flag').setText('submitted')\">\
@@ -356,20 +355,25 @@ fn submit_post_form_does_not_navigate() {
         .expect("submit dispatch must succeed");
     assert_eq!(
         report.requested_navigation, None,
-        "POST form must not navigate anywhere, and its values must not appear in a URL"
+        "POST form must not navigate as GET; its values must not appear in a URL"
     );
+    let post = report
+        .requested_form_post
+        .expect("POST submission reported");
+    assert_eq!(post.destination, "/results");
+    assert_eq!(post.body.as_deref(), Some("q=rust"));
     let flag = doc.get_element_by_id("flag").expect("flag node exists");
     assert_eq!(
         doc.inner_text(flag),
         "submitted",
-        "onsubmit handler must still run even though the POST does not submit"
+        "onsubmit handler must still run before the POST submission"
     );
 }
 
 #[test]
 fn submit_post_method_is_case_insensitive() {
     // HTML enumerated attributes are ASCII case-insensitive:
-    // method="POST" is a POST form too.
+    // method="POST" is a POST form too (ADR-0085).
     let mut doc = doc_with(
         "<html><body>\
          <form action=\"/results\" method=\"POST\">\
@@ -388,16 +392,25 @@ fn submit_post_method_is_case_insensitive() {
         report.requested_navigation, None,
         "method=\"POST\" must not submit as GET either"
     );
+    assert_eq!(
+        report
+            .requested_form_post
+            .expect("POST submission reported")
+            .body
+            .as_deref(),
+        Some("q=rust")
+    );
 }
 
 #[test]
 fn submit_invalid_method_defaults_to_get() {
     // Per HTML, an absent or invalid method value submits as
-    // GET — only an explicit (case-insensitive) "post" is held
-    // back.
+    // GET. method="dialog" is the exception (ADR-0085):
+    // it closes a dialog, never navigates, so it submits
+    // nothing here.
     let mut doc = doc_with(
         "<html><body>\
-         <form action=\"/results\" method=\"dialog\">\
+         <form action=\"/results\" method=\"carrier-pigeon\">\
          <input id=\"q\" name=\"q\" value=\"rust\">\
          </form></body></html>",
     );
@@ -414,6 +427,50 @@ fn submit_invalid_method_defaults_to_get() {
         Some("/results?q=rust"),
         "an invalid method value must fall back to GET submission"
     );
+    let mut doc = doc_with(
+        "<html><body>\
+         <form action=\"/results\" method=\"dialog\">\
+         <input id=\"q\" name=\"q\" value=\"rust\">\
+         </form></body></html>",
+    );
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q input has an agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch must succeed");
+    assert_eq!(report.requested_navigation, None, "dialog never navigates");
+    assert_eq!(report.requested_form_post, None, "dialog never posts");
+}
+
+#[test]
+fn submit_unsupported_enctype_and_submitter_override_refused() {
+    // ADR-0085 fail-safe: multipart POST and a
+    // submitter carrying formaction/formmethod
+    // overrides report no submission at all — never
+    // a wrong-format send, never the form's own
+    // action substituted for the override.
+    for html in [
+        "<html><body><form action=\"/results\" method=\"post\" enctype=\"multipart/form-data\">\
+         <input id=\"q\" name=\"q\" value=\"rust\"></form></body></html>",
+        "<html><body><form action=\"/results\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"rust\" formaction=\"/elsewhere\"></form></body></html>",
+        "<html><body><form action=\"/results\">\
+         <input id=\"q\" name=\"q\" value=\"rust\" formmethod=\"post\"></form></body></html>",
+    ] {
+        let mut doc = doc_with(html);
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(report.requested_navigation, None, "{html}");
+        assert_eq!(report.requested_form_post, None, "{html}");
+    }
 }
 
 #[test]

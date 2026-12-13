@@ -59,6 +59,13 @@ pub enum RiskReason {
     SuspectedUrlExfiltration {
         query_len: usize,
     },
+    /// Cross-origin POST body over the unconfirmed
+    /// limit (ADR-0085): the body is the payload a
+    /// long GET query would be, so it confirms the
+    /// same way, with its exact encoded length.
+    SuspectedFormDataExfiltration {
+        body_len: usize,
+    },
     SensitiveTextPayload,
     OpaqueCanvasInteraction,
     PartiallyOccludedTarget,
@@ -80,6 +87,19 @@ pub enum PolicyViolation {
     /// fetch time for JS/form/redirect navigation.
     #[error("restricted offline session: navigation leaves the fixture origin")]
     RestrictedOrigin,
+    /// Encoded POST body over the hard cap
+    /// (ADR-0085): refused before IPC, no
+    /// confirmation can approve it, and the renderer
+    /// and net client enforce the same cap again.
+    /// Lengths only — no field values in the error.
+    #[error("form POST body {body_len} bytes exceeds the {max} byte cap")]
+    FormBodyTooLarge { body_len: usize, max: usize },
+    /// Page-authored form action carrying userinfo
+    /// (ADR-0085): credentials embedded by the page
+    /// must never ride a submission, same-origin or
+    /// not. No URL rides the error.
+    #[error("form destination URL must not carry userinfo")]
+    UserinfoInFormDestination,
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
     /// `TypeText` into a readonly input/textarea
@@ -193,6 +213,7 @@ pub struct PolicyEngine {
 struct SnapshotSidecars<'a> {
     readonly_nodes: &'a [AgentNodeId],
     form_actions: &'a [(AgentNodeId, TaintedText)],
+    form_post_bodies: &'a [(AgentNodeId, usize)],
     link_destinations: &'a [(AgentNodeId, TaintedText)],
 }
 
@@ -311,6 +332,87 @@ impl PolicyEngine {
         let dest = base.join(raw_destination).ok()?;
         let from_origin = base.origin().ascii_serialization();
         self.destination_gate(&dest, Some(&from_origin), reasons)
+    }
+
+    /// Gate one form submission (ADR-0082/0085):
+    /// the destination passes the full destination
+    /// gate, and a POST body is sized exactly —
+    /// over the hard cap hard-denies, cross-origin
+    /// over the unconfirmed limit confirms as
+    /// suspected form-data exfiltration. `typed`
+    /// is the `TypeText` payload about to land in
+    /// the submitting field: the sidecar was built
+    /// from the snapshot value, so the final body/
+    /// query is bounded by snapshot + encoded typed
+    /// text (an upper bound both ways, Dot #107
+    /// loop2 P2); the hard cap denies on the proven
+    /// lower bound so `clear_first` replacing a
+    /// large value is not falsely refused — the
+    /// renderer re-checks the exact identity and
+    /// the net client the exact body before sending.
+    fn form_submission_gate(
+        &self,
+        snapshot_url: &str,
+        destination: &str,
+        post_body_len: Option<usize>,
+        typed: Option<(&str, bool)>,
+        reasons: &mut Vec<RiskReason>,
+    ) -> Option<PolicyViolation> {
+        if let Ok(dest) = Url::parse(snapshot_url).and_then(|base| base.join(destination)) {
+            if !dest.username().is_empty() || dest.password().is_some() {
+                return Some(PolicyViolation::UserinfoInFormDestination);
+            }
+        }
+        if let Some(violation) = self.page_destination_gate(snapshot_url, destination, reasons) {
+            return Some(violation);
+        }
+        let cross_origin = Url::parse(snapshot_url)
+            .and_then(|base| {
+                let from = base.origin().ascii_serialization();
+                base.join(destination)
+                    .map(|dest| (from, dest.origin().ascii_serialization()))
+            })
+            .is_ok_and(|(from, to)| from != to && !self.policy.allowed_origins.contains(&to));
+        match post_body_len {
+            Some(body_len) => {
+                let typed_len = typed.map_or(0, |(text, _)| form_urlencode_len(text));
+                let clear_first = typed.is_some_and(|(_, clear)| clear);
+                let upper = body_len + typed_len;
+                let lower = if clear_first { typed_len } else { upper };
+                if lower > ipc_proto::types::MAX_FORM_POST_BODY_BYTES {
+                    return Some(PolicyViolation::FormBodyTooLarge {
+                        body_len: lower,
+                        max: ipc_proto::types::MAX_FORM_POST_BODY_BYTES,
+                    });
+                }
+                if cross_origin && upper > self.policy.max_unconfirmed_query_len {
+                    reasons.push(RiskReason::SuspectedFormDataExfiltration { body_len: upper });
+                }
+            }
+            None => {
+                // GET: bound the final query the typed
+                // value will produce, as before.
+                if let Some((text, _)) = typed {
+                    if cross_origin
+                        && !reasons
+                            .iter()
+                            .any(|r| matches!(r, RiskReason::SuspectedUrlExfiltration { .. }))
+                    {
+                        if let Ok(dest) = Url::parse(snapshot_url).and_then(|b| b.join(destination))
+                        {
+                            let final_query_len =
+                                dest.query().map_or(0, str::len) + form_urlencode_len(text);
+                            if final_query_len > self.policy.max_unconfirmed_query_len {
+                                reasons.push(RiskReason::SuspectedUrlExfiltration {
+                                    query_len: final_query_len,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn evaluate_navigate(
@@ -443,6 +545,7 @@ impl PolicyEngine {
             SnapshotSidecars {
                 readonly_nodes: &[],
                 form_actions: &[],
+                form_post_bodies: &[],
                 link_destinations: &[],
             },
         )
@@ -479,6 +582,7 @@ impl PolicyEngine {
             SnapshotSidecars {
                 readonly_nodes: &observed.readonly_nodes,
                 form_actions: &observed.form_actions,
+                form_post_bodies: &observed.form_post_bodies,
                 link_destinations: &observed.link_destinations,
             },
         )
@@ -495,15 +599,24 @@ impl PolicyEngine {
         let SnapshotSidecars {
             readonly_nodes,
             form_actions,
+            form_post_bodies,
             link_destinations,
         } = sidecars;
-        // ADR-0082 sidecar lookup: the GET destination
-        // this node would submit to, if any.
+        // ADR-0082/0085 sidecar lookups: the
+        // destination this node would submit to, and
+        // its encoded POST body length when the form
+        // submits as POST.
         let form_action_for = |id: AgentNodeId| {
             form_actions
                 .iter()
                 .find(|(node_id, _)| *node_id == id)
                 .map(|(_, action)| action)
+        };
+        let form_post_body_for = |id: AgentNodeId| {
+            form_post_bodies
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .map(|(_, body_len)| *body_len)
         };
         // Dot #107 loop1 P2: the WHOLE href for policy;
         // the snapshot `href` is 512-char-truncated for
@@ -572,9 +685,11 @@ impl PolicyEngine {
                         SemanticRole::TextInput { .. } => {
                             reasons.push(RiskReason::FormSubmission);
                             if let Some(action) = form_action_for(node.id) {
-                                if let Some(violation) = self.page_destination_gate(
+                                if let Some(violation) = self.form_submission_gate(
                                     &snapshot.url,
                                     action.as_untrusted_str(),
+                                    form_post_body_for(node.id),
+                                    None,
                                     &mut reasons,
                                 ) {
                                     return PolicyDecision::HardDeny(violation);
@@ -600,9 +715,11 @@ impl PolicyEngine {
                                 reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
                             }
                             if let Some(action) = form_action_for(node.id) {
-                                if let Some(violation) = self.page_destination_gate(
+                                if let Some(violation) = self.form_submission_gate(
                                     &snapshot.url,
                                     action.as_untrusted_str(),
+                                    form_post_body_for(node.id),
+                                    None,
                                     &mut reasons,
                                 ) {
                                     return PolicyDecision::HardDeny(violation);
@@ -762,18 +879,21 @@ impl PolicyEngine {
                     }
                 }
                 // Clicking a submit control is a form
-                // submission (ADR-0082): the snapshot now
-                // names the GET destination, so it
-                // confirms like Enter/TypeText+Enter and
-                // passes the same destination gate — a
-                // neutrally labelled submit button must
-                // not auto-allow a cross-origin or
-                // blocked-origin submission.
+                // submission (ADR-0082/0085): the
+                // snapshot names the destination (and
+                // POST body length), so it confirms
+                // like Enter/TypeText+Enter and passes
+                // the same gate — a neutrally labelled
+                // submit button must not auto-allow a
+                // cross-origin, blocked-origin, or
+                // over-cap submission.
                 if let Some(action) = form_action_for(node.id) {
                     reasons.push(RiskReason::FormSubmission);
-                    if let Some(violation) = self.page_destination_gate(
+                    if let Some(violation) = self.form_submission_gate(
                         &snapshot.url,
                         action.as_untrusted_str(),
+                        form_post_body_for(node.id),
+                        None,
                         &mut reasons,
                     ) {
                         return PolicyDecision::HardDeny(violation);
@@ -781,50 +901,22 @@ impl PolicyEngine {
                 }
             }
             AgentAction::TypeText {
-                text, press_enter, ..
+                text,
+                press_enter,
+                clear_first,
+                ..
             } => {
                 if *press_enter {
                     reasons.push(RiskReason::FormSubmission);
                     if let Some(action) = form_action_for(node.id) {
-                        if let Some(violation) = self.page_destination_gate(
+                        if let Some(violation) = self.form_submission_gate(
                             &snapshot.url,
                             action.as_untrusted_str(),
+                            form_post_body_for(node.id),
+                            Some((text, *clear_first)),
                             &mut reasons,
                         ) {
                             return PolicyDecision::HardDeny(violation);
-                        }
-                        // Dot #107 loop2 P2: the sidecar URL
-                        // was built from the snapshot value;
-                        // the renderer submits the NEW value
-                        // (append, or replace with
-                        // clear_first). Bound the final query
-                        // by snapshot query + encoded typed
-                        // text (an upper bound both ways) so
-                        // a value that only crosses the
-                        // exfiltration threshold after typing
-                        // + encoding still confirms.
-                        if !reasons
-                            .iter()
-                            .any(|r| matches!(r, RiskReason::SuspectedUrlExfiltration { .. }))
-                        {
-                            if let (Ok(base), Ok(dest)) = (
-                                Url::parse(&snapshot.url),
-                                Url::parse(&snapshot.url)
-                                    .and_then(|b| b.join(action.as_untrusted_str())),
-                            ) {
-                                let to_origin = dest.origin().ascii_serialization();
-                                let cross_origin = base.origin().ascii_serialization() != to_origin
-                                    && !self.policy.allowed_origins.contains(&to_origin);
-                                let final_query_len =
-                                    dest.query().map_or(0, str::len) + form_urlencode_len(text);
-                                if cross_origin
-                                    && final_query_len > self.policy.max_unconfirmed_query_len
-                                {
-                                    reasons.push(RiskReason::SuspectedUrlExfiltration {
-                                        query_len: final_query_len,
-                                    });
-                                }
-                            }
                         }
                     }
                 }
@@ -1371,6 +1463,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
         }
     }
@@ -1810,6 +1903,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
         }
     }
@@ -1915,6 +2009,123 @@ mod tests {
             PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
                 "https://blocked.test".to_string()
             ))
+        );
+    }
+
+    fn observed_with_post_form(
+        node: SemanticNode,
+        action: &str,
+        body_len: usize,
+    ) -> ObservedSnapshot {
+        let mut observed = observed_with_form(node, action);
+        observed.form_post_bodies = vec![(AgentNodeId(1), body_len)];
+        observed
+    }
+
+    #[test]
+    fn form_post_cross_origin_blocked_oversize_and_userinfo_gated() {
+        // ADR-0085: POST confirms as a form submission
+        // even same-origin and neutrally labelled;
+        // cross-origin adds cross-origin + body
+        // exfiltration reasons past the unconfirmed
+        // limit; blocked origin, over-cap body, and
+        // userinfo action hard-deny before IPC.
+        let click = AgentAction::Click {
+            node_id: AgentNodeId(1),
+            button: MouseButton::Left,
+        };
+        let submit = || {
+            let mut node = node(true, VisibilityState::Visible);
+            node.role = SemanticRole::Button;
+            node.name = TaintedText::from_untrusted("Go".to_string());
+            node
+        };
+        // Same-origin small POST: confirmation with
+        // exactly the FormSubmission reason.
+        let snap = observed_with_post_form(submit(), "/collect", 12);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(epochs(), &click, &snap) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert_eq!(req.reasons, vec![RiskReason::FormSubmission], "{req:?}");
+            }
+            other => panic!("same-origin POST must confirm, got {other:?}"),
+        }
+        // Cross-origin POST with a body past the
+        // unconfirmed limit: all three reasons.
+        let snap = observed_with_post_form(submit(), "https://other.test/collect", 300);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(epochs(), &click, &snap) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+                assert!(
+                    req.reasons
+                        .iter()
+                        .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                    "{req:?}"
+                );
+                assert!(
+                    req.reasons
+                        .contains(&RiskReason::SuspectedFormDataExfiltration { body_len: 300 }),
+                    "{req:?}"
+                );
+            }
+            other => panic!("cross-origin POST must confirm, got {other:?}"),
+        }
+        // Blocked origin hard-denies.
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://blocked.test".to_string());
+        let snap = observed_with_post_form(submit(), "https://blocked.test/collect", 12);
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_action_epochs(epochs(), &click, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                "https://blocked.test".to_string()
+            ))
+        );
+        // Over-cap body hard-denies, same-origin too.
+        let over = ipc_proto::types::MAX_FORM_POST_BODY_BYTES + 1;
+        let snap = observed_with_post_form(submit(), "/collect", over);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(epochs(), &click, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge {
+                body_len: over,
+                max: ipc_proto::types::MAX_FORM_POST_BODY_BYTES,
+            })
+        );
+        // Userinfo in the action hard-denies even
+        // same-origin.
+        let snap = observed_with_post_form(submit(), "https://user@example.test/collect", 12);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(epochs(), &click, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::UserinfoInFormDestination)
+        );
+        // TypeText+Enter into a POST field: typed text
+        // that pushes the body over the cap hard-denies
+        // on the proven bound.
+        let mut input = node(true, VisibilityState::Visible);
+        input.role = SemanticRole::TextInput { is_password: false };
+        let snap = observed_with_post_form(input, "/collect", 12);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        let decision = engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::TypeText {
+                node_id: AgentNodeId(1),
+                text: "x".repeat(ipc_proto::types::MAX_FORM_POST_BODY_BYTES),
+                clear_first: false,
+                press_enter: true,
+            },
+            &snap,
+        );
+        assert!(
+            matches!(
+                decision,
+                PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge { .. })
+            ),
+            "typed oversize must hard-deny, got {decision:?}"
         );
     }
 

@@ -2313,3 +2313,84 @@ fn form_submission_url_appends_encoded_fields_before_fragment() {
     assert_eq!(url("c"), None, "POST never submits as GET");
     assert_eq!(url("d"), None, "action-less form does not navigate");
 }
+
+#[test]
+fn form_submission_post_urlencoded_body_exact_encoding() {
+    // ADR-0085: POST body from the shared collector,
+    // urlencoded exactly — space to +, reserved and
+    // unicode percent-encoded UTF-8, empty value as
+    // name=, select absent-vs-empty preserved,
+    // password/disabled/unchecked excluded.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body><form id=\"f\" action=\"/collect?src=ad\" method=\"POST\">\
+         <input name=\"q\" value=\"a b&amp;c=d\">\
+         <input name=\"uni\" value=\"é\">\
+         <input name=\"empty\" value=\"\">\
+         <select name=\"none\"><option value=\"x\" disabled>X</option></select>\
+         <select name=\"blank\"><option value=\"\">None</option></select>\
+         <input type=\"password\" name=\"pw\" value=\"secret\">\
+         <input name=\"off\" value=\"1\" disabled>\
+         <input type=\"checkbox\" name=\"unchecked\" value=\"1\">\
+         <input type=\"checkbox\" name=\"checked\" value=\"yes\" checked>\
+         </form></body></html>",
+    );
+    let submission = doc
+        .form_submission(doc.get_element_by_id("f").expect("form"))
+        .expect("POST submission");
+    assert_eq!(submission.method, crate::FormMethod::Post);
+    assert_eq!(submission.destination, "/collect?src=ad");
+    assert_eq!(
+        submission.body.as_deref(),
+        Some("q=a+b%26c%3Dd&uni=%C3%A9&empty=&blank=&checked=yes")
+    );
+    assert_eq!(submission.body_len, submission.body.expect("body").len());
+}
+
+#[test]
+fn form_submission_unsupported_enctype_and_dialog_refused() {
+    // ADR-0085 fail-safe: multipart/text-plain/unknown
+    // enctypes and method=dialog produce no submission
+    // at all; the explicit urlencoded spelling (any
+    // case, padded) submits.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"a\" action=\"/x\" method=\"post\" enctype=\"multipart/form-data\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"b\" action=\"/x\" method=\"post\" enctype=\"text/plain\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"c\" action=\"/x\" method=\"post\" enctype=\"application/json\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"d\" action=\"/x\" method=\"dialog\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"e\" action=\"/x\" method=\"post\" enctype=\" Application/X-Www-Form-Urlencoded \"><input name=\"q\" value=\"1\"></form>\
+         </body></html>",
+    );
+    let submission = |id: &str| doc.form_submission(doc.get_element_by_id(id).expect("form"));
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(submission(id), None, "form {id} must not submit");
+    }
+    assert_eq!(
+        submission("e").expect("urlencoded submits").body.as_deref(),
+        Some("q=1")
+    );
+}
+
+#[test]
+fn form_submission_oversize_post_body_withheld_with_exact_len() {
+    // ADR-0085 cap: an over-cap body is withheld
+    // (body None, nothing sendable) while the exact
+    // encoded length still rides for policy to deny.
+    let big = "x".repeat(ipc_proto::types::MAX_FORM_POST_BODY_BYTES);
+    let html = format!(
+        "<html><body><form id=\"f\" action=\"/x\" method=\"post\">\
+         <input name=\"q\" value=\"{big}\"></form></body></html>"
+    );
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    let submission = doc
+        .form_submission(doc.get_element_by_id("f").expect("form"))
+        .expect("submission shape");
+    assert_eq!(submission.body, None, "over-cap body must be withheld");
+    assert_eq!(
+        submission.body_len,
+        ipc_proto::types::MAX_FORM_POST_BODY_BYTES + 2,
+        "q= plus the value, exact"
+    );
+}

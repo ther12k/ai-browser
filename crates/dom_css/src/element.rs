@@ -40,6 +40,52 @@ fn form_urlencode(component: &str) -> String {
     out
 }
 
+/// Encoded length of one component under
+/// [`form_urlencode`], without building the string:
+/// policy and the body cap measure exact sizes of
+/// values they must not copy around.
+fn form_urlencode_len(component: &str) -> usize {
+    component
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' | b' ' => 1,
+            _ => 3,
+        })
+        .sum()
+}
+
+/// How a form submits (ADR-0085). `method=dialog`
+/// and unsupported POST enctypes never reach this
+/// enum: they produce no submission at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormMethod {
+    Get,
+    Post,
+}
+
+/// The exact submission a form would make right
+/// now (ADR-0085): the ONE builder policy
+/// evaluates, layout exposes in the sidecars, and
+/// `js_runtime` reports for the renderer to send,
+/// so the three can never disagree. For GET,
+/// `destination` is the final URL with the encoded
+/// fields in its query and `body` is `None`. For
+/// POST, `destination` is the bare `action`,
+/// `body_len` is the exact encoded body length,
+/// and `body` carries the encoded
+/// `application/x-www-form-urlencoded` payload —
+/// or `None` when it exceeds
+/// `ipc_proto::types::MAX_FORM_POST_BODY_BYTES`,
+/// in which case nothing may be sent (the length
+/// still rides so policy can hard-deny by name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormSubmission {
+    pub destination: String,
+    pub method: FormMethod,
+    pub body: Option<String>,
+    pub body_len: usize,
+}
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -933,52 +979,111 @@ impl Document {
         entries
     }
 
-    /// The exact GET submission destination for a form
-    /// (Dot #107 loop1 P2): `action` plus the encoded
-    /// submitted data set from the ONE shared collector,
-    /// inserted into the query component before any
-    /// fragment. `js_runtime` navigates to this string
-    /// and policy evaluates this same string, so the
-    /// long-query exfiltration check measures the final
-    /// encoded query — fields appended at submit time
-    /// included — never the bare `action`. `None` for
-    /// POST (never submitted as GET: field values would
-    /// leak into the URL/history) and for a form without
-    /// `action` (does not navigate in this codebase).
-    pub fn form_submission_url(&self, form_id: DomNodeId) -> Option<String> {
-        let is_post = self
-            .get_attribute(form_id, "method")
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
-        if is_post {
-            return None;
-        }
+    /// The exact submission for a form (ADR-0085),
+    /// from the ONE shared collector. `None` — the
+    /// form does not submit at all, fail-safe — for:
+    /// no `action` (does not navigate in this
+    /// codebase), `method=dialog`, and POST with an
+    /// enctype other than absent/empty/
+    /// `application/x-www-form-urlencoded`
+    /// (multipart and text/plain are unsupported and
+    /// must never be sent in the wrong format; an
+    /// unknown enctype spelling is likewise refused
+    /// rather than guessed). Method spellings other
+    /// than post/dialog submit as GET, per HTML.
+    /// An over-cap POST body still returns `Some`
+    /// with `body: None` and the exact `body_len`,
+    /// so policy can hard-deny it by name and the
+    /// renderer can refuse before sending.
+    pub fn form_submission(&self, form_id: DomNodeId) -> Option<FormSubmission> {
         let action = self.get_attribute(form_id, "action")?;
-        let query = self
-            .form_data_entries(form_id)
-            .iter()
-            .map(|e| format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value)))
-            .collect::<Vec<_>>()
-            .join("&");
-        if query.is_empty() {
-            return Some(action);
+        let method_attr = self
+            .get_attribute(form_id, "method")
+            .map(|m| m.trim().to_ascii_lowercase());
+        let entries = self.form_data_entries(form_id);
+        match method_attr.as_deref() {
+            Some("dialog") => None,
+            Some("post") => {
+                let enctype = self
+                    .get_attribute(form_id, "enctype")
+                    .map(|e| e.trim().to_ascii_lowercase());
+                match enctype.as_deref() {
+                    None | Some("") | Some("application/x-www-form-urlencoded") => {}
+                    Some(_) => return None,
+                }
+                let body_len = entries
+                    .iter()
+                    .map(|e| form_urlencode_len(&e.name) + 1 + form_urlencode_len(&e.value))
+                    .sum::<usize>()
+                    + entries.len().saturating_sub(1);
+                let body = (body_len <= ipc_proto::types::MAX_FORM_POST_BODY_BYTES).then(|| {
+                    entries
+                        .iter()
+                        .map(|e| {
+                            format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&")
+                });
+                Some(FormSubmission {
+                    destination: action,
+                    method: FormMethod::Post,
+                    body,
+                    body_len,
+                })
+            }
+            _ => {
+                let query = entries
+                    .iter()
+                    .map(|e| format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                if query.is_empty() {
+                    return Some(FormSubmission {
+                        destination: action,
+                        method: FormMethod::Get,
+                        body: None,
+                        body_len: 0,
+                    });
+                }
+                // Fields go in the query component, before any
+                // fragment (bug #55).
+                let (base, fragment) = match action.split_once('#') {
+                    Some((base, frag)) => (base.to_string(), format!("#{frag}")),
+                    None => (action, String::new()),
+                };
+                // Separator from the existing query component
+                // (PR #68 reviews): no query -> `?`; empty query
+                // or trailing `&` -> none; otherwise `&`. A
+                // `?`/`&` in the path or inside a query value is
+                // not a separator.
+                let sep = match base.split_once('?') {
+                    None => "?",
+                    Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
+                    Some(_) => "&",
+                };
+                Some(FormSubmission {
+                    destination: format!("{base}{sep}{query}{fragment}"),
+                    method: FormMethod::Get,
+                    body: None,
+                    body_len: 0,
+                })
+            }
         }
-        // Fields go in the query component, before any
-        // fragment (bug #55).
-        let (base, fragment) = match action.split_once('#') {
-            Some((base, frag)) => (base.to_string(), format!("#{frag}")),
-            None => (action, String::new()),
-        };
-        // Separator from the existing query component
-        // (PR #68 reviews): no query -> `?`; empty query
-        // or trailing `&` -> none; otherwise `&`. A
-        // `?`/`&` in the path or inside a query value is
-        // not a separator.
-        let sep = match base.split_once('?') {
-            None => "?",
-            Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
-            Some(_) => "&",
-        };
-        Some(format!("{base}{sep}{query}{fragment}"))
+    }
+
+    /// The exact GET submission destination for a
+    /// form (Dot #107 loop1 P2), or `None` when the
+    /// form does not submit as GET. Kept for the
+    /// GET-only callers/tests; new code uses
+    /// [`Document::form_submission`].
+    pub fn form_submission_url(&self, form_id: DomNodeId) -> Option<String> {
+        match self.form_submission(form_id) {
+            Some(submission) if submission.method == FormMethod::Get => {
+                Some(submission.destination)
+            }
+            _ => None,
+        }
     }
 
     /// Returns the `checked` status of node `id`, or `false` if the

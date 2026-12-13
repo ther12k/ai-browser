@@ -32,9 +32,9 @@
 //! [`EventDispatchReport`]. Keeping the boundary this narrow is what
 //! lets the Boa implementation sit behind [`JsEngine`] without any
 //! policy, taint, epoch, or ref-table authority leaking into the
-//! engine. (One deliberate mirror, not a decision: form GET
+//! engine. (One deliberate mirror, not a decision: form
 //! serialization excludes password fields, matching the host policy
-//! invariant in `dom_css::Document::form_submission_url`; it can only ever
+//! invariant in `dom_css::Document::form_submission`; it can only ever
 //! *withhold* data from a reported URL, never authorize anything.)
 
 //! # Resource caps — what is and is not capped
@@ -167,6 +167,16 @@ pub enum SyntheticEvent {
 pub struct EventDispatchReport {
     pub dom_mutated: bool,
     pub requested_navigation: Option<String>,
+    /// A form POST the page asked to submit
+    /// (ADR-0085): the exact submission from the
+    /// shared `dom_css` builder — bare action plus
+    /// encoded urlencoded body. A report, like
+    /// `requested_navigation`: the host re-checks
+    /// the submitted identity against the
+    /// policy-evaluated form and the navigation
+    /// gate before sending. Over-cap bodies report
+    /// `body: None` and must never be sent.
+    pub requested_form_post: Option<dom_css::FormSubmission>,
     /// A listener called `preventDefault()` during this
     /// dispatch (ADR-0073). The host reads it to decide
     /// whether the click's remaining default actions
@@ -764,24 +774,40 @@ impl JsRuntime {
                     }
                 }
                 // A listener that called `event.preventDefault()`
-                // cancels the default GET submission: no query is
-                // built and `requested_navigation` stays `None`.
-                // The form's `method` defaults to GET per HTML
-                // (absent or invalid values submit as GET); only
-                // GET is submitted here. A POST form must never be
-                // sent as a GET: its field values would leak into
-                // the URL and history. POST submission is not
-                // supported in this codebase, so a POST form does
-                // not submit at all — fail safe, no navigation and
-                // no query string. (Review 1/3 on PR #4.)
+                // cancels the default submission: nothing is
+                // built and both request fields stay `None`.
+                // The ONE shared submission builder (dom_css,
+                // ADR-0085) that policy also evaluates decides
+                // the rest: GET reports the final URL, POST
+                // reports the bare action plus encoded
+                // urlencoded body (never sent as GET — field
+                // values must not leak into the URL/history),
+                // and unsupported shapes (no action,
+                // method=dialog, non-urlencoded POST enctype)
+                // report nothing, fail-safe. A submitter
+                // carrying formaction/formmethod/formtarget
+                // overrides likewise submits nothing:
+                // overrides are unsupported and must never
+                // silently submit to the form's own
+                // action/method instead.
                 if !self.bridge.default_prevented.get() {
                     if let Some(form_id) = form_id {
-                        // Dot #107 loop1 P2: the ONE shared
-                        // submission-URL builder (dom_css)
-                        // that policy also evaluates — POST
-                        // and action-less forms return
-                        // `None` there, fail-safe.
-                        report.requested_navigation = doc.form_submission_url(form_id);
+                        let submitter_overrides = ["formaction", "formmethod", "formtarget"]
+                            .iter()
+                            .any(|attr| doc.get_attribute(dom_id, attr).is_some());
+                        if !submitter_overrides {
+                            match doc.form_submission(form_id) {
+                                Some(submission)
+                                    if submission.method == dom_css::FormMethod::Post =>
+                                {
+                                    report.requested_form_post = Some(submission);
+                                }
+                                Some(submission) => {
+                                    report.requested_navigation = Some(submission.destination);
+                                }
+                                None => {}
+                            }
+                        }
                     }
                 }
                 self.focus_node(doc, dom_id);

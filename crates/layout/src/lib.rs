@@ -61,6 +61,7 @@ mod tests {
             control_label: None,
             raw_href: None,
             raw_form_action: None,
+            raw_form_post_body_len: None,
             interactive: false,
             disabled: false,
             readonly: false,

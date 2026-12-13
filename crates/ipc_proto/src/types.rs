@@ -53,6 +53,18 @@ pub struct LayoutPaintEpoch(pub u64);
 #[repr(transparent)]
 pub struct NavigationId(pub u64);
 
+/// Hard cap on an encoded
+/// `application/x-www-form-urlencoded` POST body
+/// (ADR-0085), shared by every layer that must agree
+/// on it: `dom_css` builds the body, `ai_bridge`
+/// policy hard-denies over-cap submissions before
+/// IPC, the renderer re-checks the exact submitted
+/// identity, and the net client refuses to send an
+/// over-cap body even if every earlier layer was
+/// bypassed. 64 KiB is far above a controlled form
+/// payload and far below a bulk-exfiltration channel.
+pub const MAX_FORM_POST_BODY_BYTES: usize = 64 * 1024;
+
 /// The epoch pair one observation was taken at. Agent actions
 /// and captures name both halves; policy and the renderer
 /// verify both, so a scroll/resize/reflow without a DOM
@@ -89,21 +101,36 @@ pub struct ObservedSnapshot {
     /// Agent ids of readonly `input`/`textarea` nodes in
     /// `snapshot`, in document order.
     pub readonly_nodes: Vec<AgentNodeId>,
-    /// GET form destinations by submitting node
-    /// (ADR-0082), in document order: submit controls
-    /// and implicit-submission text inputs inside a
-    /// GET form with an `action`, mirroring the exact
-    /// destination `js_runtime` navigates to — the
-    /// FINAL submission URL, encoded fields included
-    /// (Dot #107 loop1 P2). A policy-only sidecar like
-    /// `readonly_nodes` — tainted, carried WHOLE (the
-    /// destination gate must measure the full query,
-    /// never a truncated prefix), gated
-    /// (blocked/restricted/cross-origin) before IPC,
-    /// never framed for the model. POST forms never
-    /// submit and contribute no entry.
+    /// Form destinations by submitting node
+    /// (ADR-0082/0085), in document order: submit
+    /// controls and implicit-submission text inputs
+    /// inside a form with an `action`, mirroring the
+    /// exact destination `js_runtime` submits to.
+    /// For GET that is the FINAL submission URL,
+    /// encoded fields included (Dot #107 loop1 P2);
+    /// for POST it is the bare `action` (fields ride
+    /// the body, sized in `form_post_bodies`). A
+    /// policy-only sidecar like `readonly_nodes` —
+    /// tainted, carried WHOLE (the destination gate
+    /// must measure the full query, never a truncated
+    /// prefix), gated (blocked/restricted/
+    /// cross-origin) before IPC, never framed for
+    /// the model. Unsupported-enctype POST forms and
+    /// action-less forms contribute no entry: they
+    /// never submit.
     #[serde(default)]
     pub form_actions: Vec<(AgentNodeId, TaintedText)>,
+    /// Encoded POST body length by submitting node
+    /// (ADR-0085), in document order: present exactly
+    /// for the `form_actions` entries whose form
+    /// submits as POST. Length only — field values
+    /// never cross to the shell. Policy hard-denies
+    /// a body over `MAX_FORM_POST_BODY_BYTES` and
+    /// confirms a cross-origin body over the
+    /// unconfirmed limit as suspected form-data
+    /// exfiltration, before IPC.
+    #[serde(default)]
+    pub form_post_bodies: Vec<(AgentNodeId, usize)>,
     /// Full link destinations by node (Dot #107 loop1
     /// P2), in document order. The snapshot `href` is
     /// 512-char-truncated for the model, but the

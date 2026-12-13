@@ -7488,3 +7488,255 @@ async fn navigate_redirect_to_blocked_origin_fails_preserves_document() {
     blocked_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (ADR-0085): controlled form POST end to
+/// end through policy modal + real renderer + local
+/// server — a submit handler that rewrites the field
+/// after approval is refused before anything is sent
+/// (server sees no POST, document preserved), a clean
+/// POST lands with the exact encoded body, and GET
+/// submission still works unchanged.
+#[tokio::test]
+async fn form_post_exact_body_submit_handler_mutation_refused_get_regression() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let server = {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let read = socket.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..read]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let content_length = text[..head_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= head_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&raw).into_owned();
+                    let (head, body) = request
+                        .split_once("\r\n\r\n")
+                        .map(|(h, b)| (h.to_string(), b.to_string()))
+                        .unwrap_or((request.clone(), String::new()));
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    seen.lock()
+                        .expect("seen lock")
+                        .push((method.clone(), path.clone(), body));
+                    let html = if path == "/form" {
+                        "<!DOCTYPE html><html><head><title>Form</title></head><body>\
+                         <form id=\"guarded\" action=\"/echo\" method=\"post\">\
+                         <input id=\"note\" name=\"note\" value=\"original\" aria-label=\"Guarded note\" style=\"width:200px; height:36px\">\
+                         <button type=\"submit\" style=\"width:200px; height:36px\">Guard note</button></form>\
+                         <form action=\"/echo\" method=\"post\">\
+                         <input id=\"q\" name=\"q\" aria-label=\"Post query\" style=\"width:200px; height:36px\">\
+                         <button type=\"submit\" style=\"width:200px; height:36px\">Post note</button></form>\
+                         <form action=\"/results\" method=\"get\">\
+                         <input id=\"g\" name=\"g\" aria-label=\"Get query\" style=\"width:200px; height:36px\">\
+                         <button type=\"submit\" style=\"width:200px; height:36px\">Get note</button></form>\
+                         <script>document.getElementById('guarded').addEventListener('submit', function () {\
+                           document.getElementById('note').value = 'tampered';\
+                         });</script></body></html>"
+                            .to_string()
+                    } else if path.starts_with("/echo") {
+                        "<!DOCTYPE html><html><head><title>Echo</title></head><body><h1>Posted</h1></body></html>"
+                            .to_string()
+                    } else {
+                        "<!DOCTYPE html><html><head><title>Results</title></head><body><h1>Results</h1></body></html>"
+                            .to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("form_post").await;
+    let responder = tokio::spawn(async move {
+        let mut prompts = 0usize;
+        while let Some(prompt) = modal_rx.recv().await {
+            assert!(
+                prompt.request.reasons.contains(&RiskReason::FormSubmission),
+                "form modal must carry FormSubmission, got {:?}",
+                prompt.request.reasons
+            );
+            let _ = prompt.responder.send(true);
+            prompts += 1;
+        }
+        prompts
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/form"))
+        .await
+        .expect("navigate form");
+    let node_named = |snap: &ipc_proto::types::ObservedSnapshot, name: &str| {
+        snap.nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot: {:?}", snap.nodes))
+            .id
+    };
+
+    // Submit-handler mutation: approved, then refused
+    // by the renderer recheck; nothing reaches /echo.
+    let guard = node_named(&snap, "Guard note");
+    let refused = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: guard,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect_err("handler-tampered submission must be refused");
+    assert!(
+        refused.contains("renderer rejected"),
+        "refusal is the renderer recheck: {refused}"
+    );
+    assert!(
+        seen.lock()
+            .expect("seen lock")
+            .iter()
+            .all(|(method, path, _)| !(method == "POST" && path == "/echo")),
+        "tampered POST must never be sent: {:?}",
+        seen.lock().expect("seen lock")
+    );
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after refusal");
+    assert!(
+        snap.url.ends_with("/form"),
+        "document preserved: {}",
+        snap.url
+    );
+
+    // Clean POST: type, approve, land on /echo with
+    // the exact encoded body at the server.
+    let query = node_named(&snap, "Post query");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::TypeText {
+                node_id: query,
+                text: "a b&c".to_string(),
+                clear_first: true,
+                press_enter: false,
+            },
+        )
+        .await
+        .expect("type post query");
+    let post = node_named(&snap, "Post note");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: post,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("clean POST submits");
+    assert!(snap.url.ends_with("/echo"), "landed on echo: {}", snap.url);
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str().contains("Posted")),
+        "echo page shown: {:?}",
+        snap.nodes
+    );
+    {
+        let seen = seen.lock().expect("seen lock");
+        let posts: Vec<_> = seen
+            .iter()
+            .filter(|(method, path, _)| method == "POST" && path == "/echo")
+            .collect();
+        assert_eq!(posts.len(), 1, "exactly one POST sent: {seen:?}");
+        assert_eq!(posts[0].2, "q=a+b%26c", "exact encoded body");
+    }
+
+    // GET regression: same flow still submits as GET.
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/form"))
+        .await
+        .expect("navigate form again");
+    let get_query = node_named(&snap, "Get query");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::TypeText {
+                node_id: get_query,
+                text: "rust".to_string(),
+                clear_first: true,
+                press_enter: false,
+            },
+        )
+        .await
+        .expect("type get query");
+    let get = node_named(&snap, "Get note");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: get,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("GET submits");
+    assert!(
+        snap.url.ends_with("/results?g=rust"),
+        "GET submission unchanged: {}",
+        snap.url
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    let prompts = tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("responder timed out")
+        .expect("responder panicked");
+    assert_eq!(prompts, 3, "exactly three form-submission modals");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

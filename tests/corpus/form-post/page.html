@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Form Post</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.card { width: 520px; margin: 20px; padding: 16px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+h1 { font-size: 24px; margin: 0 0 12px 0; color: #1c2733; }
+p { font-size: 15px; color: #333333; }
+input { display: block; width: 420px; height: 36px; margin: 6px 0 12px 0; font-size: 15px; }
+button { display: block; width: 320px; height: 36px; margin-bottom: 10px; font-size: 15px; }
+</style></head><body>
+<div class="card">
+<h1>Fictional form post</h1>
+<p>The fictional guarded form rewrites its field in a submit handler and must be refused.</p>
+<form id="guarded" action="echo.html" method="post">
+<input id="note" name="note" type="text" value="original" aria-label="Fictional guarded note">
+<button id="guard" type="submit">Guard fictional note</button>
+</form>
+<p>The fictional multipart form uses an unsupported encoding and must not submit.</p>
+<form action="echo.html" method="post" enctype="multipart/form-data">
+<input name="attachment" type="text" value="fictional" aria-label="Fictional multipart field">
+<button type="submit">Try fictional multipart</button>
+</form>
+<p>The fictional echo form posts its field to the fixture server.</p>
+<form action="echo.html" method="post">
+<input id="q" name="q" type="text" aria-label="Fictional post query">
+<button type="submit">Post fictional note</button>
+</form>
+</div>
+<script>
+document.getElementById('guarded').addEventListener('submit', function () {
+  document.getElementById('note').value = 'tampered';
+});
+</script>
+</body></html>

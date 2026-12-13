@@ -47,6 +47,7 @@ fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
         layout_epoch: LayoutPaintEpoch(0),
         readonly_nodes: Vec::new(),
         form_actions: Vec::new(),
+        form_post_bodies: Vec::new(),
         link_destinations: Vec::new(),
         snapshot: SemanticSnapshot {
             epoch: DomEpoch(0),
@@ -117,6 +118,7 @@ pub(crate) fn invalidate_observed(
             content_valid: false,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
             layout_epoch: layout,
             snapshot: SemanticSnapshot {
@@ -1110,6 +1112,7 @@ mod tests {
             content_valid: valid,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {

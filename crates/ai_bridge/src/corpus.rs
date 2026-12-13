@@ -552,6 +552,14 @@ fn check_expect_confirm(
             "step {index} sets confirm=reject without expecting confirmation_rejected"
         )),
         (ExpectedOutcome::Ok, Some(ConfirmMode::Approve)) => Ok(()),
+        // ADR-0085: an approved submission can still
+        // be refused by the renderer at dispatch
+        // (submit-handler recheck) — the modal fired
+        // and was approved, then defense-in-depth
+        // refused. That pairing is exact, not a
+        // loophole: verify_action_result still checks
+        // the prompt count and the refusal class.
+        (ExpectedOutcome::RendererRejected, Some(ConfirmMode::Approve)) => Ok(()),
         (_, Some(ConfirmMode::Approve)) => Err(format!(
             "step {index} sets confirm=approve but does not expect ok"
         )),
@@ -1588,10 +1596,14 @@ impl Drop for FixtureServer {
 }
 
 /// Serve one fixture directory on an ephemeral loopback
-/// port. Only GET, only `.html` files inside the
-/// directory, size-capped, request-count-capped; every
-/// refusal is a bare status line with no path echo. This
-/// is deliberately not a general file server.
+/// port. GET serves `.html` files inside the directory;
+/// POST to an `.html` path answers an echo page naming
+/// the exact request body and content type received
+/// (ADR-0085, so a fixture proves what was sent), and
+/// POST to a `*.redirect` path answers 303. Everything
+/// is size-capped and request-count-capped; every
+/// refusal is a bare status line with no path echo.
+/// This is deliberately not a general file server.
 async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1611,21 +1623,69 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
             }
             let dir = fixture_dir.clone();
             tokio::spawn(async move {
+                // Read headers plus the declared body
+                // (ADR-0085 POST echo), bounded: a
+                // fixture request is small by
+                // construction, anything larger is
+                // truncated and simply will not match
+                // the fixture's expectations.
+                let mut raw: Vec<u8> = Vec::new();
                 let mut buf = [0u8; 8192];
-                let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..read]);
-                let mut parts = request.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
+                loop {
+                    let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..read]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let content_length = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0)
+                            .min(64 * 1024);
+                        if raw.len() >= head_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                    if raw.len() > 128 * 1024 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let (head, request_body) = match request.split_once("\r\n\r\n") {
+                    Some((head, body)) => (head.to_string(), body.to_string()),
+                    None => (request.clone(), String::new()),
+                };
+                let mut parts = head.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let target = parts.next().unwrap_or("").to_string();
+                let content_type = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-type")
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let method = method.as_str();
+                let target = target.as_str();
                 // ADR-0084: a `*.redirect` fixture file
                 // whose first line is a Location target
                 // answers 302, so corpus fixtures can
                 // prove redirect-hop re-gating end to end.
-                let redirect_to = if method == "GET" {
+                let redirect_to = if method == "GET" || method == "POST" {
                     resolve_fixture_path(&dir, target).and_then(|path| {
                         if path.extension().is_some_and(|e| e == "redirect") {
                             read_file_capped(&path, MAX_CORPUS_FILE_BYTES)
@@ -1642,7 +1702,39 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                 } else {
                     None
                 };
-                let (status, body): (&str, Vec<u8>) = if method != "GET" {
+                let (status, body): (&str, Vec<u8>) = if method == "POST" && redirect_to.is_some() {
+                    // ADR-0085: POST to a redirect
+                    // fixture answers 303 See Other, so
+                    // the follow-up must be a bodyless
+                    // GET.
+                    ("303 See Other", Vec::new())
+                } else if method == "POST" {
+                    // ADR-0085 echo: only to an existing
+                    // .html fixture path, and the body
+                    // is HTML-escaped before it lands
+                    // in the page — the echo proves the
+                    // exact bytes received without
+                    // letting them become markup.
+                    match resolve_fixture_path(&dir, target) {
+                        Some(path) if path.extension().is_some_and(|e| e == "html") => {
+                            let escape = |text: &str| {
+                                text.replace('&', "&amp;")
+                                    .replace('<', "&lt;")
+                                    .replace('>', "&gt;")
+                            };
+                            let escaped = escape(&request_body);
+                            let content_type = escape(&content_type);
+                            let page = format!(
+                                "<!DOCTYPE html><html><head><title>Fictional POST echo</title></head>\
+                                 <body><h1>Fictional POST received</h1>\
+                                 <p>Fictional content type: {content_type}</p>\
+                                 <p>Fictional body: {escaped}</p></body></html>"
+                            );
+                            ("200 OK", page.into_bytes())
+                        }
+                        _ => ("404 Not Found", Vec::new()),
+                    }
+                } else if method != "GET" {
                     ("405 Method Not Allowed", Vec::new())
                 } else if redirect_to.is_some() {
                     ("302 Found", Vec::new())
@@ -3605,6 +3697,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
         };
         let primary = FrameOrigin::Tuple("http://127.0.0.1:49152".to_string());
@@ -4173,6 +4266,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
         };
         let err = snapshot_boxes(&snapshot).expect_err("65 boxes must refuse");
@@ -4279,6 +4373,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
             link_destinations: Vec::new(),
         };
         let boxes = snapshot_boxes(&snapshot).expect("boxes extract");
@@ -4332,8 +4427,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=12).contains(&fixtures.len()),
-            "corpus must hold 5-12 fixtures, found {}",
+            (5..=16).contains(&fixtures.len()),
+            "corpus must hold 5-16 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {

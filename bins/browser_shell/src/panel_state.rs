@@ -354,7 +354,7 @@ pub fn format_risk_reason(reason: &RiskReason) -> String {
         RiskReason::HighImpactButtonLabel(kw) => {
             format!("High-impact button label matches \"{kw}\"")
         }
-        RiskReason::FormSubmission => "Submits form data via Enter key".into(),
+        RiskReason::FormSubmission => "Submits form data".into(),
         RiskReason::CrossOriginNavigation {
             from_origin,
             to_origin,
@@ -363,6 +363,9 @@ pub fn format_risk_reason(reason: &RiskReason) -> String {
         }
         RiskReason::SuspectedUrlExfiltration { query_len } => {
             format!("Long cross-origin query payload ({query_len} bytes)")
+        }
+        RiskReason::SuspectedFormDataExfiltration { body_len } => {
+            format!("Large cross-origin form POST body ({body_len} bytes)")
         }
         RiskReason::SensitiveTextPayload => {
             "Typed text resembles a payment card or API secret".into()

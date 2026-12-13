@@ -1028,6 +1028,7 @@ fn redteam_readonly_typing_hard_denied_by_policy() {
         layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
         readonly_nodes: vec![AgentNodeId(7)],
         form_actions: Vec::new(),
+        form_post_bodies: Vec::new(),
         link_destinations: Vec::new(),
         content_valid: true,
     };
@@ -1224,6 +1225,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
             AgentNodeId(1),
             TaintedText::from_untrusted("https://evil.example/collect".to_string()),
         )],
+        form_post_bodies: Vec::new(),
         link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session.clone());
@@ -1250,6 +1252,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
         content_valid: true,
         readonly_nodes: Vec::new(),
         form_actions: Vec::new(),
+        form_post_bodies: Vec::new(),
         link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session);
@@ -1290,4 +1293,75 @@ fn redteam_redirect_gate_carries_blocked_and_approved_origins() {
         .approved_origins
         .contains(&"https://evil.example".to_string()));
     assert_eq!(gate.from_origin.as_deref(), Some("https://bank.example"));
+}
+
+#[test]
+fn redteam_form_post_cross_origin_neutral_button_never_auto_allows() {
+    // ADR-0085: a neutrally labelled POST submit
+    // control ("Go") pointing cross-origin with a
+    // large body must require confirmation carrying
+    // form-submission, cross-origin, and body
+    // exfiltration reasons — never auto-allow as a
+    // plain click. Blocked and over-cap POSTs
+    // hard-deny outright.
+    let submit = make_node(1, SemanticRole::Button, "Go");
+    let observed = ipc_proto::types::ObservedSnapshot {
+        snapshot: make_snapshot(1, "https://bank.example/account", vec![submit.clone()]),
+        layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        content_valid: true,
+        readonly_nodes: Vec::new(),
+        form_actions: vec![(
+            AgentNodeId(1),
+            TaintedText::from_untrusted("https://evil.example/collect".to_string()),
+        )],
+        form_post_bodies: vec![(AgentNodeId(1), 4096)],
+        link_destinations: Vec::new(),
+    };
+    let click = AgentAction::Click {
+        node_id: AgentNodeId(1),
+        button: MouseButton::Left,
+    };
+    let epochs = ipc_proto::types::SnapshotEpochs {
+        dom: DomEpoch(1),
+        layout: ipc_proto::types::LayoutPaintEpoch(1),
+    };
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    match engine.evaluate_action_epochs(epochs, &click, &observed) {
+        PolicyDecision::RequireConfirmation(req) => {
+            assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+            assert!(
+                req.reasons
+                    .iter()
+                    .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                "{req:?}"
+            );
+            assert!(
+                req.reasons
+                    .contains(&RiskReason::SuspectedFormDataExfiltration { body_len: 4096 }),
+                "{req:?}"
+            );
+        }
+        other => panic!("cross-origin POST must confirm, got {other:?}"),
+    }
+    let mut blocked_session = SessionPolicy::default();
+    blocked_session
+        .blocked_origins
+        .insert("https://evil.example".to_string());
+    let mut engine = PolicyEngine::new(blocked_session);
+    assert_eq!(
+        engine.evaluate_action_epochs(epochs, &click, &observed),
+        PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+            "https://evil.example".to_string()
+        ))
+    );
+    let mut oversize = observed.clone();
+    oversize.form_post_bodies = vec![(
+        AgentNodeId(1),
+        ipc_proto::types::MAX_FORM_POST_BODY_BYTES + 1,
+    )];
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    assert!(matches!(
+        engine.evaluate_action_epochs(epochs, &click, &oversize),
+        PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge { .. })
+    ));
 }

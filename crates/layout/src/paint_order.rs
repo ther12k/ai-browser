@@ -81,12 +81,18 @@ pub struct LayoutBox {
     /// `<button>`, whose text child paints instead.
     pub control_label: Option<String>,
     pub raw_href: Option<String>,
-    /// Final GET submission URL (action + encoded
-    /// fields) for submitting nodes (ADR-0082, Dot
-    /// #107 loop1), computed in the extractor;
-    /// surfaced whole in the policy-only
+    /// Final submission destination for submitting
+    /// nodes (ADR-0082/0085, Dot #107 loop1):
+    /// GET = action + encoded fields, POST = bare
+    /// action. Computed in the extractor; surfaced
+    /// whole in the policy-only
     /// `ObservedSnapshot::form_actions` sidecar.
     pub raw_form_action: Option<String>,
+    /// Encoded POST body length when this node's
+    /// form submits as POST (ADR-0085); surfaced in
+    /// the `form_post_bodies` sidecar. `None` for
+    /// GET and non-submitting nodes.
+    pub raw_form_post_body_len: Option<usize>,
     pub interactive: bool,
     /// Effective disabled state (ADR-0073): own
     /// `disabled`/`aria-disabled`, or a disabled

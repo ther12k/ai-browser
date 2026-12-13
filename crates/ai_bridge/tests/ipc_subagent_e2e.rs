@@ -119,6 +119,7 @@ async fn mock_renderer(
                             content_valid: true,
                             readonly_nodes: Vec::new(),
                             form_actions: Vec::new(),
+                            form_post_bodies: Vec::new(),
                             link_destinations: Vec::new(),
                         },
                         navigation_id: NavigationId(1),

@@ -156,8 +156,39 @@ enum HistoryMode {
 /// or nothing happened (no push).
 enum HumanOutcome {
     Committed,
-    Navigation(String),
+    Navigation(NavigationRequest),
     Nothing,
+}
+
+/// A navigation the page requested (link click or
+/// form submission, ADR-0085): a GET destination, or
+/// a POST action plus its exact encoded body. The
+/// body is internal only — never logged or sent
+/// over IPC.
+enum NavigationRequest {
+    Get(String),
+    Post { action: String, body: String },
+}
+
+impl NavigationRequest {
+    /// The request a dispatch report asks for, if
+    /// any: a POST submission wins over a GET
+    /// navigation (a submit reports exactly one),
+    /// and an over-cap POST (`body: None`) requests
+    /// nothing — refused before sending, document
+    /// and epoch untouched by the refusal itself.
+    fn from_report(report: &EventDispatchReport) -> Option<Self> {
+        if let Some(submission) = &report.requested_form_post {
+            return submission.body.clone().map(|body| NavigationRequest::Post {
+                action: submission.destination.clone(),
+                body,
+            });
+        }
+        report
+            .requested_navigation
+            .clone()
+            .map(NavigationRequest::Get)
+    }
 }
 
 /// True when `url` is an absolute http/https URL (the only schemes
@@ -193,6 +224,7 @@ struct ActivationIdentity {
     target: Option<String>,
     formaction: Option<String>,
     formmethod: Option<String>,
+    formtarget: Option<String>,
     submit_control: bool,
     form: Option<FormIdentity>,
 }
@@ -202,6 +234,7 @@ struct FormIdentity {
     form_node: usize,
     action: Option<String>,
     method: Option<String>,
+    enctype: Option<String>,
     /// Per descendant control, in document order.
     /// Password values are excluded (never submitted);
     /// their name/type/disabled still fingerprint.
@@ -223,6 +256,61 @@ struct FormFieldIdentity {
     value: String,
     checked: Option<bool>,
     disabled: bool,
+}
+
+/// Submit-handler recheck (ADR-0085): the form
+/// identity about to be sent must be the identity
+/// policy evaluated. Exact equality, except the
+/// one intended mutation of `TypeText`+Enter: the
+/// typed field's value, which must equal exactly
+/// the typed value (append or clear-first result)
+/// in the submitted data set — an input/change/
+/// submit handler that reformats it, rewrites any
+/// other field, adds a field (password included:
+/// its type/name fingerprint), or retargets
+/// action/method/enctype refuses the submission
+/// before anything is sent.
+fn form_identity_matches(
+    observed: &FormIdentity,
+    current: &FormIdentity,
+    typed: Option<(usize, &str)>,
+) -> bool {
+    if observed.form_node != current.form_node
+        || observed.action != current.action
+        || observed.method != current.method
+        || observed.enctype != current.enctype
+        || observed.fields.len() != current.fields.len()
+        || observed.submitted.len() != current.submitted.len()
+    {
+        return false;
+    }
+    let fields_match = observed
+        .fields
+        .iter()
+        .zip(&current.fields)
+        .all(|(obs, cur)| {
+            if typed.is_some_and(|(node, _)| node == obs.node) {
+                obs.node == cur.node
+                    && obs.tag == cur.tag
+                    && obs.control_type == cur.control_type
+                    && obs.name == cur.name
+                    && obs.checked == cur.checked
+                    && obs.disabled == cur.disabled
+            } else {
+                obs == cur
+            }
+        });
+    let submitted_match = observed
+        .submitted
+        .iter()
+        .zip(&current.submitted)
+        .all(|(obs, cur)| match typed {
+            Some((node, value)) if node == obs.0 => {
+                cur.0 == obs.0 && cur.1 == obs.1 && cur.2 == value
+            }
+            _ => obs == cur,
+        });
+    fields_match && submitted_match
 }
 
 #[derive(Clone, Copy)]
@@ -444,12 +532,15 @@ impl RendererState {
         boxes.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// GET form destinations by submitting node
-    /// (ADR-0082), in document order: the policy-only
-    /// sidecar `ObservedSnapshot::form_actions`. The
-    /// final submission URL rides WHOLE (Dot #107
-    /// loop1 P2) — policy must measure the full
-    /// encoded query, never a 512-char prefix.
+    /// Form destinations by submitting node
+    /// (ADR-0082/0085), in document order: the
+    /// policy-only sidecar
+    /// `ObservedSnapshot::form_actions`. The
+    /// destination rides WHOLE (Dot #107 loop1 P2)
+    /// — policy must measure the full encoded GET
+    /// query, never a 512-char prefix; POST carries
+    /// the bare action plus its body length in
+    /// `form_post_bodies`.
     fn form_actions(&self) -> Vec<(AgentNodeId, TaintedText)> {
         let mut boxes: Vec<_> = self
             .layout_tree
@@ -473,6 +564,28 @@ impl RendererState {
         boxes
             .into_iter()
             .map(|(_, id, action)| (id, action))
+            .collect()
+    }
+
+    /// Encoded POST body lengths by submitting node
+    /// (ADR-0085), in document order: the policy-only
+    /// sidecar `ObservedSnapshot::form_post_bodies`.
+    /// Length only — field values stay in the
+    /// renderer.
+    fn form_post_bodies(&self) -> Vec<(AgentNodeId, usize)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let body_len = b.raw_form_post_body_len?;
+                b.agent_id.map(|id| (b.doc_order, id, body_len))
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes
+            .into_iter()
+            .map(|(_, id, body_len)| (id, body_len))
             .collect()
     }
 
@@ -642,14 +755,16 @@ impl RendererState {
         &mut self,
         stream: &mut TcpStream,
         url: &str,
+        post_body: Option<String>,
         response_id: Option<RequestId>,
         mode: HistoryMode,
     ) -> Option<DomEpoch> {
-        let resp = self
-            .net
-            .fetch_document_gated(url, &self.navigation_gate.clone())
-            .await
-            .ok()?;
+        let gate = self.navigation_gate.clone();
+        let resp = match post_body {
+            Some(body) => self.net.post_document_gated(url, body, &gate).await,
+            None => self.net.fetch_document_gated(url, &gate).await,
+        }
+        .ok()?;
         if let Some(preview) = resp.json_api_preview {
             let _ = write_frame(
                 stream,
@@ -723,6 +838,36 @@ impl RendererState {
         .await;
         self.push_frame_presented(stream).await;
         Some(new_epoch)
+    }
+
+    /// Honour a page-requested navigation (link or
+    /// form submission, ADR-0085): resolve against
+    /// the document URL, http/https only, and a POST
+    /// action carrying userinfo refuses outright —
+    /// page-authored credentials must never ride a
+    /// state-changing request (policy hard-denies
+    /// the same shape before IPC; this is the
+    /// renderer backstop for human submission too).
+    /// Push history on success; `None` leaves the
+    /// document/history/epoch untouched.
+    async fn navigate_request(
+        &mut self,
+        stream: &mut TcpStream,
+        request: NavigationRequest,
+    ) -> Option<DomEpoch> {
+        let (raw, post_body) = match request {
+            NavigationRequest::Get(href) => (href, None),
+            NavigationRequest::Post { action, body } => (action, Some(body)),
+        };
+        let url = resolve_href(&self.doc.url, &raw)?;
+        if post_body.is_some() {
+            let parsed = url::Url::parse(&url).ok()?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return None;
+            }
+        }
+        self.navigate_to(stream, &url, post_body, None, HistoryMode::Push)
+            .await
     }
 
     /// Restores the seeded `about:blank` document locally: it cannot
@@ -1078,6 +1223,9 @@ impl RendererState {
         if next.requested_navigation.is_some() {
             acc.requested_navigation = next.requested_navigation;
         }
+        if next.requested_form_post.is_some() {
+            acc.requested_form_post = next.requested_form_post;
+        }
         acc.default_prevented = acc.default_prevented || next.default_prevented;
     }
 
@@ -1370,6 +1518,7 @@ impl RendererState {
                     form_node: id.0,
                     action: self.doc.get_attribute(id, "action"),
                     method: self.doc.get_attribute(id, "method"),
+                    enctype: self.doc.get_attribute(id, "enctype"),
                     fields: self.form_fields_fingerprint(id),
                     submitted: self
                         .doc
@@ -1403,6 +1552,7 @@ impl RendererState {
             target: self.doc.get_attribute(dom_id, "target"),
             formaction: self.doc.get_attribute(dom_id, "formaction"),
             formmethod: self.doc.get_attribute(dom_id, "formmethod"),
+            formtarget: self.doc.get_attribute(dom_id, "formtarget"),
             submit_control: self.is_submit_control(dom_id),
             form,
         }
@@ -1711,8 +1861,8 @@ impl RendererState {
                 Self::merge_report(&mut report, submit_report);
             }
         }
-        if let Some(href) = report.requested_navigation {
-            return HumanOutcome::Navigation(href);
+        if let Some(request) = NavigationRequest::from_report(&report) {
+            return HumanOutcome::Navigation(request);
         }
         self.relayout_and_commit();
         HumanOutcome::Committed
@@ -1780,8 +1930,8 @@ impl RendererState {
                     .js
                     .dispatch_synthetic_event(&mut self.doc, SyntheticEvent::Submit { target })
                 {
-                    Ok(report) => match report.requested_navigation {
-                        Some(href) => HumanOutcome::Navigation(href),
+                    Ok(report) => match NavigationRequest::from_report(&report) {
+                        Some(request) => HumanOutcome::Navigation(request),
                         None => {
                             self.relayout_and_commit();
                             HumanOutcome::Committed
@@ -2253,7 +2403,7 @@ impl RendererState {
         // must not navigate under the old approval. The
         // focused toggle's own checked flip is the
         // intended default and is normalised out.
-        if report.requested_navigation.is_some() {
+        if report.requested_navigation.is_some() || report.requested_form_post.is_some() {
             if let Some((observed_id, identity)) = &observed_activation {
                 let unchanged = self
                     .doc
@@ -2293,19 +2443,14 @@ impl RendererState {
                 }
             }
         }
-        if let Some(href) = report.requested_navigation {
-            if let Some(url) = resolve_href(&self.doc.url, &href) {
-                if let Some(new_epoch) = self
-                    .navigate_to(stream, &url, None, HistoryMode::Push)
-                    .await
-                {
-                    return Ok(ActionOutcome {
-                        new_epoch,
-                        new_layout_epoch: self.layout_epoch,
-                        triggered_navigation: true,
-                        focused_node: None,
-                    });
-                }
+        if let Some(request) = NavigationRequest::from_report(&report) {
+            if let Some(new_epoch) = self.navigate_request(stream, request).await {
+                return Ok(ActionOutcome {
+                    new_epoch,
+                    new_layout_epoch: self.layout_epoch,
+                    triggered_navigation: true,
+                    focused_node: None,
+                });
             }
         }
         let (new_epoch, _) = self.relayout_and_commit();
@@ -2595,6 +2740,17 @@ impl RendererState {
             AgentAction::TypeText { .. } | AgentAction::SelectOption { .. }
         );
         let is_type = matches!(action, AgentAction::TypeText { .. });
+        // Submit-handler recheck baseline (ADR-0085):
+        // the enclosing form identity policy evaluated,
+        // captured before any handler stage runs. A
+        // click-submit or TypeText+Enter whose handlers
+        // rewrite it must not send under the approval.
+        let observed_form = if is_click || press_enter {
+            self.activation_identity(dom_id).form
+        } else {
+            None
+        };
+        let mut typed_value: Option<String> = None;
         // Focus transition first; if a blur/focus handler
         // mutated the DOM, revalidate every precondition
         // before the main event (Dot #89 P2-01) and only
@@ -2658,6 +2814,7 @@ impl RendererState {
                     });
                     format!("{existing}{text}")
                 };
+                typed_value = Some(next_value.clone());
                 Some(SyntheticEvent::Input {
                     target: node_id,
                     new_value: next_value,
@@ -2737,7 +2894,9 @@ impl RendererState {
         // typing, or clicking a submit button whose click
         // was not prevented. A submit that reports a
         // navigation takes over the navigation block below.
+        let mut submit_dispatched = false;
         if press_enter || (submit_control && !main_default_prevented) {
+            submit_dispatched = true;
             if report.dom_mutated {
                 dom_id = self.revalidate_after_handler(
                     target_id,
@@ -2762,6 +2921,34 @@ impl RendererState {
                 Self::merge_report(&mut report, submit_report);
             }
         }
+        // Submit-handler recheck (ADR-0085): a form
+        // submission about to be sent must be the
+        // exact form identity policy evaluated (plus
+        // the intended typed value). Any handler-stage
+        // rewrite — field, added password/forbidden
+        // field, action/method/enctype — refuses
+        // before sending; the mutation itself commits
+        // so the published epoch never lags the DOM.
+        if submit_dispatched
+            && (report.requested_navigation.is_some() || report.requested_form_post.is_some())
+        {
+            let typed = typed_value.as_deref().map(|value| (dom_id.0, value));
+            let unchanged = match (&observed_form, self.activation_identity(dom_id).form) {
+                (Some(observed), Some(current)) => form_identity_matches(observed, &current, typed),
+                // No form before or after: the reported
+                // navigation is a link click (a submit
+                // control outside any form), not a form
+                // submission — nothing to recheck. A
+                // form appearing or vanishing mid-action
+                // refuses.
+                (None, None) => report.requested_form_post.is_none(),
+                _ => false,
+            };
+            if !unchanged {
+                self.relayout_and_commit();
+                return Err(ActionError::NodeNotInteractive(target_id));
+            }
+        }
         // Link click / form submit: resolve the reported
         // destination against the current document URL and
         // navigate *before* returning, so the document,
@@ -2772,19 +2959,14 @@ impl RendererState {
         // prevented click never reaches here. The focused
         // node of the old document is meaningless after
         // navigation: report `None`, never the stale id.
-        if let Some(href) = report.requested_navigation {
-            if let Some(url) = resolve_href(&self.doc.url, &href) {
-                if let Some(new_epoch) = self
-                    .navigate_to(stream, &url, None, HistoryMode::Push)
-                    .await
-                {
-                    return Ok(ActionOutcome {
-                        new_epoch,
-                        new_layout_epoch: self.layout_epoch,
-                        triggered_navigation: true,
-                        focused_node: None,
-                    });
-                }
+        if let Some(request) = NavigationRequest::from_report(&report) {
+            if let Some(new_epoch) = self.navigate_request(stream, request).await {
+                return Ok(ActionOutcome {
+                    new_epoch,
+                    new_layout_epoch: self.layout_epoch,
+                    triggered_navigation: true,
+                    focused_node: None,
+                });
             }
         }
 
@@ -2886,7 +3068,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (navigate_to commits only after a
                 // successful fetch).
                 if state
-                    .navigate_to(&mut stream, &url, req_id, HistoryMode::Push)
+                    .navigate_to(&mut stream, &url, None, req_id, HistoryMode::Push)
                     .await
                     .is_none()
                 {
@@ -2951,6 +3133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // can hard-deny typing before IPC.
                 let readonly_nodes = state.readonly_node_ids();
                 let form_actions = state.form_actions();
+                let form_post_bodies = state.form_post_bodies();
                 let link_destinations = state.link_destinations();
                 write_frame(
                     &mut stream,
@@ -2964,6 +3147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 content_valid: true,
                                 readonly_nodes,
                                 form_actions,
+                                form_post_bodies,
                                 link_destinations,
                             },
                             navigation_id: state.navigation_id,
@@ -3146,14 +3330,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 state.push_epoch_advanced(&mut stream).await;
                                 state.push_frame_presented(&mut stream).await;
                             }
-                            HumanOutcome::Navigation(href) => {
-                                let mut navigated = false;
-                                if let Some(url) = resolve_href(&state.doc.url, &href) {
-                                    navigated = state
-                                        .navigate_to(&mut stream, &url, None, HistoryMode::Push)
-                                        .await
-                                        .is_some();
-                                }
+                            HumanOutcome::Navigation(request) => {
+                                let navigated =
+                                    state.navigate_request(&mut stream, request).await.is_some();
                                 if !navigated {
                                     state.relayout_and_commit();
                                     state.push_epoch_advanced(&mut stream).await;
@@ -3197,14 +3376,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state.push_epoch_advanced(&mut stream).await;
                         state.push_frame_presented(&mut stream).await;
                     }
-                    HumanOutcome::Navigation(href) => {
-                        let mut navigated = false;
-                        if let Some(url) = resolve_href(&state.doc.url, &href) {
-                            navigated = state
-                                .navigate_to(&mut stream, &url, None, HistoryMode::Push)
-                                .await
-                                .is_some();
-                        }
+                    HumanOutcome::Navigation(request) => {
+                        let navigated =
+                            state.navigate_request(&mut stream, request).await.is_some();
                         if !navigated {
                             state.relayout_and_commit();
                             state.push_epoch_advanced(&mut stream).await;
@@ -3247,6 +3421,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .navigate_to(
                                 &mut stream,
                                 &target,
+                                None,
                                 req_id,
                                 HistoryMode::Traverse { restore_scroll },
                             )
@@ -3309,6 +3484,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .navigate_to(
                                 &mut stream,
                                 &target,
+                                None,
                                 req_id,
                                 HistoryMode::Traverse { restore_scroll },
                             )
@@ -3369,6 +3545,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .navigate_to(
                             &mut stream,
                             &expected_url,
+                            None,
                             req_id,
                             HistoryMode::Traverse {
                                 restore_scroll: state.scroll_offset,

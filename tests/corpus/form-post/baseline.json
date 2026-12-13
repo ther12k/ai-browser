@@ -1,0 +1,42 @@
+{
+  "fixture": "form-post",
+  "steps_total": 8,
+  "steps_passed": 8,
+  "actions": 4,
+  "epoch_start": 2,
+  "epoch_end": 6,
+  "initial_frame_sha256": "51f9b2c221a7a207c2a6a343d5ef01b2df4551ec4f471a24834638ad6cc33a78",
+  "frame_sha256": "14e1616eb44bf52446b8f4d839fc985c42b86367e5ea06672977bbb5aee4e567",
+  "initial_to_final_png_change_percent": 64.2352,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional POST received",
+      "x": 0.0,
+      "y": 0.0,
+      "width": 800.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional content type: application/x-www-form-urlencoded",
+      "x": 0.0,
+      "y": 20.0,
+      "width": 800.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional body: q=fictional+widget",
+      "x": 0.0,
+      "y": 40.0,
+      "width": 800.0,
+      "height": 20.0
+    }
+  ]
+}
