@@ -1,6 +1,6 @@
 use crate::types::{
-    AgentNodeId, DomEpoch, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId,
-    SemanticDiff, ShmFrameDescriptor, SnapshotEpochs, TabId, TaintedText,
+    AgentNodeId, DomEpoch, FrameProvenance, LayoutPaintEpoch, NavigationId, ObservedSnapshot, Rect,
+    RequestId, SemanticDiff, ShmFrameDescriptor, SnapshotEpochs, TabId, TaintedText,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,11 @@ pub enum ShellToRenderer {
         /// Full epoch pair of the observation the diff is
         /// based on (Dot P2-03 on PR #86).
         since: SnapshotEpochs,
+        /// Navigation identity of that observation
+        /// (ADR-0075): a base from a previous navigation
+        /// is refused, never diffed against the new
+        /// document's reallocated node ids.
+        since_navigation: NavigationId,
     },
     CaptureViewport {
         /// When true, renderer returns bounding boxes for GPU Set-of-Mark badges.
@@ -152,13 +157,21 @@ pub enum AgentAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RendererToShell {
     // --- RPC Responses (paired with RequestId) ---
-    SemanticTree(ObservedSnapshot),
+    SemanticTree {
+        observed: ObservedSnapshot,
+        /// Navigation identity the tree was extracted in
+        /// (ADR-0075), beside the pinned snapshot shape.
+        navigation_id: NavigationId,
+    },
     SemanticDiff {
         diff: Result<SemanticDiff, DiffError>,
         /// Epoch pair the diff lands on; the caller frames the
         /// diff only when this equals the pair of the
         /// observation it is about to present.
         destination: SnapshotEpochs,
+        /// Navigation identity the diff lands in; must
+        /// equal the presented observation's navigation.
+        destination_navigation: NavigationId,
     },
     ActionResult(Result<ActionOutcome, ActionError>),
     ViewportCaptured {
@@ -180,6 +193,9 @@ pub enum RendererToShell {
         title: TaintedText,
         epoch: DomEpoch,
         layout_epoch: LayoutPaintEpoch,
+        /// Fresh identity for this navigation (ADR-0075);
+        /// every prior observation/diff base is invalid.
+        navigation_id: NavigationId,
     },
     DomEpochAdvanced {
         new_epoch: DomEpoch,
@@ -268,6 +284,13 @@ pub enum ActionError {
 pub enum DiffError {
     /// Requested epoch was evicted from the renderer's ring buffer; caller must do full snapshot.
     EpochExpired { oldest_available: DomEpoch },
+    /// The diff base belongs to a previous navigation
+    /// (ADR-0075); node ids were reallocated, so the only
+    /// honest answer is a full snapshot of the new document.
+    NavigationChanged {
+        base: NavigationId,
+        current: NavigationId,
+    },
 }
 
 /// A deterministic PNG capture reply (PR #73).

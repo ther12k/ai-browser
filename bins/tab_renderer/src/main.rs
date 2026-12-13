@@ -11,8 +11,8 @@ use ipc_proto::messages::{
     MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
-    OriginSet, Rect, RequestId, SemanticRole, SnapshotEpochs, TabId, TaintedText,
+    AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, NavigationId,
+    ObservedSnapshot, OriginSet, Rect, RequestId, SemanticRole, SnapshotEpochs, TabId, TaintedText,
     MAX_FRAME_ORIGINS, MAX_REDACTED_REGIONS,
 };
 use js_runtime::{EventDispatchReport, JsEngine, JsRuntime, SyntheticEvent};
@@ -174,6 +174,17 @@ fn frame_origin_of(url: &str) -> FrameOrigin {
     }
 }
 
+/// Preconditions the focus target must still satisfy
+/// after a blur handler runs (ADR-0075), mirroring the
+/// main action's validation spec.
+#[derive(Clone, Copy)]
+struct FocusValidation<'a> {
+    is_click: bool,
+    is_type: bool,
+    select_option: Option<&'a str>,
+    allow_password: bool,
+}
+
 struct RendererState {
     tab_id: TabId,
     net: TabNetworkClient,
@@ -201,6 +212,12 @@ struct RendererState {
     /// commit, including scroll/resize/reflow commits that
     /// leave `epoch` untouched.
     layout_epoch: LayoutPaintEpoch,
+    /// Identity of the current committed navigation
+    /// (ADR-0075): starts at 1 for the seeded document,
+    /// increments on every navigation commit (including
+    /// same-URL reload/traversal), and binds diff bases
+    /// and observations to one document generation.
+    navigation_id: NavigationId,
     /// Bounded per-epoch CSS diagnostics (local telemetry,
     /// never sent over IPC).
     css_diagnostics: CssDiagnostics,
@@ -278,7 +295,12 @@ impl RendererState {
                 max_nodes: 512,
             },
         );
-        history.commit(initial_snap);
+        history.commit_observed(
+            initial_snap,
+            LayoutPaintEpoch(1),
+            NavigationId(1),
+            Vec::new(),
+        );
 
         Self {
             tab_id,
@@ -295,6 +317,7 @@ impl RendererState {
             container_scroll: std::collections::HashMap::new(),
             epoch: DomEpoch(1),
             layout_epoch: LayoutPaintEpoch(1),
+            navigation_id: NavigationId(1),
             css_diagnostics,
         }
     }
@@ -305,6 +328,20 @@ impl RendererState {
             dom: self.epoch,
             layout: self.layout_epoch,
         }
+    }
+
+    /// Readonly input/textarea agent ids in document
+    /// order (ADR-0073), from the current layout tree.
+    fn readonly_node_ids(&self) -> Vec<AgentNodeId> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter(|b| b.readonly)
+            .filter_map(|b| b.agent_id.map(|id| (b.doc_order, id)))
+            .collect();
+        boxes.sort_by_key(|(doc_order, _)| *doc_order);
+        boxes.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Relayout after a DOM mutation: both epochs advance.
@@ -415,7 +452,13 @@ impl RendererState {
                 max_nodes: 512,
             },
         );
-        let report = self.history.commit(snap);
+        let readonly_nodes = self.readonly_node_ids();
+        let report = self.history.commit_observed(
+            snap,
+            self.layout_epoch,
+            self.navigation_id,
+            readonly_nodes,
+        );
         (
             report.epoch,
             self.layout_epoch,
@@ -468,6 +511,10 @@ impl RendererState {
         // identical markup, and relayout prunes the rest).
         let same_document = self.doc.url == resp.final_url;
         self.doc = Document::parse_simple_html(resp.final_url.clone(), &resp.body);
+        // New document generation (ADR-0075), even for a
+        // same-URL reload: prior diff bases/observations
+        // are invalid from this commit on.
+        self.navigation_id = NavigationId(self.navigation_id.0 + 1);
         match mode {
             HistoryMode::Push => {
                 self.nav_history.push(resp.final_url.clone());
@@ -504,6 +551,7 @@ impl RendererState {
                     title: TaintedText::from_untrusted(self.doc.title.clone()),
                     epoch: new_epoch,
                     layout_epoch: self.layout_epoch,
+                    navigation_id: self.navigation_id,
                 },
             },
         )
@@ -530,6 +578,7 @@ impl RendererState {
         self.nav_history.save_current_scroll(self.scroll_offset);
         self.scroll_offset = restore_scroll;
         self.container_scroll.clear();
+        self.navigation_id = NavigationId(self.navigation_id.0 + 1);
         self.doc = Document::parse_simple_html(
             "about:blank",
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
@@ -547,6 +596,7 @@ impl RendererState {
                     title: TaintedText::from_untrusted(self.doc.title.clone()),
                     epoch: new_epoch,
                     layout_epoch: self.layout_epoch,
+                    navigation_id: self.navigation_id,
                 },
             },
         )
@@ -634,6 +684,7 @@ impl RendererState {
                         title: TaintedText::from_untrusted(self.doc.title.clone()),
                         epoch: self.epoch,
                         layout_epoch: self.layout_epoch,
+                        navigation_id: self.navigation_id,
                     },
                 },
             )
@@ -1072,6 +1123,7 @@ impl RendererState {
     fn dispatch_focus_transition(
         &mut self,
         target_id: AgentNodeId,
+        validate: FocusValidation<'_>,
     ) -> Result<EventDispatchReport, ActionError> {
         let mut report = EventDispatchReport::default();
         let previous = self
@@ -1092,6 +1144,24 @@ impl RendererState {
                     )
                     .map_err(|_| ActionError::NodeNotFound(previous_id))?;
                 Self::merge_report(&mut report, blur);
+                // Intermediate revalidation (ADR-0075, Dot
+                // #89 residual): a blur handler that
+                // disables/hides/removes/occludes the next
+                // target — or makes it readonly/password
+                // for typing — must stop the focus event
+                // itself, not just the main event after it.
+                // Revalidation commits the mutation on
+                // refusal; the error propagates unchanged.
+                if report.dom_mutated {
+                    self.revalidate_after_handler(
+                        target_id,
+                        validate.is_click,
+                        validate.is_type,
+                        validate.select_option,
+                        true,
+                        validate.allow_password,
+                    )?;
+                }
             }
         }
         let already_focused = self
@@ -1283,10 +1353,24 @@ impl RendererState {
     /// mutation (P2-01). Password fields may be clicked
     /// by the human.
     fn human_pointer_click(&mut self, target: AgentNodeId) -> HumanOutcome {
-        let mut report = match self.dispatch_focus_transition(target) {
+        let epoch_before_focus = self.epoch;
+        let mut report = match self.dispatch_focus_transition(
+            target,
+            FocusValidation {
+                is_click: true,
+                is_type: false,
+                select_option: None,
+                allow_password: true,
+            },
+        ) {
             Ok(report) => report,
             Err(_) => {
-                self.relayout_and_commit();
+                // Intermediate blur revalidation already
+                // committed on refusal (ADR-0075); commit
+                // here only if it did not.
+                if self.epoch == epoch_before_focus {
+                    self.relayout_and_commit();
+                }
                 return HumanOutcome::Committed;
             }
         };
@@ -1694,10 +1778,21 @@ impl RendererState {
         // DOM before the focus dispatch fails (e.g. it
         // removed the target), and the published epoch
         // must never lag the document.
-        let mut report = match self.dispatch_focus_transition(target_id) {
+        let epoch_before_focus = self.epoch;
+        let mut report = match self.dispatch_focus_transition(
+            target_id,
+            FocusValidation {
+                is_click,
+                is_type,
+                select_option: select_option.as_deref(),
+                allow_password: false,
+            },
+        ) {
             Ok(report) => report,
             Err(err) => {
-                self.relayout_and_commit();
+                if self.epoch == epoch_before_focus {
+                    self.relayout_and_commit();
+                }
                 return Err(err);
             }
         };
@@ -1955,33 +2050,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Readonly ids ride beside the snapshot
                 // (ADR-0073), in document order, so policy
                 // can hard-deny typing before IPC.
-                let mut readonly_boxes: Vec<_> = state
-                    .layout_tree
-                    .boxes
-                    .iter()
-                    .filter(|b| b.readonly)
-                    .filter_map(|b| b.agent_id.map(|id| (b.doc_order, id)))
-                    .collect();
-                readonly_boxes.sort_by_key(|(doc_order, _)| *doc_order);
-                let readonly_nodes: Vec<AgentNodeId> =
-                    readonly_boxes.into_iter().map(|(_, id)| id).collect();
+                let readonly_nodes = state.readonly_node_ids();
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
                         tab_id,
                         request_id: req_id,
-                        payload: RendererToShell::SemanticTree(ObservedSnapshot {
-                            snapshot: snap,
-                            layout_epoch: state.layout_epoch,
-                            content_valid: true,
-                            readonly_nodes,
-                        }),
+                        payload: RendererToShell::SemanticTree {
+                            observed: ObservedSnapshot {
+                                snapshot: snap,
+                                layout_epoch: state.layout_epoch,
+                                content_valid: true,
+                                readonly_nodes,
+                            },
+                            navigation_id: state.navigation_id,
+                        },
                     },
                 )
                 .await?;
             }
-            ShellToRenderer::DiffSemanticTree { since } => {
-                let diff = state.history.diff_since(since.dom);
+            ShellToRenderer::DiffSemanticTree {
+                since,
+                since_navigation,
+            } => {
+                let diff = state.history.diff_since_observed(since, since_navigation);
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -1993,6 +2085,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 dom: state.epoch,
                                 layout: state.layout_epoch,
                             },
+                            destination_navigation: state.navigation_id,
                         },
                     },
                 )
@@ -3559,6 +3652,68 @@ mod tests {
             state.history.latest().expect("snapshot").epoch,
             state.epoch,
             "published snapshot names the committed epoch"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_blur_handler_disabling_target_blocks_focus_event() {
+        // ADR-0075: blur handler disables the next target;
+        // intermediate revalidation must stop the focus
+        // event itself (log stays empty), not merely the
+        // click after it.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "blur_disables_target",
+            "<form><div id=\"log\"></div>\
+             <input id=\"a\" type=\"text\" placeholder=\"First\">\
+             <button id=\"go\">Send</button></form>\
+             <script>\
+             var log = document.getElementById('log');\
+             var go = document.getElementById('go');\
+             document.getElementById('a').addEventListener('blur', function() { go.setAttribute('disabled', ''); });\
+             go.addEventListener('focus', function() { log.setText(log.textContent + 'focus;'); });\
+             go.addEventListener('click', function() { log.setText(log.textContent + 'click;'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        let first = agent_id_named(&state, "First");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Focus { node_id: first },
+            )
+            .await
+            .expect("focus first field");
+        let go = agent_id_named(&state, "Send");
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: go,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "disabled-by-blur target refused: {result:?}"
+        );
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(
+            state.doc.inner_text(log),
+            "",
+            "focus/click never fired on the disabled target"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);

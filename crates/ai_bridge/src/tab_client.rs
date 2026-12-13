@@ -28,8 +28,8 @@ use ipc_proto::messages::{
     ShellToRenderer,
 };
 use ipc_proto::types::{
-    DomEpoch, LayoutPaintEpoch, ObservedSnapshot, RequestId, SemanticDiff, SemanticSnapshot,
-    SnapshotEpochs, TabId, TaintedText,
+    DomEpoch, LayoutPaintEpoch, NavigationId, ObservedSnapshot, RequestId, SemanticDiff,
+    SemanticSnapshot, SnapshotEpochs, TabId, TaintedText,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -154,6 +154,11 @@ pub struct GatedTabClient {
     /// of registering a waiter that can never be resolved (Task 07 gap:
     /// a dead renderer previously left pending RPCs hanging).
     disconnected: Arc<AtomicBool>,
+    /// Current navigation identity (ADR-0075), updated by
+    /// the reader before it resolves the RPC that carried
+    /// it, so a snapshot caller can bind its observation
+    /// to exactly one document generation.
+    navigation_id: Arc<AtomicU64>,
     /// Bound on awaiting a single RPC response. On expiry the waiter is
     /// removed from `pending` (no leak) and the caller gets a timeout
     /// error; the client stays usable — a timeout is not a disconnect.
@@ -228,6 +233,8 @@ impl GatedTabClient {
         let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
+        let navigation_id = Arc::new(AtomicU64::new(0));
+        let reader_navigation_id = Arc::clone(&navigation_id);
         let reader_pending = Arc::clone(&pending);
         let reader_snapshot_tx = snapshot_tx.clone();
         let reader_push_tx = push_tx.clone();
@@ -239,6 +246,7 @@ impl GatedTabClient {
                 reader_snapshot_tx,
                 reader_push_tx,
                 reader_disconnected,
+                reader_navigation_id,
             )
             .await;
         });
@@ -253,6 +261,7 @@ impl GatedTabClient {
             modal_tx,
             shm_dir: None,
             disconnected,
+            navigation_id,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
     }
@@ -610,6 +619,7 @@ async fn reader_loop(
     snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
+    navigation_id: Arc<AtomicU64>,
 ) {
     loop {
         let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
@@ -629,7 +639,11 @@ async fn reader_loop(
         // Keep the live snapshot current for zero-TOCTOU dispatch, even for
         // messages that are also RPC responses.
         match &msg {
-            RendererToShell::SemanticTree(observed) => {
+            RendererToShell::SemanticTree {
+                observed,
+                navigation_id: nav,
+            } => {
+                navigation_id.store(nav.0, Ordering::Release);
                 publish_observed(&snapshot_tx, observed.clone());
             }
             RendererToShell::DomEpochAdvanced {
@@ -655,7 +669,9 @@ async fn reader_loop(
                 title,
                 epoch,
                 layout_epoch,
+                navigation_id: nav,
             } => {
+                navigation_id.store(nav.0, Ordering::Release);
                 invalidate_observed(
                     &snapshot_tx,
                     *epoch,
@@ -697,6 +713,10 @@ impl SubagentTabHandle for GatedTabClient {
         self.tab_id
     }
 
+    fn navigation_id(&self) -> NavigationId {
+        NavigationId(self.navigation_id.load(Ordering::Acquire))
+    }
+
     /// Ask the renderer for the `SemanticDiff` since `since_epoch`.
     /// The outer `Err` is a transport/RPC failure; the inner `Err`
     /// (`DiffError::EpochExpired`) means the ring evicted that epoch
@@ -704,12 +724,27 @@ impl SubagentTabHandle for GatedTabClient {
     async fn diff_since(
         &self,
         since: SnapshotEpochs,
-    ) -> Result<(Result<SemanticDiff, DiffError>, SnapshotEpochs), String> {
+        since_navigation: NavigationId,
+    ) -> Result<
+        (
+            Result<SemanticDiff, DiffError>,
+            SnapshotEpochs,
+            NavigationId,
+        ),
+        String,
+    > {
         match self
-            .send_request(ShellToRenderer::DiffSemanticTree { since })
+            .send_request(ShellToRenderer::DiffSemanticTree {
+                since,
+                since_navigation,
+            })
             .await?
         {
-            RendererToShell::SemanticDiff { diff, destination } => Ok((diff, destination)),
+            RendererToShell::SemanticDiff {
+                diff,
+                destination,
+                destination_navigation,
+            } => Ok((diff, destination, destination_navigation)),
             other => Err(format!(
                 "unexpected IPC response to DiffSemanticTree: {other:?}"
             )),
@@ -729,7 +764,7 @@ impl SubagentTabHandle for GatedTabClient {
             // resolving the RPC (Dot P2-02); republishing here
             // could roll the live pair back behind a push that
             // arrived in between.
-            RendererToShell::SemanticTree(observed) => Ok(observed),
+            RendererToShell::SemanticTree { observed, .. } => Ok(observed),
             other => Err(format!(
                 "unexpected IPC response to GetSemanticTree: {other:?}"
             )),
