@@ -28,6 +28,8 @@ pub enum NetError {
     /// page/server-controlled text.
     #[error("redirect hop refused by navigation gate")]
     RedirectRefused,
+    #[error("navigation deadline exceeded")]
+    DeadlineExceeded,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,7 @@ pub struct TabNetworkClient {
     /// fixture origin, because the check runs on the
     /// parsed URL at fetch time.
     allowed_origin: Option<String>,
+    fetch_deadline: Duration,
 }
 
 /// RAII in-flight tracker (issue #63): increments on creation,
@@ -132,7 +135,7 @@ impl TabNetworkClient {
         // itself, in restricted or normal sessions.
         let mut builder = reqwest::Client::builder()
             .user_agent(user_agent)
-            .timeout(Duration::from_secs(20))
+            .timeout(Self::NAVIGATION_DEADLINE)
             .redirect(reqwest::redirect::Policy::none());
         if allowed_origin.is_some() {
             builder = builder.no_proxy();
@@ -144,6 +147,7 @@ impl TabNetworkClient {
             in_flight: Arc::new(AtomicU32::new(0)),
             last_activity: Arc::new(StdMutex::new(Instant::now())),
             allowed_origin,
+            fetch_deadline: Self::NAVIGATION_DEADLINE,
         })
     }
 
@@ -175,6 +179,18 @@ impl TabNetworkClient {
     /// now share the same bound instead of reqwest's
     /// silent default of 10.
     pub const MAX_REDIRECT_HOPS: usize = 5;
+
+    /// One deadline for a whole navigation: every
+    /// redirect hop and the final body read share it,
+    /// so a slow chain cannot restart a per-request
+    /// timeout per hop and commit after the caller's
+    /// RPC timeout (10s) already fired (Dot #112).
+    pub const NAVIGATION_DEADLINE: Duration = Duration::from_secs(8);
+
+    pub fn with_fetch_deadline(mut self, deadline: Duration) -> Self {
+        self.fetch_deadline = deadline;
+        self
+    }
 
     /// Validate one redirect hop against the gate
     /// (ADR-0084). `initial_origin` is the origin of
@@ -254,6 +270,7 @@ impl TabNetworkClient {
         // dropped): headers alone do not end tracking (#63).
         let _in_flight = InFlightGuard::new(self);
 
+        let deadline = tokio::time::Instant::now() + self.fetch_deadline;
         let mut hops = 0usize;
         loop {
             let host = parsed.host_str().unwrap_or_default().to_string();
@@ -262,9 +279,22 @@ impl TabNetworkClient {
             if let Some(cookie) = cookie_header {
                 req = req.header("Cookie", cookie);
             }
-            let resp = req.send().await?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetError::DeadlineExceeded);
+            }
+            let resp = tokio::time::timeout_at(deadline, req.timeout(remaining).send())
+                .await
+                .map_err(|_| NetError::DeadlineExceeded)?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        NetError::DeadlineExceeded
+                    } else {
+                        NetError::Http(e)
+                    }
+                })?;
             let status = resp.status();
-            if status.is_redirection() {
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 let location = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
@@ -305,7 +335,16 @@ impl TabNetworkClient {
                     self.cookies.lock().await.insert(host, pair.to_string());
                 }
             }
-            let body = resp.text().await?;
+            let body = tokio::time::timeout_at(deadline, resp.text())
+                .await
+                .map_err(|_| NetError::DeadlineExceeded)?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        NetError::DeadlineExceeded
+                    } else {
+                        NetError::Http(e)
+                    }
+                })?;
             let json_api_preview = if content_type.contains("application/json") {
                 let preview: String = body.chars().take(2048).collect();
                 Some(TaintedText::from_untrusted(preview))
@@ -515,6 +554,10 @@ mod tests {
                     format!("HTTP/1.1 302 Found\r\nLocation: http://user@127.0.0.1:{port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 } else if path.starts_with("/longquery") {
                     format!("HTTP/1.1 302 Found\r\nLocation: {other_origin}/landing?{long_query}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if path.starts_with("/multiple") {
+                    "HTTP/1.1 300 Multiple Choices\r\nLocation: /landing\r\nContent-Length: 6\r\nConnection: close\r\n\r\nchoice".to_string()
+                } else if path.starts_with("/notmodified") {
+                    "HTTP/1.1 304 Not Modified\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 } else if path.starts_with("/loop") {
                     "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 } else {
@@ -584,7 +627,55 @@ mod tests {
             .await
             .expect_err("blocked hop must refuse");
         assert!(matches!(err, NetError::RedirectRefused), "{err:?}");
+        // Non-redirect 3xx with Location is final:
+        // no follow-up request to /landing.
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/multiple"), &gate)
+            .await
+            .expect("300 is final");
+        assert_eq!((resp.status, resp.body.as_str()), (300, "choice"));
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/notmodified"), &gate)
+            .await
+            .expect("304 is final");
+        assert_eq!(resp.status, 304);
         server.abort();
         other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_redirect_chain_shares_one_deadline_no_late_success() {
+        // Each hop delays 150ms; a 200ms whole-
+        // navigation deadline must expire mid-chain
+        // instead of restarting per hop (Dot #112).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let client = TabNetworkClient::new("AiBrowser-Test/0.1")
+            .expect("client")
+            .with_fetch_deadline(Duration::from_millis(200));
+        let started = Instant::now();
+        let err = client
+            .fetch_document(&format!("http://127.0.0.1:{port}/slow"))
+            .await
+            .expect_err("deadline must expire");
+        assert!(matches!(err, NetError::DeadlineExceeded), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "{:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }
