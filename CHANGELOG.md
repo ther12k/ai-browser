@@ -5,6 +5,27 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+- Form + keyboard completeness (ADR-0081, Gemini Neon
+  93 slice, closes #104): `PressKey` agent action +
+  `press_key` tool (Tab/Shift+Tab/Enter/Escape bound to
+  the focused node; password hard-deny in policy and
+  renderer; Enter-on-text-input confirmation;
+  keydown `key`/`shiftKey` + `preventDefault`;
+  sequential focus order with radio-group stop and
+  offscreen reveal; Escape closes dialog/blurs; Enter
+  clicks/submits/newlines/advances select past disabled
+  options); select value/label derived from options
+  (selected/first-enabled, disabled optgroup refused,
+  option text no longer double-paints, JS `value`
+  agrees, intrinsic 16x16 checkbox/radio and
+  label-sized select); checkbox/radio/select fire
+  `input`+`change`; form GET includes select and
+  excludes unchecked checkbox/radio; checked marker
+  and select arrow inside the content box (raster
+  asserted); corpus `form-keyboard` fixture (9/9
+  fixtures, 75/75 steps, score 100). Tests 611 -> 614.
+
 ### Changed
 - Unified line-wrapping + verified-font oracle
   (ADR-0080, closes #102): one shared line breaker for
