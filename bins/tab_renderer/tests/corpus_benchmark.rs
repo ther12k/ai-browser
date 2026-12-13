@@ -34,8 +34,8 @@ async fn corpus_benchmark_committed_corpus_passes_baseline() {
         );
     }
     assert_eq!(
-        report.summary.fixtures, 10,
-        "committed corpus holds 10 fixtures"
+        report.summary.fixtures, 11,
+        "committed corpus holds 11 fixtures"
     );
     assert!(
         report.all_passed(),
@@ -69,6 +69,18 @@ async fn corpus_benchmark_committed_corpus_passes_baseline() {
         assert!(
             fixture.hit_test_latency_p95_ms > 0.0,
             "{} hit-test latency sampled",
+            fixture.fixture
+        );
+        assert!(
+            fixture.final_frame_verified,
+            "{} final frame visually verified",
+            fixture.fixture
+        );
+        assert_eq!(fixture.latency_sample_count, 3, "{}", fixture.fixture);
+        assert_eq!(
+            fixture.build_profile,
+            ai_bridge::corpus::build_profile(),
+            "{}",
             fixture.fixture
         );
     }
