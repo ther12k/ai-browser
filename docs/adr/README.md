@@ -105,8 +105,9 @@ integrity), 0077 by Gemini sequence slice 3
 (VerifiedFrame redaction policy + dedup), 0078 by
 Gemini sequence slice 4 (fontdue pair kerning +
 shared text measure), 0079 by the Gemini 93 P1
-cleanup (security/subprocess/diff), so the next free
-number is 0080.
+cleanup (security/subprocess/diff), 0080 by the
+unified line-wrapping + verified-font oracle slice,
+so the next free number is 0081.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
