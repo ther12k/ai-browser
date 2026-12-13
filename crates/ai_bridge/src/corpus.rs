@@ -801,6 +801,17 @@ fn collect_corpus_files(
 fn read_file_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let metadata = std::fs::metadata(path)?;
+    // Regular files only (Dot #90 loop 2 P2-03): a FIFO,
+    // device, or directory reports a small (or zero)
+    // metadata length, so the size check alone would let
+    // `open` block on a FIFO or stream a device up to
+    // the cap. Refuse before opening.
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corpus path is not a regular file",
+        ));
+    }
     if metadata.len() > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -808,9 +819,16 @@ fn read_file_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    std::fs::File::open(path)?
-        .take(cap + 1)
-        .read_to_end(&mut bytes)?;
+    let file = std::fs::File::open(path)?;
+    // Re-check the opened handle: the path could have
+    // been swapped between metadata and open.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corpus path is not a regular file",
+        ));
+    }
+    file.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -957,8 +975,18 @@ fn percent_decode_lossy(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Byte-safe hex parse (Dot #90 loop 2 P2-02):
+        // slicing `text[i + 1..i + 3]` panics when the
+        // two bytes after `%` cut a multi-byte UTF-8
+        // character (e.g. "100%\u{20ac}"). Parse from
+        // the byte slice instead; non-ASCII bytes are
+        // simply not hex digits.
         let decoded_byte = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&text[i + 1..i + 3], 16).ok()
+            let hex = |byte: u8| (byte as char).to_digit(16).map(|d| d as u8);
+            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                _ => None,
+            }
         } else {
             None
         };
@@ -1971,17 +1999,15 @@ async fn run_one_fixture(
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
     }) {
         Ok(json) => json,
-        Err(err) => {
-            return FixtureScorecard::failed(
-                name,
-                0,
-                format!("{name}: cannot read task.json: {err}"),
-            )
+        Err(_) => {
+            return FixtureScorecard::failed(name, 0, format!("{name}: cannot read task.json"))
         }
     };
     let task = match parse_task(&task_json) {
         Ok(task) => task,
-        Err(err) => return FixtureScorecard::failed(name, 0, format!("{name}: {err}")),
+        Err(_) => {
+            return FixtureScorecard::failed(name, 0, format!("{name}: task.json is invalid"))
+        }
     };
     if task.name != name {
         return FixtureScorecard::failed(
@@ -2009,10 +2035,26 @@ async fn run_one_fixture(
 }
 
 struct ConfirmState {
-    approve_next: bool,
+    /// One-shot declared decision for the next prompt
+    /// only (Dot #90 loop 2 P3): consumed by the first
+    /// prompt that fires, so a step declaring
+    /// `confirm: approve` cannot approve a second,
+    /// undeclared modal in the same step. Later prompts
+    /// fall back to the default reject.
+    next_decision: Option<bool>,
     prompts: usize,
 }
 
+/// Answer one confirmation prompt, consuming the
+/// declared one-shot decision.
+fn answer_prompt(state: &mut ConfirmState) -> bool {
+    state.prompts += 1;
+    state.next_decision.take().unwrap_or(false)
+}
+
+/// Operator diagnostics. Callers pass static labels
+/// (plus fixture/step/outcome words) only — never a raw
+/// error or page-derived string (Dot #90 loop 2 P3).
 fn debug_log(message: &str) {
     if std::env::var_os("AI_BROWSER_CORPUS_DEBUG").is_some() {
         eprintln!("[corpus] {message}");
@@ -2047,8 +2089,9 @@ fn snapshot_contains(snapshot: &ObservedSnapshot, needle: &str) -> bool {
 
 /// Classify a gated-action/navigate error string into an
 /// outcome. The raw message is only used for the
-/// `contains` check and debug logging; it never enters
-/// the scorecard.
+/// `contains` check and classification; it never enters
+/// the scorecard or diagnostics (Dot #90 loop 2 P3:
+/// raw errors can carry page-derived text).
 fn classify_error(message: &str) -> Option<ExpectedOutcome> {
     if message.starts_with("blocked by policy:") {
         Some(ExpectedOutcome::PolicyDenied)
@@ -2103,7 +2146,12 @@ fn verify_action_result(
             }
         }
         Err(message) => {
-            debug_log(&format!("action error: {message}"));
+            debug_log(&format!(
+                "action error classified as {}",
+                classify_error(message)
+                    .map(outcome_name)
+                    .unwrap_or("unclassified_error")
+            ));
             let actual = classify_error(message);
             if actual != Some(expect.outcome) {
                 return Err(format!(
@@ -2233,7 +2281,7 @@ async fn run_fixture_steps(
 
     let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(8);
     let confirm_state = Arc::new(StdMutex::new(ConfirmState {
-        approve_next: false,
+        next_decision: None,
         prompts: 0,
     }));
     let responder_state = Arc::clone(&confirm_state);
@@ -2241,8 +2289,7 @@ async fn run_fixture_steps(
         while let Some(prompt) = modal_rx.recv().await {
             let approve = {
                 let mut state = responder_state.lock().expect("confirm state lock");
-                state.prompts += 1;
-                state.approve_next
+                answer_prompt(&mut state)
             };
             let _ = prompt.responder.send(approve);
         }
@@ -2353,11 +2400,12 @@ async fn execute_fixture(
     // observation (P2-04): layout, snapshot geometry,
     // actionability, and captures then all measure the
     // same size the baseline was recorded at.
-    if let Err(err) = client
+    if client
         .resize_viewport(task.viewport.width, task.viewport.height)
         .await
+        .is_err()
     {
-        debug_log(&format!("{name} viewport bind failed: {err}"));
+        debug_log("viewport bind failed");
         return FixtureScorecard::failed(
             name,
             steps_total,
@@ -2371,8 +2419,8 @@ async fn execute_fixture(
     let start_url = format!("{origin}/{}", task.start);
     let initial_snapshot = match client.navigate(policy, &start_url).await {
         Ok(snapshot) => snapshot,
-        Err(err) => {
-            debug_log(&format!("{name} start navigate failed: {err}"));
+        Err(_) => {
+            debug_log("start navigate failed");
             return FixtureScorecard::failed(
                 name,
                 steps_total,
@@ -2395,8 +2443,8 @@ async fn execute_fixture(
         .await
     {
         Ok(frame) => frame,
-        Err(err) => {
-            debug_log(&format!("{name} initial capture failed: {err}"));
+        Err(_) => {
+            debug_log("initial capture failed");
             return FixtureScorecard::failed(
                 name,
                 steps_total,
@@ -2436,8 +2484,8 @@ async fn execute_fixture(
     // diff against the initial frame, layout boxes.
     let final_snapshot = match client.snapshot(false).await {
         Ok(snapshot) => snapshot,
-        Err(err) => {
-            debug_log(&format!("{name} final snapshot failed: {err}"));
+        Err(_) => {
+            debug_log("final snapshot failed");
             failures.push(format!("{name}: final snapshot failed"));
             return finish_scorecard(
                 name,
@@ -2470,8 +2518,8 @@ async fn execute_fixture(
         .await
     {
         Ok(frame) => frame,
-        Err(err) => {
-            debug_log(&format!("{name} final capture failed: {err}"));
+        Err(_) => {
+            debug_log("final capture failed");
             failures.push(format!("{name}: final verified capture failed"));
             return finish_scorecard(
                 name,
@@ -2546,8 +2594,8 @@ async fn execute_fixture(
                 ));
                 break;
             }
-            Err(err) => {
-                debug_log(&format!("{name} latency capture failed: {err}"));
+            Err(_) => {
+                debug_log("latency capture failed");
                 failures.push(format!("{name}: latency capture sample failed"));
                 break;
             }
@@ -2573,7 +2621,21 @@ async fn execute_fixture(
     // operator flag and only for a fully passing fixture.
     let baseline_path = fixture_dir.join("baseline.json");
     if options.promote_baseline {
-        if scorecard.failures.is_empty() && steps_passed == steps_total && !actual_boxes.is_empty()
+        // A baseline is keyed by role+name, so duplicate
+        // boxes cannot be promoted honestly: accuracy
+        // against such a baseline could never reproduce
+        // the promoted 100%. Refuse, like a failing
+        // fixture (Dot #90 loop 2 P2-01).
+        let has_duplicate_boxes = {
+            let mut seen = std::collections::BTreeSet::new();
+            actual_boxes
+                .iter()
+                .any(|b| !seen.insert((b.role.as_str(), b.name.as_str())))
+        };
+        if scorecard.failures.is_empty()
+            && steps_passed == steps_total
+            && !actual_boxes.is_empty()
+            && !has_duplicate_boxes
         {
             // Accuracy against its own boxes is 100% by
             // construction; the committed boxes are what
@@ -2590,16 +2652,16 @@ async fn execute_fixture(
                     let temp_path = fixture_dir.join("baseline.json.tmp");
                     let written = std::fs::write(&temp_path, format!("{json}\n"))
                         .and_then(|()| std::fs::rename(&temp_path, &baseline_path));
-                    if let Err(err) = written {
+                    if written.is_err() {
                         let _ = std::fs::remove_file(&temp_path);
                         scorecard
                             .failures
-                            .push(format!("{name}: cannot write baseline.json: {err}"));
+                            .push(format!("{name}: cannot write baseline.json"));
                     }
                 }
-                Err(err) => scorecard
+                Err(_) => scorecard
                     .failures
-                    .push(format!("{name}: cannot serialize baseline: {err}")),
+                    .push(format!("{name}: cannot serialize baseline")),
             }
         } else {
             scorecard.failures.push(format!(
@@ -2623,9 +2685,9 @@ async fn execute_fixture(
                         .failures
                         .extend(compare_to_baseline(&scorecard, &baseline));
                 }
-                Err(err) => scorecard
+                Err(_) => scorecard
                     .failures
-                    .push(format!("{name}: baseline.json is invalid: {err}")),
+                    .push(format!("{name}: baseline.json is invalid")),
             },
             Err(_) => scorecard.failures.push(format!(
                 "{name}: baseline.json is missing (promote explicitly with --promote-baseline and review)"
@@ -2702,8 +2764,12 @@ fn finish_scorecard(
 }
 
 /// Named nodes of the final snapshot as baseline boxes,
-/// document order, deduplicated by role+name. More
-/// distinct boxes than [`MAX_BASELINE_BOXES`] is an
+/// document order, duplicates preserved. Dropping a
+/// duplicate role+name here would hide it from
+/// [`layout_box_accuracy`], whose extra-box penalty
+/// would then never fire for a real page that grew a
+/// second identical control (Dot #90 loop 2 P2-01).
+/// More named boxes than [`MAX_BASELINE_BOXES`] is an
 /// explicit error, never a silent prefix truncation
 /// (Dot #90 loop 1 P2-02): comparing only the first 64
 /// boxes would report accuracy for a page it did not
@@ -2716,12 +2782,6 @@ fn snapshot_boxes(snapshot: &ObservedSnapshot) -> Result<Vec<ExpectedBox>, Strin
             continue;
         }
         let role = role_name(node.role);
-        if boxes
-            .iter()
-            .any(|b: &ExpectedBox| b.role == role && b.name == node_name)
-        {
-            continue;
-        }
         if boxes.len() >= MAX_BASELINE_BOXES {
             return Err(format!(
                 "snapshot holds more than {MAX_BASELINE_BOXES} named layout boxes; refusing to truncate the baseline comparison"
@@ -2750,8 +2810,8 @@ async fn run_step(
 ) -> Result<(), String> {
     // Observe before every step: actions always name the
     // epoch pair of a fresh verified snapshot.
-    let snapshot = client.snapshot(false).await.map_err(|err| {
-        debug_log(&format!("step snapshot failed: {err}"));
+    let snapshot = client.snapshot(false).await.map_err(|_| {
+        debug_log("step snapshot failed");
         "snapshot before step failed".to_string()
     })?;
     verify_snapshot_viewport(&snapshot, task)?;
@@ -2842,8 +2902,8 @@ async fn run_step(
                     1.0,
                 )
                 .await
-                .map_err(|err| {
-                    debug_log(&format!("capture step failed: {err}"));
+                .map_err(|_| {
+                    debug_log("capture step failed");
                     "verified capture failed".to_string()
                 })?;
             verify_frame_viewport(&frame, task)?;
@@ -3004,13 +3064,13 @@ fn verify_absent(expect: &StepExpect) -> Result<(), String> {
 
 fn set_confirm(confirm_state: &Arc<StdMutex<ConfirmState>>, confirm: Option<ConfirmMode>) -> usize {
     let mut state = confirm_state.lock().expect("confirm state lock");
-    state.approve_next = confirm == Some(ConfirmMode::Approve);
+    state.next_decision = confirm.map(|mode| mode == ConfirmMode::Approve);
     state.prompts
 }
 
 fn reset_confirm(confirm_state: &Arc<StdMutex<ConfirmState>>) -> usize {
     let mut state = confirm_state.lock().expect("confirm state lock");
-    state.approve_next = false;
+    state.next_decision = None;
     state.prompts
 }
 
@@ -3515,6 +3575,124 @@ mod tests {
         other.viewport.width = 920;
         other.viewport.height = 760;
         assert!(verify_snapshot_viewport(&snapshot, &other).is_err());
+    }
+
+    #[test]
+    fn percent_decode_lossy_utf8_boundary_does_not_panic() {
+        // Dot #90 loop 2 P2-02: "%" followed by a
+        // multi-byte character used to slice the &str
+        // mid-character and panic the sanitizer.
+        assert_eq!(percent_decode_lossy("100%\u{20ac}"), "100%\u{20ac}");
+        assert_eq!(percent_decode_lossy("%41\u{20ac}"), "A\u{20ac}");
+        assert_eq!(percent_decode_lossy("%e2%82%ac"), "\u{20ac}");
+        assert_eq!(percent_decode_lossy("100%"), "100%");
+        assert_eq!(percent_decode_lossy("%zz"), "%zz");
+        // The full scan decode must survive it too.
+        assert!(decode_for_scan("price 100%\u{20ac} fictional").contains("100%"));
+    }
+
+    #[test]
+    fn read_file_capped_refuses_non_regular_file() {
+        // Dot #90 loop 2 P2-03: directories and devices
+        // report a small metadata length; only regular
+        // files may be read.
+        let dir = std::env::temp_dir().join(format!("corpus_regular_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert!(read_file_capped(&dir, MAX_CORPUS_FILE_BYTES).is_err());
+        #[cfg(unix)]
+        assert!(read_file_capped(Path::new("/dev/null"), MAX_CORPUS_FILE_BYTES).is_err());
+        let file = dir.join("page.html");
+        std::fs::write(&file, b"<p>Fictional</p>").expect("write regular file");
+        assert_eq!(
+            read_file_capped(&file, MAX_CORPUS_FILE_BYTES).expect("regular file reads"),
+            b"<p>Fictional</p>"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_boxes_preserves_duplicates_for_accuracy() {
+        // Dot #90 loop 2 P2-01: a duplicate role+name
+        // must reach layout_box_accuracy as an extra
+        // box, not be dropped by snapshot_boxes.
+        use ipc_proto::types::{
+            AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SemanticNode, SemanticSnapshot,
+            TaintedText, VisibilityState,
+        };
+        let node = |id: u32, name: &str, x: f32| SemanticNode {
+            id: AgentNodeId(id),
+            parent: None,
+            role: SemanticRole::Button,
+            name: TaintedText::from_untrusted(name.to_string()),
+            value: None,
+            href: None,
+            bounds: Rect {
+                x,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            visibility: VisibilityState::Visible,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            checked: None,
+            actionable: true,
+            occluded_by: None,
+        };
+        let snapshot = ObservedSnapshot {
+            snapshot: SemanticSnapshot {
+                epoch: DomEpoch(1),
+                url: "http://127.0.0.1:49152/page.html".to_string(),
+                title: TaintedText::from_untrusted("Fictional".to_string()),
+                viewport: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: vec![
+                    node(1, "Fictional save", 0.0),
+                    node(2, "Fictional save", 100.0),
+                    node(3, "Fictional cancel", 200.0),
+                ],
+                has_opaque_canvas_or_webgl: false,
+            },
+            layout_epoch: LayoutPaintEpoch(1),
+            content_valid: true,
+            readonly_nodes: Vec::new(),
+        };
+        let boxes = snapshot_boxes(&snapshot).expect("boxes extract");
+        assert_eq!(boxes.len(), 3, "duplicate box must be preserved");
+        let expected = vec![boxes[0].clone(), boxes[2].clone()];
+        let (accuracy, delta) = layout_box_accuracy(&boxes, &expected);
+        assert!(
+            accuracy < 100.0,
+            "duplicate must lower accuracy: {accuracy}"
+        );
+        assert_eq!(delta, 4096.0);
+    }
+
+    #[test]
+    fn confirmation_decision_is_one_shot() {
+        // Dot #90 loop 2 P3: a declared approve answers
+        // exactly one prompt; a second prompt in the
+        // same step falls back to the default reject.
+        let mut state = ConfirmState {
+            next_decision: Some(true),
+            prompts: 0,
+        };
+        assert!(answer_prompt(&mut state));
+        assert!(!answer_prompt(&mut state));
+        assert_eq!(state.prompts, 2);
+        let mut rejected = ConfirmState {
+            next_decision: Some(false),
+            prompts: 0,
+        };
+        assert!(!answer_prompt(&mut rejected));
+        assert!(!answer_prompt(&mut rejected));
     }
 
     #[test]
