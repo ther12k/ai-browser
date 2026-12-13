@@ -12,7 +12,7 @@ use crate::style_parser::{
 use crate::taint_filter::{
     check_visual_honesty, extract_safe_tainted_text, ComputedVisualStyle, TaintFilterConfig,
 };
-use compositor::raster::measure_text_width;
+use compositor::raster::{measure_text_width, wrap_text_lines};
 use dom_css::CssDiagnostics;
 use dom_css::{Document, DomNodeId, NodeKind};
 use ipc_proto::types::{
@@ -769,37 +769,31 @@ impl SemanticExtractor {
             let line_h = ctx.font_size_px * ctx.line_height_mult;
             let avail_w = known.width.or(match available.width {
                 taffy::AvailableSpace::Definite(w) => Some(w),
-                // Min-content width is the longest word:
-                // returning the full unwrapped width here
-                // would stop flex items (text leaves in a
-                // line container) from ever shrinking or
-                // wrapping. Max-content stays unwrapped.
+                // Min-content width is the widest single
+                // character: the shared breaker (#102)
+                // breaks over-wide words by character, so
+                // a long word must not pin the leaf at its
+                // unwrapped width (that kept layout at 2
+                // lines while paint drew 5). Returning the
+                // full unwrapped width would also stop
+                // flex items from ever shrinking/wrapping.
+                // Max-content stays unwrapped.
                 taffy::AvailableSpace::MinContent => Some(
                     ctx.text
-                        .split_whitespace()
-                        .map(|word| measure_text_width(word, ctx.font_size_px))
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .map(|ch| measure_text_width(&ch.to_string(), ctx.font_size_px))
                         .fold(0.0f32, f32::max),
                 ),
                 taffy::AvailableSpace::MaxContent => None,
             });
             match avail_w {
-                Some(w) if w > 0.0 && text_w > w => {
-                    // Greedy word wrap with the real kerned
-                    // measure, mirroring the rasterizer's
-                    // line breaking.
-                    let space_w = measure_text_width(" ", ctx.font_size_px);
-                    let mut lines = 1.0f32;
-                    let mut line_w = 0.0f32;
-                    for word in ctx.text.split_whitespace() {
-                        let word_w = measure_text_width(word, ctx.font_size_px);
-                        let sep = if line_w > 0.0 { space_w } else { 0.0 };
-                        if line_w > 0.0 && line_w + sep + word_w > w {
-                            lines += 1.0;
-                            line_w = word_w;
-                        } else {
-                            line_w += sep + word_w;
-                        }
-                    }
+                Some(w) if w > 0.0 && (text_w > w || ctx.text.contains('\n')) => {
+                    // The shared line breaker (#102): layout
+                    // reserves exactly the lines raster
+                    // paints, incl. long-word char breaks
+                    // and paragraphs.
+                    let lines = wrap_text_lines(&ctx.text, ctx.font_size_px, w).len() as f32;
                     taffy::Size {
                         width: known.width.unwrap_or(w),
                         height: known.height.unwrap_or(lines * line_h),
