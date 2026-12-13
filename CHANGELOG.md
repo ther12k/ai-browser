@@ -40,6 +40,21 @@ move to a release section when merged via PR.
   headless parser, 3 real-renderer E2E incl.
   determinism and corrupted-expectation failure);
   workspace 558 -> 574 tests.
+- Corpus benchmark edge honesty (Dot #90 loop 2,
+  ADR-0074 amendment): duplicate role+name layout boxes
+  are preserved into `layout_box_accuracy` (extra-box
+  penalty actually fires; promotion refuses duplicates),
+  sanitizer percent-decoding is byte-safe (no panic on
+  `100%` followed by a multi-byte UTF-8 character),
+  capped corpus reads refuse non-regular files before
+  open and on the opened handle, a declared
+  confirmation decision is one-shot (consumed by the
+  first prompt, later prompts reject), and diagnostics
+  plus scorecard failures carry static labels/outcome
+  words only, never raw errors. ADR-0074 PNG diff range
+  corrected to the committed baselines (0.3729% to
+  17.6563%). 4 new corpus unit tests; workspace
+  583 -> 587 tests.
 - Corpus benchmark hardening (Dot #90 loop 1, ADR-0074
   amendment): offline isolation is now runtime-enforced
   — `SessionPolicy::restricted_origin` hard-denies

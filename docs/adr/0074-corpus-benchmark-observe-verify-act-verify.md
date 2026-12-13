@@ -176,12 +176,33 @@ surfacing as a vague agent failure later.
     geometry is never measured at the renderer default
     and compared against an 800x600 baseline.
 
+## Amendment — Dot review loop 2 (PR #90, 89/100)
+
+11. **Duplicates, decoding, and reads stay honest at
+    the edges.** `snapshot_boxes` preserves duplicate
+    role+name boxes so `layout_box_accuracy` actually
+    penalizes them (promotion refuses duplicates, which
+    a role+name-keyed baseline cannot represent);
+    percent-decoding for the sanitizer scan is
+    byte-safe and cannot panic on a multi-byte UTF-8
+    character after `%`; capped corpus reads refuse
+    anything that is not a regular file (checked before
+    open and on the opened handle), so a FIFO or device
+    cannot block or stream into the benchmark. A
+    declared confirmation decision is one-shot —
+    consumed by the first prompt, later prompts default
+    to reject — and diagnostics/scorecard failures carry
+    static labels and outcome words only, never raw
+    errors that could embed page-derived text. The PNG
+    diff range above now quotes the committed baseline
+    values exactly (0.3729% to 17.6563%).
+
 ## Consequences
 
 - The full loop is now locked by 8 fixtures / 52 steps
   at score 100, layout-box accuracy 100% (worst delta
   0px) on every fixture, with PNG diff percents from
-  0.37% (confirm-dialog) to 17.84% (search-results)
+  0.3729% (confirm-dialog) to 17.6563% (search-results)
   recording how much each task visibly changes the
   page. Debug-build capture latency p95 is roughly
   0.8-1.0s per 800x600 frame and hit-test p95 a few
