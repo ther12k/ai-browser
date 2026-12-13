@@ -27,8 +27,8 @@ use async_trait::async_trait;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{IpcEnvelope, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, SemanticNode, SemanticRole,
-    SemanticSnapshot, TabId, TaintedText, VisibilityState,
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, NavigationId, ObservedSnapshot, Rect, SemanticNode,
+    SemanticRole, SemanticSnapshot, TabId, TaintedText, VisibilityState,
 };
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -112,12 +112,15 @@ async fn mock_renderer(
                 let reply = IpcEnvelope {
                     tab_id,
                     request_id: req_id,
-                    payload: RendererToShell::SemanticTree(ObservedSnapshot {
-                        snapshot: snapshot(epoch, &url),
-                        layout_epoch: LayoutPaintEpoch(epoch.0),
-                        content_valid: true,
-                        readonly_nodes: Vec::new(),
-                    }),
+                    payload: RendererToShell::SemanticTree {
+                        observed: ObservedSnapshot {
+                            snapshot: snapshot(epoch, &url),
+                            layout_epoch: LayoutPaintEpoch(epoch.0),
+                            content_valid: true,
+                            readonly_nodes: Vec::new(),
+                        },
+                        navigation_id: NavigationId(1),
+                    },
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
                     break;
@@ -138,6 +141,7 @@ async fn mock_renderer(
                         title: TaintedText::from_untrusted("Test Page".to_string()),
                         epoch,
                         layout_epoch: LayoutPaintEpoch(epoch.0),
+                        navigation_id: NavigationId(2),
                     },
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
@@ -222,7 +226,7 @@ async fn mock_renderer(
                     }
                 }
             }
-            ShellToRenderer::DiffSemanticTree { since } => {
+            ShellToRenderer::DiffSemanticTree { since, .. } => {
                 let since_epoch = since.dom;
                 let epoch = *shared_epoch.lock().expect("mock epoch lock");
                 let floor = *diff_floor.lock().expect("mock diff floor lock");
@@ -252,6 +256,7 @@ async fn mock_renderer(
                             dom: epoch,
                             layout: LayoutPaintEpoch(epoch.0),
                         },
+                        destination_navigation: NavigationId(1),
                     },
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
@@ -1302,10 +1307,13 @@ async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_
 
     // --- Direct diff_since checks on the same client (post-run epoch 4) ---
     let expired = client
-        .diff_since(ipc_proto::types::SnapshotEpochs {
-            dom: DomEpoch(0),
-            layout: LayoutPaintEpoch(0),
-        })
+        .diff_since(
+            ipc_proto::types::SnapshotEpochs {
+                dom: DomEpoch(0),
+                layout: LayoutPaintEpoch(0),
+            },
+            NavigationId(1),
+        )
         .await
         .expect("diff_since RPC must answer");
     assert!(
@@ -1316,10 +1324,13 @@ async fn subagent_uses_semantic_diff_after_first_step_and_falls_back_on_expired_
         "diff_since(DomEpoch(0)) must return EpochExpired, got: {expired:?}"
     );
     let fresh = client
-        .diff_since(ipc_proto::types::SnapshotEpochs {
-            dom: DomEpoch(4),
-            layout: LayoutPaintEpoch(4),
-        })
+        .diff_since(
+            ipc_proto::types::SnapshotEpochs {
+                dom: DomEpoch(4),
+                layout: LayoutPaintEpoch(4),
+            },
+            NavigationId(1),
+        )
         .await
         .expect("diff_since RPC must answer");
     assert_eq!(fresh.1.dom, DomEpoch(4));

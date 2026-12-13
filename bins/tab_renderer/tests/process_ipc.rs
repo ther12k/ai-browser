@@ -1080,8 +1080,8 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     // 6. The diff since the pre-click epoch must carry the mutation
     // and only the mutation: "After" in updated/added, the untouched
     // static heading absent, nothing removed.
-    let (diff, destination) = client
-        .diff_since(epochs_before)
+    let (diff, destination, _destination_navigation) = client
+        .diff_since(epochs_before, snap.navigation_id)
         .await
         .expect("diff_since RPC must answer");
     let diff = diff.expect("diff_since must return Ok(diff)");
@@ -1493,8 +1493,8 @@ async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
 
     // 6. The diff since the pre-click epoch must report the removal
     // of #old and the addition of the new "NewBtn" button.
-    let (diff, destination) = client
-        .diff_since(epochs_before)
+    let (diff, destination, _destination_navigation) = client
+        .diff_since(epochs_before, snap.navigation_id)
         .await
         .expect("diff_since RPC must answer");
     let diff = diff.expect("diff_since must return Ok(diff)");

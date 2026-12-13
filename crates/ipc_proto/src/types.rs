@@ -39,6 +39,20 @@ pub struct DomEpoch(pub u64);
 #[repr(transparent)]
 pub struct LayoutPaintEpoch(pub u64);
 
+/// Identity of one committed navigation (ADR-0075).
+/// Incremented on every navigation commit, including a
+/// reload or traversal to the same URL: agent node ids are
+/// only meaningful within one navigation, so a diff or
+/// observation from a previous navigation must never be
+/// presented as a delta of the current document, even when
+/// URL and epoch values happen to line up. Rides beside
+/// the pinned snapshot/epoch shapes in IPC variants.
+/// `NavigationId(0)` is the unknown/legacy value and never
+/// matches a live renderer navigation (which starts at 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct NavigationId(pub u64);
+
 /// The epoch pair one observation was taken at. Agent actions
 /// and captures name both halves; policy and the renderer
 /// verify both, so a scroll/resize/reflow without a DOM
@@ -83,6 +97,26 @@ impl ObservedSnapshot {
             dom: self.snapshot.epoch,
             layout: self.layout_epoch,
         }
+    }
+}
+
+/// One observation envelope (ADR-0075, Dot P2-01 on
+/// PR #93): the snapshot and the navigation identity it
+/// was extracted under, taken from the SAME renderer
+/// response. Callers must never pair a snapshot with a
+/// navigation id re-read afterwards — a same-URL reload
+/// landing between the two reads would bind the old
+/// document's nodes to the new navigation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationEnvelope {
+    pub observed: ObservedSnapshot,
+    pub navigation_id: NavigationId,
+}
+
+impl std::ops::Deref for ObservationEnvelope {
+    type Target = ObservedSnapshot;
+    fn deref(&self) -> &ObservedSnapshot {
+        &self.observed
     }
 }
 

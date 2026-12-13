@@ -1,5 +1,7 @@
 use ipc_proto::messages::{AgentAction, DiffError};
-use ipc_proto::types::{DomEpoch, ObservedSnapshot, SemanticDiff, SnapshotEpochs, TabId};
+use ipc_proto::types::{
+    DomEpoch, NavigationId, ObservationEnvelope, SemanticDiff, SnapshotEpochs, TabId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -103,7 +105,11 @@ pub struct SubagentArtifact {
 #[async_trait::async_trait]
 pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
-    async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String>;
+    /// Snapshot + navigation identity as ONE envelope
+    /// from a single renderer response (Dot P2-01 on
+    /// PR #93); there is deliberately no separate
+    /// navigation re-read on this trait.
+    async fn snapshot(&self, viewport_only: bool) -> Result<ObservationEnvelope, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
     /// Diff from the observation at `since`; the returned
     /// pair is where the diff lands and must equal the pair
@@ -112,18 +118,26 @@ pub trait SubagentTabHandle: Send + Sync {
     async fn diff_since(
         &self,
         since: SnapshotEpochs,
-    ) -> Result<(Result<SemanticDiff, DiffError>, SnapshotEpochs), String>;
+        since_navigation: NavigationId,
+    ) -> Result<
+        (
+            Result<SemanticDiff, DiffError>,
+            SnapshotEpochs,
+            NavigationId,
+        ),
+        String,
+    >;
     async fn navigate(
         &self,
         policy: &mut PolicyEngine,
         url: &str,
-    ) -> Result<ObservedSnapshot, String>;
+    ) -> Result<ObservationEnvelope, String>;
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
         expected: SnapshotEpochs,
         action: AgentAction,
-    ) -> Result<ObservedSnapshot, String>;
+    ) -> Result<ObservationEnvelope, String>;
 }
 
 /// A diff may be framed only when it is bound to the exact
@@ -135,11 +149,22 @@ pub trait SubagentTabHandle: Send + Sync {
 /// to a full snapshot instead of framing a mismatched diff.
 fn diff_matches_observation(
     prev: SnapshotEpochs,
+    prev_navigation: NavigationId,
     current: SnapshotEpochs,
+    current_navigation: NavigationId,
     diff: &SemanticDiff,
     destination: SnapshotEpochs,
+    destination_navigation: NavigationId,
 ) -> bool {
-    diff.base_epoch == prev.dom && diff.new_epoch == current.dom && destination == current
+    // Same navigation end to end (ADR-0075): a same-URL
+    // reload reallocates node ids, so its diff can never
+    // be framed against the previous document.
+    prev_navigation != NavigationId(0)
+        && prev_navigation == current_navigation
+        && destination_navigation == current_navigation
+        && diff.base_epoch == prev.dom
+        && diff.new_epoch == current.dom
+        && destination == current
 }
 
 pub struct BrowserSubagent {
@@ -189,7 +214,7 @@ impl BrowserSubagent {
         // Epoch + URL of the last observation framed for the LLM, so a
         // later step on the same URL can observe a compact SemanticDiff
         // instead of a full snapshot.
-        let mut last_observed: Option<(SnapshotEpochs, String)> = None;
+        let mut last_observed: Option<(SnapshotEpochs, String, NavigationId)> = None;
         // Index in `history` of the latest full-snapshot observation,
         // or None when no snapshot is in the (trimmed) history. A diff
         // is only sent while this is Some: the snapshot is the oldest
@@ -320,21 +345,26 @@ impl BrowserSubagent {
             // predicts the post-push, post-trim state and falls back
             // to a full snapshot in the same turn the reference
             // would be trimmed.
+            let current_navigation = current_snap.navigation_id;
             let (observation, is_snapshot) = match &last_observed {
-                Some((prev_epochs, prev_url))
+                Some((prev_epochs, prev_url, prev_navigation))
                     if *prev_url == current_snap.url
-                        && prev_epochs.dom != current_snap.epoch
+                        && *prev_navigation == current_navigation
+                        && *prev_epochs != current_snap.epochs()
                         && !needs_vision
                         && snapshot_survives_this_step(snapshot_index, history.len(), 12)
                         && !prev_observation_truncated =>
                 {
-                    match tab.diff_since(*prev_epochs).await {
-                        Ok((Ok(diff), destination))
+                    match tab.diff_since(*prev_epochs, *prev_navigation).await {
+                        Ok((Ok(diff), destination, destination_navigation))
                             if diff_matches_observation(
                                 *prev_epochs,
+                                *prev_navigation,
                                 current_snap.epochs(),
+                                current_navigation,
                                 &diff,
                                 destination,
+                                destination_navigation,
                             ) =>
                         {
                             (
@@ -348,7 +378,11 @@ impl BrowserSubagent {
                 }
                 _ => (self.framer.frame_observed_snapshot(&current_snap), true),
             };
-            last_observed = Some((current_snap.epochs(), current_snap.url.clone()));
+            last_observed = Some((
+                current_snap.epochs(),
+                current_snap.url.clone(),
+                current_navigation,
+            ));
             prev_observation_truncated = self.framer.was_truncated(&observation);
 
             let mut obs_parts = vec![ContentPart::Text(observation)];
@@ -544,7 +578,7 @@ impl BrowserSubagent {
     async fn await_if_user_taken_over(
         &mut self,
         tab: &dyn SubagentTabHandle,
-        current_snap: &mut ObservedSnapshot,
+        current_snap: &mut ObservationEnvelope,
     ) -> Result<(), SubagentStatus> {
         let mut paused_once = false;
         loop {
@@ -887,16 +921,27 @@ mod tests {
             updated: Vec::new(),
             removed: Vec::new(),
         };
-        assert!(diff_matches_observation(prev, current, &diff, current));
+        assert!(diff_matches_observation(
+            prev,
+            NavigationId(1),
+            current,
+            NavigationId(1),
+            &diff,
+            current,
+            NavigationId(1)
+        ));
         let scrolled_destination = SnapshotEpochs {
             dom: DomEpoch(3),
             layout: LayoutPaintEpoch(6),
         };
         assert!(!diff_matches_observation(
             prev,
+            NavigationId(1),
             current,
+            NavigationId(1),
             &diff,
-            scrolled_destination
+            scrolled_destination,
+            NavigationId(1)
         ));
         let wrong_base = SemanticDiff {
             base_epoch: DomEpoch(1),
@@ -904,9 +949,35 @@ mod tests {
         };
         assert!(!diff_matches_observation(
             prev,
+            NavigationId(1),
             current,
+            NavigationId(1),
             &wrong_base,
-            current
+            current,
+            NavigationId(1)
+        ));
+        // Same-URL reload race (Dot P3 on PR #93): URL
+        // and epochs line up but the navigation changed,
+        // so the diff must not be framed.
+        assert!(!diff_matches_observation(
+            prev,
+            NavigationId(1),
+            current,
+            NavigationId(2),
+            &diff,
+            current,
+            NavigationId(2)
+        ));
+        // Unknown identity never binds (Dot P3): 0 == 0
+        // is not a match, fall back to a full snapshot.
+        assert!(!diff_matches_observation(
+            prev,
+            NavigationId(0),
+            current,
+            NavigationId(0),
+            &diff,
+            current,
+            NavigationId(0)
         ));
     }
 }
