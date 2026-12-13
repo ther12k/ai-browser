@@ -773,6 +773,218 @@ impl RendererState {
         acc.default_prevented = acc.default_prevented || next.default_prevented;
     }
 
+    /// Rebuild the layout tree from the current document
+    /// without advancing either epoch, so a handler
+    /// mutation mid-action can be revalidated against
+    /// fresh geometry/state before the next stage runs.
+    fn refresh_layout_for_revalidation(&mut self) {
+        self.layout_tree = SemanticExtractor::layout_document_with_diagnostics(
+            &self.doc,
+            self.viewport,
+            self.epoch,
+            &mut self.css_diagnostics,
+        );
+        self.layout_tree.layout_epoch = self.layout_epoch;
+        self.layout_tree
+            .apply_container_scroll(&self.container_scroll);
+    }
+
+    /// Full action precondition check (Dot #89 P2-01):
+    /// password block, occlusion/clip/hidden/disabled
+    /// actionability at the current epochs, click
+    /// hit-test, typing role/readonly, select option.
+    /// Run before dispatch and again after any handler
+    /// stage that mutated the DOM, so a blur/focus/input
+    /// handler cannot disable, hide, remove, retype, or
+    /// occlude the target and still receive the main
+    /// event or the submit default action.
+    fn validate_action_target(
+        &self,
+        target_id: AgentNodeId,
+        is_click: bool,
+        is_type: bool,
+        select_option: Option<&str>,
+        geometry: bool,
+    ) -> Result<dom_css::DomNodeId, ActionError> {
+        let dom_id = self
+            .doc
+            .lookup_agent_node(target_id)
+            .ok_or(ActionError::NodeNotFound(target_id))?;
+        if matches!(
+            self.doc.get(dom_id).role,
+            Some(SemanticRole::TextInput { is_password: true })
+        ) {
+            return Err(ActionError::SensitiveFieldBlocked(target_id));
+        }
+        if !geometry {
+            // Post-main-event stages (change/submit):
+            // geometry may legitimately move (the focused
+            // target is revealed after commit), but safety
+            // state must still hold.
+            if self.doc.is_disabled(dom_id) {
+                return Err(ActionError::NodeDisabled(target_id));
+            }
+            if let Some(b) = self
+                .layout_tree
+                .boxes
+                .iter()
+                .find(|b| b.agent_id == Some(target_id))
+            {
+                if b.style.display_none || b.style.visibility_hidden || b.style.aria_hidden {
+                    return Err(ActionError::NodeHidden(target_id));
+                }
+                if b.disabled {
+                    return Err(ActionError::NodeDisabled(target_id));
+                }
+            } else {
+                return Err(ActionError::NodeNotFound(target_id));
+            }
+        }
+        if geometry {
+            let actionability = check_actionability_epochs(
+                &self.layout_tree,
+                SnapshotEpochs {
+                    dom: self.epoch,
+                    layout: self.layout_epoch,
+                },
+                target_id,
+                self.viewport,
+                self.scroll_offset,
+            );
+            match actionability {
+                Actionability::Actionable { point } => {
+                    if is_click {
+                        let paint_list =
+                            build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
+                        let target_box_id = self
+                            .layout_tree
+                            .boxes
+                            .iter()
+                            .find(|b| b.agent_id == Some(target_id))
+                            .map(|b| b.id)
+                            .ok_or(ActionError::NodeNotFound(target_id))?;
+                        match hit_test_topmost(&paint_list, point.0, point.1) {
+                            Some(hit)
+                                if self
+                                    .layout_tree
+                                    .is_ancestor_or_self(target_box_id, hit.box_id) => {}
+                            Some(hit) => {
+                                return Err(ActionError::NodeOccluded {
+                                    target: target_id,
+                                    occluded_by: hit.agent_id,
+                                });
+                            }
+                            None => {
+                                return Err(ActionError::NodeOccluded {
+                                    target: target_id,
+                                    occluded_by: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                Actionability::Occluded { by } => {
+                    return Err(ActionError::NodeOccluded {
+                        target: target_id,
+                        occluded_by: by,
+                    });
+                }
+                Actionability::Offscreen | Actionability::ZeroArea => {
+                    return Err(ActionError::NodeOffscreen(target_id));
+                }
+                Actionability::Clipped => return Err(ActionError::NodeClipped(target_id)),
+                Actionability::Hidden => return Err(ActionError::NodeHidden(target_id)),
+                Actionability::Disabled => return Err(ActionError::NodeDisabled(target_id)),
+                Actionability::NotInteractive => {
+                    return Err(ActionError::NodeNotInteractive(target_id));
+                }
+                Actionability::StaleEpoch { expected, actual } => {
+                    return Err(ActionError::StaleEpoch { expected, actual });
+                }
+                Actionability::StaleLayoutEpoch { expected, actual } => {
+                    return Err(ActionError::StaleLayoutEpoch { expected, actual });
+                }
+                Actionability::UnverifiedBudgetExhausted => {
+                    return Err(ActionError::NodeOccluded {
+                        target: target_id,
+                        occluded_by: None,
+                    });
+                }
+            }
+        }
+        if is_type {
+            if !matches!(
+                self.doc.get(dom_id).role,
+                Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+            ) {
+                return Err(ActionError::NodeNotInteractive(target_id));
+            }
+            if self.doc.is_readonly(dom_id) {
+                return Err(ActionError::NodeReadOnly(target_id));
+            }
+        }
+        if let Some(option_value) = select_option {
+            let is_select = matches!(
+                &self.doc.get(dom_id).kind,
+                dom_css::NodeKind::Element { tag, .. } if tag == "select"
+            );
+            let offered = is_select && {
+                let mut stack: Vec<_> = self.doc.get(dom_id).children.to_vec();
+                let mut steps = 0usize;
+                let mut found = false;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > self.doc.nodes.len() {
+                        break;
+                    }
+                    if cur.0 >= self.doc.nodes.len() {
+                        continue;
+                    }
+                    if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(cur).kind {
+                        if tag == "option" {
+                            let value = attrs
+                                .get("value")
+                                .cloned()
+                                .unwrap_or_else(|| self.doc.inner_text(cur));
+                            if value == option_value {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    stack.extend(self.doc.get(cur).children.iter().copied());
+                }
+                found
+            };
+            if !offered {
+                return Err(ActionError::InvalidOption(target_id));
+            }
+        }
+        Ok(dom_id)
+    }
+
+    /// Revalidate after a handler stage mutated the DOM.
+    /// On refusal the mutation is committed (one epoch
+    /// advance) before returning the error, so the
+    /// published state never lags the document.
+    fn revalidate_after_handler(
+        &mut self,
+        target_id: AgentNodeId,
+        is_click: bool,
+        is_type: bool,
+        select_option: Option<&str>,
+        geometry: bool,
+    ) -> Result<dom_css::DomNodeId, ActionError> {
+        self.refresh_layout_for_revalidation();
+        match self.validate_action_target(target_id, is_click, is_type, select_option, geometry) {
+            Ok(dom_id) => Ok(dom_id),
+            Err(err) => {
+                self.relayout_and_commit();
+                Err(err)
+            }
+        }
+    }
+
     /// Browser focus order (ADR-0073): blur the previously
     /// focused control (when it is a different node), then
     /// focus the target — before the click/input event
@@ -1192,182 +1404,26 @@ impl RendererState {
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
-        let dom_id = self
-            .doc
-            .lookup_agent_node(target_id)
-            .ok_or(ActionError::NodeNotFound(target_id))?;
-
-        // Independent defense-in-depth inside tab_renderer: never mutate password fields.
-        if matches!(
-            self.doc.get(dom_id).role,
-            Some(SemanticRole::TextInput { is_password: true })
-        ) {
-            return Err(ActionError::SensitiveFieldBlocked(target_id));
-        }
-
-        // Non-primary buttons are not implemented: reject them
-        // instead of silently running the primary-click path
-        // (issue #61).
         if let AgentAction::Click { button, .. } = &action {
             if *button != MouseButton::Left {
                 return Err(ActionError::UnsupportedMouseButton(target_id));
             }
         }
-
-        // PR4 defense-in-depth: re-verify occlusion-aware
-        // actionability here, bound to the expected epoch,
-        // for every action that acts on the node — Click,
-        // TypeText, SelectOption, and Focus alike. Policy
-        // approval upstream never substitutes for this
-        // check, and a plain overlay div (transparent or
-        // opaque) blocks exactly as it would a human.
-        // Password and mouse-button rejections above keep
-        // their established precedence.
-        let actionability = check_actionability_epochs(
-            &self.layout_tree,
-            expected,
+        let select_option = match &action {
+            AgentAction::SelectOption { option_value, .. } => Some(option_value.clone()),
+            _ => None,
+        };
+        // Defense-in-depth precondition check inside
+        // tab_renderer (password, actionability, typing
+        // role/readonly, select option); re-run after
+        // handler stages below (Dot #89 P2-01).
+        let mut dom_id = self.validate_action_target(
             target_id,
-            self.viewport,
-            self.scroll_offset,
-        );
-        match actionability {
-            Actionability::Actionable { point } => {
-                // Clicks dispatch at the verified point:
-                // re-hit-test it as a final guard so the
-                // dispatched target is provably the topmost
-                // box there (or its ancestor control).
-                if matches!(action, AgentAction::Click { .. }) {
-                    let paint_list =
-                        build_paint_list(&self.layout_tree, self.viewport, self.scroll_offset);
-                    let target_box_id = self
-                        .layout_tree
-                        .boxes
-                        .iter()
-                        .find(|b| b.agent_id == Some(target_id))
-                        .map(|b| b.id)
-                        .ok_or(ActionError::NodeNotFound(target_id))?;
-                    match hit_test_topmost(&paint_list, point.0, point.1) {
-                        Some(hit)
-                            if self
-                                .layout_tree
-                                .is_ancestor_or_self(target_box_id, hit.box_id) => {}
-                        Some(hit) => {
-                            return Err(ActionError::NodeOccluded {
-                                target: target_id,
-                                occluded_by: hit.agent_id,
-                            });
-                        }
-                        // No hit at a verified point is a
-                        // refusal, never a pass (SPEC G13).
-                        None => {
-                            return Err(ActionError::NodeOccluded {
-                                target: target_id,
-                                occluded_by: None,
-                            });
-                        }
-                    }
-                }
-            }
-            Actionability::Occluded { by } => {
-                return Err(ActionError::NodeOccluded {
-                    target: target_id,
-                    occluded_by: by,
-                });
-            }
-            Actionability::Offscreen | Actionability::ZeroArea => {
-                return Err(ActionError::NodeOffscreen(target_id));
-            }
-            Actionability::Clipped => {
-                return Err(ActionError::NodeClipped(target_id));
-            }
-            Actionability::Hidden => {
-                return Err(ActionError::NodeHidden(target_id));
-            }
-            Actionability::Disabled => {
-                return Err(ActionError::NodeDisabled(target_id));
-            }
-            Actionability::NotInteractive => {
-                return Err(ActionError::NodeNotInteractive(target_id));
-            }
-            Actionability::StaleEpoch { expected, actual } => {
-                return Err(ActionError::StaleEpoch { expected, actual });
-            }
-            Actionability::StaleLayoutEpoch { expected, actual } => {
-                return Err(ActionError::StaleLayoutEpoch { expected, actual });
-            }
-            // Unreachable from the unbudgeted dispatch
-            // check above; if a budgeted check ever feeds
-            // dispatch, unverified still refuses.
-            Actionability::UnverifiedBudgetExhausted => {
-                return Err(ActionError::NodeOccluded {
-                    target: target_id,
-                    occluded_by: None,
-                });
-            }
-        }
-
-        // Typing only ever lands in a text field
-        // (ADR-0073): a button/link/checkbox target is
-        // refused here even if policy was bypassed, and a
-        // readonly input/textarea refuses with its own
-        // variant — before any focus change or mutation,
-        // so a refused action leaves value and focus
-        // exactly as observed. Click/focus on the same
-        // readonly node stay allowed.
-        if matches!(action, AgentAction::TypeText { .. }) {
-            if !matches!(
-                self.doc.get(dom_id).role,
-                Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
-            ) {
-                return Err(ActionError::NodeNotInteractive(target_id));
-            }
-            if self.doc.is_readonly(dom_id) {
-                return Err(ActionError::NodeReadOnly(target_id));
-            }
-        }
-
-        // SelectOption must resolve against the dropdown's own
-        // options before mutating anything (issue #60): an
-        // unknown value is rejected and the previous selection
-        // stays. Option value = `value` attribute, else its
-        // text content (HTML rule).
-        if let AgentAction::SelectOption { option_value, .. } = &action {
-            let is_select = matches!(
-                &self.doc.get(dom_id).kind,
-                dom_css::NodeKind::Element { tag, .. } if tag == "select"
-            );
-            let offered = is_select && {
-                let mut stack: Vec<_> = self.doc.get(dom_id).children.to_vec();
-                let mut steps = 0usize;
-                let mut found = false;
-                while let Some(cur) = stack.pop() {
-                    steps += 1;
-                    if steps > self.doc.nodes.len() || cur.0 >= self.doc.nodes.len() {
-                        if steps > self.doc.nodes.len() {
-                            break;
-                        }
-                        continue;
-                    }
-                    if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(cur).kind {
-                        if tag == "option" {
-                            let value = attrs
-                                .get("value")
-                                .cloned()
-                                .unwrap_or_else(|| self.doc.inner_text(cur));
-                            if value == *option_value {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    stack.extend(self.doc.get(cur).children.iter().copied());
-                }
-                found
-            };
-            if !offered {
-                return Err(ActionError::InvalidOption(target_id));
-            }
-        }
+            matches!(action, AgentAction::Click { .. }),
+            matches!(action, AgentAction::TypeText { .. }),
+            select_option.as_deref(),
+            true,
+        )?;
 
         // Dispatch order (ADR-0073), after every refusal
         // above has been decided at the observed epoch:
@@ -1388,6 +1444,22 @@ impl RendererState {
             action,
             AgentAction::TypeText { .. } | AgentAction::SelectOption { .. }
         );
+        let is_type = matches!(action, AgentAction::TypeText { .. });
+        // Focus transition first; if a blur/focus handler
+        // mutated the DOM, revalidate every precondition
+        // before the main event (Dot #89 P2-01) and only
+        // then compute the synthetic event/value from the
+        // post-handler document.
+        let mut report = self.dispatch_focus_transition(target_id)?;
+        if report.dom_mutated {
+            dom_id = self.revalidate_after_handler(
+                target_id,
+                is_click,
+                is_type,
+                select_option.as_deref(),
+                true,
+            )?;
+        }
         let submit_control = is_click && self.is_submit_control(dom_id);
 
         let synthetic = match action {
@@ -1432,7 +1504,6 @@ impl RendererState {
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
-        let mut report = self.dispatch_focus_transition(target_id)?;
         let mut main_default_prevented = false;
         if let Some(synthetic) = synthetic {
             let main_report = self
@@ -1443,6 +1514,15 @@ impl RendererState {
             Self::merge_report(&mut report, main_report);
         }
         if fires_change {
+            if report.dom_mutated {
+                let _ = self.revalidate_after_handler(
+                    target_id,
+                    is_click,
+                    is_type,
+                    select_option.as_deref(),
+                    false,
+                )?;
+            }
             if let Ok(change_report) = self.js.dispatch_synthetic_event(
                 &mut self.doc,
                 SyntheticEvent::Change { target: target_id },
@@ -1455,6 +1535,22 @@ impl RendererState {
         // was not prevented. A submit that reports a
         // navigation takes over the navigation block below.
         if press_enter || (submit_control && !main_default_prevented) {
+            if report.dom_mutated {
+                dom_id = self.revalidate_after_handler(
+                    target_id,
+                    is_click,
+                    is_type,
+                    select_option.as_deref(),
+                    false,
+                )?;
+                // A handler may have retyped the control;
+                // the submit default action only runs for
+                // a still-submit control / typed field.
+                if is_click && !self.is_submit_control(dom_id) {
+                    self.relayout_and_commit();
+                    return Err(ActionError::NodeNotInteractive(target_id));
+                }
+            }
             if let Ok(submit_report) = self.js.dispatch_synthetic_event(
                 &mut self.doc,
                 SyntheticEvent::Submit { target: target_id },
@@ -3165,6 +3261,65 @@ mod tests {
             node.bounds.y >= 0.0 && node.bounds.y + node.bounds.height <= 760.0,
             "input back inside the viewport: {:?}",
             node.bounds
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_handler_invalidating_target_blocks_main_event_and_submit() {
+        // Dot #89 P2-01: a focus handler that disables
+        // the target must stop the click; an input
+        // handler that makes the field readonly must stop
+        // change/submit. Revalidation runs after every
+        // mutating handler stage.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "handler_invalidate",
+            "<form id=\"f\"><div id=\"log\"></div>             <button id=\"go\" type=\"submit\">Send</button>             <input id=\"name\" type=\"text\" placeholder=\"Name\"></form>             <script>             var log = document.getElementById('log');             var go = document.getElementById('go');             go.addEventListener('focus', function() { go.setAttribute('disabled', ''); });             go.addEventListener('click', function() { log.setText(log.textContent + 'click;'); });             var name = document.getElementById('name');             name.addEventListener('input', function() { name.setAttribute('readonly', ''); });             name.addEventListener('change', function() { log.setText(log.textContent + 'change;'); });             document.getElementById('f').addEventListener('submit', function(e) { e.preventDefault(); log.setText(log.textContent + 'submit;'); });             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        let go = agent_id_named(&state, "Send");
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: go,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeDisabled(go));
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(state.doc.inner_text(log), "", "click/submit never ran");
+
+        let name = agent_id_named(&state, "Name");
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::TypeText {
+                    node_id: name,
+                    text: "Rizky".to_string(),
+                    clear_first: true,
+                    press_enter: true,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeReadOnly(name));
+        let log = state.doc.get_element_by_id("log").expect("log");
+        assert_eq!(
+            state.doc.inner_text(log),
+            "",
+            "change/submit blocked after readonly mutation"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);

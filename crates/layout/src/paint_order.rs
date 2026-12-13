@@ -68,6 +68,11 @@ pub struct LayoutBox {
     pub role: Option<SemanticRole>,
     pub raw_name: String,
     pub raw_value: Option<String>,
+    /// Explicit `placeholder` attribute (input/textarea):
+    /// the only text paint may show for an empty value.
+    /// `raw_name` (aria-label / initial text) must never
+    /// resurrect as a stale placeholder after clearing.
+    pub placeholder: Option<String>,
     pub raw_href: Option<String>,
     pub interactive: bool,
     /// Effective disabled state (ADR-0073): own

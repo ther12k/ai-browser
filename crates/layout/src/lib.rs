@@ -57,6 +57,7 @@ mod tests {
             role: None,
             raw_name: String::new(),
             raw_value: None,
+            placeholder: None,
             raw_href: None,
             interactive: false,
             disabled: false,

@@ -1318,6 +1318,10 @@ impl SemanticExtractor {
                 role,
                 raw_name,
                 raw_value,
+                placeholder: match &node.kind {
+                    NodeKind::Element { attrs, .. } => attrs.get("placeholder").cloned(),
+                    _ => None,
+                },
                 raw_href,
                 interactive,
                 disabled,
