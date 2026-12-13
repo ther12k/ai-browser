@@ -91,8 +91,10 @@ PR #72 (cssparser), 0065 by the headless raster sequence,
 PR3 (positioning/stacking/paint order), 0068 by PR4
 (occlusion-aware hit-testing), 0069 by PR5
 (overflow/scroll clipping + verified visual diff), 0070
-by PR6 (LayoutPaintEpoch + scroll-clip actionability), so
-the next free number is 0071. (Medium round C bugfixes carry CHANGELOG only,
+by PR6 (LayoutPaintEpoch + scroll-clip actionability), 0071
+by step 2 (box-sizing bridge + structural layout-box
+oracle vs Chromium), so the next free number is 0072.
+(Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
 ## How it works going forward
