@@ -30,10 +30,23 @@ Tab/Shift+Tab/Enter/Escape, content-box raster, corpus.
    (`PasswordFieldForbidden` in policy,
    `SensitiveFieldBlocked` in the renderer — defense in
    depth). Enter on a text input requires confirmation
-   (`RiskReason::FormSubmission`); Enter on button/link
-   checks high-impact labels, and on links also
-   forbidden-scheme/restricted-origin. Tab/Shift+Tab/
-   Escape auto-allow off password.
+   (`RiskReason::FormSubmission`); Enter on a button
+   also confirms as form submission (the snapshot
+   cannot distinguish submit from plain buttons, so a
+   neutrally labelled submit control never auto-allows)
+   plus high-impact labels; Enter on links checks
+   high-impact labels and forbidden-scheme/restricted-
+   origin, and cross-origin links confirm. Disabled/
+   non-actionable/fully-occluded focused nodes hard-
+   deny Enter; partial occlusion confirms. The renderer
+   binds Enter to the complete observed activation
+   identity (tag/role, accessible name, href/type/name/
+   value/checked/disabled, submit overrides, enclosing
+   form identity/action/method and its submittable-field
+   fingerprint) and re-checks it after keydown and
+   again before any navigation, so handlers cannot
+   retarget the approval. Tab/Shift+Tab/Escape
+   auto-allow off password.
 3. **Deterministic keyboard.** `keydown` fires first
    (inline `onkeydown`, then bubbling listeners with
    `key`/`shiftKey`); `preventDefault()` cancels the

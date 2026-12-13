@@ -998,8 +998,10 @@ mod tests {
             ("width:160px;height:6px", false),
             ("width:160px;height:36px;padding-left:120px", true),
         ] {
-            let html =
-                format!("<select aria-label=\"S\" style=\"{style}\"><option>One</option></select>");
+            let html = format!(
+                "<div style=\"margin:60px\"><select aria-label=\"S\" style=\"{style}\">\
+                 <option value=\"one\"></option></select></div>"
+            );
             let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
             let tree = SemanticExtractor::layout_document(&doc, viewport());
             let select = tree
@@ -1008,6 +1010,7 @@ mod tests {
                 .find(|b| matches!(b.role, Some(SemanticRole::Select)))
                 .expect("select box");
             let content = select.content_box;
+            let border = select.border_box;
             let list = build_display_list(&tree, viewport(), (0.0, 0.0));
             let bars: Vec<_> = list
                 .ops
@@ -1031,6 +1034,66 @@ mod tests {
                     "{style}: bar {bar:?} escapes content {content:?}"
                 );
             }
+            // Dot #105 loop2 P3: prove it in rasterized
+            // pixels, not only display ops. The empty
+            // option paints no glyphs, so exact
+            // CONTROL_BORDER pixels inside the content
+            // box are the arrow; none may land in the
+            // padding ring or outside the border box.
+            let mut backend = CpuRasterBackend::new().expect("backend");
+            let frame = backend
+                .rasterize(
+                    &list,
+                    RasterTarget {
+                        width: 500,
+                        height: 300,
+                        scale: 1.0,
+                    },
+                )
+                .expect("raster");
+            let arrow_pixel = |x: u32, y: u32| {
+                let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+                frame.pixels[off] == CONTROL_BORDER.r
+                    && frame.pixels[off + 1] == CONTROL_BORDER.g
+                    && frame.pixels[off + 2] == CONTROL_BORDER.b
+            };
+            let in_content = |x: u32, y: u32| {
+                (x as f32) >= content.x + 1.0
+                    && (x as f32) < content.x + content.width - 1.0
+                    && (y as f32) >= content.y + 1.0
+                    && (y as f32) < content.y + content.height - 1.0
+            };
+            let on_border_frame = |x: u32, y: u32| {
+                let (fx, fy) = (x as f32, y as f32);
+                fx >= border.x - 1.0
+                    && fx < border.x + border.width + 1.0
+                    && fy >= border.y - 1.0
+                    && fy < border.y + border.height + 1.0
+                    && (fx < border.x + 2.0
+                        || fx >= border.x + border.width - 2.0
+                        || fy < border.y + 2.0
+                        || fy >= border.y + border.height - 2.0)
+            };
+            let mut inside = 0usize;
+            for y in 0..300 {
+                for x in 0..500 {
+                    if arrow_pixel(x, y) {
+                        if in_content(x, y) {
+                            inside += 1;
+                        } else {
+                            assert!(
+                                on_border_frame(x, y),
+                                "{style}: arrow pixel ({x},{y}) outside content {content:?} / border frame {border:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                inside > 0,
+                expect_arrow,
+                "{style}: rasterized arrow pixels inside content = {inside}"
+            );
         }
     }
 

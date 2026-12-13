@@ -378,7 +378,26 @@ impl PolicyEngine {
                         SemanticRole::TextInput { .. } => {
                             reasons.push(RiskReason::FormSubmission);
                         }
-                        SemanticRole::Button | SemanticRole::Link => {
+                        SemanticRole::Button => {
+                            // Dot #105 loop2 P1: the snapshot
+                            // cannot distinguish a submit
+                            // button from a plain button, so
+                            // Enter on any button confirms as
+                            // a form submission — a neutrally
+                            // labelled submit control ("Go")
+                            // must not auto-allow.
+                            reasons.push(RiskReason::FormSubmission);
+                            let label_lower = node.name.as_untrusted_str().to_lowercase();
+                            if let Some(kw) = self
+                                .policy
+                                .high_impact_keywords
+                                .iter()
+                                .find(|kw| label_lower.contains(kw.as_str()))
+                            {
+                                reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
+                            }
+                        }
+                        SemanticRole::Link => {
                             let label_lower = node.name.as_untrusted_str().to_lowercase();
                             if let Some(kw) = self
                                 .policy
@@ -1469,6 +1488,26 @@ mod tests {
                 "{req:?}"
             ),
             other => panic!("cross-origin Enter must confirm, got {other:?}"),
+        }
+        // Dot #105 loop2 P1: Enter on a neutrally
+        // labelled button confirms as form submission
+        // (snapshot cannot tell submit from plain).
+        let mut button = node(true, VisibilityState::Visible);
+        button.role = SemanticRole::Button;
+        button.focused = true;
+        button.name = TaintedText::from_untrusted("Go".to_string());
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &snapshot(button),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+            }
+            other => panic!("Enter on button must confirm submission, got {other:?}"),
         }
     }
 }

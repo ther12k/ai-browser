@@ -212,6 +212,35 @@ fn submit_get_uses_derived_select_values() {
         report.requested_navigation.as_deref(),
         Some("/go?a=m&b=y&q=1")
     );
+
+    // Dot #105 loop2 P3 coverage: disabled optgroup
+    // selected is ignored, option text is the value
+    // when no value attribute, disabled/unnamed/no-
+    // enabled-option selects contribute nothing, and
+    // an enabled empty-value option submits name=.
+    let mut doc = doc_with(
+        "<html><body><form action=\"/go\">\
+         <select name=\"c\"><optgroup disabled><option value=\"g\" selected>G</option></optgroup>\
+         <option value=\"h\">H</option></select>\
+         <select name=\"d\"><option>Plain Text</option></select>\
+         <select name=\"e\" disabled><option value=\"z\">Z</option></select>\
+         <select><option value=\"u\">U</option></select>\
+         <select name=\"f\"><option value=\"x\" disabled>X</option></select>\
+         <select name=\"g\"><option value=\"\">None</option></select>\
+         <input id=\"q\" name=\"q\" value=\"1\"></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit");
+    assert_eq!(
+        report.requested_navigation.as_deref(),
+        Some("/go?c=h&d=Plain+Text&g=&q=1")
+    );
 }
 
 #[test]

@@ -164,14 +164,54 @@ fn is_http_url(url: &str) -> bool {
 /// Preconditions the focus target must still satisfy
 /// after a blur handler runs (ADR-0075), mirroring the
 /// main action's validation spec.
-type ActivationIdentity = (
-    Option<SemanticRole>,
-    Option<String>,
-    Option<String>,
-    String,
-    bool,
-    Option<(Option<String>, Option<String>)>,
-);
+/// Complete policy-relevant activation identity
+/// (Dot #105 loop2 P2): everything Enter approval was
+/// granted for — tag/role, accessible name, href/type/
+/// name/value/checked/disabled, submit overrides, and
+/// the enclosing form (identity, action/method, and a
+/// fingerprint of its submittable fields). A keydown /
+/// click / submit handler that rewrites any of it must
+/// not inherit the approval. Internal only; never
+/// logged or sent over IPC.
+#[derive(Clone, PartialEq)]
+struct ActivationIdentity {
+    tag: Option<String>,
+    role: Option<SemanticRole>,
+    accessible_name: String,
+    href: Option<String>,
+    control_type: Option<String>,
+    name: Option<String>,
+    value_attr: Option<String>,
+    live_value: Option<String>,
+    checked: Option<bool>,
+    disabled: bool,
+    target: Option<String>,
+    formaction: Option<String>,
+    formmethod: Option<String>,
+    submit_control: bool,
+    form: Option<FormIdentity>,
+}
+
+#[derive(Clone, PartialEq)]
+struct FormIdentity {
+    form_node: usize,
+    action: Option<String>,
+    method: Option<String>,
+    /// (node, tag, type, name, submitted value,
+    /// checked, disabled) per descendant control, in
+    /// document order. Password values are excluded
+    /// (never submitted); their name/type/disabled
+    /// still fingerprint.
+    fields: Vec<(
+        usize,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<bool>,
+        bool,
+    )>,
+}
 
 #[derive(Clone, Copy)]
 struct FocusValidation<'a> {
@@ -1169,22 +1209,100 @@ impl RendererState {
         while let Some(id) = cursor {
             if matches!(&self.doc.get(id).kind, dom_css::NodeKind::Element { tag, .. } if tag == "form")
             {
-                form = Some((
-                    self.doc.get_attribute(id, "action"),
-                    self.doc.get_attribute(id, "method"),
-                ));
+                form = Some(FormIdentity {
+                    form_node: id.0,
+                    action: self.doc.get_attribute(id, "action"),
+                    method: self.doc.get_attribute(id, "method"),
+                    fields: self.form_fields_fingerprint(id),
+                });
                 break;
             }
             cursor = self.doc.get(id).parent;
         }
-        (
-            self.doc.get(dom_id).role,
-            self.doc.get_attribute(dom_id, "href"),
-            self.doc.get_attribute(dom_id, "type"),
-            self.doc.inner_text(dom_id),
-            self.is_submit_control(dom_id),
+        let tag = match &self.doc.get(dom_id).kind {
+            dom_css::NodeKind::Element { tag, .. } => Some(tag.clone()),
+            _ => None,
+        };
+        ActivationIdentity {
+            tag,
+            role: self.doc.get(dom_id).role,
+            accessible_name: self
+                .doc
+                .get_attribute(dom_id, "aria-label")
+                .unwrap_or_else(|| self.doc.inner_text(dom_id)),
+            href: self.doc.get_attribute(dom_id, "href"),
+            control_type: self.doc.get_attribute(dom_id, "type"),
+            name: self.doc.get_attribute(dom_id, "name"),
+            value_attr: self.doc.get_attribute(dom_id, "value"),
+            live_value: self.doc.get(dom_id).value.clone(),
+            checked: self.doc.get(dom_id).checked,
+            disabled: self.doc.is_disabled(dom_id),
+            target: self.doc.get_attribute(dom_id, "target"),
+            formaction: self.doc.get_attribute(dom_id, "formaction"),
+            formmethod: self.doc.get_attribute(dom_id, "formmethod"),
+            submit_control: self.is_submit_control(dom_id),
             form,
-        )
+        }
+    }
+
+    fn form_fields_fingerprint(
+        &self,
+        form_id: dom_css::DomNodeId,
+    ) -> Vec<(
+        usize,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<bool>,
+        bool,
+    )> {
+        let mut fields = Vec::new();
+        let mut stack: Vec<dom_css::DomNodeId> = self
+            .doc
+            .get(form_id)
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > self.doc.nodes.len() || id.0 >= self.doc.nodes.len() {
+                continue;
+            }
+            let children = self.doc.get(id).children.clone();
+            if let dom_css::NodeKind::Element { tag, attrs } = &self.doc.get(id).kind {
+                if matches!(tag.as_str(), "input" | "textarea" | "select" | "button") {
+                    let control_type = attrs.get("type").cloned();
+                    let is_password = control_type
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("password"));
+                    // Both live value and value attribute:
+                    // a handler rewriting either changes
+                    // what would be submitted/observed.
+                    let value = if is_password {
+                        String::new()
+                    } else if tag == "select" {
+                        format!("{}|{:?}", self.doc.select_value(id), self.doc.get(id).value)
+                    } else {
+                        format!("{:?}|{:?}", self.doc.get(id).value, attrs.get("value"))
+                    };
+                    fields.push((
+                        id.0,
+                        tag.clone(),
+                        control_type,
+                        attrs.get("name").cloned(),
+                        value,
+                        self.doc.get(id).checked,
+                        self.doc.is_disabled(id),
+                    ));
+                }
+            }
+            stack.extend(children.iter().rev().copied());
+        }
+        fields
     }
 
     fn is_submit_control(&self, dom_id: dom_css::DomNodeId) -> bool {
@@ -1948,6 +2066,43 @@ impl RendererState {
                         }
                         _ => {}
                     }
+                }
+            }
+        }
+        // Dot #105 loop2 P2: navigation is the
+        // consequential effect of Enter activation, so
+        // re-check the complete identity after click /
+        // submit handlers too — a handler that rewrites
+        // href, form action, or a submitted field value
+        // must not navigate under the old approval. The
+        // focused toggle's own checked flip is the
+        // intended default and is normalised out.
+        if report.requested_navigation.is_some() {
+            if let Some((observed_id, identity)) = &observed_activation {
+                let unchanged = self
+                    .doc
+                    .lookup_agent_node(*observed_id)
+                    .is_some_and(|dom_id| {
+                        let mut current = self.activation_identity(dom_id);
+                        current.checked = identity.checked;
+                        if let (Some(cur_form), Some(obs_form)) =
+                            (&mut current.form, &identity.form)
+                        {
+                            for field in &mut cur_form.fields {
+                                if field.0 == dom_id.0 {
+                                    if let Some(obs) =
+                                        obs_form.fields.iter().find(|f| f.0 == dom_id.0)
+                                    {
+                                        field.5 = obs.5;
+                                    }
+                                }
+                            }
+                        }
+                        current == *identity
+                    });
+                if !unchanged {
+                    self.relayout_and_commit();
+                    return Err(ActionError::NodeNotInteractive(*observed_id));
                 }
             }
         }
@@ -4618,5 +4773,63 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_identity_complete_aria_field_and_click_href_swaps_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 loop2 P2: identity covers accessible
+        // name and submitted field values, and is
+        // re-checked after click handlers before any
+        // navigation.
+        for (name, html) in [
+            (
+                "keydown_aria_label_swap",
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('keydown', function() { this.setAttribute('aria-label', 'Delete account'); });\
+                 document.getElementById('a').addEventListener('click', function(e) { e.preventDefault(); document.getElementById('log').setText('clicked'); });</script>",
+            ),
+            (
+                "keydown_field_value_swap",
+                "<form action=\"/go\"><div id=\"log\"></div>\
+                 <input id=\"q\" name=\"q\" value=\"safe\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+                 <input id=\"amt\" name=\"amt\" value=\"1\" aria-label=\"Amount\" style=\"width:160px;height:36px\"></form>\
+                 <script>document.getElementById('q').addEventListener('keydown', function() { document.getElementById('amt').setAttribute('value', '999'); });\
+                 document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });</script>",
+            ),
+            (
+                "click_href_swap",
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('click', function() { this.setAttribute('href', 'https://other.test/'); });</script>",
+            ),
+        ] {
+            let (mut state, mut stream, shm_dir) = state_with_html(name, html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to target");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no activation effect may fire"
+            );
+            assert!(
+                !state.doc.url.contains("other.test"),
+                "{name}: must not navigate, url {}",
+                state.doc.url
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
     }
 }

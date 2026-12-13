@@ -980,6 +980,18 @@ impl JsRuntime {
                                 // value (selected / first enabled
                                 // option), never a stale stored
                                 // value or empty default.
+                                // A select with no enabled
+                                // option contributes no entry
+                                // (an enabled empty-value
+                                // option still submits name=).
+                                if tag == "select"
+                                    && !doc
+                                        .select_options(id)
+                                        .iter()
+                                        .any(|(_, _, disabled, _)| !disabled)
+                                {
+                                    continue;
+                                }
                                 let value = if tag == "select" {
                                     doc.select_value(id)
                                 } else {
