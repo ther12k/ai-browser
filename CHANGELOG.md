@@ -6,6 +6,21 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Changed
+- Oracle/raster/subprocess integrity (ADR-0076, Gemini
+  sequence step 2): corpus `png_diff_percent` renamed
+  `initial_to_final_png_change_percent` — it measures
+  task-visible initial-to-final frame change (hence
+  17.6563% at score 100 on search-results), gated by
+  exact baseline value and a 0..=100 range check, old
+  name still readable. Form-control clipping now proven
+  in rasterized pixels. Chromium oracle process-group
+  cleanup + reader-thread confirmation run on every
+  path, success included, fail-closed. `/proc` probe
+  guarded to Linux (`kill -0` elsewhere). Oracle mean
+  fields renamed `mean_per_side_delta_px` /
+  `mean_of_fixture_mean_per_side_delta_px`. Tests
+  594 -> 597.
+### Changed
 - Epoch/diff identity binding + focus-lifecycle
   revalidation (ADR-0075, Gemini sequence step #91):
   `NavigationId` per committed navigation rides beside

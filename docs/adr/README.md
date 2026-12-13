@@ -99,8 +99,9 @@ provenance + deterministic tainted-region redaction),
 step 5 (sanitized offline corpus + scripted
 observe-verify-act-verify benchmark),
 0075 by Gemini sequence step #91 (epoch/diff identity
-binding + focus-lifecycle revalidation), so the next
-free number is 0076.
+binding + focus-lifecycle revalidation), 0076 by
+Gemini sequence step 2 (oracle/raster/subprocess
+integrity), so the next free number is 0077.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
