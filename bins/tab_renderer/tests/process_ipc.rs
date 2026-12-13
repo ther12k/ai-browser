@@ -6887,8 +6887,10 @@ async fn history_traversal_cross_origin_confirms_blocked_denies_and_failed_navig
         }
     });
 
-    let mut session = SessionPolicy::default();
-    session.allowed_origins.insert(origin_a.clone());
+    // Neither origin is allow-listed: A->B and B->A are
+    // both cross-origin and must confirm. (Allow-listing
+    // A would suppress the go_back confirmation.)
+    let session = SessionPolicy::default();
     let mut policy = PolicyEngine::new(session);
     client
         .navigate(&mut policy, &format!("{origin_a}/page"))
