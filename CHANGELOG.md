@@ -6,6 +6,20 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Redirect-hop re-gating (ADR-0084, closes #111):
+  shell-issued `NavigationGate` on Navigate /
+  PerformAction / GoBack / GoForward / Reload IPC;
+  renderer follows redirects manually (max 5 hops)
+  validating every hop before connecting
+  (http/https, no userinfo, blocked hard-deny,
+  restricted exact-origin, hop origin = initial
+  destination or approved, long-query exfiltration
+  deny); refused hop = `NavigationFailed` with
+  document/history/epoch preserved; corpus
+  `redirect-gate` fixture (12 fixtures) via
+  `*.redirect` 302 files.
+
+### Added
 - Aligned scroll-into-view, release p95, final-frame
   verification (ADR-0083, closes #108):
   `ScrollIntoView` agent action + `scroll_into_view`
