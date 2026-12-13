@@ -108,7 +108,8 @@ shared text measure), 0079 by the Gemini 93 P1
 cleanup (security/subprocess/diff), 0080 by the
 unified line-wrapping + verified-font oracle slice,
 0081 by the form + keyboard completeness slice,
-so the next free number is 0082.
+0082 by the policy-gated navigation & history slice,
+so the next free number is 0083.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
