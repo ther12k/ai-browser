@@ -927,3 +927,39 @@ fn redteam_fieldset_disabled_control_not_actionable_in_snapshot() {
         .expect("legend button in snapshot");
     assert!(!legend.disabled && legend.actionable, "legend exception stays actionable");
 }
+
+// --- ADR-0077 coarse mask policy + origin dedup (append-only) ---
+
+#[test]
+fn redteam_fine_grained_redaction_region_hard_denied() {
+    // A forged provenance tracing exact hidden-element
+    // geometry (10,20,100,40) must not validate, however
+    // consistent the rest is: the coarse disclosure
+    // policy is enforced on receipt, not just produced
+    // by the renderer.
+    let (_frame, mut prov) = redteam_provenanced_capture("SECRET alpha instruction");
+    assert_eq!(prov.validate(), Ok(()), "renderer mask is coarse-valid");
+    prov.redacted_regions = vec![Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 100.0,
+        height: 40.0,
+    }];
+    assert_eq!(
+        prov.validate(),
+        Err(ipc_proto::types::ProvenanceError::RegionNotCoarse)
+    );
+    // Origin spellings normalize through the one path:
+    // a default-port/uppercase/userinfo spelling of the
+    // document origin is the same origin, so it cannot
+    // slip past an allow/block comparison as a
+    // "different" origin.
+    assert_eq!(
+        ipc_proto::types::FrameOrigin::of_url("https://USER@BANK.example:443/login"),
+        ipc_proto::types::FrameOrigin::Tuple("https://bank.example".to_string())
+    );
+    assert_eq!(
+        ipc_proto::types::FrameOrigin::of_url("about:blank"),
+        ipc_proto::types::FrameOrigin::Opaque
+    );
+}

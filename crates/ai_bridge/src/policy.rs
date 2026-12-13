@@ -616,7 +616,7 @@ impl PolicyEngine {
         if let Err(reason) = provenance.validate() {
             return PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(reason));
         }
-        let snapshot_origin = origin_of_url(snapshot_url);
+        let snapshot_origin = FrameOrigin::of_url(snapshot_url);
         let primary = &provenance.primary_origin;
         let blocked = primary
             .as_serialized()
@@ -663,19 +663,6 @@ impl PolicyEngine {
                 reasons,
             })
         }
-    }
-}
-
-/// The [`FrameOrigin`] of a snapshot URL: tuple origin
-/// for http/https, explicit opaque for anything else
-/// (`about:blank`, unparseable). Mirrors the renderer's
-/// provenance computation so the comparison is exact.
-fn origin_of_url(url: &str) -> FrameOrigin {
-    match Url::parse(url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
-            FrameOrigin::Tuple(parsed.origin().ascii_serialization())
-        }
-        _ => FrameOrigin::Opaque,
     }
 }
 
@@ -1189,8 +1176,8 @@ mod tests {
         prov.redacted_regions = vec![Rect {
             x: 0.0,
             y: 0.0,
-            width: 10.0,
-            height: 10.0,
+            width: 256.0,
+            height: 64.0,
         }];
         assert_eq!(
             engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
@@ -1205,17 +1192,18 @@ mod tests {
             x: 0.0,
             y: 0.0,
             width: 800.0,
-            height: 301.0,
+            height: 320.0,
         }];
         assert_eq!(
             engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
             PolicyDecision::HardDeny(PolicyViolation::FrameRedactionTooLarge {
-                redacted_px: 800 * 301,
+                redacted_px: 800 * 320,
                 viewport_px: 800 * 600,
             })
         );
-        // Exactly half is still delivered.
-        prov.redacted_regions[0].height = 300.0;
+        // Exactly half is still delivered (320 of a
+        // 640-tall viewport, coarse-valid).
+        prov.viewport_height = 640;
         assert_eq!(
             engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
             PolicyDecision::AutoAllow

@@ -229,12 +229,6 @@ pub async fn run_benchmark(args: BenchmarkArgs) -> Result<String, String> {
     }
 }
 
-fn origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split('/').next()?;
-    Some(format!("{scheme}://{host}"))
-}
-
 /// Serve one local fixture file over loopback HTTP so the
 /// renderer only ever fetches http://. Returns the URL.
 async fn serve_file_fixture(path: &str) -> Result<String, String> {
@@ -325,8 +319,13 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
     let client = GatedTabClient::new(stream, TabId(1), modal_tx, None).with_shm_dir(shm_dir);
 
     let mut session = SessionPolicy::default();
-    if let Some(origin) = origin_of(&url) {
-        session.allowed_origins.insert(origin);
+    // ADR-0077: same canonical origin normalization as
+    // renderer provenance / policy, so an operator URL
+    // spelled with default port, uppercase host, or
+    // userinfo allow-lists the origin policy will
+    // actually compare against.
+    if let Some(origin) = ipc_proto::types::FrameOrigin::of_url(&url).as_serialized() {
+        session.allowed_origins.insert(origin.to_string());
     }
     let mut policy = PolicyEngine::new(session);
 

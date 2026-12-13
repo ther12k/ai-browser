@@ -33,7 +33,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ipc_proto::types::{Rect, SemanticRole, TaintFlags, VisibilityState};
+use ipc_proto::types::{
+    Rect, SemanticRole, TaintFlags, VisibilityState, REDACTION_GRID_PX as GRID_PX,
+    REDACTION_WIDTH_BUCKET_PX,
+};
 
 use crate::paint_order::{build_paint_list, LayoutBox, LayoutBoxId, LayoutTree, PaintItem};
 use crate::taint_filter::{check_visual_honesty, FilterRejection, TaintFilterConfig};
@@ -239,7 +242,9 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     }
 }
 
-/// Mask quantization grid (CSS px). Region origin
+/// Mask quantization grid (CSS px), the
+/// `ipc_proto` coarse disclosure policy (ADR-0077).
+/// Region origin
 /// floors to this grid; mask width is a whole number
 /// of [`REDACTION_MIN_WIDTH_PX`] buckets and height a
 /// whole number of grid rows, with a minimum mask of
@@ -251,12 +256,12 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 /// 64px height rows, secret swaps that change the
 /// element's exact size produce the identical mask
 /// (Dot #88 loop 2 P2-02; pinned by tests).
-pub const REDACTION_GRID_PX: f32 = 64.0;
+pub const REDACTION_GRID_PX: f32 = GRID_PX as f32;
 
 /// Minimum mask width and width bucket (CSS px): mask
 /// widths are multiples of this, so inline/automatic
 /// secret length is visible only in 256px steps.
-pub const REDACTION_MIN_WIDTH_PX: f32 = 256.0;
+pub const REDACTION_MIN_WIDTH_PX: f32 = REDACTION_WIDTH_BUCKET_PX as f32;
 
 /// Cap on redaction candidates fed to the merge. Past
 /// it the merge fails closed to the whole viewport
@@ -375,7 +380,7 @@ fn merge_regions_with_budget(
                 }
                 if let Some(existing) = merged[id] {
                     if overlaps(existing, current) {
-                        current = union(existing, current);
+                        current = requantize(union(existing, current), viewport);
                         merged[id] = None;
                         // Remove the merged-away ID from
                         // every index cell it occupied:
@@ -426,6 +431,25 @@ fn merge_regions_with_budget(
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/// Expand a merged union back to the coarse policy
+/// (ADR-0077): merging two bucket masks offset on the
+/// grid can yield a width/height that is not a whole
+/// bucket/row, which would both leak finer geometry
+/// and fail receive-side validation. Expansion is
+/// outward-only and clipped to the viewport (edge
+/// clip is the policy's one exception); the merge
+/// loop re-queries after growth, so overlaps the
+/// expansion creates are merged in turn.
+fn requantize(rect: Rect, viewport: Rect) -> Rect {
+    let expanded = Rect {
+        x: rect.x,
+        y: rect.y,
+        width: (rect.width / REDACTION_MIN_WIDTH_PX).ceil() * REDACTION_MIN_WIDTH_PX,
+        height: (rect.height / REDACTION_GRID_PX).ceil() * REDACTION_GRID_PX,
+    };
+    intersect(expanded, viewport).unwrap_or(viewport)
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -508,6 +532,43 @@ mod tests {
         assert_eq!(a, again, "same input, same regions");
         assert_eq!(a, b, "secret content must not move the region");
         assert_eq!(a.regions.len(), 1);
+    }
+
+    #[test]
+    fn merged_offset_buckets_requantize_to_coarse_policy() {
+        // ADR-0077: two 256px-bucket masks offset by
+        // 192px merge to a 448px union — finer than the
+        // policy and invalid on receipt. The merge must
+        // re-quantize outward to a whole bucket.
+        let merged = merge_regions(
+            vec![
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 200.0,
+                    height: 40.0,
+                },
+                Rect {
+                    x: 192.0,
+                    y: 0.0,
+                    width: 200.0,
+                    height: 40.0,
+                },
+            ],
+            viewport(),
+        );
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        let region = merged[0];
+        assert_eq!(region.x % REDACTION_GRID_PX, 0.0);
+        assert_eq!(region.y % REDACTION_GRID_PX, 0.0);
+        assert!(
+            region.width % REDACTION_MIN_WIDTH_PX == 0.0
+                || region.x + region.width == viewport().width,
+            "{region:?}"
+        );
+        assert_eq!(region.height % REDACTION_GRID_PX, 0.0);
+        // And it covers both inputs.
+        assert!(region.x <= 0.0 && region.x + region.width >= 392.0);
     }
 
     #[test]

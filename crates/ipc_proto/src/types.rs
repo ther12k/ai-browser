@@ -269,6 +269,26 @@ pub const MAX_ORIGIN_LEN: usize = 512;
 /// redaction-area gate never runs on forged geometry.
 pub const MAX_CAPTURE_VIEWPORT_DIM: u32 = 4096;
 
+/// Coarse redaction-mask disclosure policy (ADR-0077):
+/// a redacted region may reveal its position only on
+/// this origin grid (CSS px), its width only in whole
+/// [`REDACTION_WIDTH_BUCKET_PX`] buckets, and its height
+/// only in whole grid rows — with a viewport-edge clip
+/// exception (a mask cut by the viewport edge ends at
+/// the edge, which reveals the viewport, not the
+/// secret). Single source of truth: `layout::redaction`
+/// quantizes to it and [`FrameProvenance::validate`]
+/// refuses any finer geometry on receipt, so a forged
+/// or version-skewed provenance cannot smuggle exact
+/// hidden-element geometry past the policy gate.
+pub const REDACTION_GRID_PX: u32 = 64;
+
+/// Width bucket of the coarse disclosure policy
+/// (ADR-0077): mask widths are multiples of this, so
+/// inline/automatic secret length is visible only in
+/// 256px steps.
+pub const REDACTION_WIDTH_BUCKET_PX: u32 = 256;
+
 /// One origin a captured frame's content came from
 /// (ADR-0072). `Tuple` is the ASCII serialization of a
 /// `url::Url::origin()` for http/https documents
@@ -287,6 +307,24 @@ pub enum FrameOrigin {
 }
 
 impl FrameOrigin {
+    /// The frame origin of a document/snapshot URL: the
+    /// one canonical URL-normalization path (ADR-0077).
+    /// Tuple origin (ASCII serialization, default port
+    /// omitted, host lowercased, userinfo dropped) for
+    /// http/https, explicit `Opaque` for anything else
+    /// (`about:blank`, unparseable). Renderer provenance,
+    /// policy snapshot-origin comparison, and the
+    /// headless allow-list all compute origins here so
+    /// the spellings can never drift apart.
+    pub fn of_url(url: &str) -> Self {
+        match url::Url::parse(url) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                FrameOrigin::Tuple(parsed.origin().ascii_serialization())
+            }
+            _ => FrameOrigin::Opaque,
+        }
+    }
+
     /// The serialized origin, or `None` for opaque. Policy
     /// compares this against its allow/block/task sets,
     /// which hold the same ASCII serialization.
@@ -439,6 +477,11 @@ pub enum ProvenanceError {
     /// A region is non-finite, non-integer, empty, or
     /// outside the capture viewport.
     RegionOutOfBounds,
+    /// A region is finer than the coarse disclosure
+    /// policy (ADR-0077): origin off the 64px grid,
+    /// width not a whole 256px bucket, or height not a
+    /// whole 64px row (viewport-edge clips excepted).
+    RegionNotCoarse,
     /// Regions are not in canonical order, or overlap
     /// (the renderer merges overlaps, so either means
     /// the list was not produced by the redactor).
@@ -468,6 +511,7 @@ impl std::fmt::Display for ProvenanceError {
             ProvenanceError::PrimaryOriginNotInSet => "primary origin not in origin set",
             ProvenanceError::TooManyRegions => "redacted regions exceed the cap",
             ProvenanceError::RegionOutOfBounds => "redacted region outside the viewport",
+            ProvenanceError::RegionNotCoarse => "redacted region finer than coarse mask policy",
             ProvenanceError::RegionsNotCanonical => "redacted regions not merged/sorted",
             ProvenanceError::UnknownTaintFlags => "unknown taint flag bits",
             ProvenanceError::RedactionFlagMismatch => "redaction flag disagrees with regions",
@@ -596,6 +640,26 @@ impl FrameProvenance {
                 || region.y + region.height > vh
             {
                 return Err(ProvenanceError::RegionOutOfBounds);
+            }
+        }
+        // Coarse disclosure policy (ADR-0077), enforced
+        // on receipt: integer geometry is not enough —
+        // a region tracing exact hidden-element geometry
+        // was not produced by the redactor and is
+        // refused, however consistent the rest is.
+        for region in &self.redacted_regions {
+            let (x, y, w, h) = (
+                region.x as u32,
+                region.y as u32,
+                region.width as u32,
+                region.height as u32,
+            );
+            let coarse = x % REDACTION_GRID_PX == 0
+                && y % REDACTION_GRID_PX == 0
+                && (w % REDACTION_WIDTH_BUCKET_PX == 0 || x + w == self.viewport_width)
+                && (h % REDACTION_GRID_PX == 0 || y + h == self.viewport_height);
+            if !coarse {
+                return Err(ProvenanceError::RegionNotCoarse);
             }
         }
         let key = |r: &Rect| (r.y, r.x, r.height, r.width);
@@ -742,10 +806,10 @@ mod tests {
             primary_origin: primary,
             taint_flags: TaintFlags::HIDDEN_TEXT_SUPPRESSED | TaintFlags::REGION_REDACTED,
             redacted_regions: vec![Rect {
-                x: 10.0,
-                y: 20.0,
-                width: 100.0,
-                height: 40.0,
+                x: 64.0,
+                y: 64.0,
+                width: 256.0,
+                height: 64.0,
             }],
             viewport_width: 800,
             viewport_height: 600,
@@ -756,7 +820,7 @@ mod tests {
     fn provenance_valid_round_trips_postcard() {
         let prov = provenance();
         assert_eq!(prov.validate(), Ok(()));
-        assert_eq!(prov.redacted_area_px(), 4000);
+        assert_eq!(prov.redacted_area_px(), 256 * 64);
         let bytes = postcard::to_allocvec(&prov).expect("serialize");
         let back: FrameProvenance = postcard::from_bytes(&bytes).expect("deserialize");
         assert_eq!(back, prov);
@@ -831,11 +895,14 @@ mod tests {
         assert_eq!(prov.validate(), Err(ProvenanceError::RegionOutOfBounds));
 
         let mut prov = provenance();
+        // Coarse but overlapping the fixture region
+        // (64,64,256,64): canonical-order failure, not
+        // the coarse-policy failure.
         prov.redacted_regions.push(Rect {
-            x: 50.0,
-            y: 30.0,
-            width: 100.0,
-            height: 40.0,
+            x: 128.0,
+            y: 64.0,
+            width: 256.0,
+            height: 64.0,
         });
         assert_eq!(
             prov.validate(),
@@ -951,5 +1018,93 @@ mod tests {
                 FrameOrigin::Opaque,
             ]
         );
+    }
+    #[test]
+    fn frame_origin_of_url_normalizes_spellings_to_one_origin() {
+        // ADR-0077: the single normalization path —
+        // default port, host case, and userinfo spellings
+        // of one origin must compare equal everywhere
+        // (renderer, policy, headless allow-list).
+        let canonical = FrameOrigin::of_url("https://bank.example/login");
+        assert_eq!(canonical, FrameOrigin::Tuple("https://bank.example".into()));
+        assert_eq!(
+            FrameOrigin::of_url("https://BANK.example:443/login?next=/home"),
+            canonical
+        );
+        assert_eq!(
+            FrameOrigin::of_url("https://user:pass@bank.example/login"),
+            canonical
+        );
+        assert_eq!(
+            FrameOrigin::of_url("http://bank.example:80/"),
+            FrameOrigin::Tuple("http://bank.example".into())
+        );
+        assert_eq!(
+            FrameOrigin::of_url("https://bank.example:8443/"),
+            FrameOrigin::Tuple("https://bank.example:8443".into())
+        );
+        for opaque in ["about:blank", "file:///etc/passwd", "not a url", ""] {
+            assert_eq!(FrameOrigin::of_url(opaque), FrameOrigin::Opaque, "{opaque}");
+        }
+    }
+
+    #[test]
+    fn provenance_fine_grained_region_refused_coarse_edge_clip_allowed() {
+        // ADR-0077: exact hidden-element geometry in a
+        // forged provenance is refused on receipt, in
+        // each dimension independently.
+        for region in [
+            Rect {
+                x: 10.0,
+                y: 64.0,
+                width: 256.0,
+                height: 64.0,
+            },
+            Rect {
+                x: 64.0,
+                y: 20.0,
+                width: 256.0,
+                height: 64.0,
+            },
+            Rect {
+                x: 64.0,
+                y: 64.0,
+                width: 100.0,
+                height: 64.0,
+            },
+            Rect {
+                x: 64.0,
+                y: 64.0,
+                width: 256.0,
+                height: 40.0,
+            },
+        ] {
+            let mut prov = provenance();
+            prov.redacted_regions = vec![region];
+            assert_eq!(
+                prov.validate(),
+                Err(ProvenanceError::RegionNotCoarse),
+                "{region:?}"
+            );
+        }
+        // Viewport-edge clips reveal the viewport, not
+        // the secret: allowed on either axis.
+        let mut prov = provenance();
+        prov.redacted_regions = vec![Rect {
+            x: 512.0,
+            y: 512.0,
+            width: 288.0,
+            height: 88.0,
+        }];
+        assert_eq!(prov.validate(), Ok(()));
+        // Whole-viewport fail-closed mask validates
+        // (policy area gate denies it separately).
+        prov.redacted_regions = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        }];
+        assert_eq!(prov.validate(), Ok(()));
     }
 }
