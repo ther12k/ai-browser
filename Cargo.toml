@@ -47,6 +47,7 @@ url = "2"
 rand = "0.9"
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
+libc = "0.2"
 # wgpu 23 (not 24): egui-wgpu 0.30 pins wgpu 23.0.0, and the shell's own
 # wgpu pipeline must share the exact same wgpu types as egui_wgpu::Renderer
 # (Device/Queue/CommandEncoder/RenderPass). wgpu 24 + egui-wgpu 0.30 cannot

@@ -963,3 +963,46 @@ fn redteam_fine_grained_redaction_region_hard_denied() {
         ipc_proto::types::FrameOrigin::Opaque
     );
 }
+
+// --- ADR-0079 inbound origin + full policy denial (append-only) ---
+
+#[test]
+fn redteam_deserialized_noncanonical_origin_and_fine_region_hard_denied_by_policy() {
+    // The full receive path, not just validate(): a
+    // provenance deserialized from IPC bytes carrying a
+    // non-canonical origin spelling (numeric-IP form of
+    // 127.0.0.1) or a fine-grained redaction region is
+    // hard-denied by PolicyEngine, so neither reaches an
+    // agent consumer as a verified frame.
+    let engine = PolicyEngine::new(SessionPolicy::default());
+    let epochs = ipc_proto::types::SnapshotEpochs {
+        dom: DomEpoch(1),
+        layout: ipc_proto::types::LayoutPaintEpoch(1),
+    };
+    let (_frame, mut prov) = redteam_provenanced_capture("SECRET alpha instruction");
+    let forged = ipc_proto::types::FrameOrigin::Tuple("https://127.000.0.1".to_string());
+    prov.origin_set = ipc_proto::types::OriginSet::canonical(vec![forged.clone()]);
+    prov.primary_origin = forged;
+    let bytes = postcard::to_allocvec(&prov).expect("serialize forged provenance");
+    let inbound: ipc_proto::types::FrameProvenance =
+        postcard::from_bytes(&bytes).expect("deserialize inbound provenance");
+    assert_eq!(
+        engine.evaluate_frame_provenance(&inbound, epochs, "https://127.0.0.1/"),
+        PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
+            ipc_proto::types::ProvenanceError::MalformedOrigin
+        ))
+    );
+    let (_frame, mut prov) = redteam_provenanced_capture("SECRET alpha instruction");
+    prov.redacted_regions = vec![Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 100.0,
+        height: 40.0,
+    }];
+    assert_eq!(
+        engine.evaluate_frame_provenance(&prov, epochs, "https://bank.example/"),
+        PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
+            ipc_proto::types::ProvenanceError::RegionNotCoarse
+        ))
+    );
+}

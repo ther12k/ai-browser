@@ -701,86 +701,21 @@ impl FrameProvenance {
     }
 }
 
-/// Strict shape check for a serialized tuple origin:
-/// `http://` or `https://`, then a host (ASCII
-/// alphanumerics, `-`, `.`, or a bracketed IPv6 literal),
-/// then an optional `:port`. No path, query, fragment,
-/// userinfo, whitespace, or non-ASCII — anything else is
-/// not an origin serialization and is refused rather
-/// than sanitized.
+/// Canonical-serialization check for a deserialized
+/// tuple origin (ADR-0079): the string must round-trip
+/// through the one normalization path unchanged. A
+/// hand-rolled shape check cannot know every spelling
+/// `url` canonicalizes away (default port, host case,
+/// numeric-IP forms like `127.000.0.1` / `0x7f.1`,
+/// IDNA), and any second spelling
+/// of one origin would compare unequal at the policy
+/// gate — so receipt requires exact equality with
+/// [`FrameOrigin::of_url`]'s output, plus the length cap.
 fn is_serialized_http_origin(origin: &str) -> bool {
-    if origin.is_empty() || origin.len() > MAX_ORIGIN_LEN || !origin.is_ascii() {
-        return false;
-    }
-    let (rest, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
-        (rest, 443)
-    } else if let Some(rest) = origin.strip_prefix("http://") {
-        (rest, 80)
-    } else {
-        return false;
-    };
-    if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b' ' | b'\\'))
-    {
-        return false;
-    }
-    let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
-        // Bracketed IPv6 literal, optional :port after ']'.
-        let Some((addr, after)) = stripped.split_once(']') else {
-            return false;
-        };
-        // Must parse as IPv6 *and* already be in the
-        // canonical serialization `url` would emit
-        // (compressed, lowercase): `[abcd]` is not an
-        // address, and `[0:0:0:0:0:0:0:1]` / `[::FFFF]`
-        // are not serializations a renderer produced.
-        match addr.parse::<std::net::Ipv6Addr>() {
-            Ok(parsed) if parsed.to_string() == addr => {}
-            _ => return false,
-        }
-        match after {
-            "" => (rest, None),
-            _ => match after.strip_prefix(':') {
-                Some(port) => (rest, Some(port)),
-                None => return false,
-            },
-        }
-    } else {
-        match rest.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (rest, None),
-        }
-    };
-    if !rest.starts_with('[')
-        && (host.is_empty()
-            || host.starts_with(['.', '-'])
-            || host.ends_with(['.', '-'])
-            || host.contains("..")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.')))
-    {
-        return false;
-    }
-    match port {
-        None => true,
-        Some(port) => {
-            !port.is_empty()
-                && (port.len() == 1 || !port.starts_with('0'))
-                && port.len() <= 5
-                && port.bytes().all(|b| b.is_ascii_digit())
-                // Explicit default port is not a canonical
-                // serialization (`url` omits it): refuse
-                // https://host:443 / http://host:80 rather
-                // than letting two spellings of one origin
-                // compare unequal (Dot #88 loop 2 P3-01).
-                && port
-                    .parse::<u32>()
-                    .is_ok_and(|p| (1..=65535).contains(&p) && p != default_port)
-        }
-    }
+    !origin.is_empty()
+        && origin.len() <= MAX_ORIGIN_LEN
+        && origin.is_ascii()
+        && FrameOrigin::of_url(origin).as_serialized() == Some(origin)
 }
 
 /// Reference to a shared-memory RGBA buffer so pixel frames never block the IPC pipe.
@@ -1045,6 +980,51 @@ mod tests {
         );
         for opaque in ["about:blank", "file:///etc/passwd", "not a url", ""] {
             assert_eq!(FrameOrigin::of_url(opaque), FrameOrigin::Opaque, "{opaque}");
+        }
+    }
+
+    #[test]
+    fn deserialized_inbound_origin_must_be_canonical_round_trip() {
+        // ADR-0079: origins arriving over IPC are
+        // deserialized strings, not renderer-computed
+        // values. Every non-canonical spelling of an
+        // origin must refuse validation, so it cannot
+        // compare unequal to the snapshot/allow-list
+        // spelling at the policy gate.
+        for forged in [
+            "https://127.000.0.1",
+            "https://0x7f.1",
+            "https://2130706433",
+            "https://bank.example:443",
+            "https://BANK.example",
+            "https://user@bank.example",
+            "https://bank.example/path",
+            "https://b\u{00e4}nk.example",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(forged.to_string());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            // Round-trip through the wire format first:
+            // this is the deserialized inbound value.
+            let bytes = postcard::to_allocvec(&prov).expect("serialize forged");
+            let back: FrameProvenance = postcard::from_bytes(&bytes).expect("deserialize");
+            assert_eq!(
+                back.validate(),
+                Err(ProvenanceError::MalformedOrigin),
+                "{forged}"
+            );
+        }
+        for good in [
+            "https://bank.example",
+            "https://bank.example:8443",
+            "https://127.0.0.1",
+            "https://[::1]:8443",
+            "https://xn--bcher-kva.example",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(good.to_string());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(prov.validate(), Ok(()), "{good}");
         }
     }
 

@@ -21,6 +21,7 @@ png.workspace = true
 compositor.workspace = true
 
 [dev-dependencies]
+postcard.workspace = true
 layout.workspace = true
 dom_css.workspace = true
 

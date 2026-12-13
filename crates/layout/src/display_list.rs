@@ -1552,31 +1552,32 @@ mod tests {
 
     #[test]
     fn form_control_clipping_holds_in_rasterized_pixels() {
-        // Gemini slice 2 + Dot PR #95 P2-02: #89 proved
-        // the PushClip op; this proves the rasterizer
-        // honours it on ALL FOUR sides — no glyph pixel
-        // may land outside the border box (left, right,
-        // top, or bottom), while glyphs still paint
-        // inside the content box. Each control sits inset
-        // from every frame edge so every side is
-        // observable, and each value would spill without
-        // the clip (over-wide value/label, overflowing
-        // textarea lines).
+        // Gemini slice 2 + Dot PR #95 P2-02, tightened
+        // ADR-0079: #89 proved the PushClip op; this
+        // proves the rasterizer honours the CONTENT-box
+        // clip on ALL FOUR sides — with explicit padding
+        // and border, no glyph pixel may land in the
+        // padding ring (or beyond), only inside the
+        // content box or on the border frame itself.
+        // Each control sits inset from every frame edge
+        // so every side is observable, and each value
+        // would spill without the clip (over-wide
+        // value/label, overflowing textarea lines).
         let cases = [
             (
                 "text input",
                 "<div style=\"margin:60px\"><input id=\"f\" type=\"text\" size=\"5\" \
-                 value=\"WWWWWWWWWW\" style=\"font-size:32px\"></div>",
+                 value=\"WWWWWWWWWW\" style=\"font-size:32px;padding:12px;border:3px solid #000000\"></div>",
             ),
             (
                 "submit label",
                 "<div style=\"margin:60px\"><input type=\"submit\" \
-                 value=\"WWWWWWWWWW\" style=\"width:60px;font-size:32px\"></div>",
+                 value=\"WWWWWWWWWW\" style=\"width:60px;font-size:32px;padding:12px;border:3px solid #000000\"></div>",
             ),
             (
                 "textarea",
                 "<div style=\"margin:60px\"><textarea rows=\"2\" \
-                 style=\"width:60px;height:30px\">WWWWWWWW\nWWWWWWWW\n\
+                 style=\"width:80px;height:70px;padding:12px;border:3px solid #000000;font-size:32px\">WWWWWWWW\nWWWWWWWW\n\
                  WWWWWWWW\nWWWWWWWW\nWWWWWWWW</textarea></div>",
             ),
         ];
@@ -1614,30 +1615,52 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{name} control box"));
             let bb = control.border_box;
+            let cb = control.content_box;
             // Inset from every edge: all four sides have
-            // observable pixels beyond the border box.
+            // observable pixels beyond the border box,
+            // and padding+border separate content from
+            // border so the padding ring is observable.
             assert!(
                 bb.x > 10.0 && bb.y > 10.0 && bb.x + bb.width < 390.0 && bb.y + bb.height < 290.0,
                 "{name} inset for four-side check: {bb:?}"
             );
-            // 1px tolerance for the border itself / AA.
-            let (x0, y0) = (
-                (bb.x.floor() as i64 - 1).max(0) as u32,
-                (bb.y.floor() as i64 - 1).max(0) as u32,
+            assert!(
+                cb.x - bb.x >= 10.0 && cb.y - bb.y >= 10.0,
+                "{name} padding ring observable: border {bb:?} content {cb:?}"
             );
-            let (x1, y1) = (
-                ((bb.x + bb.width).ceil() as u32 + 1).min(400),
-                ((bb.y + bb.height).ceil() as u32 + 1).min(300),
-            );
-            for (side, escaped) in [
-                ("left", (0..x0).any(|x| (0..300).any(|y| dark(x, y)))),
-                ("right", (x1..400).any(|x| (0..300).any(|y| dark(x, y)))),
-                ("top", (0..y0).any(|y| (0..400).any(|x| dark(x, y)))),
-                ("bottom", (y1..300).any(|y| (0..400).any(|x| dark(x, y)))),
-            ] {
-                assert!(!escaped, "{name}: glyph pixel escaped {side} of {bb:?}");
+            // Every dark pixel in the frame must be
+            // inside the content box (glyphs, 1px AA
+            // tolerance) or on the 3px border frame.
+            // Anything in the padding ring — on any of
+            // the four sides — or outside the border box
+            // is a content-clip escape (ADR-0079).
+            let in_content = |x: u32, y: u32| {
+                (x as f32) >= cb.x - 1.0
+                    && (x as f32) < cb.x + cb.width + 1.0
+                    && (y as f32) >= cb.y - 1.0
+                    && (y as f32) < cb.y + cb.height + 1.0
+            };
+            let on_border_frame = |x: u32, y: u32| {
+                let (fx, fy) = (x as f32, y as f32);
+                fx >= bb.x - 1.0
+                    && fx < bb.x + bb.width + 1.0
+                    && fy >= bb.y - 1.0
+                    && fy < bb.y + bb.height + 1.0
+                    && (fx < bb.x + 4.0
+                        || fx >= bb.x + bb.width - 4.0
+                        || fy < bb.y + 4.0
+                        || fy >= bb.y + bb.height - 4.0)
+            };
+            for y in 0..300 {
+                for x in 0..400 {
+                    if dark(x, y) {
+                        assert!(
+                            in_content(x, y) || on_border_frame(x, y),
+                            "{name}: glyph pixel at ({x},{y}) escaped content box {cb:?} (border {bb:?})"
+                        );
+                    }
+                }
             }
-            let cb = control.content_box;
             let (cx0, cy0) = (cb.x.floor().max(0.0) as u32, cb.y.floor().max(0.0) as u32);
             let (cx1, cy1) = (
                 (cb.x + cb.width).ceil() as u32,
