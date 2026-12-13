@@ -6,6 +6,26 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Aligned scroll-into-view, release p95, final-frame
+  verification (ADR-0083, closes #108):
+  `ScrollIntoView` agent action + `scroll_into_view`
+  subagent tool (block/inline start|center|end|nearest,
+  default nearest; policy parity with `ScrollToNode` —
+  password hard-deny, occluded allowed, epoch-bound;
+  renderer aligns innermost-first through nested scroll
+  containers then the document, fixed no-op, hidden/
+  password refused, no focus change; `scroll` tool
+  unchanged); corpus `scroll_into_view` step +
+  `expect_node visible` + `scroll-into-view` fixture
+  (11 fixtures); scorecard/report `build_profile`
+  (debug/release) + `latency_sample_count`, CI release
+  corpus gate with p95 reported (not threshold-gated),
+  debug gate retained; gated scorecard
+  `final_frame_verified` (provenance present, epoch pair
+  and viewport matching the final snapshot, sampled
+  recapture hash equal, baseline sha equal).
+
+### Added
 - Policy-gated multi-document navigation & history
   (ADR-0082, closes #106): one shared destination
   gate (scheme/blocked/restricted/cross-origin/
