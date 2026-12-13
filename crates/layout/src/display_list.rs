@@ -342,13 +342,21 @@ fn build_display_list_inner(
         if matches!(b.role, Some(SemanticRole::Checkbox | SemanticRole::Radio))
             && b.checked == Some(true)
         {
-            let inset = (rect.width.min(rect.height) * 0.22).max(2.0);
+            // Marker stays inside the content box
+            // (ADR-0081), not the padding ring.
+            let content = RectF {
+                x: rect.x + (b.content_box.x - b.border_box.x).clamp(0.0, rect.width.max(0.0)),
+                y: rect.y + (b.content_box.y - b.border_box.y).clamp(0.0, rect.height.max(0.0)),
+                width: b.content_box.width.max(0.0),
+                height: b.content_box.height.max(0.0),
+            };
+            let inset = (content.width.min(content.height) * 0.22).max(1.0);
             item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: (rect.width - 2.0 * inset).max(0.0),
-                    height: (rect.height - 2.0 * inset).max(0.0),
+                    x: content.x + inset,
+                    y: content.y + inset,
+                    width: (content.width - 2.0 * inset).max(0.0),
+                    height: (content.height - 2.0 * inset).max(0.0),
                 },
                 color: if b.disabled {
                     dimmed(CHECKED_FILL)
@@ -356,7 +364,7 @@ fn build_display_list_inner(
                     CHECKED_FILL
                 },
                 radius: if matches!(b.role, Some(SemanticRole::Radio)) {
-                    rect.width.min(rect.height) / 2.0
+                    content.width.min(content.height) / 2.0
                 } else {
                     1.0
                 },
@@ -480,7 +488,10 @@ fn build_display_list_inner(
         // Select dropdown arrow (two stacked bars forming a
         // simple chevron substitute at small sizes).
         if matches!(b.role, Some(SemanticRole::Select)) && rect.width > 24.0 {
-            let ax = rect.x + rect.width - 16.0;
+            let content_right = rect.x
+                + (b.content_box.x - b.border_box.x).clamp(0.0, rect.width.max(0.0))
+                + b.content_box.width.max(0.0);
+            let ax = (content_right - 12.0).max(rect.x);
             let ay = rect.y + rect.height / 2.0 - 2.0;
             item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
@@ -540,8 +551,13 @@ fn build_display_list_inner(
                     Some(v) => (v, false),
                     None => (b.placeholder.clone().unwrap_or_default(), true),
                 },
+                // Paint the selected option's label, not
+                // its submitted value (ADR-0081).
                 Some(SemanticRole::Select) => (
-                    b.raw_value.clone().unwrap_or_else(|| b.raw_name.clone()),
+                    b.control_label
+                        .clone()
+                        .or_else(|| b.raw_value.clone())
+                        .unwrap_or_else(|| b.raw_name.clone()),
                     false,
                 ),
                 // input[type=submit|button] has no text
@@ -641,6 +657,7 @@ fn build_display_list_inner(
             button_rect,
             ancestor_disabled,
             in_textarea,
+            in_select,
             button_content_inset,
         ) = {
             // Text inside a link paints link-coloured when the
@@ -655,6 +672,7 @@ fn build_display_list_inner(
             let mut button = None;
             let mut ancestor_disabled = false;
             let mut in_textarea = false;
+            let mut in_select = false;
             let mut button_content_inset = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             while let Some(pid) = parent {
                 let p = tree.get(pid);
@@ -680,6 +698,9 @@ fn build_display_list_inner(
                 if matches!(p.role, Some(SemanticRole::TextArea)) {
                     in_textarea = true;
                 }
+                if matches!(p.role, Some(SemanticRole::Select)) {
+                    in_select = true;
+                }
                 parent = p.parent;
             }
             (
@@ -689,13 +710,14 @@ fn build_display_list_inner(
                 button,
                 ancestor_disabled,
                 in_textarea,
+                in_select,
                 button_content_inset,
             )
         };
         // A textarea's text child is its value, which the
         // textarea box itself paints (multiline, clipped);
         // painting the child too would double-draw it.
-        if b.is_text && in_textarea {
+        if b.is_text && (in_textarea || in_select) {
             if !item_ops.is_empty() {
                 sync_clip_stack(&mut ops, &mut active_clip, &item.clip_stack);
                 ops.append(&mut item_ops);
@@ -1575,6 +1597,11 @@ mod tests {
                  value=\"WWWWWWWWWW\" style=\"width:60px;font-size:32px;padding:12px;border:3px solid #000000\"></div>",
             ),
             (
+                "select label",
+                "<div style=\"margin:60px\"><select style=\"width:80px;height:60px;padding:12px;border:3px solid #000000;font-size:32px\">\
+                 <option value=\"w\">WWWWWWWWWW</option><option value=\"x\">Other</option></select></div>",
+            ),
+            (
                 "textarea",
                 "<div style=\"margin:60px\"><textarea rows=\"2\" \
                  style=\"width:80px;height:70px;padding:12px;border:3px solid #000000;font-size:32px\">WWWWWWWW\nWWWWWWWW\n\
@@ -1610,7 +1637,11 @@ mod tests {
                 .find(|b| {
                     matches!(
                         b.role,
-                        Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+                        Some(
+                            SemanticRole::TextInput { .. }
+                                | SemanticRole::TextArea
+                                | SemanticRole::Select
+                        )
                     ) || b.control_label.is_some()
                 })
                 .unwrap_or_else(|| panic!("{name} control box"));

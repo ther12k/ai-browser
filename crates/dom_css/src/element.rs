@@ -753,6 +753,81 @@ impl Document {
         true
     }
 
+    /// Options of a `<select>` in document order
+    /// (ADR-0081): `(value, label, disabled, selected)`.
+    /// Value defaults to the option text; an option is
+    /// disabled by its own `disabled` or a disabled
+    /// `<optgroup>` ancestor. Bounded walk.
+    pub fn select_options(&self, id: DomNodeId) -> Vec<(String, String, bool, bool)> {
+        let mut out = Vec::new();
+        if id.0 >= self.nodes.len()
+            || !matches!(&self.nodes[id.0].kind, NodeKind::Element { tag, .. } if tag == "select")
+        {
+            return out;
+        }
+        let mut stack: Vec<(DomNodeId, bool)> = self.nodes[id.0]
+            .children
+            .iter()
+            .rev()
+            .map(|c| (*c, false))
+            .collect();
+        let mut steps = 0usize;
+        while let Some((cur, group_disabled)) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() || cur.0 >= self.nodes.len() {
+                continue;
+            }
+            let node = &self.nodes[cur.0];
+            if let NodeKind::Element { tag, attrs } = &node.kind {
+                if tag == "option" {
+                    let label = self.inner_text(cur);
+                    let value = attrs.get("value").cloned().unwrap_or_else(|| label.clone());
+                    out.push((
+                        value,
+                        label,
+                        group_disabled || attrs.contains_key("disabled"),
+                        attrs.contains_key("selected"),
+                    ));
+                    continue;
+                }
+                let disabled =
+                    group_disabled || (tag == "optgroup" && attrs.contains_key("disabled"));
+                stack.extend(node.children.iter().rev().map(|c| (*c, disabled)));
+            }
+        }
+        out
+    }
+
+    /// Current `<select>` value (ADR-0081): the live
+    /// `value` field when it names an enabled option,
+    /// else the `selected` option, else the first
+    /// enabled option, else empty. A stale/disabled
+    /// stored value never surfaces.
+    pub fn select_value(&self, id: DomNodeId) -> String {
+        let options = self.select_options(id);
+        if let Some(stored) = self.nodes.get(id.0).and_then(|n| n.value.clone()) {
+            if options.iter().any(|(v, _, d, _)| *v == stored && !d) {
+                return stored;
+            }
+        }
+        options
+            .iter()
+            .find(|(_, _, d, sel)| *sel && !d)
+            .or_else(|| options.iter().find(|(_, _, d, _)| !d))
+            .map(|(v, _, _, _)| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// Label painted for the current `<select>` value.
+    pub fn select_label(&self, id: DomNodeId) -> String {
+        let value = self.select_value(id);
+        self.select_options(id)
+            .into_iter()
+            .find(|(v, _, d, _)| *v == value && !d)
+            .map(|(_, label, _, _)| label)
+            .unwrap_or_default()
+    }
+
     /// Returns the `checked` status of node `id`, or `false` if the
     /// id is out-of-range or the node has no checked state
     /// (Task 33).

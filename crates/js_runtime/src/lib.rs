@@ -145,6 +145,22 @@ pub enum SyntheticEvent {
     Change {
         target: AgentNodeId,
     },
+    /// Keyboard keydown on the focused target (ADR-0081):
+    /// bubbles like click, carries `key`/`shiftKey`, and
+    /// `preventDefault()` cancels the host default action
+    /// (focus move / activation / submit / dismiss).
+    /// Fire `input`/`change` without setting a value
+    /// (checkbox/radio toggle, ADR-0081): the checked
+    /// state already changed as the click default action.
+    Notify {
+        target: AgentNodeId,
+        event: &'static str,
+    },
+    KeyDown {
+        target: AgentNodeId,
+        key: &'static str,
+        shift: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -828,6 +844,43 @@ impl JsRuntime {
                     report.dom_mutated = true;
                 }
             }
+            SyntheticEvent::Notify { target, event } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if self.fire_simple_event(doc, dom_id, event) {
+                    report.dom_mutated = true;
+                }
+            }
+            SyntheticEvent::KeyDown { target, key, shift } => {
+                let dom_id = doc
+                    .lookup_agent_node(target)
+                    .ok_or(JsError::TargetNotFound(target.0))?;
+                if let Some(handler) = doc.get_attribute(dom_id, "onkeydown") {
+                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &handler) {
+                        report.dom_mutated = report.dom_mutated || mutated;
+                    }
+                }
+                // keydown bubbles target -> ancestors, path
+                // snapshotted before handlers run (click rule).
+                let mut chain = vec![dom_id];
+                let mut cursor = doc.get(dom_id).parent;
+                while let Some(id) = cursor {
+                    if chain.len() > doc.nodes.len() {
+                        break;
+                    }
+                    chain.push(id);
+                    cursor = doc.get(id).parent;
+                }
+                for node in chain {
+                    if self.invoke_listeners_key(doc, node, "keydown", dom_id, Some((key, shift))) {
+                        report.dom_mutated = true;
+                    }
+                    if self.bridge.propagation_stopped.get() {
+                        break;
+                    }
+                }
+            }
             SyntheticEvent::Change { target } => {
                 let dom_id = doc
                     .lookup_agent_node(target)
@@ -901,7 +954,7 @@ impl JsRuntime {
             }
             let children = doc.get(id).children.clone();
             if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
-                if tag == "input" || tag == "textarea" {
+                if tag == "input" || tag == "textarea" || tag == "select" {
                     let is_password = attrs
                         .get("type")
                         .map(|t| t.as_str() == "password")
@@ -910,7 +963,13 @@ impl JsRuntime {
                     // (HTML form data set rule, ADR-0073),
                     // including via a disabled fieldset;
                     // readonly controls are submitted.
-                    if !is_password && !doc.is_disabled(id) {
+                    let unchecked_toggle = tag == "input"
+                        && matches!(
+                            attrs.get("type").map(|t| t.to_ascii_lowercase()).as_deref(),
+                            Some("checkbox" | "radio")
+                        )
+                        && doc.get(id).checked != Some(true);
+                    if !is_password && !unchecked_toggle && !doc.is_disabled(id) {
                         if let Some(name) = attrs.get("name") {
                             if !name.is_empty() {
                                 // <input> values come from the `value`

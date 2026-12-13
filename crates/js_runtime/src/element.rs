@@ -507,11 +507,22 @@ pub(crate) fn build_element_object(
             let value = match bridge.active_doc() {
                 Some(doc) => {
                     let doc = unsafe { &*doc };
-                    doc.node_value(id).unwrap_or("")
+                    // Select value derives from options
+                    // (ADR-0081); other controls read the
+                    // stored field.
+                    let is_select = matches!(
+                        doc.nodes.get(id.0).map(|n| &n.kind),
+                        Some(dom_css::NodeKind::Element { tag, .. }) if tag == "select"
+                    );
+                    if is_select {
+                        doc.select_value(id)
+                    } else {
+                        doc.node_value(id).unwrap_or("").to_string()
+                    }
                 }
-                None => "",
+                None => String::new(),
             };
-            Ok(JsValue::from(JsString::from(value)))
+            Ok(JsValue::from(JsString::from(value.as_str())))
         }),
     )
     .name(js_string!("get value"))

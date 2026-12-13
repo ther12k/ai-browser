@@ -70,7 +70,11 @@ fn resolve_node_style(
         NodeKind::Element { attrs, .. } => attrs.contains_key("hidden"),
         _ => false,
     };
-    let display_none = parsed.display == DisplayValue::None || hidden_attr;
+    // option/optgroup never paint as boxes: the select
+    // paints the selected label (ADR-0081).
+    let ua_hidden =
+        matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "option" || tag == "optgroup");
+    let display_none = parsed.display == DisplayValue::None || hidden_attr || ua_hidden;
     (resolve_style(parsed, parent_resolved), display_none)
 }
 
@@ -145,8 +149,10 @@ fn attr_count(
 ///   authored width/height stay ignored for non-replaced
 ///   inline boxes (existing rule in `build_node`).
 ///
-/// Checkbox/radio/select are out of scope and keep the
-/// legacy empty-leaf default. The caller adds
+/// Checkbox/radio are 16x16; select shrink-wraps its
+/// longest option label plus the dropdown arrow
+/// (ADR-0081, needs the document for options, so the
+/// caller handles select separately). The caller adds
 /// padding/border according to `box-sizing`, so the
 /// border box is `content + padding + border` in both
 /// modes; authored width/height always win per axis and
@@ -185,7 +191,8 @@ fn form_control_intrinsic_content_size(
                     let text_w = measure_text_width(&label, res.font_size_px);
                     Some((text_w, line_h))
                 }
-                "hidden" | "checkbox" | "radio" => None,
+                "checkbox" | "radio" => Some((16.0, 16.0)),
+                "hidden" => None,
                 _ => {
                     let size = attr_count(attrs, "size", 20, 200);
                     Some((size as f32 * char_w, line_h))
@@ -645,7 +652,23 @@ impl SemanticExtractor {
             } else if matches!(node.kind, NodeKind::Text(_)) {
                 // Sized by the measure function below.
             } else if let Some((content_w, content_h)) =
-                form_control_intrinsic_content_size(node, res)
+                form_control_intrinsic_content_size(node, res).or_else(|| {
+                    // Select: longest option label + arrow
+                    // room, one line high (ADR-0081).
+                    if matches!(&node.kind, NodeKind::Element { tag, .. } if tag == "select") {
+                        let label_w = doc
+                            .select_options(dom_id)
+                            .iter()
+                            .map(|(_, label, _, _)| measure_text_width(label, res.font_size_px))
+                            .fold(0.0f32, f32::max);
+                        Some((
+                            label_w + 28.0,
+                            res.font_size_px * res.parsed.line_height.unwrap_or(1.25),
+                        ))
+                    } else {
+                        None
+                    }
+                })
             {
                 // Intrinsic form-control sizing (ADR-0073):
                 // the CSS size written here is the content
@@ -1297,21 +1320,35 @@ impl SemanticExtractor {
             // attribute for it); surface it as the value
             // so snapshot/paint agree before any typing
             // (ADR-0073). After typing, `node.value` wins.
-            let raw_value = node.value.clone().or_else(|| {
-                if matches!(
-                    &node.kind,
-                    NodeKind::Element { tag, .. } if tag == "textarea"
-                ) {
-                    let text = doc.inner_text(node.id);
-                    if text.is_empty() {
-                        None
-                    } else {
-                        Some(text)
-                    }
-                } else {
+            let raw_value = if matches!(
+                &node.kind,
+                NodeKind::Element { tag, .. } if tag == "select"
+            ) {
+                // Select value is derived from its options
+                // (ADR-0081), never a bare value attribute.
+                let v = doc.select_value(node.id);
+                if v.is_empty() {
                     None
+                } else {
+                    Some(v)
                 }
-            });
+            } else {
+                node.value.clone().or_else(|| {
+                    if matches!(
+                        &node.kind,
+                        NodeKind::Element { tag, .. } if tag == "textarea"
+                    ) {
+                        let text = doc.inner_text(node.id);
+                        if text.is_empty() {
+                            None
+                        } else {
+                            Some(text)
+                        }
+                    } else {
+                        None
+                    }
+                })
+            };
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -1339,6 +1376,14 @@ impl SemanticExtractor {
                             ),
                             "button" => node.value.clone().or_else(|| attrs.get("value").cloned()),
                             _ => None,
+                        }
+                    }
+                    NodeKind::Element { tag, .. } if tag == "select" => {
+                        let label = doc.select_label(node.id);
+                        if label.is_empty() {
+                            None
+                        } else {
+                            Some(label)
                         }
                     }
                     _ => None,

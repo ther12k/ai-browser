@@ -1,0 +1,123 @@
+{
+  "fixture": "form-keyboard",
+  "steps_total": 23,
+  "steps_passed": 23,
+  "actions": 11,
+  "epoch_start": 2,
+  "epoch_end": 12,
+  "initial_frame_sha256": "5231d113845ca6c4baf20893fb5b08e181b18a01b6dc9c418892cfddb6b244b7",
+  "frame_sha256": "ab985e5d717f77403790c265daad360b2a6066e2ca39ae69fedae5aa54b62803",
+  "initial_to_final_png_change_percent": 0.4453,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [
+    "hidden_text_suppressed"
+  ],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional form keyboard",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 420.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional name",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "text_input",
+      "name": "Fictional name",
+      "x": 62.0,
+      "y": 124.0,
+      "width": 153.0,
+      "height": 21.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional agree",
+      "x": 62.0,
+      "y": 145.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "checkbox",
+      "name": "Fictional agree",
+      "x": 62.0,
+      "y": 145.0,
+      "width": 16.0,
+      "height": 16.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional small",
+      "x": 62.0,
+      "y": 165.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "radio",
+      "name": "Fictional small",
+      "x": 62.0,
+      "y": 165.0,
+      "width": 16.0,
+      "height": 16.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional large",
+      "x": 62.0,
+      "y": 185.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "radio",
+      "name": "Fictional large",
+      "x": 62.0,
+      "y": 185.0,
+      "width": 16.0,
+      "height": 16.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional plan",
+      "x": 62.0,
+      "y": 205.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "select",
+      "name": "Fictional plan",
+      "x": 62.0,
+      "y": 231.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "role": "button",
+      "name": "Fictional submit",
+      "x": 62.0,
+      "y": 283.0,
+      "width": 240.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: submitted",
+      "x": 62.0,
+      "y": 339.0,
+      "width": 199.0,
+      "height": 18.0
+    }
+  ]
+}
