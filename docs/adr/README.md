@@ -101,7 +101,9 @@ observe-verify-act-verify benchmark),
 0075 by Gemini sequence step #91 (epoch/diff identity
 binding + focus-lifecycle revalidation), 0076 by
 Gemini sequence step 2 (oracle/raster/subprocess
-integrity), so the next free number is 0077.
+integrity), 0077 by Gemini sequence slice 3
+(VerifiedFrame redaction policy + dedup), so the next
+free number is 0078.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
