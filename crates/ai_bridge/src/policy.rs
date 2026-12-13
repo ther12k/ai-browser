@@ -54,6 +54,16 @@ pub enum PolicyViolation {
     ForbiddenScheme(String),
     #[error("origin is explicitly blocked by policy: {0}")]
     BlockedOrigin(String),
+    /// Offline-corpus mode (ADR-0074, Dot #90 loop 1
+    /// P2-01): the session is restricted to one fixture
+    /// origin; navigation or a link click leaving it
+    /// hard-denies — no confirmation can approve it, so
+    /// an operator/auto-approve path cannot turn the
+    /// benchmark into an outbound fetch. The renderer
+    /// network guard enforces the same bound again at
+    /// fetch time for JS/form/redirect navigation.
+    #[error("restricted offline session: navigation leaves the fixture origin")]
+    RestrictedOrigin,
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
     /// `TypeText` into a readonly input/textarea
@@ -101,6 +111,11 @@ pub struct SessionPolicy {
     pub task_origin: Option<String>,
     pub allowed_origins: HashSet<String>,
     pub blocked_origins: HashSet<String>,
+    /// Offline-corpus restriction: when set, only this
+    /// exact origin may be navigated to or clicked
+    /// through to (hard deny otherwise, confirmation
+    /// cannot override). `None` in normal sessions.
+    pub restricted_origin: Option<String>,
     pub max_actions_per_turn: u32,
     pub max_unconfirmed_query_len: usize,
     pub high_impact_keywords: Vec<String>,
@@ -112,6 +127,7 @@ impl Default for SessionPolicy {
             task_origin: None,
             allowed_origins: HashSet::new(),
             blocked_origins: HashSet::new(),
+            restricted_origin: None,
             max_actions_per_turn: 25,
             max_unconfirmed_query_len: 256,
             high_impact_keywords: [
@@ -199,6 +215,14 @@ impl PolicyEngine {
         let to_origin = parsed.origin().ascii_serialization();
         if self.policy.blocked_origins.contains(&to_origin) {
             return PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(to_origin));
+        }
+        if let Some(restricted) = &self.policy.restricted_origin {
+            if to_origin != *restricted
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin);
+            }
         }
 
         let mut reasons = Vec::new();
@@ -424,6 +448,14 @@ impl PolicyEngine {
                         }
                         let from = base.origin().ascii_serialization();
                         let to = dest.origin().ascii_serialization();
+                        if let Some(restricted) = &self.policy.restricted_origin {
+                            if to != *restricted
+                                || !dest.username().is_empty()
+                                || dest.password().is_some()
+                            {
+                                return PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin);
+                            }
+                        }
                         if from != to && !self.policy.allowed_origins.contains(&to) {
                             reasons.push(RiskReason::CrossOriginNavigation {
                                 from_origin: from,
@@ -819,6 +851,57 @@ mod tests {
                 &snap,
             ),
             PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_restricted_origin_hard_denies_navigate_and_link_click() {
+        // Dot #90 loop 1 P2-01: offline-corpus sessions
+        // cannot navigate or click off the fixture origin,
+        // and no confirmation path exists to approve it —
+        // the decision is a hard deny, not a prompt.
+        let mut session = SessionPolicy::default();
+        session.restricted_origin = Some("http://127.0.0.1:49152".to_string());
+        session
+            .allowed_origins
+            .insert("http://127.0.0.1:49152".to_string());
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_navigate("http://127.0.0.1:49152/page.html", None),
+            PolicyDecision::AutoAllow
+        );
+        for target in [
+            "http://127.0.0.1:9/partner",
+            "https://example.com/page.html",
+            "http://user@127.0.0.1:49152/page.html",
+        ] {
+            assert_eq!(
+                engine.evaluate_navigate(target, None),
+                PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin),
+                "{target} must hard-deny in a restricted session"
+            );
+        }
+
+        // A link whose href resolves off the fixture
+        // origin hard-denies at click evaluation, even
+        // though the page itself is on-origin.
+        let mut link = node(true, VisibilityState::Visible);
+        link.role = SemanticRole::Link;
+        link.href = Some(TaintedText::from_untrusted(
+            "http://127.0.0.1:9/partner".to_string(),
+        ));
+        let mut snap = snapshot(link);
+        snap.url = "http://127.0.0.1:49152/page.html".to_string();
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &snap,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin)
         );
     }
 

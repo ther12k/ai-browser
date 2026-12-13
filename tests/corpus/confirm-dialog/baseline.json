@@ -1,0 +1,49 @@
+{
+  "fixture": "confirm-dialog",
+  "steps_total": 5,
+  "steps_passed": 5,
+  "actions": 2,
+  "epoch_start": 2,
+  "epoch_end": 3,
+  "initial_frame_sha256": "97aca308e8d4c14f07118dbcd9f15de5aa20ce6d98435fcbbcd5a2b401a3d534",
+  "frame_sha256": "55ab4da17b9a876a44b0f5f60ac096b20df782f70a98ef833c5e97ab70d1ab1f",
+  "png_diff_percent": 0.3729,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional account settings",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Deleting this fictional account is a high-impact fictional action.",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 38.0
+    },
+    {
+      "role": "button",
+      "name": "Delete fictional account",
+      "x": 62.0,
+      "y": 142.0,
+      "width": 300.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: account deleted",
+      "x": 62.0,
+      "y": 198.0,
+      "width": 272.0,
+      "height": 18.0
+    }
+  ]
+}

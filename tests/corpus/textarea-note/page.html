@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Note</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.card { width: 520px; margin: 36px; padding: 24px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+h1 { font-size: 24px; margin: 0 0 12px 0; color: #1c2733; }
+label { display: block; height: 20px; font-size: 14px; color: #333333; }
+input { display: block; width: 360px; height: 36px; margin: 6px 0 16px 0; font-size: 15px; }
+textarea { display: block; width: 420px; height: 96px; margin: 6px 0 16px 0; font-size: 15px; }
+button { display: block; width: 240px; height: 40px; font-size: 15px; }
+#status { height: 24px; margin-top: 16px; font-size: 15px; color: #14532d; }
+</style></head><body>
+<div class="card">
+<h1>Fictional note editor</h1>
+<label for="reference">Fictional reference</label>
+<input id="reference" type="text" aria-label="Fictional reference" value="REF-FICTIONAL" readonly>
+<label for="note">Fictional note</label>
+<textarea id="note" aria-label="Fictional note" rows="4" cols="40"></textarea>
+<button id="save" type="button">Save fictional note</button>
+<div id="status">Fictional status: note empty</div>
+</div>
+<script>
+document.getElementById('save').addEventListener('click', function () {
+  document.getElementById('status').textContent = 'Fictional status: note saved';
+});
+</script>
+</body></html>

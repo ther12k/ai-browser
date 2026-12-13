@@ -1254,16 +1254,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Headless capture (PR #73) parses before any winit/GPU
     // setup so it runs on machines without a display.
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    match headless::parse_headless_args(&cli_args) {
-        Ok(Some(headless_args)) => {
+    match headless::parse_headless_command(&cli_args) {
+        Ok(Some(command)) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            match runtime.block_on(headless::run_headless(headless_args)) {
+            let result = match command {
+                headless::HeadlessCommand::Capture(headless_args) => {
+                    runtime.block_on(headless::run_headless(headless_args))
+                }
+                headless::HeadlessCommand::Benchmark(benchmark_args) => {
+                    runtime.block_on(headless::run_benchmark(benchmark_args))
+                }
+            };
+            match result {
                 Ok(summary) => {
                     println!("{summary}");
                     return Ok(());
                 }
                 Err(err) => {
-                    eprintln!("headless capture failed: {err}");
+                    eprintln!("headless command failed: {err}");
                     std::process::exit(1);
                 }
             }

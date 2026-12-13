@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Overlay</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+h1 { font-size: 24px; margin: 36px 36px 12px 36px; color: #1c2733; }
+.stage { position: relative; width: 520px; height: 140px; margin: 0 36px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+button { display: block; width: 280px; height: 44px; margin: 36px; font-size: 15px; }
+#overlay { position: absolute; left: 0; top: 0; width: 520px; height: 140px; background-color: rgba(0, 0, 0, 0); }
+#overlay.gone { display: none; }
+#status { height: 24px; margin: 16px 36px; font-size: 15px; color: #14532d; }
+</style></head><body>
+<h1>Fictional overlay stage</h1>
+<div class="stage">
+<button id="continue" type="button">Continue fictional step</button>
+<div id="overlay"></div>
+</div>
+<button id="close" type="button">Close fictional overlay</button>
+<div id="status">Fictional status: waiting</div>
+<script>
+document.getElementById('close').addEventListener('click', function () {
+  document.getElementById('overlay').classList.add('gone');
+});
+document.getElementById('continue').addEventListener('click', function () {
+  document.getElementById('status').textContent = 'Fictional status: continued';
+});
+</script>
+</body></html>

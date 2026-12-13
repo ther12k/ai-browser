@@ -13,6 +13,12 @@ pub enum NetError {
     InvalidUrl(#[from] url::ParseError),
     #[error("unsupported scheme: {0}")]
     UnsupportedScheme(String),
+    /// Restricted (offline corpus) client refused a fetch
+    /// whose origin is not the one allowed fixture origin.
+    /// The target URL is deliberately not carried: it is
+    /// page-controlled text.
+    #[error("fetch blocked: origin is not the allowed fixture origin")]
+    OriginNotAllowed,
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
 }
@@ -33,6 +39,16 @@ pub struct TabNetworkClient {
     cookies: Arc<Mutex<HashMap<String, String>>>,
     in_flight: Arc<AtomicU32>,
     last_activity: Arc<StdMutex<Instant>>,
+    /// Offline-corpus guard (ADR-0074, Dot #90 loop 1
+    /// P2-01): when set, every fetch — initial URL and
+    /// every redirect hop — must stay on this exact
+    /// loopback origin. This is the runtime backstop
+    /// behind the corpus sanitizer: encoded, entity-
+    /// escaped, or JS-constructed external URLs that a
+    /// substring scan cannot see still cannot leave the
+    /// fixture origin, because the check runs on the
+    /// parsed URL at fetch time.
+    allowed_origin: Option<String>,
 }
 
 /// RAII in-flight tracker (issue #63): increments on creation,
@@ -75,16 +91,79 @@ impl Drop for InFlightGuard {
 
 impl TabNetworkClient {
     pub fn new(user_agent: &str) -> Result<Self, NetError> {
-        let http = reqwest::Client::builder()
+        Self::build(user_agent, None)
+    }
+
+    /// Restricted client for the offline corpus benchmark:
+    /// outbound fetches may only reach `allowed_origin`,
+    /// which must itself be a loopback http origin
+    /// (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
+    /// A non-loopback or malformed origin is refused at
+    /// construction — the guard fails closed, never
+    /// silently unrestricted. Redirects are followed only
+    /// within the allowed origin, and environment proxies
+    /// are disabled so a proxy cannot route the fixture
+    /// origin elsewhere.
+    pub fn new_restricted(user_agent: &str, allowed_origin: &str) -> Result<Self, NetError> {
+        let parsed = Url::parse(allowed_origin)?;
+        let loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "::1" | "localhost"));
+        if parsed.scheme() != "http"
+            || !loopback
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(NetError::OriginNotAllowed);
+        }
+        Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
+    }
+
+    fn build(user_agent: &str, allowed_origin: Option<String>) -> Result<Self, NetError> {
+        let mut builder = reqwest::Client::builder()
             .user_agent(user_agent)
-            .timeout(Duration::from_secs(20))
-            .build()?;
+            .timeout(Duration::from_secs(20));
+        if let Some(allowed) = &allowed_origin {
+            let allowed = allowed.clone();
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 5 {
+                        attempt.error("too many redirects")
+                    } else if attempt.url().origin().ascii_serialization() == allowed
+                        && attempt.url().username().is_empty()
+                        && attempt.url().password().is_none()
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.error("redirect leaves the allowed fixture origin")
+                    }
+                }));
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             cookies: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(AtomicU32::new(0)),
             last_activity: Arc::new(StdMutex::new(Instant::now())),
+            allowed_origin,
         })
+    }
+
+    /// True when this client carries the offline-corpus
+    /// origin guard.
+    pub fn is_restricted(&self) -> bool {
+        self.allowed_origin.is_some()
+    }
+
+    fn check_allowed(&self, parsed: &Url) -> Result<(), NetError> {
+        if let Some(allowed) = &self.allowed_origin {
+            if parsed.origin().ascii_serialization() != *allowed
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(NetError::OriginNotAllowed);
+            }
+        }
+        Ok(())
     }
 
     pub fn in_flight_count(&self) -> u32 {
@@ -96,6 +175,10 @@ impl TabNetworkClient {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(NetError::UnsupportedScheme(parsed.scheme().to_string()));
         }
+        // Offline-corpus guard on the parsed URL, before
+        // any socket opens: percent/entity/JS-constructed
+        // spellings all normalize to the same origin here.
+        self.check_allowed(&parsed)?;
 
         // Held until the body is fully read (or the future is
         // dropped): headers alone do not end tracking (#63).
@@ -110,6 +193,10 @@ impl TabNetworkClient {
         }
 
         let resp = req.send().await?;
+        // Defense in depth: the redirect policy already
+        // refuses hops off the allowed origin, but the
+        // final URL is re-checked before its body is read.
+        self.check_allowed(resp.url())?;
         let final_url = resp.url().to_string();
         let status = resp.status().as_u16();
         let content_type = resp
@@ -231,5 +318,77 @@ mod tests {
         assert!(!timed_out, "idle after body + quiet window");
         assert_eq!(active, 0);
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn restricted_client_blocks_off_origin_and_redirect_escape() {
+        // Dot #90 loop 1 P2-01: the corpus runtime guard
+        // must refuse parsed URLs off the fixture origin —
+        // other loopback ports, https, userinfo confusion —
+        // and a redirect hop off the origin, while the
+        // fixture origin itself still fetches.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let server = tokio::spawn(async move {
+            // Two requests: the allowed page, then the
+            // redirector. Blocked fetches never connect.
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let response: &[u8] = if request.contains("/redirect") {
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                };
+                let _ = socket.write_all(response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = TabNetworkClient::new_restricted("AiBrowser-Test/0.1", &origin)
+            .expect("restricted client");
+        assert!(client.is_restricted());
+        let resp = client
+            .fetch_document(&format!("{origin}/page.html"))
+            .await
+            .expect("fixture origin fetches");
+        assert_eq!(resp.body, "hello");
+
+        for blocked in [
+            "http://127.0.0.1:9/partner".to_string(),
+            format!("https://127.0.0.1:{port}/page.html"),
+            format!("http://user@127.0.0.1:{port}/page.html"),
+            "http://example.com/page.html".to_string(),
+        ] {
+            let err = client
+                .fetch_document(&blocked)
+                .await
+                .expect_err("off-origin fetch must refuse");
+            assert!(
+                matches!(err, NetError::OriginNotAllowed),
+                "{blocked}: {err:?}"
+            );
+        }
+
+        let err = client
+            .fetch_document(&format!("{origin}/redirect"))
+            .await
+            .expect_err("redirect off the fixture origin must refuse");
+        assert!(
+            !matches!(err, NetError::OriginNotAllowed),
+            "redirect refusal surfaces as an HTTP error: {err:?}"
+        );
+        server.await.expect("server task");
+
+        // Construction fails closed on a non-loopback or
+        // credentialed allowed origin.
+        assert!(TabNetworkClient::new_restricted("t", "http://example.com").is_err());
+        assert!(TabNetworkClient::new_restricted("t", "https://127.0.0.1:8443").is_err());
+        assert!(TabNetworkClient::new_restricted("t", "not a url").is_err());
     }
 }

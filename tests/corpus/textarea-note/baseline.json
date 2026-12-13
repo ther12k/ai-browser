@@ -1,0 +1,73 @@
+{
+  "fixture": "textarea-note",
+  "steps_total": 7,
+  "steps_passed": 7,
+  "actions": 3,
+  "epoch_start": 2,
+  "epoch_end": 4,
+  "initial_frame_sha256": "2cf12eff8bea37a27f9a7bc6bececde2aeebc1b4010315d9756b0d239fc16ff2",
+  "frame_sha256": "fc4c6d64a3edc5f59bafc8d9954b99403f6de17e33928d72db7c8164b7ec2f17",
+  "png_diff_percent": 0.6069,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional note editor",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional reference",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "role": "text_input",
+      "name": "Fictional reference",
+      "x": 62.0,
+      "y": 130.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional note",
+      "x": 62.0,
+      "y": 182.0,
+      "width": 520.0,
+      "height": 20.0
+    },
+    {
+      "role": "textarea",
+      "name": "Fictional note",
+      "x": 62.0,
+      "y": 208.0,
+      "width": 420.0,
+      "height": 96.0
+    },
+    {
+      "role": "button",
+      "name": "Save fictional note",
+      "x": 62.0,
+      "y": 320.0,
+      "width": 240.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: note saved",
+      "x": 62.0,
+      "y": 376.0,
+      "width": 231.0,
+      "height": 19.0
+    }
+  ]
+}

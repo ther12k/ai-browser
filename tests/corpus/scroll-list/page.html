@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Feed</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+h1 { font-size: 24px; margin: 36px 36px 12px 36px; color: #1c2733; }
+.feed { width: 420px; height: 240px; margin: 0 36px; padding: 12px; overflow: auto; background-color: #ffffff; border: 3px solid #3366aa; }
+.item { height: 72px; margin-bottom: 12px; padding: 10px; background-color: #dde8f5; border: 2px solid #7fa6cc; font-size: 15px; color: #222222; }
+button { display: block; width: 260px; height: 40px; font-size: 15px; }
+#status { height: 24px; margin: 16px 36px; font-size: 15px; color: #14532d; }
+</style></head><body>
+<h1>Fictional feed</h1>
+<div class="feed" aria-label="Fictional feed">
+<div class="item">Fictional item one</div>
+<div class="item">Fictional item two</div>
+<div class="item">Fictional item three</div>
+<div class="item">Fictional item four</div>
+<div class="item">Fictional item five</div>
+<div class="item">Fictional item six</div>
+<button id="open" type="button">Open fictional item</button>
+</div>
+<div id="status">Fictional status: nothing opened</div>
+<script>
+document.getElementById('open').addEventListener('click', function () {
+  document.getElementById('status').textContent = 'Fictional status: item opened';
+});
+</script>
+</body></html>

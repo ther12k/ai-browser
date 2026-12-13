@@ -1,0 +1,65 @@
+{
+  "fixture": "scroll-list",
+  "steps_total": 7,
+  "steps_passed": 7,
+  "actions": 3,
+  "epoch_start": 2,
+  "epoch_end": 3,
+  "initial_frame_sha256": "65e1090fd2383a226f122e7c0d83e298966d62cfbbd8010d2d5b7d064e4f815d",
+  "frame_sha256": "f3f1cfd926db8498e23d5d9fd82a9360c8a2674dcf2fbe59b7c398029c4cfb4c",
+  "png_diff_percent": 10.1371,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional feed",
+      "x": 36.0,
+      "y": 36.0,
+      "width": 728.0,
+      "height": 30.0
+    },
+    {
+      "role": "generic",
+      "name": "Fictional feed",
+      "x": 36.0,
+      "y": 78.0,
+      "width": 450.0,
+      "height": 270.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional item five",
+      "x": 63.0,
+      "y": 89.0,
+      "width": 157.0,
+      "height": 19.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional item six",
+      "x": 63.0,
+      "y": 197.0,
+      "width": 149.0,
+      "height": 19.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional item",
+      "x": 51.0,
+      "y": 293.0,
+      "width": 260.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: item opened",
+      "x": 36.0,
+      "y": 364.0,
+      "width": 239.0,
+      "height": 19.0
+    }
+  ]
+}

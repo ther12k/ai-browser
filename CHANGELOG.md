@@ -6,6 +6,83 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Sanitized offline corpus + scripted headless
+  benchmark (step 5, ADR-0074): eight fictional
+  fixtures under `tests/corpus/` (login-form,
+  search-results, confirm-dialog, scroll-list,
+  occluded-overlay, hidden-injection, textarea-note,
+  cross-origin-link), each proving at least one
+  expected refusal (password, disabled, rejected
+  confirmation, below-fold absent, occluded, hidden
+  absent, readonly, cross-origin). A sanitization gate
+  in the new `ai_bridge::corpus` module refuses
+  external URLs, subresource references, credential /
+  email / phone / card patterns, oversized files, and
+  unlabeled pages before any renderer spawns, reporting
+  file + rule only. `browser_shell --headless
+  --benchmark --corpus tests/corpus` serves each
+  fixture from a loopback-only, traversal-proof,
+  GET-`.html`-only server and runs observe-verify-act-
+  verify steps through the real `GatedTabClient`,
+  gated dispatch, `PolicyEngine`, and `VerifiedFrame`
+  provenance — no LLM, no benchmark bypass, explicit
+  per-step confirmation approval only. The JSON
+  scorecard (steps, actions, epochs, frame hashes, PNG
+  diff percent, layout-box accuracy vs baseline boxes
+  at the 2px oracle tolerance, taint flags, redactions,
+  capture/hit-test latency p95 reported but not gated)
+  must match each committed `baseline.json` in both
+  directions; promotion is an explicit local flag CI
+  never passes. Baseline: 8/8 fixtures, 52/52 steps,
+  score 100, layout-box accuracy 100% everywhere. CI
+  gains a corpus benchmark gate step after the
+  Chromium oracle. 16 new tests (12 corpus unit, 1
+  headless parser, 3 real-renderer E2E incl.
+  determinism and corrupted-expectation failure);
+  workspace 558 -> 574 tests.
+- Corpus benchmark edge honesty (Dot #90 loop 2,
+  ADR-0074 amendment): duplicate role+name layout boxes
+  are preserved into `layout_box_accuracy` (extra-box
+  penalty actually fires; promotion refuses duplicates),
+  sanitizer percent-decoding is byte-safe (no panic on
+  `100%` followed by a multi-byte UTF-8 character),
+  capped corpus reads refuse non-regular files before
+  open and on the opened handle, a declared
+  confirmation decision is one-shot (consumed by the
+  first prompt, later prompts reject), and diagnostics
+  plus scorecard failures carry static labels/outcome
+  words only, never raw errors. ADR-0074 PNG diff range
+  corrected to the committed baselines (0.3729% to
+  17.6563%). 4 new corpus unit tests; workspace
+  583 -> 587 tests.
+- Corpus benchmark hardening (Dot #90 loop 1, ADR-0074
+  amendment): offline isolation is now runtime-enforced
+  — `SessionPolicy::restricted_origin` hard-denies
+  navigate/link-click off the fixture origin (no
+  confirmation override; cross-origin fixture now expects
+  `policy_denied`), the renderer spawns with
+  `AI_BROWSER_ALLOWED_ORIGIN` restricting its network
+  client (fetch + redirect hops, proxies off, userinfo
+  refused, invalid origin fails startup), and the
+  sanitizer decodes entity/percent/JS-escape/concat URL
+  spellings and refuses dynamic network APIs. Baseline
+  honesty: `layout_box_max_delta_px` gated vs tolerance
+  and baseline, extra/duplicate boxes lower accuracy,
+  empty expected boxes score 0 and fail, >64 boxes is an
+  explicit failure instead of silent truncation, promote
+  is atomic. Resource caps bind during enumeration
+  (entry budget, 32 files/fixture, symlink refusal) and
+  before reads (`take`-capped task/baseline/server/
+  sanitizer reads); timeout cleanup of the shm directory
+  and confirmation responder is RAII. The task viewport
+  is bound in the renderer before navigating and verified
+  on every snapshot and capture provenance. Two baselines
+  promoted after review (occluded-overlay, scroll-list:
+  one box width 848 -> 728px, the true 800px-viewport
+  geometry; frames/steps unchanged). 9 new tests
+  (net restricted-client, policy restricted-origin, 6
+  corpus unit, timeout-cleanup E2E); workspace 574 ->
+  583 tests.
 - Form controls end-to-end (step 4, ADR-0073):
   `button`, text-like `input`, `textarea`, and `a[href]`
   get a narrow UA style tier below author cascade,
