@@ -1,0 +1,48 @@
+{
+  "fixture": "text_multiline",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "15f3a53704075a2f8eda2290810e4ff97dda63251f65766ee241d5dd6c66655a",
+  "rgba_sha256": "50d5bff89c9210c3dd8707a0a3ec71a1bfc8bbc7e1cc3356baab73395f9b779d",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "AVATAR Wave Typography Wrapping Headline",
+      "x": 56.0,
+      "y": 56.0,
+      "width": 360.0,
+      "height": 105.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "AVATAR Wave To Yo ffi office fluff while the quick brown fox jumps over the lazy dog and every visible word stays exactly where the layout promised it would be.",
+      "x": 56.0,
+      "y": 177.0,
+      "width": 360.0,
+      "height": 96.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "Wave To Yo AVATAR kerning pairs wrap inside a narrow column without drifting apart.",
+      "x": 56.0,
+      "y": 289.0,
+      "width": 220.0,
+      "height": 63.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "Typography AVATAR Wave To Yo ffi office fluff at small size wraps across several lines for mixed size coverage in one fixture panel.",
+      "x": 56.0,
+      "y": 368.0,
+      "width": 360.0,
+      "height": 54.0
+    }
+  ],
+  "snapshot": "1 Text \"AVATAR Wave Typography Wrapping Headline\" 56.0,56.0 360.0x105.0 actionable=false occluded_by=-\n2 Text \"AVATAR Wave To Yo ffi office fluff while the quick brown fox jumps over the lazy dog and every visible word stays exactly where the layout promised it would be.\" 56.0,177.0 360.0x96.0 actionable=false occluded_by=-\n3 Text \"Wave To Yo AVATAR kerning pairs wrap inside a narrow column without drifting apart.\" 56.0,289.0 220.0x63.0 actionable=false occluded_by=-\n4 Text \"Typography AVATAR Wave To Yo ffi office fluff at small size wraps across several lines for mixed size coverage in one fixture panel.\" 56.0,368.0 360.0x54.0 actionable=false occluded_by=-"
+}

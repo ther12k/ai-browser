@@ -327,20 +327,36 @@ impl CpuRasterBackend {
         kerned_text_width(&self.font, text, px)
     }
 
-    /// Greedy word wrap at `max_width` (device px). Long
-    /// words break by character. Deterministic: same metrics
-    /// every run.
+    fn wrap(&self, text: &str, px: f32, max_width: f32) -> Vec<String> {
+        wrap_lines_with_measure(text, max_width, |t| self.text_width(t, px))
+    }
+}
+
+/// The one line-breaking implementation (Gemini slice,
+/// #102): greedy word wrap at `max_width`, paragraphs
+/// split on `\n`, over-wide words broken by character,
+/// every candidate measured whole (kern pairs across the
+/// joining space included). Raster paint and layout line
+/// counting both call this, so a layout box reserves
+/// exactly the lines paint will draw — previously layout
+/// summed word+space widths separately, never broke long
+/// words, and ignored paragraphs, so hit-test geometry
+/// could desynchronise from painted output.
+fn wrap_lines_with_measure(
+    text: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<String> {
     fn break_long_word(
-        &self,
         word: &str,
-        px: f32,
         max_width: f32,
+        measure: &impl Fn(&str) -> f32,
         lines: &mut Vec<String>,
     ) -> String {
         let mut chunk = String::new();
         for ch in word.chars() {
             let next = format!("{chunk}{ch}");
-            if self.text_width(&next, px) > max_width && !chunk.is_empty() {
+            if measure(&next) > max_width && !chunk.is_empty() {
                 lines.push(chunk);
                 chunk = ch.to_string();
             } else {
@@ -349,41 +365,41 @@ impl CpuRasterBackend {
         }
         chunk
     }
-
-    fn wrap(&self, text: &str, px: f32, max_width: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        for paragraph in text.split('\n') {
-            let mut line = String::new();
-            for word in paragraph.split_whitespace() {
-                let candidate = if line.is_empty() {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if measure(&candidate) <= max_width {
+                line = candidate;
+            } else if line.is_empty() {
+                line = break_long_word(word, max_width, &measure, &mut lines);
+            } else {
+                lines.push(line);
+                line = if measure(word) > max_width {
+                    break_long_word(word, max_width, &measure, &mut lines)
+                } else {
                     word.to_string()
-                } else {
-                    format!("{line} {word}")
                 };
-                if self.text_width(&candidate, px) <= max_width {
-                    line = candidate;
-                } else if line.is_empty() {
-                    // Single over-wide word: break by char.
-                    line = self.break_long_word(word, px, max_width, &mut lines);
-                } else {
-                    lines.push(line);
-                    // The flushed word starts a fresh line; it
-                    // must obey the same width limit (a long
-                    // URL after a short word breaks by char).
-                    line = if self.text_width(word, px) > max_width {
-                        self.break_long_word(word, px, max_width, &mut lines)
-                    } else {
-                        word.to_string()
-                    };
-                }
             }
-            lines.push(line);
         }
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines
+        lines.push(line);
     }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Wrap `text` at `px`/`max_width` with the pinned font:
+/// the exact lines the raster backend paints. Layout uses
+/// `wrap_text_lines(..).len()` for text-leaf height.
+pub fn wrap_text_lines(text: &str, px: f32, max_width: f32) -> Vec<String> {
+    wrap_lines_with_measure(text, max_width, |t| measure_text_width(t, px))
 }
 
 impl RasterBackend for CpuRasterBackend {
@@ -935,6 +951,39 @@ mod tests {
             );
         }
         assert_eq!(lines[0], "see");
+    }
+
+    #[test]
+    fn wrap_text_lines_matches_backend_wrap_including_long_words_and_paragraphs() {
+        // #102 unified wrapping: the public layout-facing
+        // breaker is the raster backend's breaker.
+        let backend = CpuRasterBackend::new().expect("backend");
+        for (text, px, w) in [
+            ("AVATAR Wave To Yo ffi office fluff wraps here", 16.0, 180.0),
+            (
+                "see https://example.test/some/very/long/identifier/path end",
+                16.0,
+                120.0,
+            ),
+            (
+                "first paragraph wraps a little\nsecond AVATAR Wave paragraph",
+                14.0,
+                160.0,
+            ),
+            ("", 16.0, 120.0),
+        ] {
+            assert_eq!(
+                wrap_text_lines(text, px, w),
+                backend.wrap(text, px, w),
+                "shared wrap for {text:?}"
+            );
+            for line in wrap_text_lines(text, px, w) {
+                assert!(
+                    measure_text_width(&line, px) <= w || line.chars().count() == 1,
+                    "line {line:?} exceeds {w}"
+                );
+            }
+        }
     }
 
     #[test]

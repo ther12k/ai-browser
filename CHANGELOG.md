@@ -6,6 +6,18 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Changed
+- Unified line-wrapping + verified-font oracle
+  (ADR-0080, closes #102): one shared line breaker for
+  layout height and raster paint (incl. long-word char
+  break, paragraphs, min-content = widest char);
+  Chromium oracle probe verifies the pinned @font-face
+  actually loaded and fail-closes on fallback
+  (`font_verified` in scorecard); new `text_multiline`
+  mixed-size wrap fixture in golden + oracle (16
+  fixtures, worst delta 1.11px ≤ 2px, multiline 0.0px),
+  Parley stays deferred. Tests 608 -> 611.
+
+### Changed
 - Security/subprocess/diff P1 cleanup (ADR-0079,
   Gemini Neon 93 residual, closes #100): deserialized
   inbound frame origins must be canonical

@@ -91,6 +91,7 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_percent"),
     fixture("box_sizing_flex_basis"),
     fixture("text_kerning"),
+    fixture("text_multiline"),
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -191,6 +192,9 @@ pub struct FixtureScorecard {
     pub excepted: Vec<ExceptedElement>,
     pub pixel_screenshot_bytes: Option<usize>,
     pub pixel_nonblank: Option<bool>,
+    /// Pinned @font-face verified loaded in Chromium
+    /// (#102); None when fixture declares no @font-face.
+    pub font_verified: Option<bool>,
     pub ssim: Option<f32>,
     pub verdict: String,
     pub error: Option<String>,
@@ -327,18 +331,33 @@ pub fn inject_probe(html: &str) -> String {
 /// after `document.fonts.ready`: measuring before the
 /// webfont loads would record fallback-font geometry.
 pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
+    // Verified-font probe (#102): `document.fonts.ready`
+    // alone resolves even when the @font-face src 404s and
+    // Chromium silently falls back to a host font, which
+    // would fake-pass the <=2px gate that keeps Parley
+    // deferred. So explicitly load the pinned family and
+    // require a non-empty, all-`loaded` FontFace list plus
+    // `fonts.check`; any failure reports
+    // `font_verified:false` and Rust fail-closes for
+    // fixtures declaring @font-face.
     let script =
-        "<script>(function(){function measure(){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
+        "<script>(function(){function measure(verified){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
          for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect();\
          boxes.push({oracle_id:el.getAttribute('data-oracle'),\
          x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
          offset_width:el.offsetWidth,offset_height:el.offsetHeight});}\
-         var out={viewport_width:window.innerWidth,viewport_height:window.innerHeight,boxes:boxes};\
+         var out={viewport_width:window.innerWidth,viewport_height:window.innerHeight,font_verified:verified,boxes:boxes};\
          var pre=document.createElement('pre');\
          pre.textContent='__AI_BROWSER_ORACLE_JSON_'+'BEGIN__'+JSON.stringify(out)\
          +'__AI_BROWSER_ORACLE_JSON_'+'END__';\
          document.body.appendChild(pre);}\
-         if(document.fonts&&document.fonts.ready){document.fonts.ready.then(measure);}else{measure();}})();</script>"
+         if(document.fonts&&document.fonts.load){\
+         document.fonts.load('16px \"DejaVu Sans\"','AVATAR Wave').then(function(faces){\
+         var ok=faces.length>0&&faces.every(function(f){return f.status==='loaded';})\
+         &&document.fonts.check('16px \"DejaVu Sans\"');\
+         return document.fonts.ready.then(function(){measure(ok);});\
+         }).catch(function(){measure(false);});}\
+         else{measure(false);}})();</script>"
             .to_string();
     let with_script = match html.rfind("</body>") {
         Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
@@ -367,6 +386,8 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
 pub struct ChromiumDump {
     pub viewport_width: u32,
     pub viewport_height: u32,
+    /// Pinned @font-face actually loaded (see probe).
+    pub font_verified: bool,
     pub boxes: Vec<OracleBox>,
 }
 
@@ -374,6 +395,8 @@ pub struct ChromiumDump {
 struct ChromiumProbe {
     viewport_width: u32,
     viewport_height: u32,
+    #[serde(default)]
+    font_verified: bool,
     boxes: Vec<ChromiumBox>,
 }
 
@@ -432,8 +455,23 @@ pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
     Ok(ChromiumDump {
         viewport_width: probe.viewport_width,
         viewport_height: probe.viewport_height,
+        font_verified: probe.font_verified,
         boxes,
     })
+}
+
+/// Fail-closed pinned-font gate (#102): a fixture that
+/// declares `@font-face` must prove Chromium loaded it;
+/// fallback-font geometry is an oracle error, never a
+/// pass. Fixtures without @font-face are unaffected.
+pub fn require_verified_font(html: &str, dump: &ChromiumDump) -> Result<(), String> {
+    if html.contains("@font-face") && !dump.font_verified {
+        return Err(
+            "pinned @font-face font not verified loaded in Chromium (fallback geometry rejected)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Compare our dump against Chromium's for one fixture.
@@ -575,6 +613,7 @@ pub fn compare_fixture(
         excepted,
         pixel_screenshot_bytes: None,
         pixel_nonblank: None,
+        font_verified: None,
         ssim: None,
         verdict: if failed { "fail" } else { "pass" }.to_string(),
         error: None,
@@ -594,6 +633,7 @@ fn error_scorecard(spec: &OracleFixture, elements: usize, error: String) -> Fixt
         excepted: Vec::new(),
         pixel_screenshot_bytes: None,
         pixel_nonblank: None,
+        font_verified: None,
         ssim: None,
         verdict: "error".to_string(),
         error: Some(error),
@@ -1100,7 +1140,7 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         let mut window_width = spec.viewport_width;
         let mut window_height = spec.viewport_height;
         let mut attempts = 0u32;
-        let chromium = loop {
+        let (chromium, font_verified) = loop {
             attempts += 1;
             let mut args = chromium_base_args(window_width, window_height, &profile_dir);
             args.push("--virtual-time-budget=10000".to_string());
@@ -1118,7 +1158,8 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
             if dump.viewport_width == spec.viewport_width
                 && dump.viewport_height == spec.viewport_height
             {
-                break dump.boxes;
+                require_verified_font(&html, &dump)?;
+                break (dump.boxes, dump.font_verified);
             }
             let next_width =
                 window_width as i64 + spec.viewport_width as i64 - dump.viewport_width as i64;
@@ -1156,6 +1197,11 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
             }
         };
         let mut card = compare_fixture(spec, &ours, &chromium, ORACLE_ALLOWLIST)?;
+        card.font_verified = if html.contains("@font-face") {
+            Some(font_verified)
+        } else {
+            None
+        };
 
         // Pixel sanity signal at the fixture viewport:
         // screenshot the original fixture (no probe) and
@@ -1384,6 +1430,32 @@ mod tests {
         let dump = parse_chromium_probe(&dom).expect("probe parses");
         assert_eq!((dump.viewport_width, dump.viewport_height), (1280, 720));
         assert_eq!(dump.boxes, vec![box_at("a", 1.5, 2.0, 100.0, 40.0)]);
+    }
+
+    #[test]
+    fn oracle_font_face_fixture_requires_verified_pinned_font() {
+        // #102: fallback-font geometry must fail closed.
+        let unverified = ChromiumDump {
+            viewport_width: 1280,
+            viewport_height: 720,
+            font_verified: false,
+            boxes: vec![box_at("a", 0.0, 0.0, 10.0, 10.0)],
+        };
+        let err = require_verified_font("@font-face { font-family: x; }", &unverified)
+            .expect_err("unverified pinned font must fail");
+        assert!(err.contains("not verified"), "{err}");
+        let verified = ChromiumDump {
+            font_verified: true,
+            ..unverified.clone()
+        };
+        assert!(require_verified_font("@font-face { font-family: x; }", &verified).is_ok());
+        // No @font-face: gate does not apply.
+        assert!(require_verified_font("<html></html>", &unverified).is_ok());
+        // Probe JSON without the field defaults unverified.
+        let dom = format!(
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}}]}}{PROBE_END}"
+        );
+        assert!(!parse_chromium_probe(&dom).expect("parses").font_verified);
     }
 
     #[test]

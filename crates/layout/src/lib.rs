@@ -1067,6 +1067,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn layout_long_word_height_matches_shared_wrap_lines() {
+        // #102: layout used to count an over-wide word as
+        // one line while raster broke it by character.
+        let text = "see https://example.test/some/very/long/identifier/path";
+        let (doc, tree) = layout_html(&format!(
+            "<p id=\"p\" style=\"width:120px;margin:0;font-size:16px;line-height:1.25\">{text}</p>"
+        ));
+        let p = box_by_id(&doc, &tree, "p").border_box;
+        let lines = compositor::raster::wrap_text_lines(text, 16.0, 120.0).len() as f32;
+        assert!(lines > 2.0, "long word breaks: {lines}");
+        assert_eq!(
+            p.height,
+            lines * 20.0,
+            "layout height = painted lines: {p:?}"
+        );
+    }
+
     // --- PR3 positioning (ADR-0067) ---
 
     fn paint_rect(tree: &LayoutTree, id: LayoutBoxId, scroll: (f32, f32)) -> Rect {
