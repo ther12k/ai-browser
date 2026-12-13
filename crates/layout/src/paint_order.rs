@@ -160,6 +160,39 @@ pub struct LayoutBox {
     /// when the parent carries the semantic role, e.g. text
     /// inside `<h1>`/`<button>`/`<a>`).
     pub is_text: bool,
+    /// Structural layout-box oracle identity (ADR-0071):
+    /// the sanitized `data-oracle` attribute, or `None`.
+    /// Page-controlled input, so only a short
+    /// `[a-z0-9_-]` token survives (see
+    /// [`sanitize_oracle_id`]); every other attribute is
+    /// dropped. This field is for the `diff_harness`
+    /// Chromium comparison only — it must never enter the
+    /// semantic snapshot, IPC, or any LLM-facing surface.
+    pub oracle_id: Option<String>,
+}
+
+/// Cap on a sanitized oracle id; fixture ids are short
+/// ASCII labels, anything longer is not a fixture id.
+pub const ORACLE_ID_MAX_LEN: usize = 64;
+
+/// Validate a raw `data-oracle` attribute value for the
+/// structural oracle. Returns the id unchanged only when
+/// it is 1..=[`ORACLE_ID_MAX_LEN`] chars of `[a-z0-9_-]`;
+/// anything else (empty, uppercase, whitespace, markup,
+/// overlong) is `None`, so untrusted page text can never
+/// ride this field into a log or scorecard.
+pub fn sanitize_oracle_id(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > ORACLE_ID_MAX_LEN {
+        return None;
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
 }
 
 impl LayoutBox {

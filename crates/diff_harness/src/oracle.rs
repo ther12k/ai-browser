@@ -1,0 +1,1142 @@
+//! Structural layout-box oracle vs Chromium (ADR-0071).
+//!
+//! Golden baselines only prove we did not drift from
+//! ourselves. This oracle proves geometry against a real
+//! engine: fixture elements carry `data-oracle="<id>"`,
+//! our layout dump and a Chromium `getBoundingClientRect`
+//! probe are matched by that id, and every side
+//! (`x`/`y`/`width`/`height`, border box, document space,
+//! scroll 0) must agree within [`ORACLE_THRESHOLD_PX`].
+//!
+//! Fail-closed rules, no silent fallback:
+//! - Chromium missing + `AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1`
+//!   (CI) is an error; without the env var the run is an
+//!   explicit `SKIPPED` with `oracle: "skipped"` in the
+//!   scorecard, never a quiet pass.
+//! - A present-but-failing Chromium, a missing probe
+//!   marker, malformed probe JSON, duplicate ids, or an
+//!   element present on only one side all fail the gate.
+//! - The only tolerance relief is an explicit
+//!   [`ORACLE_ALLOWLIST`] entry with a written reason,
+//!   printed in the scorecard as `excepted`; a stale
+//!   (no longer needed) entry also fails, so the allowlist
+//!   cannot quietly rot.
+//!
+//! The probe script lives only in a temporary copy handed
+//! to Chromium; the fixture our engine renders is never
+//! modified and never contains the script. Oracle ids are
+//! fixture-authored ASCII tokens, sanitized in `layout`
+//! before they reach this module, so no page text enters
+//! the scorecard or CI log.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use dom_css::Document;
+use ipc_proto::types::Rect;
+use layout::paint_order::sanitize_oracle_id;
+use layout::semantic_extractor::SemanticExtractor;
+use serde::{Deserialize, Serialize};
+
+/// Per-side bounding-box agreement required vs Chromium.
+pub const ORACLE_THRESHOLD_PX: f32 = 2.0;
+
+const PROBE_BEGIN: &str = "__AI_BROWSER_ORACLE_JSON_BEGIN__";
+const PROBE_END: &str = "__AI_BROWSER_ORACLE_JSON_END__";
+const CHROMIUM_TIMEOUT_SECS: u64 = 30;
+const MAX_PROBE_DOM_BYTES: usize = 16 * 1024 * 1024;
+
+/// One fixture registered with the structural oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OracleFixture {
+    pub name: &'static str,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+}
+
+const fn fixture(name: &'static str) -> OracleFixture {
+    OracleFixture {
+        name,
+        viewport_width: 1280,
+        viewport_height: 720,
+    }
+}
+
+/// Fixtures compared against Chromium in CI. Every marked
+/// element's geometry is determined by CSS (explicit
+/// sizes), not font metrics: text is filler inside boxes
+/// whose size/position the stylesheet fixes.
+pub const ORACLE_FIXTURES: &[OracleFixture] = &[
+    fixture("box_sizing"),
+    fixture("box_model"),
+    fixture("flex_core"),
+    fixture("flex_row"),
+    fixture("inline_block"),
+    fixture("positioning"),
+    fixture("stacking"),
+    fixture("overflow_clip"),
+    fixture("scroll_container"),
+    fixture("centered_card"),
+    fixture("form_controls"),
+    fixture("box_sizing_minmax"),
+    fixture("box_sizing_percent"),
+    fixture("box_sizing_flex_basis"),
+];
+
+/// Golden fixtures deliberately not in the oracle, with
+/// the reason written down instead of silently omitted.
+pub const ORACLE_EXCLUDED_FIXTURES: &[(&str, &str)] = &[
+    (
+        "text_wrap",
+        "geometry is font-metric dependent (line breaking), not CSS-determined",
+    ),
+    (
+        "hidden_tainted",
+        "taint fixture; hidden boxes have no Chromium-comparable geometry",
+    ),
+    (
+        "occlusion",
+        "actionability fixture; geometry already covered by positioning/stacking",
+    ),
+    (
+        "media_query",
+        "viewport-variant golden; oracle viewport is fixed per fixture",
+    ),
+    (
+        "example_equivalent",
+        "semantic-equivalence fixture, not a layout-geometry case",
+    ),
+    (
+        "inline_separator",
+        "inline whitespace collapsing; text-metric dependent",
+    ),
+];
+
+/// One explicit tolerance exception. `max_delta_px` is
+/// the largest per-side delta accepted for that element;
+/// it must exceed the threshold and carry a reason.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OracleException {
+    pub fixture: &'static str,
+    pub oracle_id: &'static str,
+    pub max_delta_px: f32,
+    pub reason: &'static str,
+}
+
+/// The complete exception allowlist. Empty is the target,
+/// in particular for the box-sizing fixtures: a deviation
+/// is fixed or recorded here with its reason, never
+/// absorbed by raising the global threshold.
+pub const ORACLE_ALLOWLIST: &[OracleException] = &[];
+
+/// One border box in document space, keyed by oracle id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OracleBox {
+    pub oracle_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorstDelta {
+    pub oracle_id: String,
+    pub side: String,
+    pub ours: f32,
+    pub chromium: f32,
+    pub delta: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExceptedElement {
+    pub oracle_id: String,
+    pub max_delta_px: f32,
+    pub allowed_delta_px: f32,
+    pub reason: String,
+}
+
+/// Numeric per-fixture scorecard, printed as one JSON
+/// line in the CI log and written to the scorecard
+/// artifact. `ssim` is `null`: the structural gate is
+/// authoritative and no pixel-similarity score is
+/// computed; the screenshot byte count/nonblank flag is
+/// the pixel sanity signal that does exist.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FixtureScorecard {
+    pub fixture: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub elements: usize,
+    pub threshold_px: f32,
+    pub max_delta_px: Option<f32>,
+    pub mean_delta_px: Option<f32>,
+    pub worst: Option<WorstDelta>,
+    pub excepted: Vec<ExceptedElement>,
+    pub pixel_screenshot_bytes: Option<usize>,
+    pub pixel_nonblank: Option<bool>,
+    pub ssim: Option<f32>,
+    pub verdict: String,
+    pub error: Option<String>,
+}
+
+/// Whole-run scorecard summary.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OracleSummary {
+    pub oracle: String,
+    pub fixture_count: usize,
+    pub threshold_px: f32,
+    pub worst_case_delta_px: Option<f32>,
+    pub mean_delta_px: Option<f32>,
+    pub excepted_count: usize,
+    pub verdict: String,
+    pub fixtures: Vec<FixtureScorecard>,
+}
+
+impl OracleSummary {
+    pub fn passed(&self) -> bool {
+        self.verdict == "pass"
+    }
+}
+
+/// Result of an oracle run: either it ran, or it was
+/// explicitly skipped because no Chromium binary exists
+/// and the oracle was not required.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OracleOutcome {
+    Skipped {
+        reason: String,
+        summary: OracleSummary,
+    },
+    Completed {
+        summary: OracleSummary,
+    },
+}
+
+impl OracleOutcome {
+    pub fn summary(&self) -> &OracleSummary {
+        match self {
+            OracleOutcome::Skipped { summary, .. } => summary,
+            OracleOutcome::Completed { summary } => summary,
+        }
+    }
+}
+
+fn validate_boxes(boxes: &[OracleBox], side: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for b in boxes {
+        if sanitize_oracle_id(&b.oracle_id).as_deref() != Some(b.oracle_id.as_str()) {
+            return Err(format!(
+                "{side} oracle id {:?} is not a sanitized id",
+                b.oracle_id
+            ));
+        }
+        if !seen.insert(b.oracle_id.clone()) {
+            return Err(format!("{side} oracle id {:?} is duplicated", b.oracle_id));
+        }
+        if ![b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite())
+            || b.width < 0.0
+            || b.height < 0.0
+        {
+            return Err(format!(
+                "{side} oracle box {:?} has non-finite or negative geometry",
+                b.oracle_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Our structural dump: border boxes of every
+/// `data-oracle` element, in document order.
+pub fn our_oracle_boxes(
+    html: &str,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Result<Vec<OracleBox>, String> {
+    let doc = Document::parse_simple_html("https://fixture.test/", html);
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport_width as f32,
+        height: viewport_height as f32,
+    };
+    let tree = SemanticExtractor::layout_document(&doc, viewport);
+    let mut marked: Vec<(usize, OracleBox)> = tree
+        .boxes
+        .iter()
+        .filter_map(|b| {
+            b.oracle_id.as_ref().map(|id| {
+                (
+                    b.doc_order,
+                    OracleBox {
+                        oracle_id: id.clone(),
+                        x: b.border_box.x,
+                        y: b.border_box.y,
+                        width: b.border_box.width,
+                        height: b.border_box.height,
+                    },
+                )
+            })
+        })
+        .collect();
+    marked.sort_by_key(|(doc_order, _)| *doc_order);
+    let boxes: Vec<OracleBox> = marked.into_iter().map(|(_, b)| b).collect();
+    if boxes.is_empty() {
+        return Err("fixture has no data-oracle elements in our layout dump".to_string());
+    }
+    validate_boxes(&boxes, "ours")?;
+    Ok(boxes)
+}
+
+/// Probe script injected into the temporary Chromium copy
+/// only. It measures first, then appends the JSON block,
+/// so the probe element itself cannot shift geometry.
+/// The markers are assembled from fragments in JS: the
+/// script source itself is serialized by `--dump-dom`,
+/// so a literal marker in the source would appear twice
+/// and trip the parser's exactly-one check.
+pub fn inject_probe(html: &str) -> String {
+    let script =
+        "<script>(function(){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
+         for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect();\
+         boxes.push({oracle_id:el.getAttribute('data-oracle'),\
+         x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
+         offset_width:el.offsetWidth,offset_height:el.offsetHeight});}\
+         var out={viewport_width:window.innerWidth,viewport_height:window.innerHeight,boxes:boxes};\
+         var pre=document.createElement('pre');\
+         pre.textContent='__AI_BROWSER_ORACLE_JSON_'+'BEGIN__'+JSON.stringify(out)\
+         +'__AI_BROWSER_ORACLE_JSON_'+'END__';\
+         document.body.appendChild(pre);})();</script>"
+            .to_string();
+    match html.rfind("</body>") {
+        Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
+        None => format!("{html}{script}"),
+    }
+}
+
+/// One Chromium probe dump: the actual layout viewport
+/// (which `--window-size` does not guarantee under
+/// `--headless=new`, where the window includes browser
+/// UI) plus the marked border boxes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChromiumDump {
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub boxes: Vec<OracleBox>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChromiumProbe {
+    viewport_width: u32,
+    viewport_height: u32,
+    boxes: Vec<ChromiumBox>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChromiumBox {
+    oracle_id: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    offset_width: f32,
+    offset_height: f32,
+}
+
+/// Parse the probe JSON block out of `--dump-dom` output.
+/// Missing/duplicated markers, malformed JSON, duplicate
+/// or unsanitized ids, and offset/rect disagreement are
+/// all errors, never an empty pass.
+pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
+    if dom.matches(PROBE_BEGIN).count() != 1 || dom.matches(PROBE_END).count() != 1 {
+        return Err("chromium oracle probe markers missing or duplicated in dump-dom".to_string());
+    }
+    let start = dom.find(PROBE_BEGIN).unwrap() + PROBE_BEGIN.len();
+    let end = dom.find(PROBE_END).unwrap();
+    if end < start {
+        return Err("chromium oracle probe markers out of order".to_string());
+    }
+    let probe: ChromiumProbe = serde_json::from_str(&dom[start..end])
+        .map_err(|err| format!("chromium oracle probe JSON malformed: {err}"))?;
+    if probe.viewport_width == 0 || probe.viewport_height == 0 {
+        return Err("chromium oracle probe reported a zero viewport".to_string());
+    }
+    if probe.boxes.is_empty() {
+        return Err("chromium oracle probe reported no data-oracle elements".to_string());
+    }
+    let mut boxes = Vec::with_capacity(probe.boxes.len());
+    for b in probe.boxes {
+        // offsetWidth/Height are the rounded border box;
+        // disagreement beyond rounding means transforms or
+        // a probe/layout mismatch we must not paper over.
+        if (b.offset_width - b.width).abs() > 1.0 || (b.offset_height - b.height).abs() > 1.0 {
+            return Err(format!(
+                "chromium oracle box {:?} offset {}x{} disagrees with rect {}x{}",
+                b.oracle_id, b.offset_width, b.offset_height, b.width, b.height
+            ));
+        }
+        boxes.push(OracleBox {
+            oracle_id: b.oracle_id,
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+        });
+    }
+    validate_boxes(&boxes, "chromium")?;
+    Ok(ChromiumDump {
+        viewport_width: probe.viewport_width,
+        viewport_height: probe.viewport_height,
+        boxes,
+    })
+}
+
+/// Compare our dump against Chromium's for one fixture.
+/// Set mismatch (element on one side only) is an error;
+/// a delta over threshold is a `fail` verdict unless an
+/// explicit allowlist entry covers that exact element.
+pub fn compare_fixture(
+    spec: &OracleFixture,
+    ours: &[OracleBox],
+    chromium: &[OracleBox],
+    allowlist: &[OracleException],
+) -> Result<FixtureScorecard, String> {
+    validate_boxes(ours, "ours")?;
+    validate_boxes(chromium, "chromium")?;
+    if ours.is_empty() {
+        return Err(format!("{}: no data-oracle elements to compare", spec.name));
+    }
+    let chromium_by_id: BTreeMap<&str, &OracleBox> =
+        chromium.iter().map(|b| (b.oracle_id.as_str(), b)).collect();
+    let our_ids: BTreeSet<&str> = ours.iter().map(|b| b.oracle_id.as_str()).collect();
+    for b in ours {
+        if !chromium_by_id.contains_key(b.oracle_id.as_str()) {
+            return Err(format!(
+                "{}: element {:?} missing from chromium dump",
+                spec.name, b.oracle_id
+            ));
+        }
+    }
+    for b in chromium {
+        if !our_ids.contains(b.oracle_id.as_str()) {
+            return Err(format!(
+                "{}: element {:?} missing from our dump",
+                spec.name, b.oracle_id
+            ));
+        }
+    }
+
+    // Allowlist hygiene for this fixture: known element,
+    // no duplicates, real reason, relief above threshold.
+    let mut exceptions: BTreeMap<&str, &OracleException> = BTreeMap::new();
+    for entry in allowlist.iter().filter(|e| e.fixture == spec.name) {
+        if entry.reason.trim().is_empty() {
+            return Err(format!(
+                "{}: allowlist entry for {:?} has no reason",
+                spec.name, entry.oracle_id
+            ));
+        }
+        if !entry.max_delta_px.is_finite() || entry.max_delta_px <= ORACLE_THRESHOLD_PX {
+            return Err(format!(
+                "{}: allowlist entry for {:?} must allow more than the {}px threshold",
+                spec.name, entry.oracle_id, ORACLE_THRESHOLD_PX
+            ));
+        }
+        if !our_ids.contains(entry.oracle_id) {
+            return Err(format!(
+                "{}: allowlist entry names unknown element {:?}",
+                spec.name, entry.oracle_id
+            ));
+        }
+        if exceptions.insert(entry.oracle_id, entry).is_some() {
+            return Err(format!(
+                "{}: duplicate allowlist entry for {:?}",
+                spec.name, entry.oracle_id
+            ));
+        }
+    }
+
+    let sides = ["x", "y", "width", "height"];
+    let mut max_delta = 0.0f32;
+    let mut delta_sum = 0.0f32;
+    let mut worst: Option<WorstDelta> = None;
+    let mut element_max: BTreeMap<&str, f32> = BTreeMap::new();
+    for b in ours {
+        let c = chromium_by_id[b.oracle_id.as_str()];
+        let pairs = [
+            (b.x, c.x),
+            (b.y, c.y),
+            (b.width, c.width),
+            (b.height, c.height),
+        ];
+        let mut own_max = 0.0f32;
+        for (side, (our_value, chromium_value)) in sides.iter().zip(pairs) {
+            let delta = (our_value - chromium_value).abs();
+            delta_sum += delta;
+            own_max = own_max.max(delta);
+            if delta > max_delta || worst.is_none() {
+                max_delta = delta;
+                worst = Some(WorstDelta {
+                    oracle_id: b.oracle_id.clone(),
+                    side: side.to_string(),
+                    ours: our_value,
+                    chromium: chromium_value,
+                    delta,
+                });
+            }
+        }
+        element_max.insert(b.oracle_id.as_str(), own_max);
+    }
+
+    let mut excepted = Vec::new();
+    let mut failed = false;
+    for b in ours {
+        let own_max = element_max[b.oracle_id.as_str()];
+        match exceptions.get(b.oracle_id.as_str()) {
+            Some(entry) => {
+                if own_max <= ORACLE_THRESHOLD_PX {
+                    return Err(format!(
+                        "{}: allowlist entry for {:?} is stale (delta {own_max:.2}px within threshold); remove it",
+                        spec.name, b.oracle_id
+                    ));
+                }
+                excepted.push(ExceptedElement {
+                    oracle_id: b.oracle_id.clone(),
+                    max_delta_px: own_max,
+                    allowed_delta_px: entry.max_delta_px,
+                    reason: entry.reason.to_string(),
+                });
+                if own_max > entry.max_delta_px {
+                    failed = true;
+                }
+            }
+            None => {
+                if own_max > ORACLE_THRESHOLD_PX {
+                    failed = true;
+                }
+            }
+        }
+    }
+
+    Ok(FixtureScorecard {
+        fixture: spec.name.to_string(),
+        viewport_width: spec.viewport_width,
+        viewport_height: spec.viewport_height,
+        elements: ours.len(),
+        threshold_px: ORACLE_THRESHOLD_PX,
+        max_delta_px: Some(max_delta),
+        mean_delta_px: Some(delta_sum / (4 * ours.len()) as f32),
+        worst,
+        excepted,
+        pixel_screenshot_bytes: None,
+        pixel_nonblank: None,
+        ssim: None,
+        verdict: if failed { "fail" } else { "pass" }.to_string(),
+        error: None,
+    })
+}
+
+fn error_scorecard(spec: &OracleFixture, elements: usize, error: String) -> FixtureScorecard {
+    FixtureScorecard {
+        fixture: spec.name.to_string(),
+        viewport_width: spec.viewport_width,
+        viewport_height: spec.viewport_height,
+        elements,
+        threshold_px: ORACLE_THRESHOLD_PX,
+        max_delta_px: None,
+        mean_delta_px: None,
+        worst: None,
+        excepted: Vec::new(),
+        pixel_screenshot_bytes: None,
+        pixel_nonblank: None,
+        ssim: None,
+        verdict: "error".to_string(),
+        error: Some(error),
+    }
+}
+
+fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>) -> OracleSummary {
+    let worst_case = fixtures
+        .iter()
+        .filter_map(|f| f.max_delta_px)
+        .fold(None::<f32>, |acc, d| Some(acc.map_or(d, |a: f32| a.max(d))));
+    let means: Vec<f32> = fixtures.iter().filter_map(|f| f.mean_delta_px).collect();
+    let mean = if means.is_empty() {
+        None
+    } else {
+        Some(means.iter().sum::<f32>() / means.len() as f32)
+    };
+    let excepted_count = fixtures.iter().map(|f| f.excepted.len()).sum();
+    let verdict = if oracle == "skipped" {
+        "skipped"
+    } else if fixtures.iter().all(|f| f.verdict == "pass") && !fixtures.is_empty() {
+        "pass"
+    } else {
+        "fail"
+    };
+    OracleSummary {
+        oracle: oracle.to_string(),
+        fixture_count,
+        threshold_px: ORACLE_THRESHOLD_PX,
+        worst_case_delta_px: worst_case,
+        mean_delta_px: mean,
+        excepted_count,
+        verdict: verdict.to_string(),
+        fixtures,
+    }
+}
+
+/// Locate a Chromium binary: `CHROMIUM_BIN` when set
+/// (an explicit path that does not exist is reported as
+/// unavailable with that reason, never silently replaced
+/// by a PATH guess), else the usual names on `PATH`.
+pub fn find_chromium() -> (Option<PathBuf>, String) {
+    if let Some(raw) = std::env::var_os("CHROMIUM_BIN") {
+        if !raw.is_empty() {
+            let path = PathBuf::from(&raw);
+            if path.exists() {
+                return (Some(path), String::new());
+            }
+            return (
+                None,
+                format!("CHROMIUM_BIN={} does not exist", path.display()),
+            );
+        }
+    }
+    for name in [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+    ] {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    return (Some(candidate), String::new());
+                }
+            }
+        }
+    }
+    (None, "no chromium binary found on PATH".to_string())
+}
+
+/// True when CI (or the operator) requires the oracle.
+pub fn oracle_required() -> bool {
+    std::env::var_os("AI_BROWSER_REQUIRE_CHROMIUM_ORACLE").is_some_and(|v| v == "1")
+}
+
+fn file_url(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let mut out = String::from("file://");
+    for ch in raw.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '%' => out.push_str("%25"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Run Chromium with a hard timeout; stdout/stderr are
+/// drained on threads so a chatty browser cannot deadlock
+/// on a full pipe.
+fn run_chromium(bin: &Path, args: &[String]) -> Result<(bool, Vec<u8>, String), String> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("chromium oracle spawn failed: {err}"))?;
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = String::new();
+        let _ = stderr_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(CHROMIUM_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "chromium oracle timed out after {CHROMIUM_TIMEOUT_SECS}s"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => return Err(format!("chromium oracle wait failed: {err}")),
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok((status.success(), stdout, stderr))
+}
+
+fn chromium_base_args(window_width: u32, window_height: u32, profile_dir: &Path) -> Vec<String> {
+    vec![
+        "--headless=new".to_string(),
+        "--disable-gpu".to_string(),
+        "--no-sandbox".to_string(),
+        "--disable-dev-shm-usage".to_string(),
+        "--no-first-run".to_string(),
+        "--hide-scrollbars".to_string(),
+        "--force-device-scale-factor=1".to_string(),
+        format!("--window-size={window_width},{window_height}"),
+        format!("--user-data-dir={}", profile_dir.display()),
+    ]
+}
+
+fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> FixtureScorecard {
+    let html_path = fixtures_dir.join(format!("{}.html", spec.name));
+    let html = match std::fs::read_to_string(&html_path) {
+        Ok(html) => html,
+        Err(err) => {
+            return error_scorecard(
+                spec,
+                0,
+                format!("read fixture {}: {err}", html_path.display()),
+            )
+        }
+    };
+    let ours = match our_oracle_boxes(&html, spec.viewport_width, spec.viewport_height) {
+        Ok(boxes) => boxes,
+        Err(err) => return error_scorecard(spec, 0, err),
+    };
+    let elements = ours.len();
+
+    // Temporary probe copy + profile + screenshot, all
+    // removed before returning, pass or fail.
+    let stamp = format!("ai_browser_oracle_{}_{}", std::process::id(), spec.name);
+    let probe_path = std::env::temp_dir().join(format!("{stamp}.html"));
+    let profile_dir = std::env::temp_dir().join(format!("{stamp}_profile"));
+    let shot_path = std::env::temp_dir().join(format!("{stamp}.png"));
+    let cleanup = |probe: &Path, profile: &Path, shot: &Path| {
+        let _ = std::fs::remove_file(probe);
+        let _ = std::fs::remove_dir_all(profile);
+        let _ = std::fs::remove_file(shot);
+    };
+
+    let result = (|| -> Result<FixtureScorecard, String> {
+        std::fs::write(&probe_path, inject_probe(&html))
+            .map_err(|err| format!("write probe copy: {err}"))?;
+        // `--window-size` is the browser window, not the
+        // layout viewport, under `--headless=new` (the
+        // window includes browser UI; observed viewport
+        // 1280x633 for a 1280x720 window, and 1280x520
+        // with a fresh profile). Fixed/percentage geometry
+        // is viewport-relative, so calibrate: measure the
+        // probe's inner size and grow the window by the
+        // shortfall until the viewport equals the fixture
+        // viewport exactly. Non-convergence is an oracle
+        // error, never a comparison at the wrong viewport.
+        let mut window_width = spec.viewport_width;
+        let mut window_height = spec.viewport_height;
+        let mut attempts = 0u32;
+        let chromium = loop {
+            attempts += 1;
+            let mut args = chromium_base_args(window_width, window_height, &profile_dir);
+            args.push("--virtual-time-budget=10000".to_string());
+            args.push("--dump-dom".to_string());
+            args.push(file_url(&probe_path));
+            let (success, stdout, stderr) = run_chromium(bin, &args)?;
+            if !success {
+                return Err(format!(
+                    "chromium oracle dump-dom failed: {}",
+                    stderr.chars().take(400).collect::<String>()
+                ));
+            }
+            if stdout.len() > MAX_PROBE_DOM_BYTES {
+                return Err("chromium oracle dump-dom output exceeds cap".to_string());
+            }
+            let dom = String::from_utf8_lossy(&stdout);
+            let dump = parse_chromium_probe(&dom)?;
+            if dump.viewport_width == spec.viewport_width
+                && dump.viewport_height == spec.viewport_height
+            {
+                break dump.boxes;
+            }
+            let next_width =
+                window_width as i64 + spec.viewport_width as i64 - dump.viewport_width as i64;
+            let next_height =
+                window_height as i64 + spec.viewport_height as i64 - dump.viewport_height as i64;
+            if next_width <= 0
+                || next_height <= 0
+                || (next_width as u32 == window_width && next_height as u32 == window_height)
+            {
+                return Err(format!(
+                    "chromium oracle viewport {}x{} cannot be calibrated to fixture viewport {}x{}",
+                    dump.viewport_width,
+                    dump.viewport_height,
+                    spec.viewport_width,
+                    spec.viewport_height
+                ));
+            }
+            window_width = next_width as u32;
+            window_height = next_height as u32;
+            // One calibration step is expected (constant
+            // browser-UI inset); a second mismatch means
+            // the inset is not constant, so fail instead
+            // of chasing it.
+            if attempts >= 3
+                || window_width > spec.viewport_width + 400
+                || window_height > spec.viewport_height + 400
+            {
+                return Err(format!(
+                    "chromium oracle viewport {}x{} did not converge to fixture viewport {}x{}",
+                    dump.viewport_width,
+                    dump.viewport_height,
+                    spec.viewport_width,
+                    spec.viewport_height
+                ));
+            }
+        };
+        let mut card = compare_fixture(spec, &ours, &chromium, ORACLE_ALLOWLIST)?;
+
+        // Pixel sanity signal at the fixture viewport:
+        // screenshot the original fixture (no probe) and
+        // require a non-blank PNG. Informational next to
+        // the structural gate, but a blank/failed shot is
+        // still an oracle error, not a silent omission.
+        let mut shot_args = chromium_base_args(window_width, window_height, &profile_dir);
+        shot_args.push(format!("--screenshot={}", shot_path.display()));
+        shot_args.push(file_url(&html_path));
+        let (shot_success, _, shot_stderr) = run_chromium(bin, &shot_args)?;
+        if !shot_success {
+            return Err(format!(
+                "chromium oracle screenshot failed: {}",
+                shot_stderr.chars().take(400).collect::<String>()
+            ));
+        }
+        let png = std::fs::read(&shot_path)
+            .map_err(|err| format!("oracle screenshot unreadable: {err}"))?;
+        let nonblank = crate::png_is_nonblank(&png)?;
+        card.pixel_screenshot_bytes = Some(png.len());
+        card.pixel_nonblank = Some(nonblank);
+        if !nonblank {
+            card.verdict = "fail".to_string();
+            card.error = Some("chromium oracle screenshot is blank".to_string());
+        }
+        Ok(card)
+    })();
+    cleanup(&probe_path, &profile_dir, &shot_path);
+    match result {
+        Ok(card) => card,
+        Err(err) => error_scorecard(spec, elements, err),
+    }
+}
+
+/// Resolve requested fixture names (`None` = the whole
+/// registry) to specs. Unknown names are an error.
+pub fn resolve_fixtures(names: Option<&[&str]>) -> Result<Vec<OracleFixture>, String> {
+    match names {
+        None => Ok(ORACLE_FIXTURES.to_vec()),
+        Some(names) => {
+            let mut specs = Vec::with_capacity(names.len());
+            for name in names {
+                match ORACLE_FIXTURES.iter().find(|f| f.name == *name) {
+                    Some(spec) => specs.push(*spec),
+                    None => {
+                        let excluded = ORACLE_EXCLUDED_FIXTURES
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map(|(_, reason)| format!(" (excluded: {reason})"))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "fixture {name:?} is not registered with the structural oracle{excluded}"
+                        ));
+                    }
+                }
+            }
+            Ok(specs)
+        }
+    }
+}
+
+/// Run the oracle with an explicit binary choice (the
+/// testable core). `bin: None` + `require` is the
+/// fail-closed CI error; `bin: None` without `require`
+/// is the explicit local skip. A present binary that
+/// fails is an error scorecard either way.
+pub fn run_oracle_with_bin(
+    fixtures_dir: &Path,
+    names: Option<&[&str]>,
+    require: bool,
+    bin: Option<PathBuf>,
+    unavailable_reason: &str,
+) -> Result<OracleOutcome, String> {
+    let specs = resolve_fixtures(names)?;
+    // Global allowlist hygiene: every entry must name a
+    // registered fixture, even when this run is a subset.
+    for entry in ORACLE_ALLOWLIST {
+        if !ORACLE_FIXTURES.iter().any(|f| f.name == entry.fixture) {
+            return Err(format!(
+                "allowlist entry names unregistered fixture {:?}",
+                entry.fixture
+            ));
+        }
+    }
+    let Some(bin) = bin else {
+        if require {
+            return Err(format!(
+                "chromium oracle required (AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1) but unavailable: {unavailable_reason}"
+            ));
+        }
+        return Ok(OracleOutcome::Skipped {
+            reason: unavailable_reason.to_string(),
+            summary: summarize("skipped", specs.len(), Vec::new()),
+        });
+    };
+    let cards: Vec<FixtureScorecard> = specs
+        .iter()
+        .map(|spec| run_one_fixture(&bin, fixtures_dir, spec))
+        .collect();
+    Ok(OracleOutcome::Completed {
+        summary: summarize("chromium", specs.len(), cards),
+    })
+}
+
+/// Run the oracle, locating Chromium from the environment.
+pub fn run_oracle(
+    fixtures_dir: &Path,
+    names: Option<&[&str]>,
+    require: bool,
+) -> Result<OracleOutcome, String> {
+    let (bin, reason) = find_chromium();
+    run_oracle_with_bin(fixtures_dir, names, require, bin, &reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> OracleFixture {
+        fixture("box_sizing")
+    }
+
+    fn box_at(id: &str, x: f32, y: f32, width: f32, height: f32) -> OracleBox {
+        OracleBox {
+            oracle_id: id.to_string(),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn oracle_registry_has_at_least_ten_fixtures() {
+        assert!(ORACLE_FIXTURES.len() >= 10, "{}", ORACLE_FIXTURES.len());
+        let mut names = BTreeSet::new();
+        for f in ORACLE_FIXTURES {
+            assert!(names.insert(f.name), "duplicate fixture {}", f.name);
+        }
+        // text_wrap exclusion is explicit, not silent.
+        assert!(ORACLE_EXCLUDED_FIXTURES
+            .iter()
+            .any(|(name, reason)| *name == "text_wrap" && !reason.is_empty()));
+    }
+
+    #[test]
+    fn oracle_probe_parse_extracts_marked_boxes() {
+        let dom = format!(
+            "<html><body><pre>{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":1.5,\"y\":2,\"width\":100,\"height\":40,\"offset_width\":100,\"offset_height\":40}}]}}{PROBE_END}</pre></body></html>"
+        );
+        let dump = parse_chromium_probe(&dom).expect("probe parses");
+        assert_eq!((dump.viewport_width, dump.viewport_height), (1280, 720));
+        assert_eq!(dump.boxes, vec![box_at("a", 1.5, 2.0, 100.0, 40.0)]);
+    }
+
+    #[test]
+    fn oracle_probe_missing_marker_is_error() {
+        assert!(parse_chromium_probe("<html><body>no probe</body></html>").is_err());
+    }
+
+    #[test]
+    fn oracle_probe_malformed_json_is_error() {
+        let dom = format!("{PROBE_BEGIN}not json{PROBE_END}");
+        assert!(parse_chromium_probe(&dom).is_err());
+    }
+
+    #[test]
+    fn oracle_probe_duplicate_id_is_error() {
+        let entry = "{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}";
+        let dom = format!(
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{entry},{entry}]}}{PROBE_END}"
+        );
+        let err = parse_chromium_probe(&dom).expect_err("duplicate must fail");
+        assert!(err.contains("duplicated"), "{err}");
+    }
+
+    #[test]
+    fn oracle_probe_offset_disagreement_is_error() {
+        let dom = format!(
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":100,\"height\":40,\"offset_width\":80,\"offset_height\":40}}]}}{PROBE_END}"
+        );
+        assert!(parse_chromium_probe(&dom).is_err());
+    }
+
+    #[test]
+    fn oracle_compare_scorecard_reports_worst_and_mean() {
+        let ours = vec![
+            box_at("a", 10.0, 10.0, 100.0, 40.0),
+            box_at("b", 0.0, 60.0, 50.0, 20.0),
+        ];
+        let chromium = vec![
+            box_at("a", 11.0, 10.0, 100.0, 41.0),
+            box_at("b", 0.0, 60.0, 52.0, 20.0),
+        ];
+        let card = compare_fixture(&spec(), &ours, &chromium, &[]).expect("compare");
+        assert_eq!(card.verdict, "pass");
+        assert_eq!(card.elements, 2);
+        assert_eq!(card.threshold_px, ORACLE_THRESHOLD_PX);
+        assert_eq!(card.max_delta_px, Some(2.0));
+        // Deltas: 1+0+0+1 + 0+0+2+0 = 4 over 8 sides.
+        assert_eq!(card.mean_delta_px, Some(0.5));
+        let worst = card.worst.expect("worst recorded");
+        assert_eq!(worst.oracle_id, "b");
+        assert_eq!(worst.side, "width");
+        assert_eq!(worst.delta, 2.0);
+    }
+
+    #[test]
+    fn oracle_compare_eight_px_shift_fails_gate() {
+        // Negative test mirroring the golden 8px drift:
+        // a shifted box must fail, not pass within noise.
+        let ours = vec![box_at("a", 18.0, 10.0, 100.0, 40.0)];
+        let chromium = vec![box_at("a", 10.0, 10.0, 100.0, 40.0)];
+        let card = compare_fixture(&spec(), &ours, &chromium, &[]).expect("compare");
+        assert_eq!(card.verdict, "fail");
+        assert_eq!(card.max_delta_px, Some(8.0));
+    }
+
+    #[test]
+    fn oracle_compare_missing_element_either_side_is_error() {
+        let ours = vec![box_at("a", 0.0, 0.0, 10.0, 10.0)];
+        let chromium = vec![box_at("b", 0.0, 0.0, 10.0, 10.0)];
+        let err = compare_fixture(&spec(), &ours, &chromium, &[]).expect_err("missing fails");
+        assert!(err.contains("missing"), "{err}");
+        let err = compare_fixture(&spec(), &chromium, &ours, &[]).expect_err("extra fails");
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn oracle_allowlist_exception_passes_and_is_reported() {
+        let ours = vec![box_at("a", 15.0, 10.0, 100.0, 40.0)];
+        let chromium = vec![box_at("a", 10.0, 10.0, 100.0, 40.0)];
+        let allowlist = [OracleException {
+            fixture: "box_sizing",
+            oracle_id: "a",
+            max_delta_px: 6.0,
+            reason: "documented engine deviation",
+        }];
+        let card = compare_fixture(&spec(), &ours, &chromium, &allowlist).expect("compare");
+        assert_eq!(card.verdict, "pass");
+        assert_eq!(card.excepted.len(), 1);
+        assert_eq!(card.excepted[0].max_delta_px, 5.0);
+        assert_eq!(card.excepted[0].allowed_delta_px, 6.0);
+        assert_eq!(card.excepted[0].reason, "documented engine deviation");
+    }
+
+    #[test]
+    fn oracle_allowlist_stale_or_unknown_entry_is_error() {
+        let ours = vec![box_at("a", 10.0, 10.0, 100.0, 40.0)];
+        let chromium = ours.clone();
+        let stale = [OracleException {
+            fixture: "box_sizing",
+            oracle_id: "a",
+            max_delta_px: 6.0,
+            reason: "no longer needed",
+        }];
+        let err = compare_fixture(&spec(), &ours, &chromium, &stale).expect_err("stale fails");
+        assert!(err.contains("stale"), "{err}");
+        let unknown = [OracleException {
+            fixture: "box_sizing",
+            oracle_id: "nope",
+            max_delta_px: 6.0,
+            reason: "typo",
+        }];
+        assert!(compare_fixture(&spec(), &ours, &chromium, &unknown).is_err());
+    }
+
+    #[test]
+    fn oracle_required_without_chromium_fails_closed() {
+        let err = run_oracle_with_bin(Path::new("/nonexistent"), None, true, None, "no binary")
+            .expect_err("required + missing must fail");
+        assert!(err.contains("required"), "{err}");
+    }
+
+    #[test]
+    fn oracle_without_chromium_and_not_required_skips_explicitly() {
+        let outcome =
+            run_oracle_with_bin(Path::new("/nonexistent"), None, false, None, "no binary")
+                .expect("skip is not an error");
+        match outcome {
+            OracleOutcome::Skipped { reason, summary } => {
+                assert_eq!(reason, "no binary");
+                assert_eq!(summary.oracle, "skipped");
+                assert_eq!(summary.verdict, "skipped");
+                assert_eq!(summary.fixture_count, ORACLE_FIXTURES.len());
+                assert_eq!(summary.threshold_px, ORACLE_THRESHOLD_PX);
+                assert_eq!(summary.worst_case_delta_px, None);
+            }
+            OracleOutcome::Completed { .. } => panic!("must skip without a binary"),
+        }
+    }
+
+    #[test]
+    fn oracle_probe_injection_only_touches_the_copy() {
+        let html = "<html><body><div data-oracle=\"a\"></div></body></html>";
+        let copy = inject_probe(html);
+        assert!(copy.contains("getBoundingClientRect"));
+        // Marker assembled from fragments: the literal
+        // must not appear in the serialized script source.
+        assert!(!copy.contains(PROBE_BEGIN));
+        assert!(!copy.contains(PROBE_END));
+        assert!(!html.contains("getBoundingClientRect"));
+        assert!(copy.ends_with("</body></html>"));
+    }
+
+    #[test]
+    fn oracle_our_dump_matches_fixture_ids_exactly() {
+        // Integration: every registered fixture's
+        // data-oracle ids appear exactly once in our dump.
+        let fixtures_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/fixtures");
+        for spec in ORACLE_FIXTURES {
+            let path = fixtures_dir.join(format!("{}.html", spec.name));
+            let html = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            let mut declared: Vec<String> = Vec::new();
+            let mut rest = html.as_str();
+            while let Some(idx) = rest.find("data-oracle=\"") {
+                rest = &rest[idx + "data-oracle=\"".len()..];
+                let end = rest.find('"').expect("closed data-oracle attribute");
+                declared.push(rest[..end].to_string());
+                rest = &rest[end..];
+            }
+            assert!(!declared.is_empty(), "{} declares oracle ids", spec.name);
+            let boxes = our_oracle_boxes(&html, spec.viewport_width, spec.viewport_height)
+                .unwrap_or_else(|err| panic!("{} dump: {err}", spec.name));
+            let mut dumped: Vec<String> = boxes.iter().map(|b| b.oracle_id.clone()).collect();
+            declared.sort();
+            dumped.sort();
+            assert_eq!(dumped, declared, "{} ids match exactly once", spec.name);
+        }
+    }
+}

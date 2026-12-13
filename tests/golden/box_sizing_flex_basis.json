@@ -1,0 +1,39 @@
+{
+  "fixture": "box_sizing_flex_basis",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "ff3a734b33fa115a80b542a7414fdfbfdd51d73db5c5f36088af7ff3e315f760",
+  "rgba_sha256": "820889e5e1b5ce83098dd9abc141d0192978370867ec0bf94692e2ea8befc2f5",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "basis 200, content-box",
+      "x": 25.0,
+      "y": 25.0,
+      "width": 200.0,
+      "height": 19.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "basis 200, border-box",
+      "x": 275.0,
+      "y": 25.0,
+      "width": 150.0,
+      "height": 38.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "basis 25%",
+      "x": 475.0,
+      "y": 25.0,
+      "width": 225.0,
+      "height": 19.0
+    }
+  ],
+  "snapshot": "1 Text \"basis 200, content-box\" 25.0,25.0 200.0x19.0 actionable=false occluded_by=-\n2 Text \"basis 200, border-box\" 275.0,25.0 150.0x38.0 actionable=false occluded_by=-\n3 Text \"basis 25%\" 475.0,25.0 225.0x19.0 actionable=false occluded_by=-"
+}

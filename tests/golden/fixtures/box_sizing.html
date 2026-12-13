@@ -1,11 +1,11 @@
 <!DOCTYPE html><html><head><title>Box Sizing</title><style>
 body { margin: 0; font-family: sans-serif; }
-.content { width: 300px; padding: 24px; margin: 28px; border: 4px solid #3366aa; background-color: #dde8f5; }
-.border { box-sizing: border-box; width: 300px; padding: 24px; margin: 28px; border: 4px solid #aa5533; background-color: #f5e3dd; }
-.top { width: 300px; padding: 16px; margin: 28px; border-top: 8px solid #339966; background-color: #e2f5e8; }
+.content { width: 300px; height: 64px; padding: 24px; margin: 28px; border: 4px solid #3366aa; background-color: #dde8f5; }
+.border { box-sizing: border-box; width: 300px; height: 120px; padding: 24px; margin: 28px; border: 4px solid #aa5533; background-color: #f5e3dd; }
+.top { width: 300px; height: 64px; padding: 16px; margin: 28px; border-top: 8px solid #339966; background-color: #e2f5e8; }
 p { font-size: 15px; margin: 0; color: #222222; }
 </style></head><body>
-<div class="content"><p>Content box: 300 plus padding and border.</p></div>
-<div class="border"><p>Border box: 300 including padding and border.</p></div>
-<div class="top"><p>Top border only, painted per side.</p></div>
+<div class="content" data-oracle="content-box"><p>Content box: 300 plus padding and border.</p></div>
+<div class="border" data-oracle="border-box"><p>Border box: 300 including padding and border.</p></div>
+<div class="top" data-oracle="top-border"><p>Top border only, painted per side.</p></div>
 </body></html>

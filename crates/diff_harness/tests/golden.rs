@@ -28,6 +28,9 @@ const FIXTURES: &[(&str, &str, u32, u32)] = &[
     ("occlusion", "occlusion", 1280, 720),
     ("overflow_clip", "overflow_clip", 1280, 720),
     ("scroll_container", "scroll_container", 1280, 720),
+    ("box_sizing_minmax", "box_sizing_minmax", 1280, 720),
+    ("box_sizing_percent", "box_sizing_percent", 1280, 720),
+    ("box_sizing_flex_basis", "box_sizing_flex_basis", 1280, 720),
 ];
 
 fn golden_root() -> PathBuf {

@@ -1,0 +1,15 @@
+<!DOCTYPE html><html><head><title>Box Sizing Flex Basis</title><style>
+body { margin: 0; font-family: sans-serif; }
+.row { display: flex; width: 900px; height: 120px; margin: 0; background-color: #f4f6f8; }
+.item { flex-grow: 0; flex-shrink: 0; height: 60px; margin: 0; padding: 20px; border: 5px solid #3366aa; background-color: #dde8f5; }
+.basis-content { flex-basis: 200px; }
+.basis-border { box-sizing: border-box; flex-basis: 200px; height: 110px; }
+.basis-percent { flex-basis: 25%; }
+p { font-size: 15px; margin: 0; color: #222222; }
+</style></head><body>
+<div class="row" data-oracle="row">
+<div class="item basis-content" data-oracle="basis-content"><p>basis 200, content-box</p></div>
+<div class="item basis-border" data-oracle="basis-border"><p>basis 200, border-box</p></div>
+<div class="item basis-percent" data-oracle="basis-percent"><p>basis 25%</p></div>
+</div>
+</body></html>

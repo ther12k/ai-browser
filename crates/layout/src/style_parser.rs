@@ -211,3 +211,44 @@ pub fn to_taffy_style(parsed: &ParsedStyle) -> taffy::Style {
     s.scrollbar_width = 0.0;
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_taffy_style_initial_box_sizing_is_content_box() {
+        // No declaration: CSS initial content-box, never
+        // taffy's BorderBox default (ADR-0066/0071).
+        let parsed = ParsedStyle::default();
+        assert_eq!(parsed.box_sizing, BoxSizingValue::ContentBox);
+        assert_eq!(
+            to_taffy_style(&parsed).box_sizing,
+            taffy::BoxSizing::ContentBox
+        );
+    }
+
+    #[test]
+    fn to_taffy_style_maps_explicit_content_box() {
+        let parsed = ParsedStyle {
+            box_sizing: BoxSizingValue::ContentBox,
+            ..ParsedStyle::default()
+        };
+        assert_eq!(
+            to_taffy_style(&parsed).box_sizing,
+            taffy::BoxSizing::ContentBox
+        );
+    }
+
+    #[test]
+    fn to_taffy_style_maps_border_box() {
+        let parsed = ParsedStyle {
+            box_sizing: BoxSizingValue::BorderBox,
+            ..ParsedStyle::default()
+        };
+        assert_eq!(
+            to_taffy_style(&parsed).box_sizing,
+            taffy::BoxSizing::BorderBox
+        );
+    }
+}

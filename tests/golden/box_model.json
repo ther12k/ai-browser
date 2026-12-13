@@ -2,8 +2,8 @@
   "fixture": "box_model",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "4c07991672cdb563407fbe55a0ccedff868e4391ab89206e84fb0894f5b52924",
-  "rgba_sha256": "a6f23f7945b853914d0c9ed6d1114d5857dad31767c1673411f90a5647dcdebb",
+  "png_sha256": "9cdafa3b8c346b1c159456cb590b97b746f843d1d29b1209e38b33e8e742224c",
+  "rgba_sha256": "9c6a8edf1a30947a252040d05987e4edea52ea1dd99d40d27e53b6cefc3f373e",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -12,7 +12,7 @@
       "role": "Text",
       "name": "Nested box with em padding and percent width.",
       "x": 60.0,
-      "y": 68.0,
+      "y": 60.0,
       "width": 384.0,
       "height": 19.0
     },
@@ -21,10 +21,10 @@
       "role": "Text",
       "name": "Second inner box, same geometry rules.",
       "x": 60.0,
-      "y": 127.0,
+      "y": 172.0,
       "width": 384.0,
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Nested box with em padding and percent width.\" 60.0,68.0 384.0x19.0 actionable=false occluded_by=-\n2 Text \"Second inner box, same geometry rules.\" 60.0,127.0 384.0x19.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Nested box with em padding and percent width.\" 60.0,60.0 384.0x19.0 actionable=false occluded_by=-\n2 Text \"Second inner box, same geometry rules.\" 60.0,172.0 384.0x19.0 actionable=false occluded_by=-"
 }

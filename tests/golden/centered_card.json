@@ -2,8 +2,8 @@
   "fixture": "centered_card",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "19b34ff6c26b876eeeb992b5659869b07c359f2cef982d4900afcc3b223e1a9c",
-  "rgba_sha256": "7381f761c3e2b31997ea560c16e2b3321b570763ae01b1e4590f334a66168249",
+  "png_sha256": "491ccba118d7f073c60a4bf0de8b3e07c31ccc9da1b22c9540fa239e02a4ba30",
+  "rgba_sha256": "d08b55825eff095ecb3f62d7fe640ba852b656c12e3250601abf190f229de3f8",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [

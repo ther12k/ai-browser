@@ -2,8 +2,8 @@
   "fixture": "positioning",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "d4b1d63c749c4a6e437e3de36c2f8ad49e33e813984888745194fc87c7d3bfcd",
-  "rgba_sha256": "dff867a44d181d81627d3e3ad3ede0bc2db93001f539ad6b6c8adf8916d889dc",
+  "png_sha256": "d610a7895a3f8be644780c5c0852e594ba938eca39c36e02179fc5d5f2c865c7",
+  "rgba_sha256": "58869e542bf902655c06ac9ffde6b6acd8549d75bbcde6cff239c2e3b6aed9ec",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -14,7 +14,7 @@
       "x": 63.0,
       "y": 63.0,
       "width": 560.0,
-      "height": 19.0
+      "height": 18.0
     },
     {
       "id": 2,
@@ -23,16 +23,16 @@
       "x": 541.0,
       "y": 25.0,
       "width": 120.0,
-      "height": 19.0
+      "height": 18.0
     },
     {
       "id": 3,
       "role": "Text",
       "name": "Shifted relative box",
       "x": 105.0,
-      "y": 102.0,
+      "y": 101.0,
       "width": 220.0,
-      "height": 19.0
+      "height": 17.0
     },
     {
       "id": 4,
@@ -41,7 +41,7 @@
       "x": 345.0,
       "y": 250.0,
       "width": 140.0,
-      "height": 37.0
+      "height": 35.0
     },
     {
       "id": 5,
@@ -50,8 +50,8 @@
       "x": 0.0,
       "y": 668.0,
       "width": 1280.0,
-      "height": 19.0
+      "height": 18.0
     }
   ],
-  "snapshot": "1 Text \"Relative card is the containing block.\" 63.0,63.0 560.0x19.0 actionable=false occluded_by=-\n2 Text \"Badge\" 541.0,25.0 120.0x19.0 actionable=false occluded_by=-\n3 Text \"Shifted relative box\" 105.0,102.0 220.0x19.0 actionable=false occluded_by=-\n4 Text \"Percent inset box\" 345.0,250.0 140.0x37.0 actionable=false occluded_by=-\n5 Text \"Fixed bottom bar\" 0.0,668.0 1280.0x19.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Relative card is the containing block.\" 63.0,63.0 560.0x18.0 actionable=false occluded_by=-\n2 Text \"Badge\" 541.0,25.0 120.0x18.0 actionable=false occluded_by=-\n3 Text \"Shifted relative box\" 105.0,101.0 220.0x17.0 actionable=false occluded_by=-\n4 Text \"Percent inset box\" 345.0,250.0 140.0x35.0 actionable=false occluded_by=-\n5 Text \"Fixed bottom bar\" 0.0,668.0 1280.0x18.0 actionable=false occluded_by=-"
 }

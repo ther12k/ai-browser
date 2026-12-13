@@ -12,19 +12,19 @@ body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
 p { font-size: 15px; margin: 0; color: #222222; }
 .light { color: #ffffff; }
 </style></head><body>
-<div class="stage">
-<div class="clipper">
-<div class="wide"><p class="light">Wide child clipped at padding box edge</p></div>
-<div class="tall"><p class="light">Tall child clipped below</p></div>
+<div class="stage" data-oracle="stage">
+<div class="clipper" data-oracle="clipper">
+<div class="wide" data-oracle="wide"><p class="light">Wide child clipped at padding box edge</p></div>
+<div class="tall" data-oracle="tall"><p class="light">Tall child clipped below</p></div>
 </div>
 <div class="escape-stage">
-<div class="static-clipper">
+<div class="static-clipper" data-oracle="static-clipper">
 <p>Static clipper</p>
-<div class="escaped"><p class="light">Escaped badge</p></div>
+<div class="escaped" data-oracle="escaped"><p class="light">Escaped badge</p></div>
 </div>
 </div>
-<div class="axis">
-<div class="axis-child"><p class="light">X clipped, Y spills</p></div>
+<div class="axis" data-oracle="axis">
+<div class="axis-child" data-oracle="axis-child"><p class="light">X clipped, Y spills</p></div>
 </div>
 </div>
 </body></html>
