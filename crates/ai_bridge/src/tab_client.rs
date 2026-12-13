@@ -24,8 +24,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    AgentAction, DiffError, IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell,
-    ShellToRenderer,
+    AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, ProvenancedCapture,
+    RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
     DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
@@ -46,6 +46,8 @@ fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
         content_valid: false,
         layout_epoch: LayoutPaintEpoch(0),
         readonly_nodes: Vec::new(),
+        form_actions: Vec::new(),
+        link_destinations: Vec::new(),
         snapshot: SemanticSnapshot {
             epoch: DomEpoch(0),
             url: String::new(),
@@ -114,6 +116,8 @@ pub(crate) fn invalidate_observed(
         ObservedSnapshot {
             content_valid: false,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
+            link_destinations: Vec::new(),
             layout_epoch: layout,
             snapshot: SemanticSnapshot {
                 epoch: dom,
@@ -539,40 +543,167 @@ impl GatedTabClient {
         })
     }
 
-    /// Send a navigation-history RPC (`GoBack` / `GoForward` /
-    /// `Reload`) and return the fresh snapshot afterwards. The
-    /// renderer always answers with `NavigationCommitted` — directly
-    /// after traversing, or immediately with the current document at
-    /// a history bound / on a non-HTTP URL — so this never hangs on a
-    /// no-op traversal.
-    async fn navigate_history(
+    /// Peek the exact history entry a traversal would
+    /// land on (ADR-0082), bound to the navigation /
+    /// epoch pair it was read at.
+    async fn peek_history(
         &self,
+        direction: HistoryDirection,
+    ) -> Result<(Option<String>, NavigationId, SnapshotEpochs), String> {
+        match self
+            .send_request(ShellToRenderer::PeekHistory { direction })
+            .await?
+        {
+            RendererToShell::HistoryTarget {
+                direction: replied,
+                url,
+                navigation_id,
+                epoch,
+                layout_epoch,
+            } if replied == direction => Ok((
+                url,
+                navigation_id,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: layout_epoch,
+                },
+            )),
+            other => Err(format!("unexpected IPC response to PeekHistory: {other:?}")),
+        }
+    }
+
+    /// Policy-gated history dispatch (ADR-0082): the
+    /// peeked target is evaluated against the live
+    /// observed snapshot (budget, destination gate,
+    /// modal confirmation) and only then sent, with
+    /// the target bound into the message as
+    /// `expected_target`. Returns the fresh
+    /// ObservationEnvelope afterwards. The renderer
+    /// answers `NavigationCommitted` after traversing
+    /// (or immediately with the current document at a
+    /// bound / about:blank no-op) and
+    /// `NavigationFailed` when the traversal/reload
+    /// fetch fails (Dot #107 loop2 P1) — surfaced as
+    /// `Err` below, document and cursor preserved
+    /// renderer-side for a retry. Never hangs.
+    async fn gated_history(
+        &self,
+        policy: &mut PolicyEngine,
+        action_kind: &'static str,
+        target: Option<String>,
         payload: ShellToRenderer,
     ) -> Result<ObservationEnvelope, String> {
-        match self.send_request(payload).await? {
+        let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
+        let pending_msg_for_hook = Arc::clone(&pending_msg);
+        let live_rx = self.snapshot_rx.clone();
+        dispatch::dispatch_gated_history(
+            policy,
+            action_kind,
+            target,
+            payload,
+            &live_rx,
+            &self.modal_tx,
+            move |msg| {
+                *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let msg = pending_msg
+            .lock()
+            .expect("pending msg lock")
+            .take()
+            .ok_or_else(|| {
+                "dispatch approved history traversal but produced no IPC message".to_string()
+            })?;
+        match self.send_request(msg).await? {
             RendererToShell::NavigationCommitted { .. } => self.snapshot(false).await,
+            RendererToShell::NavigationFailed => {
+                Err("renderer failed to fetch the history target".to_string())
+            }
             other => Err(format!(
                 "unexpected IPC response to navigation history RPC: {other:?}"
             )),
         }
     }
 
-    /// Go back one entry in the tab's session history.
-    pub async fn go_back(&self) -> Result<ObservationEnvelope, String> {
-        self.navigate_history(ShellToRenderer::GoBack).await
-    }
-
-    /// Go forward one entry in the tab's session history.
-    pub async fn go_forward(&self) -> Result<ObservationEnvelope, String> {
-        self.navigate_history(ShellToRenderer::GoForward).await
-    }
-
-    /// Re-fetch the current document. `bypass_cache` is accepted for
-    /// API compatibility; the renderer holds no cache, so it is
-    /// ignored there.
-    pub async fn reload(&self, bypass_cache: bool) -> Result<ObservationEnvelope, String> {
-        self.navigate_history(ShellToRenderer::Reload { bypass_cache })
+    /// Shared back/forward flow: peek the target,
+    /// take a fresh envelope, and refuse when the
+    /// peek belongs to a different navigation/epoch
+    /// pair than the envelope policy will evaluate
+    /// (stale peek — re-observe, never guess).
+    async fn gated_traverse(
+        &self,
+        policy: &mut PolicyEngine,
+        direction: HistoryDirection,
+    ) -> Result<ObservationEnvelope, String> {
+        let (target, peek_navigation, peek_epochs) = self.peek_history(direction).await?;
+        let envelope = self.snapshot(false).await?;
+        if envelope.navigation_id != peek_navigation || envelope.epochs() != peek_epochs {
+            return Err(
+                "history peek is stale (navigation changed); re-observe before traversing"
+                    .to_string(),
+            );
+        }
+        let (action_kind, payload) = match direction {
+            HistoryDirection::Back => (
+                "go_back",
+                ShellToRenderer::GoBack {
+                    expected_target: target.clone(),
+                },
+            ),
+            HistoryDirection::Forward => (
+                "go_forward",
+                ShellToRenderer::GoForward {
+                    expected_target: target.clone(),
+                },
+            ),
+        };
+        self.gated_history(policy, action_kind, target, payload)
             .await
+    }
+
+    /// Go back one entry in the tab's session
+    /// history, policy-gated on the exact target.
+    pub async fn go_back(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String> {
+        self.gated_traverse(policy, HistoryDirection::Back).await
+    }
+
+    /// Go forward one entry in the tab's session
+    /// history, policy-gated on the exact target.
+    pub async fn go_forward(
+        &self,
+        policy: &mut PolicyEngine,
+    ) -> Result<ObservationEnvelope, String> {
+        self.gated_traverse(policy, HistoryDirection::Forward).await
+    }
+
+    /// Re-fetch the current document, policy-gated on
+    /// its URL. `bypass_cache` is accepted for API
+    /// compatibility; the renderer holds no cache, so
+    /// it is ignored there.
+    pub async fn reload(
+        &self,
+        policy: &mut PolicyEngine,
+        bypass_cache: bool,
+    ) -> Result<ObservationEnvelope, String> {
+        let envelope = self.snapshot(false).await?;
+        let target = envelope.url.clone();
+        // Dot #107 loop1 P1: bind the IPC to the exact
+        // document URL + navigation policy evaluates,
+        // so the renderer can never fetch the history
+        // entry's pre-redirect URL instead.
+        self.gated_history(
+            policy,
+            "reload",
+            Some(target.clone()),
+            ShellToRenderer::Reload {
+                bypass_cache,
+                expected_url: target,
+                expected_navigation: envelope.navigation_id,
+            },
+        )
+        .await
     }
 
     /// Send one RPC and await the response paired by `RequestId`.
@@ -905,8 +1036,27 @@ impl SubagentTabHandle for GatedTabClient {
             })?;
         match self.send_request(msg).await? {
             RendererToShell::NavigationCommitted { .. } => self.snapshot(true).await,
+            // ADR-0082: a failed fetch is answered
+            // explicitly — never a hang, never a
+            // silent stay on the old document.
+            RendererToShell::NavigationFailed => {
+                Err("renderer failed to fetch the navigation target".to_string())
+            }
             other => Err(format!("unexpected IPC response to Navigate: {other:?}")),
         }
+    }
+
+    async fn go_back(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String> {
+        // Inherent gated method (ADR-0082).
+        GatedTabClient::go_back(self, policy).await
+    }
+
+    async fn go_forward(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String> {
+        GatedTabClient::go_forward(self, policy).await
+    }
+
+    async fn reload(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String> {
+        GatedTabClient::reload(self, policy, false).await
     }
 
     async fn execute_gated_action(
@@ -956,6 +1106,8 @@ mod tests {
         ObservedSnapshot {
             content_valid: valid,
             readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
+            link_destinations: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(dom),

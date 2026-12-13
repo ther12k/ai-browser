@@ -89,6 +89,31 @@ pub struct ObservedSnapshot {
     /// Agent ids of readonly `input`/`textarea` nodes in
     /// `snapshot`, in document order.
     pub readonly_nodes: Vec<AgentNodeId>,
+    /// GET form destinations by submitting node
+    /// (ADR-0082), in document order: submit controls
+    /// and implicit-submission text inputs inside a
+    /// GET form with an `action`, mirroring the exact
+    /// destination `js_runtime` navigates to — the
+    /// FINAL submission URL, encoded fields included
+    /// (Dot #107 loop1 P2). A policy-only sidecar like
+    /// `readonly_nodes` — tainted, carried WHOLE (the
+    /// destination gate must measure the full query,
+    /// never a truncated prefix), gated
+    /// (blocked/restricted/cross-origin) before IPC,
+    /// never framed for the model. POST forms never
+    /// submit and contribute no entry.
+    #[serde(default)]
+    pub form_actions: Vec<(AgentNodeId, TaintedText)>,
+    /// Full link destinations by node (Dot #107 loop1
+    /// P2), in document order. The snapshot `href` is
+    /// 512-char-truncated for the model, but the
+    /// renderer navigates to the whole attribute — a
+    /// long path could push a cross-origin exfiltration
+    /// query past the truncation and out of policy's
+    /// sight. Policy-only sidecar like `form_actions`:
+    /// tainted, whole, never framed for the model.
+    #[serde(default)]
+    pub link_destinations: Vec<(AgentNodeId, TaintedText)>,
 }
 
 impl ObservedSnapshot {

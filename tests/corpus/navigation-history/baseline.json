@@ -1,0 +1,33 @@
+{
+  "fixture": "navigation-history",
+  "steps_total": 18,
+  "steps_passed": 18,
+  "actions": 9,
+  "epoch_start": 2,
+  "epoch_end": 9,
+  "initial_frame_sha256": "986cb900bff4553808b643c8bc7f1f90867af241ab160dd4a7a0ee96c936c0bf",
+  "frame_sha256": "57b386bc1062bb052dfe62fddb73efe8679632c9ac6eaa5f5abeb4fe0b4540ab",
+  "initial_to_final_png_change_percent": 88.2787,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional history third",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "The fictional journey ends on this fictional page.",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 19.0
+    }
+  ]
+}

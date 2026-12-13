@@ -118,6 +118,8 @@ async fn mock_renderer(
                             layout_epoch: LayoutPaintEpoch(epoch.0),
                             content_valid: true,
                             readonly_nodes: Vec::new(),
+                            form_actions: Vec::new(),
+                            link_destinations: Vec::new(),
                         },
                         navigation_id: NavigationId(1),
                     },

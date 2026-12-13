@@ -6,6 +6,24 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Policy-gated multi-document navigation & history
+  (ADR-0082, closes #106): one shared destination
+  gate (scheme/blocked/restricted/cross-origin/
+  exfiltration, on whole hrefs and final encoded
+  GET submission URLs) for Navigate, link click,
+  Enter-on-link, form submission, and history
+  traversal; `form_actions` sidecar for GET submit
+  controls/text inputs (submit click now confirms);
+  `PeekHistory` + `expected_target`-bound
+  GoBack/GoForward and URL/navigation-bound gated
+  Reload returning
+  ObservationEnvelope; `navigate_history` subagent
+  tool; `NavigationFailed` RPC reply for failed
+  Navigate fetches; corpus `history` step kind +
+  `navigation-history` fixture (10/10 fixtures,
+  93/93 steps, score 100).
+
+### Added
 - Form + keyboard completeness (ADR-0081, Gemini Neon
   93 slice, closes #104): `PressKey` agent action +
   `press_key` tool (Tab/Shift+Tab/Enter/Escape bound to

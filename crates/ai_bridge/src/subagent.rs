@@ -132,6 +132,13 @@ pub trait SubagentTabHandle: Send + Sync {
         policy: &mut PolicyEngine,
         url: &str,
     ) -> Result<ObservationEnvelope, String>;
+    /// Policy-gated session-history traversal
+    /// (ADR-0082): back / forward / reload, each
+    /// evaluated on the exact target URL and
+    /// returning the fresh ObservationEnvelope.
+    async fn go_back(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String>;
+    async fn go_forward(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String>;
+    async fn reload(&self, policy: &mut PolicyEngine) -> Result<ObservationEnvelope, String>;
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
@@ -479,12 +486,31 @@ impl BrowserSubagent {
 
             let epochs_before = current_snap.epochs();
             let epoch_before = epochs_before.dom;
-            let exec_result = match crate::tools::parse_agent_action(&tool_name, &args) {
-                Ok(action) => {
-                    tab.execute_gated_action(&mut self.policy, epochs_before, action)
-                        .await
+            let exec_result = if tool_name == "navigate_history" {
+                // ADR-0082: history traversal is gated
+                // on the peeked destination, not a
+                // snapshot node, so it bypasses
+                // parse_agent_action entirely.
+                match crate::tools::parse_history_direction(&args) {
+                    Ok(crate::tools::HistoryToolDirection::Back) => {
+                        tab.go_back(&mut self.policy).await
+                    }
+                    Ok(crate::tools::HistoryToolDirection::Forward) => {
+                        tab.go_forward(&mut self.policy).await
+                    }
+                    Ok(crate::tools::HistoryToolDirection::Reload) => {
+                        tab.reload(&mut self.policy).await
+                    }
+                    Err(parse_err) => Err(parse_err),
                 }
-                Err(parse_err) => Err(parse_err),
+            } else {
+                match crate::tools::parse_agent_action(&tool_name, &args) {
+                    Ok(action) => {
+                        tab.execute_gated_action(&mut self.policy, epochs_before, action)
+                            .await
+                    }
+                    Err(parse_err) => Err(parse_err),
+                }
             };
 
             let (tool_msg, is_error) = match exec_result {

@@ -7,8 +7,8 @@ use compositor::shm::ShmFrameStore;
 use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, IpcEnvelope,
-    MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
+    ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
+    IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, NavigationId,
@@ -124,6 +124,10 @@ impl NavHistory {
         }
     }
 
+    /// Test-only since Dot #107 loop1 P1: production
+    /// Reload fetches the policy-bound document URL,
+    /// never the history entry (pre-redirect) URL.
+    #[cfg(test)]
     fn current(&self) -> &str {
         &self.entries[self.cursor]
     }
@@ -385,6 +389,67 @@ impl RendererState {
             .collect();
         boxes.sort_by_key(|(doc_order, _)| *doc_order);
         boxes.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// GET form destinations by submitting node
+    /// (ADR-0082), in document order: the policy-only
+    /// sidecar `ObservedSnapshot::form_actions`. The
+    /// final submission URL rides WHOLE (Dot #107
+    /// loop1 P2) — policy must measure the full
+    /// encoded query, never a 512-char prefix.
+    fn form_actions(&self) -> Vec<(AgentNodeId, TaintedText)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let action = b.raw_form_action.as_deref()?;
+                if action.trim().is_empty() {
+                    return None;
+                }
+                b.agent_id.map(|id| {
+                    (
+                        b.doc_order,
+                        id,
+                        TaintedText::from_untrusted(action.to_string()),
+                    )
+                })
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes
+            .into_iter()
+            .map(|(_, id, action)| (id, action))
+            .collect()
+    }
+
+    /// Full link destinations by node (Dot #107 loop1
+    /// P2), in document order: the policy-only sidecar
+    /// `ObservedSnapshot::link_destinations`. The
+    /// snapshot `href` stays 512-char-truncated for
+    /// the model; policy gates the whole attribute
+    /// the renderer would actually navigate to.
+    fn link_destinations(&self) -> Vec<(AgentNodeId, TaintedText)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let href = b.raw_href.as_deref()?;
+                if href.trim().is_empty() {
+                    return None;
+                }
+                b.agent_id.map(|id| {
+                    (
+                        b.doc_order,
+                        id,
+                        TaintedText::from_untrusted(href.to_string()),
+                    )
+                })
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes.into_iter().map(|(_, id, href)| (id, href)).collect()
     }
 
     /// Relayout after a DOM mutation: both epochs advance.
@@ -711,6 +776,34 @@ impl RendererState {
     /// caller (which awaits `NavigationCommitted`) never hangs. Only
     /// sends when `response_id` is `Some` — an unsolicited history
     /// message has no waiter to resolve.
+    /// Dot #107 loop2 P1: a history traversal / reload
+    /// whose fetch failed answers `NavigationFailed`
+    /// under the same request id — never a committed
+    /// reply carrying the old document, which the shell
+    /// read as success. Document and history cursor are
+    /// untouched (navigate_to commits only after a
+    /// successful fetch; the cursor moves only after
+    /// that), so a retry traverses the same target.
+    /// Bounds, about:blank, and TOCTOU mismatches are
+    /// no-ops and keep the committed reply below.
+    async fn send_navigation_failed_reply(
+        &self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) {
+        if let Some(req_id) = response_id {
+            let _ = write_frame(
+                stream,
+                &IpcEnvelope {
+                    tab_id: self.tab_id,
+                    request_id: Some(req_id),
+                    payload: RendererToShell::NavigationFailed,
+                },
+            )
+            .await;
+        }
+    }
+
     async fn send_navigation_committed_reply(
         &self,
         stream: &mut TcpStream,
@@ -2686,9 +2779,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.push_layout_epoch_advanced(&mut stream).await;
             }
             ShellToRenderer::Navigate { url } => {
-                let _ = state
+                // ADR-0082: a failed fetch answers the
+                // RPC explicitly (NavigationFailed)
+                // instead of leaving the caller hanging
+                // until its timeout. The document and
+                // history are untouched on failure
+                // (navigate_to commits only after a
+                // successful fetch).
+                if state
                     .navigate_to(&mut stream, &url, req_id, HistoryMode::Push)
-                    .await;
+                    .await
+                    .is_none()
+                {
+                    if let Some(req_id) = req_id {
+                        let _ = write_frame(
+                            &mut stream,
+                            &IpcEnvelope {
+                                tab_id,
+                                request_id: Some(req_id),
+                                payload: RendererToShell::NavigationFailed,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            ShellToRenderer::PeekHistory { direction } => {
+                // ADR-0082: reveal the exact traversal
+                // target without moving, bound to the
+                // current navigation/epoch pair, so the
+                // shell can policy-gate it before any
+                // GoBack/GoForward is sent.
+                let url = match direction {
+                    HistoryDirection::Back => state.nav_history.peek_back(),
+                    HistoryDirection::Forward => state.nav_history.peek_forward(),
+                }
+                .map(str::to_string);
+                let _ = write_frame(
+                    &mut stream,
+                    &IpcEnvelope {
+                        tab_id,
+                        request_id: req_id,
+                        payload: RendererToShell::HistoryTarget {
+                            direction,
+                            url,
+                            navigation_id: state.navigation_id,
+                            epoch: state.epoch,
+                            layout_epoch: state.layout_epoch,
+                        },
+                    },
+                )
+                .await;
             }
             ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -2710,6 +2851,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (ADR-0073), in document order, so policy
                 // can hard-deny typing before IPC.
                 let readonly_nodes = state.readonly_node_ids();
+                let form_actions = state.form_actions();
+                let link_destinations = state.link_destinations();
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -2721,6 +2864,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 layout_epoch: state.layout_epoch,
                                 content_valid: true,
                                 readonly_nodes,
+                                form_actions,
+                                link_destinations,
                             },
                             navigation_id: state.navigation_id,
                         },
@@ -2968,7 +3113,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     HumanOutcome::Nothing => {}
                 }
             }
-            ShellToRenderer::GoBack => {
+            ShellToRenderer::GoBack { expected_target } => {
+                // ADR-0082 TOCTOU guard: policy approved
+                // the peeked target; if history changed
+                // since the peek, refuse to move and
+                // answer with the current document.
+                if state.nav_history.peek_back().map(str::to_string) != expected_target {
+                    state
+                        .send_navigation_committed_reply(&mut stream, req_id)
+                        .await;
+                    continue;
+                }
                 // Replay the previous history entry without pushing a
                 // new one (Traverse). Peek first, fetch second, move
                 // the cursor only after the navigation succeeds
@@ -3001,8 +3156,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let moved = state.nav_history.go_back();
                             debug_assert_eq!(moved, Some(target.as_str()));
                         } else {
+                            // Fetch failed: NavigationFailed,
+                            // document + cursor preserved.
                             state
-                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .send_navigation_failed_reply(&mut stream, req_id)
                                 .await;
                         }
                     }
@@ -3021,7 +3178,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::GoForward => {
+            ShellToRenderer::GoForward { expected_target } => {
+                // ADR-0082 TOCTOU guard, mirror of GoBack.
+                if state.nav_history.peek_forward().map(str::to_string) != expected_target {
+                    state
+                        .send_navigation_committed_reply(&mut stream, req_id)
+                        .await;
+                    continue;
+                }
                 // Mirror of GoBack: peek, fetch, move the cursor only
                 // on success; restore about:blank locally (it can
                 // only be a forward target if the stack was built
@@ -3045,8 +3209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let moved = state.nav_history.go_forward();
                             debug_assert_eq!(moved, Some(target.as_str()));
                         } else {
+                            // Fetch failed: NavigationFailed,
+                            // document + cursor preserved.
                             state
-                                .send_navigation_committed_reply(&mut stream, req_id)
+                                .send_navigation_failed_reply(&mut stream, req_id)
                                 .await;
                         }
                     }
@@ -3065,24 +3231,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::Reload { bypass_cache: _ } => {
-                // Re-fetch the current document without pushing a new
-                // history entry (Traverse): the JS context is reset
-                // and inline scripts re-run inside navigate_to. A
-                // non-HTTP document (about:blank) has nothing to
-                // re-fetch, so answer immediately with the current
-                // document instead of hanging the RPC caller. The
-                // renderer holds no cache, so bypass_cache is ignored.
-                // The history cursor tracks the current document
-                // (every Push records the fetched final URL and every
-                // Traverse moves the cursor onto the document it
-                // loads), so `current()` is the URL to re-fetch.
-                let current_url = state.nav_history.current().to_string();
-                if is_http_url(&current_url) {
+            ShellToRenderer::Reload {
+                bypass_cache: _,
+                expected_url,
+                expected_navigation,
+            } => {
+                // Re-fetch the displayed document without pushing a
+                // new history entry (Traverse): the JS context is
+                // reset and inline scripts re-run inside
+                // navigate_to. A non-HTTP document (about:blank)
+                // has nothing to re-fetch, so answer immediately
+                // with the current document instead of hanging the
+                // RPC caller. The renderer holds no cache, so
+                // bypass_cache is ignored.
+                // Dot #107 loop1 P1: fetch the exact URL policy
+                // evaluated, bound to its navigation — never
+                // `nav_history.current()`, which still names the
+                // pre-redirect entry (A) when a Back traversal
+                // landed on the redirect target (B) policy
+                // approved. A navigation/URL mismatch since
+                // evaluation refuses (answers current document).
+                let bound =
+                    state.navigation_id == expected_navigation && state.doc.url == expected_url;
+                if bound && is_http_url(&expected_url) {
                     if state
                         .navigate_to(
                             &mut stream,
-                            &current_url,
+                            &expected_url,
                             req_id,
                             HistoryMode::Traverse {
                                 restore_scroll: state.scroll_offset,
@@ -3091,8 +3266,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                         .is_none()
                     {
+                        // Reload fetch failed: NavigationFailed,
+                        // document + cursor preserved.
                         state
-                            .send_navigation_committed_reply(&mut stream, req_id)
+                            .send_navigation_failed_reply(&mut stream, req_id)
                             .await;
                     }
                 } else {
