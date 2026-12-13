@@ -131,6 +131,19 @@ pub struct ObservedSnapshot {
     /// exfiltration, before IPC.
     #[serde(default)]
     pub form_post_bodies: Vec<(AgentNodeId, usize)>,
+    /// Encoded length of the node's OWN submitted
+    /// value by submitting node (Dot #114 loop1
+    /// P2), present for POST `form_actions` entries
+    /// whose node contributes a data-set entry.
+    /// `TypeText`+Enter replaces (clear-first) or
+    /// extends (append) exactly this many encoded
+    /// bytes, so policy sizes the final body
+    /// exactly — field names, separators, and other
+    /// fields included via `form_post_bodies` —
+    /// instead of bounding by the typed text alone.
+    /// Length only, policy-only, never framed.
+    #[serde(default)]
+    pub form_post_field_lens: Vec<(AgentNodeId, usize)>,
     /// Full link destinations by node (Dot #107 loop1
     /// P2), in document order. The snapshot `href` is
     /// 512-char-truncated for the model, but the

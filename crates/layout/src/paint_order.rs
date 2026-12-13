@@ -93,6 +93,13 @@ pub struct LayoutBox {
     /// the `form_post_bodies` sidecar. `None` for
     /// GET and non-submitting nodes.
     pub raw_form_post_body_len: Option<usize>,
+    /// Encoded length of this node's own submitted
+    /// value when its form submits as POST and the
+    /// node contributes an entry (Dot #114 loop1
+    /// P2); surfaced in the `form_post_field_lens`
+    /// sidecar so policy sizes a typed replacement
+    /// exactly. `None` otherwise.
+    pub raw_form_post_field_len: Option<usize>,
     pub interactive: bool,
     /// Effective disabled state (ADR-0073): own
     /// `disabled`/`aria-disabled`, or a disabled

@@ -3698,6 +3698,7 @@ mod tests {
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
             form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
             link_destinations: Vec::new(),
         };
         let primary = FrameOrigin::Tuple("http://127.0.0.1:49152".to_string());
@@ -4267,6 +4268,7 @@ mod tests {
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
             form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
             link_destinations: Vec::new(),
         };
         let err = snapshot_boxes(&snapshot).expect_err("65 boxes must refuse");
@@ -4374,6 +4376,7 @@ mod tests {
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
             form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
             link_destinations: Vec::new(),
         };
         let boxes = snapshot_boxes(&snapshot).expect("boxes extract");

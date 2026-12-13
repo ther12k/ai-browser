@@ -785,18 +785,25 @@ impl JsRuntime {
                 // and unsupported shapes (no action,
                 // method=dialog, non-urlencoded POST enctype)
                 // report nothing, fail-safe. A submitter
-                // carrying formaction/formmethod/formtarget
-                // overrides likewise submits nothing:
-                // overrides are unsupported and must never
-                // silently submit to the form's own
-                // action/method instead.
+                // carrying any form override (formaction/
+                // formmethod/formenctype/formtarget, the
+                // shared dom_css check) likewise submits
+                // nothing: overrides are unsupported and
+                // must never silently submit to the form's
+                // own action/method/enctype instead
+                // (Dot #114 loop1 P2).
                 if !self.bridge.default_prevented.get() {
                     if let Some(form_id) = form_id {
-                        let submitter_overrides = ["formaction", "formmethod", "formtarget"]
-                            .iter()
-                            .any(|attr| doc.get_attribute(dom_id, attr).is_some());
+                        // Effective submitter: the target
+                        // control, or the default button
+                        // for implicit submission — the
+                        // only submit control serialized,
+                        // and its overrides refuse too.
+                        let submitter = doc.effective_submitter(form_id, dom_id);
+                        let submitter_overrides = doc.has_submitter_overrides(dom_id)
+                            || submitter.is_some_and(|s| doc.has_submitter_overrides(s));
                         if !submitter_overrides {
-                            match doc.form_submission(form_id) {
+                            match doc.form_submission_with_submitter(form_id, submitter) {
                                 Some(submission)
                                     if submission.method == dom_css::FormMethod::Post =>
                                 {

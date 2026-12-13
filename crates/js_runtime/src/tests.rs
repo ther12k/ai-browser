@@ -447,10 +447,14 @@ fn submit_invalid_method_defaults_to_get() {
 #[test]
 fn submit_unsupported_enctype_and_submitter_override_refused() {
     // ADR-0085 fail-safe: multipart POST and a
-    // submitter carrying formaction/formmethod
-    // overrides report no submission at all — never
-    // a wrong-format send, never the form's own
-    // action substituted for the override.
+    // submitter carrying formaction/formmethod/
+    // formenctype overrides report no submission at
+    // all — never a wrong-format send, never the
+    // form's own action/method/enctype substituted
+    // for the override (Dot #114 loop1 P2: a
+    // formenctype="multipart/form-data" submitter on
+    // a default-enctype POST form must not send the
+    // urlencoded body).
     for html in [
         "<html><body><form action=\"/results\" method=\"post\" enctype=\"multipart/form-data\">\
          <input id=\"q\" name=\"q\" value=\"rust\"></form></body></html>",
@@ -458,6 +462,10 @@ fn submit_unsupported_enctype_and_submitter_override_refused() {
          <input id=\"q\" name=\"q\" value=\"rust\" formaction=\"/elsewhere\"></form></body></html>",
         "<html><body><form action=\"/results\">\
          <input id=\"q\" name=\"q\" value=\"rust\" formmethod=\"post\"></form></body></html>",
+        "<html><body><form action=\"/results\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"rust\" formenctype=\"multipart/form-data\"></form></body></html>",
+        "<html><body><form action=\"/results\" method=\"post\">\
+         <button id=\"q\" type=\"submit\" formenctype=\"text/plain\">Go</button></form></body></html>",
     ] {
         let mut doc = doc_with(html);
         let mut js = JsRuntime::new(100_000);
@@ -470,6 +478,45 @@ fn submit_unsupported_enctype_and_submitter_override_refused() {
             .expect("submit dispatch must succeed");
         assert_eq!(report.requested_navigation, None, "{html}");
         assert_eq!(report.requested_form_post, None, "{html}");
+    }
+}
+
+#[test]
+fn submit_dispatch_serializes_only_activated_submitter() {
+    // Dot #114 loop1 P2 (GitHub): dispatch carries
+    // exactly the activated submitter — <button>
+    // and <input type=submit> forms alike.
+    for (html, target_id, expected) in [
+        (
+            "<html><body><form action=\"/save\" method=\"post\">\
+             <input name=\"q\" value=\"1\">\
+             <button type=\"submit\" name=\"intent\" value=\"draft\">Save draft</button>\
+             <button id=\"go\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+             </form></body></html>",
+            "go",
+            "q=1&intent=publish",
+        ),
+        (
+            "<html><body><form action=\"/save\" method=\"post\">\
+             <input name=\"q\" value=\"1\">\
+             <input id=\"go\" type=\"submit\" name=\"intent\" value=\"draft\">\
+             <input type=\"submit\" name=\"intent\" value=\"publish\">\
+             </form></body></html>",
+            "go",
+            "q=1&intent=draft",
+        ),
+    ] {
+        let mut doc = doc_with(html);
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id(target_id)
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("submitter has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        let post = report.requested_form_post.expect("POST reported");
+        assert_eq!(post.body.as_deref(), Some(expected), "{html}");
     }
 }
 

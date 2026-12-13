@@ -214,6 +214,7 @@ struct SnapshotSidecars<'a> {
     readonly_nodes: &'a [AgentNodeId],
     form_actions: &'a [(AgentNodeId, TaintedText)],
     form_post_bodies: &'a [(AgentNodeId, usize)],
+    form_post_field_lens: &'a [(AgentNodeId, usize)],
     link_destinations: &'a [(AgentNodeId, TaintedText)],
 }
 
@@ -341,20 +342,26 @@ impl PolicyEngine {
     /// over the unconfirmed limit confirms as
     /// suspected form-data exfiltration. `typed`
     /// is the `TypeText` payload about to land in
-    /// the submitting field: the sidecar was built
-    /// from the snapshot value, so the final body/
-    /// query is bounded by snapshot + encoded typed
-    /// text (an upper bound both ways, Dot #107
-    /// loop2 P2); the hard cap denies on the proven
-    /// lower bound so `clear_first` replacing a
-    /// large value is not falsely refused — the
-    /// renderer re-checks the exact identity and
-    /// the net client the exact body before sending.
+    /// the submitting field and `post_field_len`
+    /// the encoded length of that field's current
+    /// submitted value (Dot #114 loop1 P2): the
+    /// final body is then exact — clear-first
+    /// replaces precisely the old encoded bytes,
+    /// append extends them — with field names,
+    /// separators, and other fields already counted
+    /// in `post_body_len`. Without a field length
+    /// (legacy snapshot, or a field contributing no
+    /// entry) the proven bounds apply instead: cap
+    /// denies on the lower bound so replacing a
+    /// large value is not falsely refused, and the
+    /// renderer/net client still re-check the exact
+    /// body before sending.
     fn form_submission_gate(
         &self,
         snapshot_url: &str,
         destination: &str,
         post_body_len: Option<usize>,
+        post_field_len: Option<usize>,
         typed: Option<(&str, bool)>,
         reasons: &mut Vec<RiskReason>,
     ) -> Option<PolicyViolation> {
@@ -377,8 +384,24 @@ impl PolicyEngine {
             Some(body_len) => {
                 let typed_len = typed.map_or(0, |(text, _)| form_urlencode_len(text));
                 let clear_first = typed.is_some_and(|(_, clear)| clear);
-                let upper = body_len + typed_len;
-                let lower = if clear_first { typed_len } else { upper };
+                // Exact final body when the typed
+                // field's current encoded length is
+                // known; proven bounds otherwise.
+                let (upper, lower) = match (typed, post_field_len) {
+                    (Some(_), Some(old_len)) => {
+                        let exact = if clear_first {
+                            body_len.saturating_sub(old_len) + typed_len
+                        } else {
+                            body_len + typed_len
+                        };
+                        (exact, exact)
+                    }
+                    _ => {
+                        let upper = body_len + typed_len;
+                        let lower = if clear_first { typed_len } else { upper };
+                        (upper, lower)
+                    }
+                };
                 if lower > ipc_proto::types::MAX_FORM_POST_BODY_BYTES {
                     return Some(PolicyViolation::FormBodyTooLarge {
                         body_len: lower,
@@ -546,6 +569,7 @@ impl PolicyEngine {
                 readonly_nodes: &[],
                 form_actions: &[],
                 form_post_bodies: &[],
+                form_post_field_lens: &[],
                 link_destinations: &[],
             },
         )
@@ -583,6 +607,7 @@ impl PolicyEngine {
                 readonly_nodes: &observed.readonly_nodes,
                 form_actions: &observed.form_actions,
                 form_post_bodies: &observed.form_post_bodies,
+                form_post_field_lens: &observed.form_post_field_lens,
                 link_destinations: &observed.link_destinations,
             },
         )
@@ -600,6 +625,7 @@ impl PolicyEngine {
             readonly_nodes,
             form_actions,
             form_post_bodies,
+            form_post_field_lens,
             link_destinations,
         } = sidecars;
         // ADR-0082/0085 sidecar lookups: the
@@ -617,6 +643,12 @@ impl PolicyEngine {
                 .iter()
                 .find(|(node_id, _)| *node_id == id)
                 .map(|(_, body_len)| *body_len)
+        };
+        let form_post_field_len_for = |id: AgentNodeId| {
+            form_post_field_lens
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .map(|(_, field_len)| *field_len)
         };
         // Dot #107 loop1 P2: the WHOLE href for policy;
         // the snapshot `href` is 512-char-truncated for
@@ -689,6 +721,7 @@ impl PolicyEngine {
                                     &snapshot.url,
                                     action.as_untrusted_str(),
                                     form_post_body_for(node.id),
+                                    form_post_field_len_for(node.id),
                                     None,
                                     &mut reasons,
                                 ) {
@@ -719,6 +752,7 @@ impl PolicyEngine {
                                     &snapshot.url,
                                     action.as_untrusted_str(),
                                     form_post_body_for(node.id),
+                                    form_post_field_len_for(node.id),
                                     None,
                                     &mut reasons,
                                 ) {
@@ -893,6 +927,7 @@ impl PolicyEngine {
                         &snapshot.url,
                         action.as_untrusted_str(),
                         form_post_body_for(node.id),
+                        form_post_field_len_for(node.id),
                         None,
                         &mut reasons,
                     ) {
@@ -913,6 +948,7 @@ impl PolicyEngine {
                             &snapshot.url,
                             action.as_untrusted_str(),
                             form_post_body_for(node.id),
+                            form_post_field_len_for(node.id),
                             Some((text, *clear_first)),
                             &mut reasons,
                         ) {
@@ -1464,6 +1500,7 @@ mod tests {
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
             form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
             link_destinations: Vec::new(),
         }
     }
@@ -1904,6 +1941,7 @@ mod tests {
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
             form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
             link_destinations: Vec::new(),
         }
     }
@@ -2126,6 +2164,80 @@ mod tests {
                 PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge { .. })
             ),
             "typed oversize must hard-deny, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn form_post_typed_body_sized_exactly_at_cap_boundary() {
+        // Dot #114 loop1 P2: with the typed field's
+        // current encoded length in the sidecar, the
+        // 64 KiB cap judges the EXACT final body —
+        // field name, separators, and other fields
+        // counted — at 65,536 vs 65,537, for
+        // clear-first replacement (long value replaced
+        // by a short one is not falsely refused) and
+        // append alike.
+        let max = ipc_proto::types::MAX_FORM_POST_BODY_BYTES;
+        let decide = |body_len: usize, old_len: usize, typed: String, clear_first: bool| {
+            let mut input = node(true, VisibilityState::Visible);
+            input.role = SemanticRole::TextInput { is_password: false };
+            let mut snap = observed_with_post_form(input, "/collect", body_len);
+            snap.form_post_field_lens = vec![(AgentNodeId(1), old_len)];
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            engine.evaluate_action_epochs(
+                epochs(),
+                &AgentAction::TypeText {
+                    node_id: AgentNodeId(1),
+                    text: typed,
+                    clear_first,
+                    press_enter: true,
+                },
+                &snap,
+            )
+        };
+        // Clear-first: body 100 with old value 90, so
+        // 10 bytes of overhead; typed max-10 lands
+        // exactly on the cap and confirms, one more
+        // byte hard-denies with the exact total.
+        assert!(
+            matches!(
+                decide(100, 90, "x".repeat(max - 10), true),
+                PolicyDecision::RequireConfirmation(_)
+            ),
+            "exactly {max} bytes must not hard-deny"
+        );
+        assert_eq!(
+            decide(100, 90, "x".repeat(max - 9), true),
+            PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge {
+                body_len: max + 1,
+                max,
+            })
+        );
+        // Long old value replaced by a short one:
+        // snapshot body is over the cap, final body
+        // is 11 bytes — allowed to confirm.
+        assert!(
+            matches!(
+                decide(70_000, 69_990, "x".to_string(), true),
+                PolicyDecision::RequireConfirmation(_)
+            ),
+            "long-to-short replacement must not hard-deny"
+        );
+        // Append: body grows by exactly the typed
+        // encoded length.
+        assert!(
+            matches!(
+                decide(max - 6, 10, "x".repeat(6), false),
+                PolicyDecision::RequireConfirmation(_)
+            ),
+            "append landing exactly on the cap must not hard-deny"
+        );
+        assert_eq!(
+            decide(max - 6, 10, "x".repeat(7), false),
+            PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge {
+                body_len: max + 1,
+                max,
+            })
         );
     }
 

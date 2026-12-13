@@ -32,13 +32,27 @@ approval granted for different data.
    text/plain, and unknown spellings are fail-safe
    unsupported, never sent in the wrong format.
    `method=dialog` never navigates. Submitter
-   `formaction`/`formmethod`/`formtarget`
-   overrides are unsupported and refused, never
-   silently replaced by the form's own values.
+   `formaction`/`formmethod`/`formenctype`/
+   `formtarget` overrides are unsupported and
+   refused through one shared dom_css check
+   (sidecar extraction and Submit dispatch),
+   never silently replaced by the form's own
+   values (Dot #114 loop1 P2). Only the activated
+   submitter is serialized (effective submitter:
+   the target control, or the default button for
+   implicit submission) — a named Save-draft/
+   Publish pair sends exactly the chosen intent,
+   for `<button>` and `<input type=submit>` alike,
+   and sidecars/fingerprint/dispatch share that
+   entry list.
 2. **Policy gate.** The `form_actions` sidecar now
-   names POST destinations too, and
-   `form_post_bodies` carries the exact encoded
-   body length (values never cross to the shell).
+   names POST destinations too, `form_post_bodies`
+   carries the exact encoded body length, and
+   `form_post_field_lens` the encoded length of
+   the submitting node's own value, so a
+   TypeText+Enter body is sized exactly (clear-
+   first replaces, append extends) against the
+   cap (values never cross to the shell).
    Every submission path (submit click,
    TypeText+Enter, Enter) confirms with
    `RiskReason::FormSubmission` and passes the

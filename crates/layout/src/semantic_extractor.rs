@@ -48,24 +48,29 @@ pub const SYNTHETIC_SCROLL_AGENT_ID_BASE: u32 = 0x8000_0000;
 /// gates the destination and sizes the body that
 /// would be sent, never a prefix or a guess.
 /// Unsupported-enctype POST, `method=dialog`, and
-/// action-less forms expose `(None, None)`: they
-/// never submit. A submitter carrying
-/// `formaction`/`formmethod`/`formtarget`
-/// overrides also exposes nothing: overrides are
-/// unsupported and refused fail-safe in the Submit
-/// dispatch, never silently submitted to the
-/// form's own action/method. Ancestor walk is
-/// bounded by the arena size (cycle-safe).
-fn raw_form_submission(doc: &Document, id: DomNodeId) -> (Option<String>, Option<usize>) {
+/// action-less forms expose all `None`: they never
+/// submit. A submitter carrying any form override
+/// (`formaction`/`formmethod`/`formenctype`/
+/// `formtarget`, the shared dom_css check) also
+/// exposes nothing: overrides are unsupported and
+/// refused fail-safe in the Submit dispatch, never
+/// silently submitted to the form's own
+/// action/method/enctype. The third value is the
+/// encoded length of this node's own submitted
+/// value for POST forms (Dot #114 loop1 P2), so
+/// policy can size a typed replacement exactly.
+/// Ancestor walk is bounded by the arena size
+/// (cycle-safe).
+fn raw_form_submission(
+    doc: &Document,
+    id: DomNodeId,
+) -> (Option<String>, Option<usize>, Option<usize>) {
     let node = doc.get(id);
     let NodeKind::Element { tag, attrs } = &node.kind else {
-        return (None, None);
+        return (None, None, None);
     };
-    if attrs.contains_key("formaction")
-        || attrs.contains_key("formmethod")
-        || attrs.contains_key("formtarget")
-    {
-        return (None, None);
+    if doc.has_submitter_overrides(id) {
+        return (None, None, None);
     }
     let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
     let submits = match tag.as_str() {
@@ -81,27 +86,39 @@ fn raw_form_submission(doc: &Document, id: DomNodeId) -> (Option<String>, Option
         _ => false,
     };
     if !submits {
-        return (None, None);
+        return (None, None, None);
     }
     let mut cursor = node.parent;
     for _ in 0..=doc.nodes.len() {
         let Some(form_id) = cursor else {
-            return (None, None);
+            return (None, None, None);
         };
         let form = doc.get(form_id);
         if matches!(&form.kind, NodeKind::Element { tag, .. } if tag == "form") {
-            return match doc.form_submission(form_id) {
+            // The effective submitter (this control,
+            // or the default button for implicit
+            // submission) is the only submit control
+            // serialized, and its overrides refuse
+            // the whole submission (Dot #114 loop1).
+            let submitter = doc.effective_submitter(form_id, id);
+            if submitter.is_some_and(|s| doc.has_submitter_overrides(s)) {
+                return (None, None, None);
+            }
+            return match doc.form_submission_with_submitter(form_id, submitter) {
                 Some(submission) => {
-                    let body_len = (submission.method == dom_css::FormMethod::Post)
-                        .then_some(submission.body_len);
-                    (Some(submission.destination), body_len)
+                    let is_post = submission.method == dom_css::FormMethod::Post;
+                    let body_len = is_post.then_some(submission.body_len);
+                    let field_len = is_post
+                        .then(|| doc.submitted_value_encoded_len(form_id, id, submitter))
+                        .flatten();
+                    (Some(submission.destination), body_len, field_len)
                 }
-                None => (None, None),
+                None => (None, None, None),
             };
         }
         cursor = form.parent;
     }
-    (None, None)
+    (None, None, None)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1418,7 +1435,8 @@ impl SemanticExtractor {
                     }
                 })
             };
-            let (raw_form_action, raw_form_post_body_len) = raw_form_submission(doc, node.id);
+            let (raw_form_action, raw_form_post_body_len, raw_form_post_field_len) =
+                raw_form_submission(doc, node.id);
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -1461,6 +1479,7 @@ impl SemanticExtractor {
                 raw_href,
                 raw_form_action,
                 raw_form_post_body_len,
+                raw_form_post_field_len,
                 interactive,
                 disabled,
                 readonly: doc.is_readonly(node.id),
@@ -2408,6 +2427,48 @@ mod tests {
             body_lens,
             vec![None, None, None, None, None, None, Some(0), None],
             "only the POST submitter carries a body length"
+        );
+    }
+
+    #[test]
+    fn formenctype_override_exposes_nothing_and_post_field_len_exact() {
+        // Dot #114 loop1 P2: a submitter carrying
+        // formenctype exposes no destination/body
+        // (policy must never approve the form's own
+        // enctype in its place), and a POST field
+        // exposes the encoded length of its own
+        // submitted value so policy sizes a typed
+        // replacement exactly.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test/page",
+            "<form action=\"/post\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"a b\" aria-label=\"Query\">\
+             <button type=\"submit\">Send</button>\
+             <button type=\"submit\" formenctype=\"multipart/form-data\">Upload</button>\
+             </form>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let exposed: Vec<(Option<&str>, Option<usize>, Option<usize>)> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| {
+                (
+                    b.raw_form_action.as_deref(),
+                    b.raw_form_post_body_len,
+                    b.raw_form_post_field_len,
+                )
+            })
+            .collect();
+        assert_eq!(
+            exposed,
+            vec![
+                // q=a+b: body 5, own value "a+b" is 3.
+                (Some("/post"), Some(5), Some(3)),
+                (Some("/post"), Some(5), None),
+                (None, None, None),
+            ],
+            "interactive boxes in document order"
         );
     }
 }

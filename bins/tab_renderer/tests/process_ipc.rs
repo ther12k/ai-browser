@@ -7740,3 +7740,107 @@ async fn form_post_exact_body_submit_handler_mutation_refused_get_regression() {
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (Dot #114 loop1 P2): a submit button
+/// carrying `formenctype="multipart/form-data"` on
+/// a default-enctype POST form produces NO network
+/// request — the unsupported override is refused
+/// fail-safe, never sent as the form's urlencoded
+/// body — and the document is preserved.
+#[tokio::test]
+async fn formenctype_override_submit_produces_no_network_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let server = {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    let mut parts = request.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    seen.lock().expect("seen lock").push((method, path.clone()));
+                    let html = "<!DOCTYPE html><html><head><title>Form</title></head><body>\
+                         <form action=\"/echo\" method=\"post\">\
+                         <input name=\"q\" value=\"rust\" aria-label=\"Query\" style=\"width:200px; height:36px\">\
+                         <button type=\"submit\" formenctype=\"multipart/form-data\" style=\"width:200px; height:36px\">Upload</button>\
+                         </form></body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("formenctype_override").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/form"))
+        .await
+        .expect("navigate form");
+    // The override submitter exposes no form
+    // destination to policy.
+    let upload = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str() == "Upload")
+        .unwrap_or_else(|| panic!("Upload node in snapshot: {:?}", snap.nodes))
+        .id;
+    assert!(
+        snap.form_actions.iter().all(|(id, _)| *id != upload),
+        "formenctype submitter must expose no form action: {:?}",
+        snap.form_actions
+    );
+    let after = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: upload,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click itself is accepted, submission refused");
+    assert!(
+        after.url.ends_with("/form"),
+        "document preserved: {}",
+        after.url
+    );
+    {
+        let seen = seen.lock().expect("seen lock");
+        assert!(
+            seen.iter()
+                .all(|(method, path)| method == "GET" && path == "/form"),
+            "no submission request may be sent: {seen:?}"
+        );
+    }
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

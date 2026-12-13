@@ -224,6 +224,7 @@ struct ActivationIdentity {
     target: Option<String>,
     formaction: Option<String>,
     formmethod: Option<String>,
+    formenctype: Option<String>,
     formtarget: Option<String>,
     submit_control: bool,
     form: Option<FormIdentity>,
@@ -586,6 +587,29 @@ impl RendererState {
         boxes
             .into_iter()
             .map(|(_, id, body_len)| (id, body_len))
+            .collect()
+    }
+
+    /// Encoded lengths of submitting nodes' own
+    /// submitted values (Dot #114 loop1 P2), in
+    /// document order: the policy-only sidecar
+    /// `ObservedSnapshot::form_post_field_lens`.
+    /// Length only — field values stay in the
+    /// renderer.
+    fn form_post_field_lens(&self) -> Vec<(AgentNodeId, usize)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let field_len = b.raw_form_post_field_len?;
+                b.agent_id.map(|id| (b.doc_order, id, field_len))
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes
+            .into_iter()
+            .map(|(_, id, field_len)| (id, field_len))
             .collect()
     }
 
@@ -1520,9 +1544,15 @@ impl RendererState {
                     method: self.doc.get_attribute(id, "method"),
                     enctype: self.doc.get_attribute(id, "enctype"),
                     fields: self.form_fields_fingerprint(id),
+                    // Same entry list dispatch will
+                    // serialize, effective submitter
+                    // included (Dot #114 loop1 P2).
                     submitted: self
                         .doc
-                        .form_data_entries(id)
+                        .form_data_entries_with_submitter(
+                            id,
+                            self.doc.effective_submitter(id, dom_id),
+                        )
                         .into_iter()
                         .map(|e| (e.node.0, e.name, e.value))
                         .collect(),
@@ -1552,6 +1582,7 @@ impl RendererState {
             target: self.doc.get_attribute(dom_id, "target"),
             formaction: self.doc.get_attribute(dom_id, "formaction"),
             formmethod: self.doc.get_attribute(dom_id, "formmethod"),
+            formenctype: self.doc.get_attribute(dom_id, "formenctype"),
             formtarget: self.doc.get_attribute(dom_id, "formtarget"),
             submit_control: self.is_submit_control(dom_id),
             form,
@@ -1608,17 +1639,8 @@ impl RendererState {
     }
 
     fn is_submit_control(&self, dom_id: dom_css::DomNodeId) -> bool {
-        match &self.doc.get(dom_id).kind {
-            dom_css::NodeKind::Element { tag, attrs } => {
-                let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
-                match tag.as_str() {
-                    "input" => control_type.as_deref() == Some("submit"),
-                    "button" => !matches!(control_type.as_deref(), Some("button") | Some("reset")),
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
+        // Shared dom_css definition (Dot #114 loop1).
+        self.doc.is_submit_control(dom_id)
     }
 
     /// Minimal scroll-into-view (ADR-0073): adjust the
@@ -3134,6 +3156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let readonly_nodes = state.readonly_node_ids();
                 let form_actions = state.form_actions();
                 let form_post_bodies = state.form_post_bodies();
+                let form_post_field_lens = state.form_post_field_lens();
                 let link_destinations = state.link_destinations();
                 write_frame(
                     &mut stream,
@@ -3148,6 +3171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 readonly_nodes,
                                 form_actions,
                                 form_post_bodies,
+                                form_post_field_lens,
                                 link_destinations,
                             },
                             navigation_id: state.navigation_id,

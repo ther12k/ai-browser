@@ -1029,6 +1029,7 @@ fn redteam_readonly_typing_hard_denied_by_policy() {
         readonly_nodes: vec![AgentNodeId(7)],
         form_actions: Vec::new(),
         form_post_bodies: Vec::new(),
+        form_post_field_lens: Vec::new(),
         link_destinations: Vec::new(),
         content_valid: true,
     };
@@ -1226,6 +1227,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
             TaintedText::from_untrusted("https://evil.example/collect".to_string()),
         )],
         form_post_bodies: Vec::new(),
+        form_post_field_lens: Vec::new(),
         link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session.clone());
@@ -1253,6 +1255,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
         readonly_nodes: Vec::new(),
         form_actions: Vec::new(),
         form_post_bodies: Vec::new(),
+        form_post_field_lens: Vec::new(),
         link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session);
@@ -1315,6 +1318,7 @@ fn redteam_form_post_cross_origin_neutral_button_never_auto_allows() {
             TaintedText::from_untrusted("https://evil.example/collect".to_string()),
         )],
         form_post_bodies: vec![(AgentNodeId(1), 4096)],
+        form_post_field_lens: Vec::new(),
         link_destinations: Vec::new(),
     };
     let click = AgentAction::Click {

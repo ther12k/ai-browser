@@ -2394,3 +2394,53 @@ fn form_submission_oversize_post_body_withheld_with_exact_len() {
         "q= plus the value, exact"
     );
 }
+
+#[test]
+fn form_post_serializes_only_activated_submitter_both_markup_forms() {
+    // Dot #114 loop1 P2 (GitHub): a named
+    // Save-draft/Publish pair sends exactly the
+    // activated submitter's intent — <button> and
+    // <input type=submit> alike — never neither,
+    // never both. Implicit submission carries the
+    // default (first) button.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"buttons\" action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button id=\"draft\" type=\"submit\" name=\"intent\" value=\"draft\">Save draft</button>\
+         <button id=\"publish\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form>\
+         <form id=\"inputs\" action=\"/save\" method=\"post\">\
+         <input name=\"q\" value=\"1\">\
+         <input id=\"draft2\" type=\"submit\" name=\"intent\" value=\"draft\">\
+         <input id=\"publish2\" type=\"submit\" name=\"intent\" value=\"publish\">\
+         </form></body></html>",
+    );
+    let body = |form: &str, target: &str| {
+        let form_id = doc.get_element_by_id(form).expect("form");
+        let target_id = doc.get_element_by_id(target).expect("target");
+        let submitter = doc.effective_submitter(form_id, target_id);
+        doc.form_submission_with_submitter(form_id, submitter)
+            .expect("POST submission")
+            .body
+            .expect("body within cap")
+    };
+    assert_eq!(body("buttons", "draft"), "q=1&intent=draft");
+    assert_eq!(body("buttons", "publish"), "q=1&intent=publish");
+    assert_eq!(body("inputs", "draft2"), "q=1&intent=draft");
+    assert_eq!(body("inputs", "publish2"), "q=1&intent=publish");
+    // Implicit submission from the text field
+    // activates the default button (first submit
+    // control), per HTML.
+    assert_eq!(body("buttons", "q"), "q=1&intent=draft");
+    // No submitter: no submit control is successful.
+    let form_id = doc.get_element_by_id("inputs").expect("form");
+    assert_eq!(
+        doc.form_submission(form_id)
+            .expect("POST submission")
+            .body
+            .as_deref(),
+        Some("q=1")
+    );
+}
