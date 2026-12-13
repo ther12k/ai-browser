@@ -1,6 +1,6 @@
 # ADR-0071: Box-sizing bridge locked + structural layout-box oracle vs Chromium
 
-Status: accepted (step 2 of the Gemini sequence, PR #86 scope)
+Status: accepted (step 2 of the Gemini sequence, PR #87 scope)
 Date: 2026-12-13
 
 ## Context
@@ -111,23 +111,29 @@ interaction with authored padding/border under
    (CI, all 14 fixtures) makes a missing/failing
    Chromium exit non-zero with the reason named. Without
    it, a missing binary is an explicit `SKIPPED` with
-   `oracle: "skipped"` in the scorecard and exit 0; a
+   `oracle: "skipped"` in the scorecard, final verdict
+   `SKIPPED` and exit 3 — never a final PASS; a
    present-but-failing Chromium is an error either way.
    The golden 4px geometry tolerance is unchanged; the
    two gates have different purposes.
 
-8. **Fixture determinism edits.** Where marked geometry
-   depended on font metrics or UA control padding, the
-   fixture now states it explicitly (explicit heights,
-   `line-height`, form controls `display:block` with
-   `padding:0; border:0` — UA control padding/border is
-   the form-controls step's subject, not this one's).
-   Golden baselines were promoted only for the seven
-   fixtures whose geometry intentionally changed, after
-   reviewing the arithmetic; fixtures that only gained
-   `data-oracle` attributes have byte-identical
-   baselines, which also proves `oracle_id` does not
-   leak into snapshot or raster.
+8. **Fixture determinism edits live in oracle copies.**
+   Where marked geometry depended on font metrics or UA
+   control padding, the determinism-edited copy under
+   `tests/golden/fixtures/oracle/` states it explicitly
+   (explicit heights, `line-height`, form controls
+   `display:block` with `padding:0; border:0` — UA
+   control padding/border is the form-controls step's
+   subject, not this one's). The golden fixtures keep
+   their original scenarios and baselines: regenerating
+   a golden baseline still protects the original
+   scenario, never the oracle-edited one (Dot P2 fix
+   loop). Registry completeness is enforced at runtime:
+   every golden fixture is registered or excluded with
+   a reason, and oracle copies match the registry
+   exactly. Chromium output caps are enforced while
+   reading, one deadline covers exit/drain/join, and
+   cleanup kills the whole process group.
 
 ## Consequences
 

@@ -11,7 +11,8 @@ move to a release section when merged via PR.
   `to_taffy_style` is the only element-style path
   (initial `content-box` pinned by tests); the
   anonymous line container's `BorderBox` is proven
-  inert (no size/padding/border, pinned by tests); the
+  inert (no size/padding/border/margin, pinned by
+  tests); the
   empty-leaf `120x36` override is a CSS width/height
   value, so `content-box` adds authored padding/border
   and `border-box` does not. Fixtures mark elements
@@ -30,10 +31,17 @@ move to a release section when merged via PR.
   calibration for `--headless=new` window-vs-viewport
   inset. CI requires the oracle over all 14 fixtures
   (`AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1`, fail-closed);
-  locally a missing Chromium is an explicit `SKIPPED`.
+  locally a missing Chromium is verdict `SKIPPED`
+  (exit 3, never a final PASS). Oracle determinism
+  edits live in separate copies under
+  `tests/golden/fixtures/oracle/`; golden fixtures keep
+  their original scenarios/baselines, registry
+  completeness is enforced, Chromium output caps are
+  enforced while reading with one deadline covering
+  exit/drain/join and process-group cleanup.
   First real run: 14/14 pass, worst-case delta 0.75px,
-  mean 0.0034px, 0 exceptions. 23 new tests;
-  workspace 468 -> 491 tests.
+  mean 0.0034px, 0 exceptions. 29 new tests;
+  workspace 468 -> 497 tests.
 - ScrollClip-aware hit-testing + `LayoutPaintEpoch`
   (PR6, ADR-0070): layout/paint epoch advances on every
   scroll/resize/reflow commit while `DomEpoch` advances
