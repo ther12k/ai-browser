@@ -660,10 +660,97 @@ fn file_url(path: &Path) -> String {
     out
 }
 
+/// Liveness of a process / process group probed with
+/// `kill -0`. A failed probe is NOT proof of death:
+/// only an explicit ESRCH ("No such process") means
+/// gone; EPERM or any other failure is `Unknown` and
+/// must fail closed, never read as "already cleaned up"
+/// (Dot PR #95 P3).
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Liveness {
+    Alive,
+    Gone,
+    Unknown(String),
+}
+
+#[cfg(unix)]
+fn classify_kill_zero(success: bool, stderr: &str) -> Liveness {
+    if success {
+        Liveness::Alive
+    } else if stderr.contains("No such process") {
+        Liveness::Gone
+    } else {
+        Liveness::Unknown(stderr.trim().to_string())
+    }
+}
+
+/// Probe `target` (a pid, or `-pgid` for a whole group).
+#[cfg(unix)]
+fn probe_liveness(target: &str) -> Liveness {
+    match std::process::Command::new("kill")
+        .args(["-0", "--", target])
+        .output()
+    {
+        Ok(out) => classify_kill_zero(out.status.success(), &String::from_utf8_lossy(&out.stderr)),
+        Err(err) => Liveness::Unknown(format!("kill -0 spawn failed: {err}")),
+    }
+}
+
+/// Bounded verification that the whole group is dead.
+/// Reporting cleanup success without this check is a
+/// false success (Dot PR #95 P2-01): `kill` succeeding
+/// only proves the signal was sent.
+#[cfg(unix)]
+fn verify_process_group_gone(pgid: u32, timeout: std::time::Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match probe_liveness(&format!("-{pgid}")) {
+            Liveness::Gone => return Ok(()),
+            Liveness::Unknown(why) => {
+                return Err(format!(
+                    "chromium oracle cannot verify process group {pgid} is gone: {why}"
+                ));
+            }
+            Liveness::Alive => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "chromium oracle process group {pgid} still alive after cleanup"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Reap the leader with a bounded wait; an unreaped
+/// leader (or a wait error) is a cleanup failure, not
+/// a silent pass.
+fn reap_leader(child: &mut std::process::Child) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                return Err("chromium oracle leader not reaped after cleanup".into());
+            }
+            Err(err) => {
+                return Err(format!("chromium oracle leader reap failed: {err}"));
+            }
+        }
+    }
+}
+
 /// Kill the child's whole process group (Chromium spawns
 /// descendants that can hold the pipes open after the
-/// leader exits). Fail-closed: a failed group kill is an
-/// error, never a silent leak.
+/// leader exits), reap the leader, then VERIFY the group
+/// is actually gone. Fail-closed throughout: a failed
+/// kill, an unreaped leader, or an unverifiable group is
+/// an error, never a silent leak or a false success.
 #[cfg(unix)]
 fn kill_process_group(child: &mut std::process::Child) -> Result<(), String> {
     let pgid = child.id();
@@ -672,30 +759,38 @@ fn kill_process_group(child: &mut std::process::Child) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => {
-            // Group may already be gone (leader reaped and
-            // no descendants); only accept that when the
-            // leader itself is confirmed exited.
-            match child.try_wait() {
-                Ok(Some(_)) => Ok(()),
-                _ => {
-                    let _ = child.kill();
-                    Err(format!(
-                        "chromium oracle could not kill process group {pgid}"
-                    ))
-                }
-            }
+    let kill_sent = matches!(status, Ok(s) if s.success());
+    // Reap first: an unreaped zombie leader still answers
+    // kill -0, so group verification must follow the reap.
+    let reap_result = reap_leader(child);
+    // Whether or not the signal landed, the group must be
+    // verified gone. (If it was already gone, the kill
+    // fails with ESRCH and verification passes honestly;
+    // a live descendant behind a dead leader fails here.)
+    let verify_result = verify_process_group_gone(pgid, std::time::Duration::from_secs(5));
+    match (kill_sent, reap_result, verify_result) {
+        (_, Ok(()), Ok(())) => Ok(()),
+        (_, Err(err), _) | (_, _, Err(err)) => {
+            let _ = child.kill();
+            Err(err)
         }
     }
 }
 
 #[cfg(not(unix))]
 fn kill_process_group(child: &mut std::process::Child) -> Result<(), String> {
-    child
-        .kill()
-        .map_err(|err| format!("chromium oracle kill failed: {err}"))
+    // Already-exited is fine; anything else must die and
+    // be reaped before cleanup may report success.
+    match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            child
+                .kill()
+                .map_err(|err| format!("chromium oracle kill failed: {err}"))?;
+            reap_leader(child)
+        }
+        Err(err) => Err(format!("chromium oracle wait failed: {err}")),
+    }
 }
 
 /// Drain one pipe with a hard cap enforced *while*
@@ -831,17 +926,8 @@ fn run_chromium_with_limits(
     // wait, and confirm both reader threads finished
     // (bounded) so cleanup itself cannot hang. A cleanup
     // failure is fail-closed even when the run succeeded.
+    // Includes bounded leader reap + verified group death.
     let kill_result = kill_process_group(&mut child);
-    let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < reap_deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => break,
-        }
-    }
     let mut reader_result: Result<(), String> = Ok(());
     if stdout.is_none() {
         match stdout_rx.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -1487,23 +1573,21 @@ mod tests {
         assert!(err.contains("exceeds"), "{err}");
     }
 
-    /// True once `pid` no longer exists (bounded wait,
-    /// no fixed sleep). `/proc` only exists on Linux;
-    /// other Unixes probe with `kill -0`.
+    /// True once `pid` is verified gone (bounded wait, no
+    /// fixed sleep). `/proc` only exists on Linux; other
+    /// Unixes probe with `kill -0`. A failed probe is not
+    /// proof of death (Dot PR #95 P3): only ESRCH /
+    /// NotFound counts as gone; EPERM etc. keep waiting
+    /// and ultimately report not-gone.
     #[cfg(unix)]
     fn wait_until_process_gone(pid: u32) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             #[cfg(target_os = "linux")]
-            let exists = Path::new(&format!("/proc/{pid}")).exists();
+            let gone = matches!(Path::new(&format!("/proc/{pid}")).try_exists(), Ok(false));
             #[cfg(not(target_os = "linux"))]
-            let exists = std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !exists {
+            let gone = probe_liveness(&pid.to_string()) == Liveness::Gone;
+            if gone {
                 return true;
             }
             if std::time::Instant::now() >= deadline {
@@ -1511,6 +1595,52 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_zero_failure_is_not_proof_of_death() {
+        // Dot PR #95 P3: only ESRCH means gone; a
+        // permission failure must not read as cleaned up.
+        assert_eq!(classify_kill_zero(true, ""), Liveness::Alive);
+        assert_eq!(
+            classify_kill_zero(false, "kill: (123) - No such process"),
+            Liveness::Gone
+        );
+        assert!(matches!(
+            classify_kill_zero(false, "kill: (1) - Operation not permitted"),
+            Liveness::Unknown(_)
+        ));
+        assert!(matches!(
+            classify_kill_zero(false, ""),
+            Liveness::Unknown(_)
+        ));
+        // pid 1 exists; whether the probe succeeds (root)
+        // or is refused (EPERM), it is never "gone".
+        assert_ne!(probe_liveness("1"), Liveness::Gone);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_process_group_gone_fails_closed_while_alive() {
+        // Dot PR #95 P2-01: cleanup may not report success
+        // while the group lives — verification must error,
+        // then pass once the group is actually killed.
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleeper");
+        let pgid = child.id();
+        let err = verify_process_group_gone(pgid, std::time::Duration::from_millis(200))
+            .expect_err("live group must not verify as gone");
+        assert!(err.contains("still alive"), "{err}");
+        kill_process_group(&mut child).expect("kill + reap + verify");
+        verify_process_group_gone(pgid, std::time::Duration::from_secs(5))
+            .expect("group verified gone after cleanup");
     }
 
     #[cfg(unix)]

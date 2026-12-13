@@ -1552,55 +1552,100 @@ mod tests {
 
     #[test]
     fn form_control_clipping_holds_in_rasterized_pixels() {
-        // Gemini slice 2: #89 proved the PushClip op;
-        // this proves the rasterizer honours it — no
-        // glyph pixel may land right of either control,
-        // while glyphs still paint inside the content box.
-        let doc = focused_doc(
-            "<div><input id=\"f\" type=\"text\" size=\"5\" value=\"WWWWWWWWWW\"></div>\
-             <div><input type=\"submit\" value=\"WWWWWWWWWW\" style=\"width:60px\"></div>",
-            "f",
-        );
-        let tree = SemanticExtractor::layout_document(&doc, viewport());
-        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
-        let mut backend = CpuRasterBackend::new().expect("backend");
-        let frame = backend
-            .rasterize(
-                &list,
-                RasterTarget {
-                    width: 400,
-                    height: 200,
-                    scale: 1.0,
-                },
-            )
-            .expect("raster");
-        let dark = |x: u32, y: u32| {
-            let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
-            frame.pixels[off] < 100
-        };
-        let controls: Vec<_> = tree
-            .boxes
-            .iter()
-            .filter(|b| {
-                matches!(b.role, Some(SemanticRole::TextInput { .. })) || b.control_label.is_some()
-            })
-            .collect();
-        assert_eq!(controls.len(), 2, "input + submit boxes");
-        for control in controls {
-            let right = (control.border_box.x + control.border_box.width).ceil() as u32;
-            let top = control.border_box.y.floor().max(0.0) as u32;
-            let bottom = (control.border_box.y + control.border_box.height).ceil() as u32;
+        // Gemini slice 2 + Dot PR #95 P2-02: #89 proved
+        // the PushClip op; this proves the rasterizer
+        // honours it on ALL FOUR sides — no glyph pixel
+        // may land outside the border box (left, right,
+        // top, or bottom), while glyphs still paint
+        // inside the content box. Each control sits inset
+        // from every frame edge so every side is
+        // observable, and each value would spill without
+        // the clip (over-wide value/label, overflowing
+        // textarea lines).
+        let cases = [
+            (
+                "text input",
+                "<div style=\"margin:60px\"><input id=\"f\" type=\"text\" size=\"5\" \
+                 value=\"WWWWWWWWWW\" style=\"font-size:32px\"></div>",
+            ),
+            (
+                "submit label",
+                "<div style=\"margin:60px\"><input type=\"submit\" \
+                 value=\"WWWWWWWWWW\" style=\"width:60px;font-size:32px\"></div>",
+            ),
+            (
+                "textarea",
+                "<div style=\"margin:60px\"><textarea rows=\"2\" \
+                 style=\"width:60px;height:30px\">WWWWWWWW\nWWWWWWWW\n\
+                 WWWWWWWW\nWWWWWWWW\nWWWWWWWW</textarea></div>",
+            ),
+        ];
+        for (name, html) in cases {
+            let doc = if html.contains("id=\"f\"") {
+                focused_doc(html, "f")
+            } else {
+                dom_css::Document::parse_simple_html("https://example.test", html)
+            };
+            let tree = SemanticExtractor::layout_document(&doc, viewport());
+            let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+            let mut backend = CpuRasterBackend::new().expect("backend");
+            let frame = backend
+                .rasterize(
+                    &list,
+                    RasterTarget {
+                        width: 400,
+                        height: 300,
+                        scale: 1.0,
+                    },
+                )
+                .expect("raster");
+            let dark = |x: u32, y: u32| {
+                let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+                frame.pixels[off] < 100
+            };
+            let control = tree
+                .boxes
+                .iter()
+                .find(|b| {
+                    matches!(
+                        b.role,
+                        Some(SemanticRole::TextInput { .. } | SemanticRole::TextArea)
+                    ) || b.control_label.is_some()
+                })
+                .unwrap_or_else(|| panic!("{name} control box"));
+            let bb = control.border_box;
+            // Inset from every edge: all four sides have
+            // observable pixels beyond the border box.
             assert!(
-                (right + 1..400).all(|x| (top..bottom).all(|y| !dark(x, y))),
-                "no glyph pixel right of control ending at x={right}"
+                bb.x > 10.0 && bb.y > 10.0 && bb.x + bb.width < 390.0 && bb.y + bb.height < 290.0,
+                "{name} inset for four-side check: {bb:?}"
             );
-            let cx0 = control.content_box.x.floor().max(0.0) as u32;
-            let cx1 = (control.content_box.x + control.content_box.width).ceil() as u32;
-            let cy0 = control.content_box.y.floor().max(0.0) as u32;
-            let cy1 = (control.content_box.y + control.content_box.height).ceil() as u32;
+            // 1px tolerance for the border itself / AA.
+            let (x0, y0) = (
+                (bb.x.floor() as i64 - 1).max(0) as u32,
+                (bb.y.floor() as i64 - 1).max(0) as u32,
+            );
+            let (x1, y1) = (
+                ((bb.x + bb.width).ceil() as u32 + 1).min(400),
+                ((bb.y + bb.height).ceil() as u32 + 1).min(300),
+            );
+            for (side, escaped) in [
+                ("left", (0..x0).any(|x| (0..300).any(|y| dark(x, y)))),
+                ("right", (x1..400).any(|x| (0..300).any(|y| dark(x, y)))),
+                ("top", (0..y0).any(|y| (0..400).any(|x| dark(x, y)))),
+                ("bottom", (y1..300).any(|y| (0..400).any(|x| dark(x, y)))),
+            ] {
+                assert!(!escaped, "{name}: glyph pixel escaped {side} of {bb:?}");
+            }
+            let cb = control.content_box;
+            let (cx0, cy0) = (cb.x.floor().max(0.0) as u32, cb.y.floor().max(0.0) as u32);
+            let (cx1, cy1) = (
+                (cb.x + cb.width).ceil() as u32,
+                (cb.y + cb.height).ceil() as u32,
+            );
             assert!(
                 (cx0..cx1).any(|x| (cy0..cy1).any(|y| dark(x, y))),
-                "glyphs still paint inside the content box"
+                "{name}: glyphs still paint inside the content box"
             );
         }
     }
