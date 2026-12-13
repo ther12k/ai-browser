@@ -5,6 +5,22 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Changed
+- Epoch/diff identity binding + focus-lifecycle
+  revalidation (ADR-0075, Gemini sequence step #91):
+  `NavigationId` per committed navigation rides beside
+  the pinned snapshot shapes in IPC; the diff ring
+  stores layout epoch, navigation, and readonly ids per
+  commit, so layout-only advances diff against the exact
+  base pair, readonly-only mutations surface as updated
+  nodes, and a diff base from a previous navigation
+  (including same-URL reload) is refused with
+  `DiffError::NavigationChanged`. The subagent frames a
+  diff only when pair + navigation match the presented
+  observation. A blur handler that invalidates the next
+  focus target now stops the focus event itself via
+  intermediate revalidation. Tests 587 -> 591.
+
 ### Added
 - Sanitized offline corpus + scripted headless
   benchmark (step 5, ADR-0074): eight fictional
