@@ -8,7 +8,7 @@ use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
-    IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell, ScrollAlignment,
+    IpcEnvelope, MouseButton, NavigationGate, ProvenancedCapture, RendererToShell, ScrollAlignment,
     ShellToRenderer,
 };
 use ipc_proto::types::{
@@ -236,6 +236,11 @@ struct FocusValidation<'a> {
 struct RendererState {
     tab_id: TabId,
     net: TabNetworkClient,
+    /// Latest shell-issued redirect gate (ADR-0084):
+    /// updated by every navigation-capable IPC
+    /// message, applied to every fetch navigate_to
+    /// makes (including JS/human-triggered ones).
+    navigation_gate: NavigationGate,
     doc: Document,
     layout_tree: LayoutTree,
     extractor: SemanticExtractor,
@@ -399,6 +404,7 @@ impl RendererState {
         Self {
             tab_id,
             net,
+            navigation_gate: NavigationGate::same_origin_only(),
             doc,
             layout_tree,
             extractor,
@@ -639,7 +645,11 @@ impl RendererState {
         response_id: Option<RequestId>,
         mode: HistoryMode,
     ) -> Option<DomEpoch> {
-        let resp = self.net.fetch_document(url).await.ok()?;
+        let resp = self
+            .net
+            .fetch_document_gated(url, &self.navigation_gate.clone())
+            .await
+            .ok()?;
         if let Some(preview) = resp.json_api_preview {
             let _ = write_frame(
                 stream,
@@ -2866,7 +2876,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state.commit_layout(false);
                 state.push_layout_epoch_advanced(&mut stream).await;
             }
-            ShellToRenderer::Navigate { url } => {
+            ShellToRenderer::Navigate { url, gate } => {
+                state.navigation_gate = gate;
                 // ADR-0082: a failed fetch answers the
                 // RPC explicitly (NavigationFailed)
                 // instead of leaving the caller hanging
@@ -3065,7 +3076,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 expected_epoch,
                 expected_layout_epoch,
                 action,
+                gate,
             } => {
+                state.navigation_gate = gate;
                 let result = state
                     .execute_action(
                         &mut stream,
@@ -3201,7 +3214,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     HumanOutcome::Nothing => {}
                 }
             }
-            ShellToRenderer::GoBack { expected_target } => {
+            ShellToRenderer::GoBack {
+                expected_target,
+                gate,
+            } => {
+                state.navigation_gate = gate;
                 // ADR-0082 TOCTOU guard: policy approved
                 // the peeked target; if history changed
                 // since the peek, refuse to move and
@@ -3266,7 +3283,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::GoForward { expected_target } => {
+            ShellToRenderer::GoForward {
+                expected_target,
+                gate,
+            } => {
+                state.navigation_gate = gate;
                 // ADR-0082 TOCTOU guard, mirror of GoBack.
                 if state.nav_history.peek_forward().map(str::to_string) != expected_target {
                     state
@@ -3323,7 +3344,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bypass_cache: _,
                 expected_url,
                 expected_navigation,
+                gate,
             } => {
+                state.navigation_gate = gate;
                 // Re-fetch the displayed document without pushing a
                 // new history entry (Traverse): the JS context is
                 // reset and inline scripts re-run inside

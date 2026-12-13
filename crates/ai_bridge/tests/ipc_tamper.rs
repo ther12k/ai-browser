@@ -17,7 +17,7 @@
 
 use ai_bridge::framing::NonceFramer;
 use ipc_proto::framing::{read_frame, write_frame, FramingError, MAX_FRAME_BYTES};
-use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, ShellToRenderer};
+use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, NavigationGate, ShellToRenderer};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot,
     TabId, TaintedText, VisibilityState,
@@ -34,6 +34,7 @@ fn sample_envelope() -> IpcEnvelope<ShellToRenderer> {
                 node_id: AgentNodeId(42),
                 button: MouseButton::Left,
             },
+            gate: NavigationGate::same_origin_only(),
         },
     }
 }

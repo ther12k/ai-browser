@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use ipc_proto::messages::NavigationGate;
 use ipc_proto::types::TaintedText;
 use tokio::sync::Mutex;
 use url::Url;
@@ -21,6 +22,12 @@ pub enum NetError {
     OriginNotAllowed,
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    /// A redirect hop was refused by the navigation
+    /// gate (ADR-0084) or the hop bound was exceeded.
+    /// No URL rides this error: hop targets are
+    /// page/server-controlled text.
+    #[error("redirect hop refused by navigation gate")]
+    RedirectRefused,
 }
 
 #[derive(Debug, Clone)]
@@ -118,25 +125,17 @@ impl TabNetworkClient {
     }
 
     fn build(user_agent: &str, allowed_origin: Option<String>) -> Result<Self, NetError> {
+        // Redirects are followed manually in
+        // fetch_document_gated so every hop can be
+        // re-validated against the navigation gate
+        // (ADR-0084); reqwest must never follow one
+        // itself, in restricted or normal sessions.
         let mut builder = reqwest::Client::builder()
             .user_agent(user_agent)
-            .timeout(Duration::from_secs(20));
-        if let Some(allowed) = &allowed_origin {
-            let allowed = allowed.clone();
-            builder = builder
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                    if attempt.previous().len() >= 5 {
-                        attempt.error("too many redirects")
-                    } else if attempt.url().origin().ascii_serialization() == allowed
-                        && attempt.url().username().is_empty()
-                        && attempt.url().password().is_none()
-                    {
-                        attempt.follow()
-                    } else {
-                        attempt.error("redirect leaves the allowed fixture origin")
-                    }
-                }));
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none());
+        if allowed_origin.is_some() {
+            builder = builder.no_proxy();
         }
         let http = builder.build()?;
         Ok(Self {
@@ -170,8 +169,78 @@ impl TabNetworkClient {
         self.in_flight.load(Ordering::SeqCst)
     }
 
+    /// Maximum redirect hops followed for one
+    /// document fetch (ADR-0084). The restricted
+    /// corpus client already used 5; normal sessions
+    /// now share the same bound instead of reqwest's
+    /// silent default of 10.
+    pub const MAX_REDIRECT_HOPS: usize = 5;
+
+    /// Validate one redirect hop against the gate
+    /// (ADR-0084). `initial_origin` is the origin of
+    /// the policy-approved destination that started
+    /// the chain; hops may stay there or land on an
+    /// approved origin, never on a blocked one.
+    fn check_redirect_hop(
+        &self,
+        gate: &NavigationGate,
+        initial_origin: &str,
+        hop: &Url,
+    ) -> Result<(), NetError> {
+        if !matches!(hop.scheme(), "http" | "https")
+            || !hop.username().is_empty()
+            || hop.password().is_some()
+        {
+            return Err(NetError::RedirectRefused);
+        }
+        // Restricted client guard applies to every hop
+        // exactly as to the initial URL.
+        self.check_allowed(hop)
+            .map_err(|_| NetError::RedirectRefused)?;
+        let origin = hop.origin().ascii_serialization();
+        if gate.blocked_origins.contains(&origin) {
+            return Err(NetError::RedirectRefused);
+        }
+        if let Some(restricted) = &gate.restricted_origin {
+            if origin != *restricted {
+                return Err(NetError::RedirectRefused);
+            }
+        }
+        if origin != initial_origin && !gate.approved_origins.contains(&origin) {
+            return Err(NetError::RedirectRefused);
+        }
+        // Long-query exfiltration: a hop leaving the
+        // origin the navigation started from may not
+        // carry an unconfirmed long query, even when
+        // the hop origin itself is approved.
+        let cross_from = gate.from_origin.as_deref() != Some(origin.as_str());
+        if cross_from {
+            if let Some(query) = hop.query() {
+                if query.len() > gate.max_unconfirmed_query_len {
+                    return Err(NetError::RedirectRefused);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn fetch_document(&self, raw_url: &str) -> Result<FetchResponse, NetError> {
-        let parsed = Url::parse(raw_url)?;
+        self.fetch_document_gated(raw_url, &NavigationGate::same_origin_only())
+            .await
+    }
+
+    /// Fetch a document, following redirects manually
+    /// and re-validating every hop against `gate`
+    /// before the hop request is sent (ADR-0084). A
+    /// refused hop is an error, never a partial
+    /// document: the caller keeps its current
+    /// document/history/epoch untouched.
+    pub async fn fetch_document_gated(
+        &self,
+        raw_url: &str,
+        gate: &NavigationGate,
+    ) -> Result<FetchResponse, NetError> {
+        let mut parsed = Url::parse(raw_url)?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(NetError::UnsupportedScheme(parsed.scheme().to_string()));
         }
@@ -179,58 +248,78 @@ impl TabNetworkClient {
         // any socket opens: percent/entity/JS-constructed
         // spellings all normalize to the same origin here.
         self.check_allowed(&parsed)?;
+        let initial_origin = parsed.origin().ascii_serialization();
 
         // Held until the body is fully read (or the future is
         // dropped): headers alone do not end tracking (#63).
         let _in_flight = InFlightGuard::new(self);
 
-        let host = parsed.host_str().unwrap_or_default().to_string();
-        let cookie_header = self.cookies.lock().await.get(&host).cloned();
-
-        let mut req = self.http.get(parsed);
-        if let Some(cookie) = cookie_header {
-            req = req.header("Cookie", cookie);
-        }
-
-        let resp = req.send().await?;
-        // Defense in depth: the redirect policy already
-        // refuses hops off the allowed origin, but the
-        // final URL is re-checked before its body is read.
-        self.check_allowed(resp.url())?;
-        let final_url = resp.url().to_string();
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("text/html")
-            .to_string();
-
-        if let Some(set_cookie) = resp
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(pair) = set_cookie.split(';').next() {
-                self.cookies.lock().await.insert(host, pair.to_string());
+        let mut hops = 0usize;
+        loop {
+            let host = parsed.host_str().unwrap_or_default().to_string();
+            let cookie_header = self.cookies.lock().await.get(&host).cloned();
+            let mut req = self.http.get(parsed.clone());
+            if let Some(cookie) = cookie_header {
+                req = req.header("Cookie", cookie);
             }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if let Some(location) = location {
+                    hops += 1;
+                    if hops > Self::MAX_REDIRECT_HOPS {
+                        return Err(NetError::RedirectRefused);
+                    }
+                    let hop = parsed
+                        .join(&location)
+                        .map_err(|_| NetError::RedirectRefused)?;
+                    self.check_redirect_hop(gate, &initial_origin, &hop)?;
+                    parsed = hop;
+                    continue;
+                }
+                // 3xx without a usable Location is a
+                // final response, as browsers treat it.
+            }
+            // Defense in depth: final URL re-checked
+            // before its body is read.
+            self.check_allowed(resp.url())?;
+            let final_url = resp.url().to_string();
+            let status = status.as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/html")
+                .to_string();
+            if let Some(set_cookie) = resp
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(pair) = set_cookie.split(';').next() {
+                    self.cookies.lock().await.insert(host, pair.to_string());
+                }
+            }
+            let body = resp.text().await?;
+            let json_api_preview = if content_type.contains("application/json") {
+                let preview: String = body.chars().take(2048).collect();
+                Some(TaintedText::from_untrusted(preview))
+            } else {
+                None
+            };
+            return Ok(FetchResponse {
+                final_url,
+                status,
+                content_type,
+                body,
+                json_api_preview,
+            });
         }
-
-        let body = resp.text().await?;
-        let json_api_preview = if content_type.contains("application/json") {
-            let preview: String = body.chars().take(2048).collect();
-            Some(TaintedText::from_untrusted(preview))
-        } else {
-            None
-        };
-
-        Ok(FetchResponse {
-            final_url,
-            status,
-            content_type,
-            body,
-            json_api_preview,
-        })
     }
 
     /// Waits until zero requests are in-flight for `quiet_window_ms` or `timeout_ms` elapses.
@@ -380,8 +469,8 @@ mod tests {
             .await
             .expect_err("redirect off the fixture origin must refuse");
         assert!(
-            !matches!(err, NetError::OriginNotAllowed),
-            "redirect refusal surfaces as an HTTP error: {err:?}"
+            matches!(err, NetError::RedirectRefused),
+            "redirect refusal is a gate refusal: {err:?}"
         );
         server.await.expect("server task");
 
@@ -390,5 +479,112 @@ mod tests {
         assert!(TabNetworkClient::new_restricted("t", "http://example.com").is_err());
         assert!(TabNetworkClient::new_restricted("t", "https://127.0.0.1:8443").is_err());
         assert!(TabNetworkClient::new_restricted("t", "not a url").is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_hops_regated_against_navigation_gate() {
+        // ADR-0084: unrestricted client, shell-issued
+        // gate. Same-origin hop follows; blocked,
+        // unapproved cross-origin, userinfo, and
+        // long-query hops refuse before connecting to
+        // the hop target; approved cross-origin follows;
+        // a redirect loop stops at the hop bound.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let other = TcpListener::bind("127.0.0.1:0").await.expect("bind other");
+        let other_port = other.local_addr().expect("addr").port();
+        let other_origin = format!("http://127.0.0.1:{other_port}");
+        let long_query = "q".repeat(300);
+        let server_other_origin = other_origin.clone();
+        let server = tokio::spawn(async move {
+            let other_origin = server_other_origin;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let response = if path.starts_with("/same") {
+                    "HTTP/1.1 302 Found\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if path.starts_with("/cross") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {other_origin}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if path.starts_with("/userinfo") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://user@127.0.0.1:{port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if path.starts_with("/longquery") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {other_origin}/landing?{long_query}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if path.starts_with("/loop") {
+                    "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_string()
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let other_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = other.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother")
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = TabNetworkClient::new("AiBrowser-Test/0.1").expect("client");
+        let gate = NavigationGate {
+            from_origin: Some(origin.clone()),
+            approved_origins: vec![origin.clone()],
+            max_unconfirmed_query_len: 256,
+            ..NavigationGate::default()
+        };
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/same"), &gate)
+            .await
+            .expect("same-origin hop follows");
+        assert_eq!(resp.body, "hello");
+        assert!(resp.final_url.ends_with("/landing"));
+
+        for refused in ["/cross", "/userinfo", "/loop"] {
+            let err = client
+                .fetch_document_gated(&format!("{origin}{refused}"), &gate)
+                .await
+                .expect_err("hop must refuse");
+            assert!(
+                matches!(err, NetError::RedirectRefused),
+                "{refused}: {err:?}"
+            );
+        }
+
+        // Approved cross-origin follows, but a blocked
+        // origin hard-denies even when approved, and a
+        // long query refuses even to an approved origin.
+        let mut approved = gate.clone();
+        approved.approved_origins.push(other_origin.clone());
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/cross"), &approved)
+            .await
+            .expect("approved cross-origin hop follows");
+        assert_eq!(resp.body, "other");
+        let err = client
+            .fetch_document_gated(&format!("{origin}/longquery"), &approved)
+            .await
+            .expect_err("long-query hop must refuse");
+        assert!(matches!(err, NetError::RedirectRefused), "{err:?}");
+        approved.blocked_origins.push(other_origin.clone());
+        let err = client
+            .fetch_document_gated(&format!("{origin}/cross"), &approved)
+            .await
+            .expect_err("blocked hop must refuse");
+        assert!(matches!(err, NetError::RedirectRefused), "{err:?}");
+        server.abort();
+        other_server.abort();
     }
 }

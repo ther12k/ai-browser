@@ -7360,3 +7360,131 @@ async fn scroll_into_view_center_nested_containers_without_focus_change() {
     http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (ADR-0084): a Navigate destination that
+/// passes policy but 302-redirects to a blocked
+/// origin must fail with NavigationFailed and leave
+/// document, epoch, and history untouched; the same
+/// redirect to an approved origin lands. The hop
+/// target server must never receive a request for
+/// the refused hop.
+#[tokio::test]
+async fn navigate_redirect_to_blocked_origin_fails_preserves_document() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let blocked_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blocked");
+    let blocked_port = blocked_listener.local_addr().expect("addr").port();
+    let blocked_origin = format!("http://127.0.0.1:{blocked_port}");
+    let blocked_hits = Arc::new(AtomicUsize::new(0));
+    let blocked_server = {
+        let blocked_hits = Arc::clone(&blocked_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = blocked_listener.accept().await else {
+                    break;
+                };
+                blocked_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let html = "<!DOCTYPE html><html><head><title>blocked</title></head><body><h1>blocked</h1></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        })
+    };
+    let server = {
+        let blocked_origin = blocked_origin.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let blocked_origin = blocked_origin.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let response = if path == "/escape" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {blocked_origin}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/hop" {
+                        "HTTP/1.1 302 Found\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        let title = path.trim_start_matches('/');
+                        let html = format!(
+                            "<!DOCTYPE html><html><head><title>{title}</title></head><body><h1>{title}</h1></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("redirect_gate").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    session.blocked_origins.insert(blocked_origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let start = client
+        .navigate(&mut policy, &format!("{origin}/start"))
+        .await
+        .expect("navigate start");
+    let failed = client
+        .navigate(&mut policy, &format!("{origin}/escape"))
+        .await
+        .expect_err("redirect to blocked origin must fail");
+    assert!(
+        failed.contains("failed to fetch"),
+        "NavigationFailed surfaces as fetch failure: {failed}"
+    );
+    assert_eq!(
+        blocked_hits.load(Ordering::SeqCst),
+        0,
+        "refused hop must never connect to the blocked origin"
+    );
+    let still = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after refusal");
+    assert_eq!(still.url, start.url, "document preserved");
+    assert_eq!(still.epochs(), start.epochs(), "epoch pair preserved");
+    assert_eq!(
+        still.navigation_id, start.navigation_id,
+        "navigation generation preserved"
+    );
+    // Same-origin redirect still lands.
+    let landed = client
+        .navigate(&mut policy, &format!("{origin}/hop"))
+        .await
+        .expect("same-origin redirect lands");
+    assert_eq!(landed.url, format!("{origin}/landing"));
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    blocked_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

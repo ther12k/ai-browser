@@ -1,4 +1,4 @@
-use ipc_proto::messages::{AgentAction, KeyboardKey};
+use ipc_proto::messages::{AgentAction, KeyboardKey, NavigationGate};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
     ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, TaintedText,
@@ -208,6 +208,39 @@ impl PolicyEngine {
     pub fn reset_turn_budget(&mut self) {
         self.actions_this_turn = 0;
         self.granted_approvals.clear();
+    }
+
+    /// Issue the redirect-hop gate (ADR-0084) bound
+    /// to this session policy and the document the
+    /// navigation leaves: blocked origins hard-deny
+    /// every hop, approved origins are the from/task/
+    /// allowed set (the initial destination origin is
+    /// approved implicitly by the net client, since
+    /// policy already gated that destination), and a
+    /// restricted session pins hops to its origin.
+    pub fn navigation_gate(&self, from_url: Option<&str>) -> NavigationGate {
+        let from_origin = from_url
+            .and_then(|u| Url::parse(u).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization());
+        let mut approved: Vec<String> = self.policy.allowed_origins.iter().cloned().collect();
+        if let Some(task) = &self.policy.task_origin {
+            approved.push(task.clone());
+        }
+        if let Some(from) = &from_origin {
+            approved.push(from.clone());
+        }
+        approved.sort();
+        approved.dedup();
+        let mut blocked: Vec<String> = self.policy.blocked_origins.iter().cloned().collect();
+        blocked.sort();
+        NavigationGate {
+            blocked_origins: blocked,
+            approved_origins: approved,
+            restricted_origin: self.policy.restricted_origin.clone(),
+            from_origin,
+            max_unconfirmed_query_len: self.policy.max_unconfirmed_query_len,
+        }
     }
 
     pub fn record_user_approval(&mut self, key: ApprovalKey) {
@@ -2148,5 +2181,29 @@ mod tests {
             engine.evaluate_history_traversal("go_back", None, &observed),
             PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(0))
         );
+    }
+
+    #[test]
+    fn navigation_gate_issues_blocked_approved_and_restricted() {
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://evil.example".to_string());
+        session.restricted_origin = Some("http://127.0.0.1:49152".to_string());
+        let engine = PolicyEngine::new(session);
+        let gate = engine.navigation_gate(Some("http://127.0.0.1:49152/page.html"));
+        assert_eq!(gate.blocked_origins, vec!["https://evil.example"]);
+        assert_eq!(
+            gate.restricted_origin.as_deref(),
+            Some("http://127.0.0.1:49152")
+        );
+        assert_eq!(gate.from_origin.as_deref(), Some("http://127.0.0.1:49152"));
+        assert!(gate
+            .approved_origins
+            .contains(&"http://127.0.0.1:49152".to_string()));
+        assert_eq!(gate.max_unconfirmed_query_len, 256);
+        // Opaque from-url approves nothing extra.
+        let gate = engine.navigation_gate(Some("about:blank"));
+        assert_eq!(gate.from_origin, None);
     }
 }

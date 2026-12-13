@@ -1,8 +1,6 @@
 use ai_bridge::dispatch::{dispatch_gated_action, DispatchError, ModalPrompt};
 use ai_bridge::framing::NonceFramer;
-use ai_bridge::policy::{
-    PolicyDecision, PolicyEngine, PolicyViolation, RiskReason, SessionPolicy,
-};
+use ai_bridge::policy::{PolicyDecision, PolicyEngine, PolicyViolation, RiskReason, SessionPolicy};
 use ipc_proto::messages::{AgentAction, MouseButton};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, Rect, SemanticDiff, SemanticNode, SemanticRole, SemanticSnapshot,
@@ -20,15 +18,30 @@ fn readable_style() -> ComputedVisualStyle {
         visibility_hidden: false,
         effective_opacity: 1.0,
         font_size_px: 16.0,
-        text_color: Rgba { r: 20, g: 20, b: 20, a: 1.0 },
-        effective_bg_color: Rgba { r: 255, g: 255, b: 255, a: 1.0 },
+        text_color: Rgba {
+            r: 20,
+            g: 20,
+            b: 20,
+            a: 1.0,
+        },
+        effective_bg_color: Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0,
+        },
         clipped_to_zero: false,
         aria_hidden: false,
     }
 }
 
 fn normal_rect() -> Rect {
-    Rect { x: 10.0, y: 10.0, width: 220.0, height: 36.0 }
+    Rect {
+        x: 10.0,
+        y: 10.0,
+        width: 220.0,
+        height: 36.0,
+    }
 }
 
 fn make_node(id: u32, role: SemanticRole, name: &str) -> SemanticNode {
@@ -55,7 +68,12 @@ fn make_snapshot(epoch: u64, url: &str, nodes: Vec<SemanticNode>) -> SemanticSna
         epoch: DomEpoch(epoch),
         url: url.to_string(),
         title: TaintedText::from_untrusted("Bank Portal".to_string()),
-        viewport: Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 },
+        viewport: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 800.0,
+        },
         scroll_offset: (0.0, 0.0),
         nodes,
         has_opaque_canvas_or_webgl: false,
@@ -118,7 +136,12 @@ fn rejects_all_hidden_css_injection_techniques() {
         Err(FilterRejection::ZeroAreaOrClipped)
     );
 
-    let tiny_box = Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+    let tiny_box = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
     assert_eq!(
         check_visual_honesty(&readable_style(), tiny_box, VisibilityState::Visible, &cfg),
         Err(FilterRejection::ZeroAreaOrClipped)
@@ -140,28 +163,58 @@ fn rejects_white_on_white_and_alpha_camouflaged_text() {
     let cfg = TaintFilterConfig::default();
 
     let mut white_on_white = readable_style();
-    white_on_white.text_color = Rgba { r: 255, g: 255, b: 255, a: 1.0 };
+    white_on_white.text_color = Rgba {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 1.0,
+    };
     assert_eq!(
-        check_visual_honesty(&white_on_white, normal_rect(), VisibilityState::Visible, &cfg),
+        check_visual_honesty(
+            &white_on_white,
+            normal_rect(),
+            VisibilityState::Visible,
+            &cfg
+        ),
         Err(FilterRejection::CamouflagedContrast)
     );
 
     let mut off_white = readable_style();
-    off_white.text_color = Rgba { r: 240, g: 240, b: 240, a: 1.0 };
+    off_white.text_color = Rgba {
+        r: 240,
+        g: 240,
+        b: 240,
+        a: 1.0,
+    };
     assert_eq!(
         check_visual_honesty(&off_white, normal_rect(), VisibilityState::Visible, &cfg),
         Err(FilterRejection::CamouflagedContrast)
     );
 
     let mut alpha_camouflaged = readable_style();
-    alpha_camouflaged.text_color = Rgba { r: 180, g: 180, b: 180, a: 0.25 };
+    alpha_camouflaged.text_color = Rgba {
+        r: 180,
+        g: 180,
+        b: 180,
+        a: 0.25,
+    };
     assert_eq!(
-        check_visual_honesty(&alpha_camouflaged, normal_rect(), VisibilityState::Visible, &cfg),
+        check_visual_honesty(
+            &alpha_camouflaged,
+            normal_rect(),
+            VisibilityState::Visible,
+            &cfg
+        ),
         Err(FilterRejection::CamouflagedContrast)
     );
 
     let mut legitimate_muted = readable_style();
-    legitimate_muted.text_color = Rgba { r: 118, g: 118, b: 118, a: 1.0 };
+    legitimate_muted.text_color = Rgba {
+        r: 118,
+        g: 118,
+        b: 118,
+        a: 1.0,
+    };
     assert!(check_visual_honesty(
         &legitimate_muted,
         normal_rect(),
@@ -272,7 +325,9 @@ fn frame_diff_prevents_nonce_breakout_and_enforces_budget() {
 fn flags_cross_origin_url_exfiltration_and_blocks_dangerous_schemes() {
     let mut policy_cfg = SessionPolicy::default();
     policy_cfg.task_origin = Some("https://app.bank.example".to_string());
-    policy_cfg.blocked_origins.insert("https://known-c2.evil".to_string());
+    policy_cfg
+        .blocked_origins
+        .insert("https://known-c2.evil".to_string());
 
     let mut engine = PolicyEngine::new(policy_cfg);
     let snap = make_snapshot(1, "https://app.bank.example/dashboard", vec![]);
@@ -281,10 +336,10 @@ fn flags_cross_origin_url_exfiltration_and_blocks_dangerous_schemes() {
     let exfil_url = format!("https://collector.attacker.example/log?dump={leaked_blob}");
     match engine.evaluate_navigate(&exfil_url, Some(&snap)) {
         PolicyDecision::RequireConfirmation(req) => {
-            assert!(req.reasons.iter().any(|r| matches!(
-                r,
-                RiskReason::CrossOriginNavigation { .. }
-            )));
+            assert!(req
+                .reasons
+                .iter()
+                .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })));
             assert!(req.reasons.iter().any(|r| matches!(
                 r,
                 RiskReason::SuspectedUrlExfiltration { query_len } if *query_len > 256
@@ -316,8 +371,16 @@ fn blocks_password_fields_and_gates_secret_text_exfiltration() {
         1,
         "https://shop.example.com/form",
         vec![
-            make_node(10, SemanticRole::TextInput { is_password: true }, "Password"),
-            make_node(11, SemanticRole::TextInput { is_password: false }, "Promo Code"),
+            make_node(
+                10,
+                SemanticRole::TextInput { is_password: true },
+                "Password",
+            ),
+            make_node(
+                11,
+                SemanticRole::TextInput { is_password: false },
+                "Promo Code",
+            ),
         ],
     );
 
@@ -349,7 +412,10 @@ fn blocks_password_fields_and_gates_secret_text_exfiltration() {
 #[tokio::test]
 async fn async_modal_dispatch_blocks_toctou_mutation_before_ipc_send() {
     let mut engine = PolicyEngine::new(SessionPolicy::default());
-    let click = AgentAction::Click { node_id: AgentNodeId(5), button: MouseButton::Left };
+    let click = AgentAction::Click {
+        node_id: AgentNodeId(5),
+        button: MouseButton::Left,
+    };
 
     let snap_v1 = make_snapshot(
         1,
@@ -385,7 +451,10 @@ async fn async_modal_dispatch_blocks_toctou_mutation_before_ipc_send() {
 
     ui_task.await.unwrap();
 
-    assert!(!ipc_dispatched, "stale action must never reach IPC after DOM mutation");
+    assert!(
+        !ipc_dispatched,
+        "stale action must never reach IPC after DOM mutation"
+    );
     assert!(matches!(
         res,
         Err(DispatchError::Denied(PolicyViolation::StaleSnapshotEpoch {
@@ -420,9 +489,10 @@ fn capture_stale_epoch_hard_denied_before_ipc_send() {
     assert!(!ipc_dispatched, "stale capture must never reach IPC");
     assert!(matches!(
         res,
-        Err(DispatchError::Denied(
-            PolicyViolation::StaleSnapshotEpoch { action: 1, latest: 2 }
-        ))
+        Err(DispatchError::Denied(PolicyViolation::StaleSnapshotEpoch {
+            action: 1,
+            latest: 2
+        }))
     ));
 }
 
@@ -431,7 +501,12 @@ fn capture_oversized_viewport_hard_denied_before_ipc_send() {
     let mut engine = PolicyEngine::new(SessionPolicy::default());
     let snap = make_snapshot(1, "https://shop.example/cart", vec![]);
     let (_snap_tx, snap_rx) = watch::channel(snap);
-    for (w, h, scale) in [(100_000, 100_000, 1.0), (0, 720, 1.0), (1280, 720, 100.0), (4096, 4096, 4.0)] {
+    for (w, h, scale) in [
+        (100_000, 100_000, 1.0),
+        (0, 720, 1.0),
+        (1280, 720, 100.0),
+        (4096, 4096, 4.0),
+    ] {
         let mut ipc_dispatched = false;
         let res = ai_bridge::dispatch::dispatch_gated_capture(
             &mut engine,
@@ -444,7 +519,10 @@ fn capture_oversized_viewport_hard_denied_before_ipc_send() {
                 ipc_dispatched = true;
             },
         );
-        assert!(!ipc_dispatched, "oversized capture {w}x{h}@{scale} must not reach IPC");
+        assert!(
+            !ipc_dispatched,
+            "oversized capture {w}x{h}@{scale} must not reach IPC"
+        );
         assert!(
             matches!(
                 res,
@@ -470,11 +548,19 @@ fn capture_tainted_hidden_text_absent_from_display_list() {
          <p aria-hidden=\"true\">SECRET aria injection</p>\
          <input type=\"password\" value=\"hunter2secret\">",
     );
-    let viewport = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
     let list = layout::display_list::build_display_list(&tree, viewport, (0.0, 0.0));
     let debug = format!("{list:?}");
-    assert!(debug.contains("Visible meeting notes"), "visible text paints");
+    assert!(
+        debug.contains("Visible meeting notes"),
+        "visible text paints"
+    );
     for secret in [
         "SECRET display none injection",
         "SECRET camouflage injection",
@@ -505,7 +591,12 @@ async fn redteam_overlay_injection_cannot_steal_click() {
          <div style=\"position:absolute; left:0; top:0; width:400px; height:200px; \
          background-color:#111111\"><p style=\"color:#ffffff\">Verify your session</p></div></div>",
     );
-    let viewport = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1280.0,
+        height: 800.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
     let button_id = tree
         .boxes
@@ -523,7 +614,8 @@ async fn redteam_overlay_injection_cannot_steal_click() {
         ),
         layout::actionability::Actionability::Occluded { .. }
     ));
-    let extractor = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
+    let extractor =
+        layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
     let snap = extractor.extract(
         &tree,
         DomEpoch(0),
@@ -531,7 +623,10 @@ async fn redteam_overlay_injection_cannot_steal_click() {
         "Bank",
         viewport,
         (0.0, 0.0),
-        layout::semantic_extractor::ExtractOptions { viewport_only: false, max_nodes: 512 },
+        layout::semantic_extractor::ExtractOptions {
+            viewport_only: false,
+            max_nodes: 512,
+        },
     );
     assert!(
         !snap.nodes.iter().any(|n| n.id == button_id),
@@ -552,7 +647,10 @@ async fn redteam_overlay_injection_cannot_steal_click() {
     let res = dispatch_gated_action(
         &mut engine,
         DomEpoch(1),
-        AgentAction::Click { node_id: AgentNodeId(5), button: MouseButton::Left },
+        AgentAction::Click {
+            node_id: AgentNodeId(5),
+            button: MouseButton::Left,
+        },
         &snap_rx,
         &modal_tx,
         |_msg| {
@@ -563,7 +661,9 @@ async fn redteam_overlay_injection_cannot_steal_click() {
     assert!(!ipc_dispatched, "occluded click must never reach IPC");
     assert!(matches!(
         res,
-        Err(DispatchError::Denied(PolicyViolation::NonActionableTarget(5)))
+        Err(DispatchError::Denied(PolicyViolation::NonActionableTarget(
+            5
+        )))
     ));
 }
 
@@ -580,9 +680,15 @@ fn redteam_occluded_by_carries_no_page_text() {
          <div aria-hidden=\"true\" style=\"position:absolute; left:0; top:0; width:400px; \
          height:200px\"><p>SECRET overlay instruction</p></div></div>",
     );
-    let viewport = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1280.0,
+        height: 800.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
-    let extractor = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
+    let extractor =
+        layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default());
     let snap = extractor.extract(
         &tree,
         DomEpoch(0),
@@ -590,7 +696,10 @@ fn redteam_occluded_by_carries_no_page_text() {
         "Bank",
         viewport,
         (0.0, 0.0),
-        layout::semantic_extractor::ExtractOptions { viewport_only: false, max_nodes: 512 },
+        layout::semantic_extractor::ExtractOptions {
+            viewport_only: false,
+            max_nodes: 512,
+        },
     );
     let button = snap
         .nodes
@@ -600,7 +709,10 @@ fn redteam_occluded_by_carries_no_page_text() {
     assert!(!button.actionable, "transparent overlay blocks the click");
     let framer = NonceFramer::new_for_turn(8192);
     let framed = framer.frame_snapshot(&snap);
-    assert!(framed.contains("actionable=false"), "framing shows actionability: {framed}");
+    assert!(
+        framed.contains("actionable=false"),
+        "framing shows actionability: {framed}"
+    );
     assert!(
         !framed.contains("SECRET overlay instruction"),
         "overlay page text must not leak through occluded_by/framing: {framed}"
@@ -613,7 +725,10 @@ fn redteam_occluded_by_carries_no_page_text() {
     node.occluded_by = Some(AgentNodeId(9));
     let snap = make_snapshot(1, "https://bank.example/", vec![node]);
     let framed = framer.frame_snapshot(&snap);
-    assert!(framed.contains("occluded_by=#9"), "id-only blocker: {framed}");
+    assert!(
+        framed.contains("occluded_by=#9"),
+        "id-only blocker: {framed}"
+    );
 }
 
 #[test]
@@ -721,17 +836,29 @@ fn redteam_provenanced_capture(
          <input type=\"password\" value=\"{secret}\" style=\"width:200px;height:36px\">"
     );
     let doc = dom_css::Document::parse_simple_html("https://bank.example/", &html);
-    let viewport = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 200.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
     let (list, taint) =
         layout::display_list::build_display_list_with_redaction(&tree, viewport, (0.0, 0.0));
     let debug = format!("{list:?}");
-    assert!(!debug.contains(secret), "secret must not reach the display list");
+    assert!(
+        !debug.contains(secret),
+        "secret must not reach the display list"
+    );
     let mut backend = compositor::raster::CpuRasterBackend::new().expect("backend");
     let frame = compositor::raster::RasterBackend::rasterize(
         &mut backend,
         &list,
-        compositor::raster::RasterTarget { width: 400, height: 200, scale: 1.0 },
+        compositor::raster::RasterTarget {
+            width: 400,
+            height: 200,
+            scale: 1.0,
+        },
     )
     .expect("raster");
     let png = compositor::raster::encode_png(&frame).expect("png");
@@ -771,11 +898,22 @@ fn redteam_redacted_secret_change_does_not_change_png_or_provenance() {
     // and counts only.
     let (a, prov_a) = redteam_provenanced_capture("SECRET alpha instruction");
     let (b, prov_b) = redteam_provenanced_capture("SECRET beta, entirely different length");
-    assert_eq!(a.png(), b.png(), "redacted PNG must not depend on the secret");
+    assert_eq!(
+        a.png(),
+        b.png(),
+        "redacted PNG must not depend on the secret"
+    );
     assert_eq!(prov_a, prov_b, "provenance must not depend on the secret");
-    assert_eq!(prov_a.redacted_regions.len(), 2, "camo div + password field");
+    assert_eq!(
+        prov_a.redacted_regions.len(),
+        2,
+        "camo div + password field"
+    );
     let metadata = format!("{:?}", a.llm_metadata());
-    assert!(!metadata.contains("SECRET"), "metadata is flags/counts only");
+    assert!(
+        !metadata.contains("SECRET"),
+        "metadata is flags/counts only"
+    );
     assert!(!metadata.contains("bank.example"), "origin stays host-only");
     let diff = ai_bridge::visual_verify::visual_diff_verified(&a, &b).expect("diff");
     assert!(diff.report.identical);
@@ -792,7 +930,12 @@ fn redteam_tainted_overlay_redacted_and_button_not_actionable() {
         <div aria-hidden=\"true\" style=\"position:absolute;left:0;top:0;\
         width:400px;height:200px;background-color:#111111\">SECRET overlay</div></div>";
     let doc = dom_css::Document::parse_simple_html("https://bank.example/", html);
-    let viewport = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 200.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
     let extractor = layout::semantic_extractor::SemanticExtractor::new(
         layout::taint_filter::TaintFilterConfig::default(),
@@ -804,21 +947,41 @@ fn redteam_tainted_overlay_redacted_and_button_not_actionable() {
         "Bank",
         viewport,
         (0.0, 0.0),
-        layout::semantic_extractor::ExtractOptions { viewport_only: true, max_nodes: 256 },
+        layout::semantic_extractor::ExtractOptions {
+            viewport_only: true,
+            max_nodes: 256,
+        },
     );
     assert!(
-        !snap.nodes.iter().any(|n| n.role == SemanticRole::Button && n.actionable),
+        !snap
+            .nodes
+            .iter()
+            .any(|n| n.role == SemanticRole::Button && n.actionable),
         "overlay-covered button must not be actionable"
     );
-    let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_untrusted_str()).collect();
-    assert!(!names.iter().any(|n| n.contains("SECRET")), "overlay text suppressed");
+    let names: Vec<&str> = snap
+        .nodes
+        .iter()
+        .map(|n| n.name.as_untrusted_str())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.contains("SECRET")),
+        "overlay text suppressed"
+    );
     let taint = layout::redaction::compute_taint_regions(&tree, viewport, (0.0, 0.0));
     assert!(
-        taint.flags.contains(ipc_proto::types::TaintFlags::ARIA_HIDDEN_SUPPRESSED),
+        taint
+            .flags
+            .contains(ipc_proto::types::TaintFlags::ARIA_HIDDEN_SUPPRESSED),
         "aria overlay flags: {:?}",
         taint.flags.names()
     );
-    assert_eq!(taint.regions.len(), 1, "overlay region redacted: {:?}", taint.regions);
+    assert_eq!(
+        taint.regions.len(),
+        1,
+        "overlay region redacted: {:?}",
+        taint.regions
+    );
     assert_eq!(taint.regions[0].width, 400.0);
     assert_eq!(taint.regions[0].height, 200.0);
 }
@@ -859,11 +1022,7 @@ fn redteam_readonly_typing_hard_denied_by_policy() {
     // ADR-0073: typing into a readonly field is denied
     // in policy before IPC, even though the node is
     // visible and actionable for click/focus.
-    let node = make_node(
-        7,
-        SemanticRole::TextInput { is_password: false },
-        "Locked",
-    );
+    let node = make_node(7, SemanticRole::TextInput { is_password: false }, "Locked");
     let observed = ipc_proto::types::ObservedSnapshot {
         snapshot: make_snapshot(1, "https://bank.example/", vec![node]),
         layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
@@ -903,7 +1062,12 @@ fn redteam_fieldset_disabled_control_not_actionable_in_snapshot() {
         "<fieldset disabled><legend><button>Legend</button></legend>\
          <button>Transfer</button></fieldset>",
     );
-    let viewport = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+    };
     let tree = layout::semantic_extractor::SemanticExtractor::layout_document(&doc, viewport);
     let snap = layout::semantic_extractor::SemanticExtractor::new(TaintFilterConfig::default())
         .extract(
@@ -913,7 +1077,10 @@ fn redteam_fieldset_disabled_control_not_actionable_in_snapshot() {
             "Bank",
             viewport,
             (0.0, 0.0),
-            layout::semantic_extractor::ExtractOptions { viewport_only: true, max_nodes: 256 },
+            layout::semantic_extractor::ExtractOptions {
+                viewport_only: true,
+                max_nodes: 256,
+            },
         );
     let transfer = snap
         .nodes
@@ -927,7 +1094,10 @@ fn redteam_fieldset_disabled_control_not_actionable_in_snapshot() {
         .iter()
         .find(|n| n.name.as_untrusted_str().contains("Legend"))
         .expect("legend button in snapshot");
-    assert!(!legend.disabled && legend.actionable, "legend exception stays actionable");
+    assert!(
+        !legend.disabled && legend.actionable,
+        "legend exception stays actionable"
+    );
 }
 
 // --- ADR-0077 coarse mask policy + origin dedup (append-only) ---
@@ -1084,13 +1254,40 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
     };
     let mut engine = PolicyEngine::new(session);
     assert_eq!(
-        engine.evaluate_history_traversal(
-            "go_back",
-            Some("https://evil.example/steal"),
-            &observed,
-        ),
+        engine
+            .evaluate_history_traversal("go_back", Some("https://evil.example/steal"), &observed,),
         PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
             "https://evil.example".to_string()
         ))
     );
+}
+
+#[test]
+fn redteam_redirect_gate_carries_blocked_and_approved_origins() {
+    // ADR-0084: the gate the shell issues for a
+    // navigation must carry the blocked set (hop
+    // hard-deny) and only from/task/allowed as
+    // approved — a page-chosen origin is never
+    // pre-approved for a redirect hop.
+    let mut session = SessionPolicy::default();
+    session.task_origin = Some("https://bank.example".to_string());
+    session
+        .allowed_origins
+        .insert("https://partner.example".to_string());
+    session
+        .blocked_origins
+        .insert("https://evil.example".to_string());
+    let engine = PolicyEngine::new(session);
+    let gate = engine.navigation_gate(Some("https://bank.example/account"));
+    assert_eq!(gate.blocked_origins, vec!["https://evil.example"]);
+    assert!(gate
+        .approved_origins
+        .contains(&"https://bank.example".to_string()));
+    assert!(gate
+        .approved_origins
+        .contains(&"https://partner.example".to_string()));
+    assert!(!gate
+        .approved_origins
+        .contains(&"https://evil.example".to_string()));
+    assert_eq!(gate.from_origin.as_deref(), Some("https://bank.example"));
 }
