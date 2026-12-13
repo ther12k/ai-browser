@@ -2,8 +2,8 @@
   "fixture": "form_controls_states",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "ee599f0aa5f43847279e2e0802344e35c86a1d1d1231702c490e0dc2d645352d",
-  "rgba_sha256": "4683502e2cac464a99a54060ec16bb1d89c696bcfba7c6e8669d88e2b703c9f1",
+  "png_sha256": "c83beba6c740cd99522bfcdc4db65222e01c426debd2be4ca8dd29397f8630dc",
+  "rgba_sha256": "25a125c6506f5c1d3b27fa5e1aa842255e0dab021562913ec96b521b2dcba8f1",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -67,16 +67,16 @@
       "name": "Send note",
       "x": 56.0,
       "y": 255.0,
-      "width": 80.0,
+      "width": 82.0,
       "height": 21.0
     },
     {
       "id": 8,
       "role": "Button",
       "name": "Unavailable",
-      "x": 145.0,
+      "x": 143.0,
       "y": 255.0,
-      "width": 94.0,
+      "width": 92.0,
       "height": 21.0
     },
     {
@@ -85,9 +85,9 @@
       "name": "Next page",
       "x": 56.0,
       "y": 290.0,
-      "width": 74.0,
+      "width": 77.0,
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Display name\" 56.0,56.0 460.0x20.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 56.0,76.0 182.0x21.0 actionable=true occluded_by=-\n3 Text \"Locked field\" 56.0,111.0 460.0x20.0 actionable=false occluded_by=-\n4 TextInput { is_password: false } \"\" 56.0,131.0 182.0x20.0 actionable=true occluded_by=-\n5 Text \"Note\" 56.0,165.0 460.0x20.0 actionable=false occluded_by=-\n6 TextArea \"line one line two\" 56.0,185.0 182.0x56.0 actionable=true occluded_by=-\n7 Button \"Send note\" 56.0,255.0 80.0x21.0 actionable=true occluded_by=-\n8 Button \"Unavailable\" 145.0,255.0 94.0x21.0 actionable=false occluded_by=-\n9 Link \"Next page\" 56.0,290.0 74.0x19.0 actionable=true occluded_by=-"
+  "snapshot": "1 Text \"Display name\" 56.0,56.0 460.0x20.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 56.0,76.0 182.0x21.0 actionable=true occluded_by=-\n3 Text \"Locked field\" 56.0,111.0 460.0x20.0 actionable=false occluded_by=-\n4 TextInput { is_password: false } \"\" 56.0,131.0 182.0x20.0 actionable=true occluded_by=-\n5 Text \"Note\" 56.0,165.0 460.0x20.0 actionable=false occluded_by=-\n6 TextArea \"line one line two\" 56.0,185.0 182.0x56.0 actionable=true occluded_by=-\n7 Button \"Send note\" 56.0,255.0 82.0x21.0 actionable=true occluded_by=-\n8 Button \"Unavailable\" 143.0,255.0 92.0x21.0 actionable=false occluded_by=-\n9 Link \"Next page\" 56.0,290.0 77.0x19.0 actionable=true occluded_by=-"
 }

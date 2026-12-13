@@ -2,8 +2,8 @@
   "fixture": "example_equivalent",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "747201399da45f38b2b860e8278d9d133b442b4c763c94644509ecd05e1c9d9c",
-  "rgba_sha256": "20471751579d6f2769084ebe84320235a988e2cc27c3a949d0cbdb2349901641",
+  "png_sha256": "01c0ec70d275ea728b400f1b9cc7c1e7e0cf79c97e66c2f65b15482e3eada4a3",
+  "rgba_sha256": "1bfc83da8d9bbec88d40a0b1524537ce7f61f06b85e756e19af5ef3f84b620e9",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -40,9 +40,9 @@
       "name": "More information...",
       "x": 340.0,
       "y": 192.0,
-      "width": 167.0,
+      "width": 152.0,
       "height": 20.0
     }
   ],
-  "snapshot": "1 Heading { level: 1 } \"Example Domain\" 340.0,112.0 600.0x20.0 actionable=false occluded_by=-\n2 Text \"This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.\" 340.0,132.0 600.0x60.0 actionable=false occluded_by=-\n3 Text \"More information...\" 340.0,192.0 600.0x20.0 actionable=false occluded_by=-\n4 Link \"More information...\" 340.0,192.0 167.0x20.0 actionable=true occluded_by=-"
+  "snapshot": "1 Heading { level: 1 } \"Example Domain\" 340.0,112.0 600.0x20.0 actionable=false occluded_by=-\n2 Text \"This domain is for use in illustrative examples in documents. You may use this domain in literature without prior coordination or asking for permission.\" 340.0,132.0 600.0x60.0 actionable=false occluded_by=-\n3 Text \"More information...\" 340.0,192.0 600.0x20.0 actionable=false occluded_by=-\n4 Link \"More information...\" 340.0,192.0 152.0x20.0 actionable=true occluded_by=-"
 }

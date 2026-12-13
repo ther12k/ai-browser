@@ -721,9 +721,10 @@ mod tests {
         let b = box_by_id(&doc, &tree, "b").border_box;
         assert_eq!(a.y, b.y, "same line: {a:?} {b:?}");
         // The source whitespace between the divs collapses
-        // to one separator space (16px font * 0.55 estimate).
+        // to one separator space (DejaVu space advance
+        // 651/2048em at 16px = 5.09px, ADR-0078).
         assert!(
-            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            (b.x - (a.x + 100.0) - 5.09).abs() < 0.5,
             "one separator space gap: {a:?} {b:?}"
         );
     }
@@ -731,7 +732,7 @@ mod tests {
     #[test]
     fn inline_spans_single_source_space_keep_separator_gap() {
         // Dot PR #79 P3: adjacent spans separated by one
-        // source space keep a one-space gap (8.8px estimate,
+        // source space keep a one-space gap (5.09px DejaVu space,
         // taffy rounds layout to whole px); the unspaced
         // pair stays flush.
         let tag = "display:inline-block;width:100px;height:40px";
@@ -745,7 +746,7 @@ mod tests {
         let b = box_by_id(&doc, &tree, "b").border_box;
         assert_eq!(a.y, b.y, "spaced pair shares a line: {a:?} {b:?}");
         assert!(
-            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            (b.x - (a.x + 100.0) - 5.09).abs() < 0.5,
             "single source space is a one-space gap: {a:?} {b:?}"
         );
         let c = box_by_id(&doc, &tree, "c").border_box;
@@ -925,7 +926,7 @@ mod tests {
         // on both sides of it collapses to one separator
         // space, not two and not zero.
         assert!(
-            (b.x - (a.x + 100.0) - 8.8).abs() < 0.5,
+            (b.x - (a.x + 100.0) - 5.09).abs() < 0.5,
             "one collapsed separator around display:none: {a:?} {b:?}"
         );
         assert_eq!(a.y, b.y);

@@ -2,8 +2,8 @@
   "fixture": "inline_block",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "8be5c9a2cf71c329a156ee1da72f63f06355e4a0c6226d8844321392baa85c41",
-  "rgba_sha256": "6aec0c9fbc4775441e2bdc5d5481df9008751040cba6b7bcc0cc2680e47f0ff7",
+  "png_sha256": "91bc4cc1eca2df195d745f22c728780cb0f539cd7368b075f981851a3ddc1381",
+  "rgba_sha256": "55fcd069e302d262452ab7341f5e4a7b25803ca8d51abb551ba52eee58a8cf7f",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -20,9 +20,9 @@
       "id": 2,
       "role": "Link",
       "name": "layout guide",
-      "x": 135.0,
+      "x": 133.0,
       "y": 56.0,
-      "width": 106.0,
+      "width": 99.0,
       "height": 20.0
     },
     {
@@ -98,5 +98,5 @@
       "height": 46.0
     }
   ],
-  "snapshot": "1 Text \"Read the layout guide before joining.\" 56.0,56.0 520.0x20.0 actionable=false occluded_by=-\n2 Link \"layout guide\" 135.0,56.0 106.0x20.0 actionable=true occluded_by=-\n3 Button \"Join standup\" 56.0,92.0 150.0x42.0 actionable=true occluded_by=-\n4 Button \"Mute\" 218.0,92.0 150.0x42.0 actionable=true occluded_by=-\n5 Button \"Leave\" 380.0,92.0 150.0x42.0 actionable=true occluded_by=-\n6 Text \"alpha\" 56.0,146.0 122.0x46.0 actionable=false occluded_by=-\n7 Text \"beta\" 188.0,146.0 122.0x46.0 actionable=false occluded_by=-\n8 Text \"gamma\" 320.0,146.0 122.0x46.0 actionable=false occluded_by=-\n9 Text \"delta wraps\" 56.0,202.0 122.0x46.0 actionable=false occluded_by=-\n10 Text \"epsilon\" 188.0,202.0 122.0x46.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Read the layout guide before joining.\" 56.0,56.0 520.0x20.0 actionable=false occluded_by=-\n2 Link \"layout guide\" 133.0,56.0 99.0x20.0 actionable=true occluded_by=-\n3 Button \"Join standup\" 56.0,92.0 150.0x42.0 actionable=true occluded_by=-\n4 Button \"Mute\" 218.0,92.0 150.0x42.0 actionable=true occluded_by=-\n5 Button \"Leave\" 380.0,92.0 150.0x42.0 actionable=true occluded_by=-\n6 Text \"alpha\" 56.0,146.0 122.0x46.0 actionable=false occluded_by=-\n7 Text \"beta\" 188.0,146.0 122.0x46.0 actionable=false occluded_by=-\n8 Text \"gamma\" 320.0,146.0 122.0x46.0 actionable=false occluded_by=-\n9 Text \"delta wraps\" 56.0,202.0 122.0x46.0 actionable=false occluded_by=-\n10 Text \"epsilon\" 188.0,202.0 122.0x46.0 actionable=false occluded_by=-"
 }

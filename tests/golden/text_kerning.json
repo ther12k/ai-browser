@@ -1,0 +1,75 @@
+{
+  "fixture": "text_kerning",
+  "viewport_width": 1280,
+  "viewport_height": 720,
+  "png_sha256": "231522277c1d9c1ac5fcf462b943e70b018ff7a4b9e62e0fb1237c1edd254466",
+  "rgba_sha256": "c3be7cb4ea31a7b59edc117bec1e4f3eb11f6ff6963bc4f7643d2072f506f290",
+  "geometry_drift_px": 0.0,
+  "raster_exact": true,
+  "geometry": [
+    {
+      "id": 1,
+      "role": "Text",
+      "name": "AVATAR Wave",
+      "x": 56.0,
+      "y": 56.0,
+      "width": 191.0,
+      "height": 34.0
+    },
+    {
+      "id": 2,
+      "role": "Text",
+      "name": "AVATAR Wave To Yo ffi office fluff — 1,234.56",
+      "x": 56.0,
+      "y": 106.0,
+      "width": 358.0,
+      "height": 20.0
+    },
+    {
+      "id": 3,
+      "role": "Text",
+      "name": "AV",
+      "x": 56.0,
+      "y": 142.0,
+      "width": 33.0,
+      "height": 32.0
+    },
+    {
+      "id": 4,
+      "role": "Text",
+      "name": "To",
+      "x": 99.0,
+      "y": 142.0,
+      "width": 29.0,
+      "height": 32.0
+    },
+    {
+      "id": 5,
+      "role": "Text",
+      "name": "Yo",
+      "x": 138.0,
+      "y": 142.0,
+      "width": 29.0,
+      "height": 32.0
+    },
+    {
+      "id": 6,
+      "role": "Text",
+      "name": "Wave",
+      "x": 177.0,
+      "y": 142.0,
+      "width": 56.0,
+      "height": 32.0
+    },
+    {
+      "id": 7,
+      "role": "Text",
+      "name": "Typography AVATAR Wave To Yo, kerning pairs at small size",
+      "x": 56.0,
+      "y": 184.0,
+      "width": 353.0,
+      "height": 15.0
+    }
+  ],
+  "snapshot": "1 Text \"AVATAR Wave\" 56.0,56.0 191.0x34.0 actionable=false occluded_by=-\n2 Text \"AVATAR Wave To Yo ffi office fluff — 1,234.56\" 56.0,106.0 358.0x20.0 actionable=false occluded_by=-\n3 Text \"AV\" 56.0,142.0 33.0x32.0 actionable=false occluded_by=-\n4 Text \"To\" 99.0,142.0 29.0x32.0 actionable=false occluded_by=-\n5 Text \"Yo\" 138.0,142.0 29.0x32.0 actionable=false occluded_by=-\n6 Text \"Wave\" 177.0,142.0 56.0x32.0 actionable=false occluded_by=-\n7 Text \"Typography AVATAR Wave To Yo, kerning pairs at small size\" 56.0,184.0 353.0x15.0 actionable=false occluded_by=-"
+}

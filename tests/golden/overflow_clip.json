@@ -2,8 +2,8 @@
   "fixture": "overflow_clip",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "7367d2045a21bef28f00b42c92a8dd4677b6f2189cbf5d6e29ab8a10c68f4122",
-  "rgba_sha256": "328f8a35fd81a5f86e38db3597b0720e3d4a97940a14da3496cd4deac98b36bc",
+  "png_sha256": "2a9e5735929d177375f67bbd7667e3543bc7f236b2d0d55d61cabb5caeed4c85",
+  "rgba_sha256": "498f6239f6c0e6d73ff2d27ffc5a2b11b47b4d4568619cb6949c3226167dab59",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -23,7 +23,7 @@
       "x": 90.0,
       "y": 154.0,
       "width": 180.0,
-      "height": 38.0
+      "height": 19.0
     },
     {
       "id": 3,
@@ -41,7 +41,7 @@
       "x": 736.0,
       "y": 126.0,
       "width": 110.0,
-      "height": 19.0
+      "height": 38.0
     },
     {
       "id": 5,
@@ -53,5 +53,5 @@
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Wide child clipped at padding box edge\" 90.0,90.0 316.0x19.0 actionable=false occluded_by=-\n2 Text \"Tall child clipped below\" 90.0,154.0 180.0x38.0 actionable=false occluded_by=-\n3 Text \"Static clipper\" 517.0,93.0 140.0x19.0 actionable=false occluded_by=-\n4 Text \"Escaped badge\" 736.0,126.0 110.0x19.0 actionable=false occluded_by=-\n5 Text \"X clipped, Y spills\" 73.0,337.0 300.0x19.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Wide child clipped at padding box edge\" 90.0,90.0 316.0x19.0 actionable=false occluded_by=-\n2 Text \"Tall child clipped below\" 90.0,154.0 180.0x19.0 actionable=false occluded_by=-\n3 Text \"Static clipper\" 517.0,93.0 140.0x19.0 actionable=false occluded_by=-\n4 Text \"Escaped badge\" 736.0,126.0 110.0x38.0 actionable=false occluded_by=-\n5 Text \"X clipped, Y spills\" 73.0,337.0 300.0x19.0 actionable=false occluded_by=-"
 }

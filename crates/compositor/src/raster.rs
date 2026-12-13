@@ -262,6 +262,47 @@ fn validate(list: &DisplayList, target: RasterTarget) -> Result<(u32, u32), Rast
     Ok((out_w, out_h))
 }
 
+/// Advance sum plus pair kerning between adjacent chars
+/// (ADR-0078). `fontdue` reads the font's `kern` table;
+/// for the pinned DejaVu Sans the GPOS `kern` feature
+/// (PairPos class adjustments, lookups 14/15) carries the
+/// identical values, so this matches Chromium/HarfBuzz
+/// kerning without a hand-written GPOS parser. Ligature
+/// substitution (GSUB) is still not applied: `ffi` paints
+/// as three glyphs, the remaining width delta vs Chromium.
+fn kerned_text_width(font: &fontdue::Font, text: &str, px: f32) -> f32 {
+    let mut width = 0.0f32;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(left) = prev {
+            width += font.horizontal_kern(left, ch, px).unwrap_or(0.0);
+        }
+        width += font.metrics(ch, px).advance_width;
+        prev = Some(ch);
+    }
+    width
+}
+
+/// Measure `text` at `px` with the pinned font: real glyph
+/// advances plus pair kerning, the same number the raster
+/// backend wraps and paints with. Layout uses this for
+/// text-leaf intrinsic sizes so layout boxes, hit-testing,
+/// and paint agree (ADR-0078) instead of the old 0.55em
+/// average-char estimate. The pinned font parses once;
+/// a parse failure (impossible for the hash-pinned asset)
+/// falls back to that estimate rather than panicking in
+/// the layout hot path.
+pub fn measure_text_width(text: &str, px: f32) -> f32 {
+    static PINNED_FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    let font = PINNED_FONT.get_or_init(|| {
+        fontdue::Font::from_bytes(PINNED_FONT_BYTES, fontdue::FontSettings::default()).ok()
+    });
+    match font {
+        Some(font) => kerned_text_width(font, text, px),
+        None => text.chars().count() as f32 * px * 0.55,
+    }
+}
+
 /// Pure-Rust CPU backend: rect/rounded-rect fill+stroke and
 /// `fontdue` text with the pinned font.
 pub struct CpuRasterBackend {
@@ -283,9 +324,7 @@ impl CpuRasterBackend {
     }
 
     fn text_width(&self, text: &str, px: f32) -> f32 {
-        text.chars()
-            .map(|ch| self.font.metrics(ch, px).advance_width)
-            .sum()
+        kerned_text_width(&self.font, text, px)
     }
 
     /// Greedy word wrap at `max_width` (device px). Long
@@ -627,7 +666,15 @@ fn draw_text_line(
     clip_stack: &[(RectF, f32)],
 ) {
     let mut pen_x = start_x;
+    let mut prev: Option<char> = None;
     for ch in line.chars() {
+        // Pair kerning moves the pen before this glyph, the
+        // same adjustment `kerned_text_width` measures
+        // (ADR-0078), so painted width equals measured width.
+        if let Some(left) = prev {
+            pen_x += font.horizontal_kern(left, ch, px).unwrap_or(0.0);
+        }
+        prev = Some(ch);
         let (metrics, coverage) = font.rasterize(ch, px);
         let glyph_x = pen_x.round() as i32 + metrics.xmin;
         // fontdue ymin is the offset of the bitmap bottom
@@ -888,6 +935,51 @@ mod tests {
             );
         }
         assert_eq!(lines[0], "see");
+    }
+
+    #[test]
+    fn text_width_applies_pair_kerning() {
+        // ADR-0078: AV is a kern pair in DejaVu Sans
+        // (-131 units of 2048 upem = -1.023px at 16px);
+        // the kerned width must be the advance sum minus
+        // that adjustment, matching Chromium/HarfBuzz.
+        let backend = CpuRasterBackend::new().expect("backend");
+        let advance_sum: f32 = "AV"
+            .chars()
+            .map(|ch| backend.font.metrics(ch, 16.0).advance_width)
+            .sum();
+        let kerned = backend.text_width("AV", 16.0);
+        assert!(
+            (advance_sum - kerned - 131.0 * 16.0 / 2048.0).abs() < 0.01,
+            "AV kern adjustment: advance {advance_sum}, kerned {kerned}"
+        );
+        // A pair with no kern entry keeps the advance sum.
+        let plain_sum: f32 = "mm"
+            .chars()
+            .map(|ch| backend.font.metrics(ch, 16.0).advance_width)
+            .sum();
+        assert!((backend.text_width("mm", 16.0) - plain_sum).abs() < 0.01);
+        // The shared layout measure is the same number.
+        assert!(
+            (measure_text_width("AVATAR Wave", 16.0) - backend.text_width("AVATAR Wave", 16.0))
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn text_width_kerning_closes_chromium_gap_on_kern_fixture() {
+        // Spike fixture (parley-spike.md): Chromium with
+        // the same DejaVu at 16px measures 356px; the
+        // unkerned advance sum was 368.01px (delta 12.01).
+        // Pair kerning alone must land within the 2px
+        // oracle threshold; the residual is ligatures.
+        let width =
+            measure_text_width("AVATAR Wave To Yo ffi office fluff \u{2014} 1,234.56", 16.0);
+        assert!(
+            (width - 356.0).abs() <= 2.0,
+            "kerned width {width} vs Chromium 356"
+        );
     }
 
     fn pixel(frame: &RgbaFrame, x: u32, y: u32) -> [u8; 4] {

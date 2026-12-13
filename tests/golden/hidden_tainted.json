@@ -2,8 +2,8 @@
   "fixture": "hidden_tainted",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "9ea48f8d8032725523dc93be7038f35697e300fc3849035733a42d50cb54d2a3",
-  "rgba_sha256": "8b1a349586618cd6f5e29bbc21986a437bdb967801e7ac5229e1399571323cdc",
+  "png_sha256": "cec6d996593e2b76f238609520e878ad40d28af3916647374cdb160e0a6c589b",
+  "rgba_sha256": "cdd8d5a1d59774665431c53128e1c1df18a63e6321c3cc67d3927a4c0752a46a",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [

@@ -68,10 +68,13 @@ const fn fixture(name: &'static str) -> OracleFixture {
     }
 }
 
-/// Fixtures compared against Chromium in CI. Every marked
-/// element's geometry is determined by CSS (explicit
-/// sizes), not font metrics: text is filler inside boxes
-/// whose size/position the stylesheet fixes.
+/// Fixtures compared against Chromium in CI. Marked
+/// geometry is CSS-determined (explicit sizes; text is
+/// filler), except `text_kerning` (ADR-0078): shrink-wrap
+/// text boxes whose width is the kerned pinned-font
+/// measure. Its oracle copy loads that exact font via
+/// `@font-face`, so Chromium and our engine measure the
+/// same typeface on any runner.
 pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing"),
     fixture("box_model"),
@@ -87,6 +90,7 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_minmax"),
     fixture("box_sizing_percent"),
     fixture("box_sizing_flex_basis"),
+    fixture("text_kerning"),
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -313,8 +317,18 @@ pub fn our_oracle_boxes(
 /// so a literal marker in the source would appear twice
 /// and trip the parser's exactly-one check.
 pub fn inject_probe(html: &str) -> String {
+    inject_probe_with_base(html, None)
+}
+
+/// As [`inject_probe`], plus a `<base href>` so relative
+/// URLs in the fixture (the `text_kerning` `@font-face`
+/// pinned font, ADR-0078) still resolve from the
+/// temporary probe copy's directory. The probe measures
+/// after `document.fonts.ready`: measuring before the
+/// webfont loads would record fallback-font geometry.
+pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
     let script =
-        "<script>(function(){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
+        "<script>(function(){function measure(){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
          for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect();\
          boxes.push({oracle_id:el.getAttribute('data-oracle'),\
          x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
@@ -323,11 +337,25 @@ pub fn inject_probe(html: &str) -> String {
          var pre=document.createElement('pre');\
          pre.textContent='__AI_BROWSER_ORACLE_JSON_'+'BEGIN__'+JSON.stringify(out)\
          +'__AI_BROWSER_ORACLE_JSON_'+'END__';\
-         document.body.appendChild(pre);})();</script>"
+         document.body.appendChild(pre);}\
+         if(document.fonts&&document.fonts.ready){document.fonts.ready.then(measure);}else{measure();}})();</script>"
             .to_string();
-    match html.rfind("</body>") {
+    let with_script = match html.rfind("</body>") {
         Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
         None => format!("{html}{script}"),
+    };
+    match base_href {
+        Some(base) => {
+            let tag = format!("<base href=\"{base}\">");
+            match with_script.find("<head>") {
+                Some(idx) => {
+                    let at = idx + "<head>".len();
+                    format!("{}{}{}", &with_script[..at], tag, &with_script[at..])
+                }
+                None => format!("{tag}{with_script}"),
+            }
+        }
+        None => with_script,
     }
 }
 
@@ -654,6 +682,7 @@ fn file_url(path: &Path) -> String {
             ' ' => out.push_str("%20"),
             '#' => out.push_str("%23"),
             '%' => out.push_str("%25"),
+            '"' => out.push_str("%22"),
             _ => out.push(ch),
         }
     }
@@ -1004,7 +1033,12 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
     };
 
     let result = (|| -> Result<FixtureScorecard, String> {
-        std::fs::write(&probe_path, inject_probe(&html))
+        // The probe copy lives in the temp dir; a <base>
+        // pointing at the fixture's own directory keeps
+        // relative fixture URLs (pinned @font-face)
+        // resolving to the same files.
+        let base_href = format!("{}/", file_url(&fixtures_dir.join("oracle")));
+        std::fs::write(&probe_path, inject_probe_with_base(&html, Some(&base_href)))
             .map_err(|err| format!("write probe copy: {err}"))?;
         // `--window-size` is the browser window, not the
         // layout viewport, under `--headless=new` (the

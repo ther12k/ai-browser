@@ -2,8 +2,8 @@
   "fixture": "positioning",
   "viewport_width": 1280,
   "viewport_height": 720,
-  "png_sha256": "d4b1d63c749c4a6e437e3de36c2f8ad49e33e813984888745194fc87c7d3bfcd",
-  "rgba_sha256": "dff867a44d181d81627d3e3ad3ede0bc2db93001f539ad6b6c8adf8916d889dc",
+  "png_sha256": "7ba32e61f512c431b7b8b5c990683cd0261d37b34a9161c8cf7fe2fe031c111e",
+  "rgba_sha256": "26adee7463ec57f5298015279763f048d5c1667b6965f05e8156fc171cd62887",
   "geometry_drift_px": 0.0,
   "raster_exact": true,
   "geometry": [
@@ -41,7 +41,7 @@
       "x": 345.0,
       "y": 250.0,
       "width": 140.0,
-      "height": 37.0
+      "height": 19.0
     },
     {
       "id": 5,
@@ -53,5 +53,5 @@
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Relative card is the containing block.\" 63.0,63.0 560.0x19.0 actionable=false occluded_by=-\n2 Text \"Badge\" 541.0,25.0 120.0x19.0 actionable=false occluded_by=-\n3 Text \"Shifted relative box\" 105.0,102.0 220.0x19.0 actionable=false occluded_by=-\n4 Text \"Percent inset box\" 345.0,250.0 140.0x37.0 actionable=false occluded_by=-\n5 Text \"Fixed bottom bar\" 0.0,668.0 1280.0x19.0 actionable=false occluded_by=-"
+  "snapshot": "1 Text \"Relative card is the containing block.\" 63.0,63.0 560.0x19.0 actionable=false occluded_by=-\n2 Text \"Badge\" 541.0,25.0 120.0x19.0 actionable=false occluded_by=-\n3 Text \"Shifted relative box\" 105.0,102.0 220.0x19.0 actionable=false occluded_by=-\n4 Text \"Percent inset box\" 345.0,250.0 140.0x19.0 actionable=false occluded_by=-\n5 Text \"Fixed bottom bar\" 0.0,668.0 1280.0x19.0 actionable=false occluded_by=-"
 }
