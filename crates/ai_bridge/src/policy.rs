@@ -359,6 +359,21 @@ impl PolicyEngine {
             let mut reasons = Vec::new();
             if *key == KeyboardKey::Enter {
                 if let Some(node) = focused {
+                    // Enter activation takes the click
+                    // safeguards: a disabled / occluded /
+                    // non-actionable focused node hard-denies,
+                    // partial occlusion confirms.
+                    if node.disabled
+                        || !node.actionable
+                        || matches!(node.visibility, VisibilityState::FullyOccluded)
+                    {
+                        return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(
+                            node.id.0,
+                        ));
+                    }
+                    if matches!(node.visibility, VisibilityState::PartiallyOccluded) {
+                        reasons.push(RiskReason::PartiallyOccludedTarget);
+                    }
                     match node.role {
                         SemanticRole::TextInput { .. } => {
                             reasons.push(RiskReason::FormSubmission);
@@ -393,6 +408,18 @@ impl PolicyEngine {
                                             return PolicyDecision::HardDeny(
                                                 PolicyViolation::RestrictedOrigin,
                                             );
+                                        }
+                                    }
+                                    // Cross-origin Enter activation
+                                    // confirms like a click.
+                                    if let Ok(base) = Url::parse(&snapshot.url) {
+                                        let from = base.origin().ascii_serialization();
+                                        if from != to && !self.policy.allowed_origins.contains(&to)
+                                        {
+                                            reasons.push(RiskReason::CrossOriginNavigation {
+                                                from_origin: from,
+                                                to_origin: to,
+                                            });
                                         }
                                     }
                                 }
@@ -1404,5 +1431,44 @@ mod tests {
             ),
             PolicyDecision::AutoAllow
         );
+        // Dot #105 P2: Enter safeguards parity with click —
+        // disabled/non-actionable hard-deny, cross-origin
+        // link confirms.
+        let mut disabled = node(true, VisibilityState::Visible);
+        disabled.focused = true;
+        disabled.disabled = true;
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Enter
+                },
+                &snapshot(disabled)
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1))
+        );
+        let mut link = node(true, VisibilityState::Visible);
+        link.role = SemanticRole::Link;
+        link.focused = true;
+        link.href = Some(TaintedText::from_untrusted(
+            "https://other.test/go".to_string(),
+        ));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action(
+            DomEpoch(1),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &snapshot(link),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                req.reasons
+                    .iter()
+                    .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                "{req:?}"
+            ),
+            other => panic!("cross-origin Enter must confirm, got {other:?}"),
+        }
     }
 }

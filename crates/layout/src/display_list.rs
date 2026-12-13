@@ -487,12 +487,22 @@ fn build_display_list_inner(
 
         // Select dropdown arrow (two stacked bars forming a
         // simple chevron substitute at small sizes).
-        if matches!(b.role, Some(SemanticRole::Select)) && rect.width > 24.0 {
-            let content_right = rect.x
-                + (b.content_box.x - b.border_box.x).clamp(0.0, rect.width.max(0.0))
-                + b.content_box.width.max(0.0);
-            let ax = (content_right - 12.0).max(rect.x);
-            let ay = rect.y + rect.height / 2.0 - 2.0;
+        // Arrow only when the content box fully contains
+        // it (8x4 plus symmetric 4px insets); undersized
+        // or asymmetric-padding selects paint no arrow
+        // rather than spilling into padding/border.
+        let arrow_inset_x = b.content_box.x - b.border_box.x;
+        let arrow_inset_y = b.content_box.y - b.border_box.y;
+        if matches!(b.role, Some(SemanticRole::Select))
+            && b.content_box.width >= 24.0
+            && b.content_box.height >= 8.0
+            && arrow_inset_x >= 0.0
+            && arrow_inset_y >= 0.0
+            && arrow_inset_x + b.content_box.width <= rect.width + 0.5
+            && arrow_inset_y + b.content_box.height <= rect.height + 0.5
+        {
+            let ax = rect.x + arrow_inset_x + b.content_box.width - 12.0;
+            let ay = rect.y + arrow_inset_y + (b.content_box.height - 4.0) / 2.0;
             item_ops.push(DisplayOp::FillRect {
                 rect: RectF {
                     x: ax,
@@ -976,6 +986,52 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn select_arrow_contained_or_absent_when_undersized_asymmetric() {
+        // Dot #105 P2: arrow bars stay inside the content
+        // box; undersized selects paint no arrow.
+        for (style, expect_arrow) in [
+            ("width:160px;height:36px", true),
+            ("width:20px;height:36px", false),
+            ("width:160px;height:6px", false),
+            ("width:160px;height:36px;padding-left:120px", true),
+        ] {
+            let html =
+                format!("<select aria-label=\"S\" style=\"{style}\"><option>One</option></select>");
+            let doc = dom_css::Document::parse_simple_html("https://example.test", &html);
+            let tree = SemanticExtractor::layout_document(&doc, viewport());
+            let select = tree
+                .boxes
+                .iter()
+                .find(|b| matches!(b.role, Some(SemanticRole::Select)))
+                .expect("select box");
+            let content = select.content_box;
+            let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+            let bars: Vec<_> = list
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DisplayOp::FillRect { rect, color, .. }
+                        if *color == CONTROL_BORDER && rect.height == 2.0 =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!bars.is_empty(), expect_arrow, "{style}: {bars:?}");
+            for bar in bars {
+                assert!(
+                    bar.x >= content.x - 0.5
+                        && bar.y >= content.y - 0.5
+                        && bar.x + bar.width <= content.x + content.width + 0.5
+                        && bar.y + bar.height <= content.y + content.height + 0.5,
+                    "{style}: bar {bar:?} escapes content {content:?}"
+                );
+            }
+        }
     }
 
     #[test]

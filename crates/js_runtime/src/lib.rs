@@ -976,13 +976,21 @@ impl JsRuntime {
                                 // attribute; a <textarea>'s value is its
                                 // text content (the parser stores no
                                 // `value` attribute for it).
-                                let value = doc.get(id).value.clone().unwrap_or_else(|| {
-                                    if tag == "textarea" {
-                                        doc.inner_text(id)
-                                    } else {
-                                        String::new()
-                                    }
-                                });
+                                // A select submits its derived
+                                // value (selected / first enabled
+                                // option), never a stale stored
+                                // value or empty default.
+                                let value = if tag == "select" {
+                                    doc.select_value(id)
+                                } else {
+                                    doc.get(id).value.clone().unwrap_or_else(|| {
+                                        if tag == "textarea" {
+                                            doc.inner_text(id)
+                                        } else {
+                                            String::new()
+                                        }
+                                    })
+                                };
                                 pairs.push((name.clone(), value));
                             }
                         }

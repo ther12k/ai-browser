@@ -189,6 +189,32 @@ fn submit_collects_named_inputs_into_get_query() {
 }
 
 #[test]
+fn submit_get_uses_derived_select_values() {
+    // Dot #105 P2: selected / first-enabled derived
+    // values submit, not empty or stale stored values.
+    let mut doc = doc_with(
+        "<html><body><form action=\"/go\">\
+         <select id=\"a\" name=\"a\"><option value=\"s\">S</option>\
+         <option value=\"m\" selected>M</option></select>\
+         <select name=\"b\"><option value=\"x\" disabled>X</option>\
+         <option value=\"y\">Y</option></select>\
+         <input id=\"q\" name=\"q\" value=\"1\"></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit");
+    assert_eq!(
+        report.requested_navigation.as_deref(),
+        Some("/go?a=m&b=y&q=1")
+    );
+}
+
+#[test]
 fn submit_serializes_nested_fields_in_document_order() {
     // Bug #52: form serialization must be depth-first
     // document order. A nested earlier field with the same

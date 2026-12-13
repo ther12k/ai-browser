@@ -164,6 +164,15 @@ fn is_http_url(url: &str) -> bool {
 /// Preconditions the focus target must still satisfy
 /// after a blur handler runs (ADR-0075), mirroring the
 /// main action's validation spec.
+type ActivationIdentity = (
+    Option<SemanticRole>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+    Option<(Option<String>, Option<String>)>,
+);
+
 #[derive(Clone, Copy)]
 struct FocusValidation<'a> {
     is_click: bool,
@@ -1148,6 +1157,36 @@ impl RendererState {
     /// (the HTML default). Clicking one submits the
     /// enclosing form as the click's default action
     /// unless a handler prevented it (ADR-0073).
+    /// Policy-relevant activation identity of a node:
+    /// role, href, type, label text, submit-ness, and
+    /// enclosing form action/method. Enter re-checks it
+    /// after keydown — a handler that retargets focus or
+    /// rewrites the action must not inherit the approval
+    /// granted for the observed node.
+    fn activation_identity(&self, dom_id: dom_css::DomNodeId) -> ActivationIdentity {
+        let mut form = None;
+        let mut cursor = self.doc.get(dom_id).parent;
+        while let Some(id) = cursor {
+            if matches!(&self.doc.get(id).kind, dom_css::NodeKind::Element { tag, .. } if tag == "form")
+            {
+                form = Some((
+                    self.doc.get_attribute(id, "action"),
+                    self.doc.get_attribute(id, "method"),
+                ));
+                break;
+            }
+            cursor = self.doc.get(id).parent;
+        }
+        (
+            self.doc.get(dom_id).role,
+            self.doc.get_attribute(dom_id, "href"),
+            self.doc.get_attribute(dom_id, "type"),
+            self.doc.inner_text(dom_id),
+            self.is_submit_control(dom_id),
+            form,
+        )
+    }
+
     fn is_submit_control(&self, dom_id: dom_css::DomNodeId) -> bool {
         match &self.doc.get(dom_id).kind {
             dom_css::NodeKind::Element { tag, attrs } => {
@@ -1604,6 +1643,14 @@ impl RendererState {
                 return Err(ActionError::SensitiveFieldBlocked(agent_id));
             }
         }
+        // Observed activation identity for Enter (Dot
+        // #105 P1): policy approved this focused node;
+        // keydown must not swap it.
+        let observed_activation = if key == KeyboardKey::Enter {
+            focused.map(|(dom_id, agent_id)| (agent_id, self.activation_identity(dom_id)))
+        } else {
+            None
+        };
         let mut report = EventDispatchReport::default();
         if let Some((_, agent_id)) = focused {
             let keydown = self
@@ -1649,6 +1696,20 @@ impl RendererState {
             ) {
                 self.relayout_and_commit();
                 return Err(ActionError::SensitiveFieldBlocked(agent_id));
+            }
+        }
+        if let Some((observed_id, identity)) = &observed_activation {
+            let unchanged = focused.is_some_and(|(dom_id, agent_id)| {
+                agent_id == *observed_id && self.activation_identity(dom_id) == *identity
+            });
+            if !unchanged {
+                self.relayout_and_commit();
+                return Err(ActionError::NodeNotInteractive(*observed_id));
+            }
+            // Revalidate safety state after keydown
+            // (disabled/hidden/removed/password).
+            if report.dom_mutated {
+                self.revalidate_after_handler(*observed_id, true, false, None, false, false)?;
             }
         }
         match key {
@@ -1783,6 +1844,25 @@ impl RendererState {
                                 }
                             }
                             if submit_control && !prevented {
+                                // Click-handler safeguards parity:
+                                // a handler that disables/hides/
+                                // retypes the submit control (or
+                                // rewrites the form) stops submit.
+                                if report.dom_mutated {
+                                    let dom_id = self.revalidate_after_handler(
+                                        agent_id, true, false, None, false, false,
+                                    )?;
+                                    if !self.is_submit_control(dom_id)
+                                        || observed_activation.as_ref().is_some_and(
+                                            |(_, identity)| {
+                                                self.activation_identity(dom_id) != *identity
+                                            },
+                                        )
+                                    {
+                                        self.relayout_and_commit();
+                                        return Err(ActionError::NodeNotInteractive(agent_id));
+                                    }
+                                }
                                 if let Ok(r) = self.js.dispatch_synthetic_event(
                                     &mut self.doc,
                                     SyntheticEvent::Submit { target: agent_id },
@@ -1792,6 +1872,11 @@ impl RendererState {
                             }
                         }
                         Some(SemanticRole::TextInput { .. }) => {
+                            if report.dom_mutated {
+                                self.revalidate_after_handler(
+                                    agent_id, false, false, None, false, false,
+                                )?;
+                            }
                             if let Ok(r) = self.js.dispatch_synthetic_event(
                                 &mut self.doc,
                                 SyntheticEvent::Submit { target: agent_id },
@@ -1838,10 +1923,20 @@ impl RendererState {
                                     &mut self.doc,
                                     SyntheticEvent::Input {
                                         target: agent_id,
-                                        new_value: next,
+                                        new_value: next.clone(),
                                     },
                                 ) {
                                     Self::merge_report(&mut report, r);
+                                }
+                                if report.dom_mutated {
+                                    self.revalidate_after_handler(
+                                        agent_id,
+                                        false,
+                                        false,
+                                        Some(&next),
+                                        false,
+                                        false,
+                                    )?;
                                 }
                                 if let Ok(r) = self.js.dispatch_synthetic_event(
                                     &mut self.doc,
@@ -4443,6 +4538,83 @@ mod tests {
                 .doc
                 .inner_text(state.doc.get_element_by_id("log").expect("log")),
             "Tab:false"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_keydown_swap_and_click_disable_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // Dot #105 P1/P2: keydown moving focus or
+        // rewriting href must not inherit Enter approval;
+        // click handler disabling submit stops submit.
+        for (name, script) in [
+            (
+                "keydown_focus_swap",
+                "document.getElementById('a').addEventListener('keydown', function() { document.getElementById('b').focus(); });",
+            ),
+            (
+                "keydown_href_swap",
+                "document.getElementById('a').addEventListener('keydown', function() { document.getElementById('a').setAttribute('href', 'https://other.test/'); });",
+            ),
+        ] {
+            let html = format!(
+                "<div id=\"log\"></div>\
+                 <a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <button id=\"b\" type=\"button\" aria-label=\"Other\" style=\"width:160px;height:36px\">Other</button>\
+                 <script>{script}\
+                 document.getElementById('a').addEventListener('click', function(e) {{ e.preventDefault(); document.getElementById('log').setText('clicked-a'); }});\
+                 document.getElementById('b').addEventListener('click', function() {{ document.getElementById('log').setText('clicked-b'); }});</script>"
+            );
+            let (mut state, mut stream, shm_dir) = state_with_html(name, &html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to link");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(result.is_err(), "{name}: Enter must refuse, got {result:?}");
+            assert_eq!(
+                state
+                    .doc
+                    .inner_text(state.doc.get_element_by_id("log").expect("log")),
+                "",
+                "{name}: no click may fire"
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "enter_click_disables_submit",
+            "<form><div id=\"log\"></div>\
+             <button id=\"go\" type=\"submit\" aria-label=\"Go\" style=\"width:160px;height:40px\">Go</button></form>\
+             <script>\
+             document.getElementById('go').addEventListener('click', function() { this.setAttribute('disabled', ''); });\
+             document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); document.getElementById('log').setText('submit'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for s in &scripts {
+            state.js.eval_script(&mut state.doc, s).expect("script");
+        }
+        state.relayout_and_commit();
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab to go");
+        let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+        assert!(result.is_err(), "disabled submit must refuse: {result:?}");
+        assert_eq!(
+            state
+                .doc
+                .inner_text(state.doc.get_element_by_id("log").expect("log")),
+            "",
+            "submit must not fire"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
