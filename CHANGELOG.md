@@ -6,6 +6,34 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Form controls end-to-end (step 4, ADR-0073):
+  `button`, text-like `input`, `textarea`, and `a[href]`
+  get a narrow UA style tier below author cascade,
+  deterministic intrinsic sizing from the 0.55em text
+  estimator (`size`/`cols`/`rows` capped, author size and
+  min/max still win), stateful paint (disabled dimming,
+  readonly fill, content-box clipping, multiline
+  textarea, focus ring, non-password caret), autofocus,
+  and fixed blur -> focus -> click/input -> change ->
+  submit/navigation dispatch through Boa with
+  `preventDefault` honored for submit buttons and links.
+  `fieldset[disabled]` propagates with the first-legend
+  exception; readonly typing is hard-denied in policy
+  via `ObservedSnapshot.readonly_nodes` and repeated in
+  the renderer as `NodeReadOnly`, while click/focus stay
+  allowed. Actions advance `DomEpoch` exactly once,
+  preserve and clamp document/container scroll, reveal a
+  focused target pushed out by mutation, and verify
+  through the post-action snapshot and `VerifiedFrame`
+  provenance. Disabled/hidden/clipped/occluded refusals
+  are covered by a four-control renderer matrix; the
+  headless process test loads a form, clicks, types,
+  submits, and verifies mutation, epoch, focus, value,
+  provenance, and changed pixels. New
+  `form_controls_states` golden fixture; reviewed raster
+  baseline updates for `form_controls` and `occlusion`
+  only. 21 new tests (incl. 2 append-only redteam);
+  workspace 528 -> 549 tests.
 - VerifiedFrame provenance + deterministic tainted-region
   redaction (step 3, ADR-0072): captures carry
   `FrameProvenance` (DomEpoch + LayoutPaintEpoch, primary
