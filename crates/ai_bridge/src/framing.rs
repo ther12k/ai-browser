@@ -1,4 +1,6 @@
-use ipc_proto::types::{SemanticDiff, SemanticNode, SemanticSnapshot, TaintedText};
+use ipc_proto::types::{
+    LayoutPaintEpoch, ObservedSnapshot, SemanticDiff, SemanticNode, SemanticSnapshot, TaintedText,
+};
 use rand::RngCore;
 
 pub struct NonceFramer {
@@ -83,14 +85,34 @@ impl NonceFramer {
         )
     }
 
+    /// Serializes an observed snapshot, naming both epoch
+    /// halves in the header (ADR-0070). Epochs are ours,
+    /// not page data, so they ride outside the tainted
+    /// node lines exactly like the DOM epoch already did.
+    pub fn frame_observed_snapshot(&self, observed: &ObservedSnapshot) -> String {
+        self.frame_snapshot_inner(&observed.snapshot, Some(observed.layout_epoch))
+    }
+
     /// Serializes a snapshot into compact, framed text safe to pass as a tool result.
     pub fn frame_snapshot(&self, snapshot: &SemanticSnapshot) -> String {
+        self.frame_snapshot_inner(snapshot, None)
+    }
+
+    fn frame_snapshot_inner(
+        &self,
+        snapshot: &SemanticSnapshot,
+        layout_epoch: Option<LayoutPaintEpoch>,
+    ) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str(&self.open_tag);
         out.push('\n');
+        let layout = layout_epoch
+            .map(|epoch| format!(" layout_epoch={}", epoch.0))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "epoch={} url={} title={}\n",
+            "epoch={}{} url={} title={}\n",
             snapshot.epoch.0,
+            layout,
             self.scrub(&snapshot.url),
             self.scrub_tainted(&snapshot.title)
         ));

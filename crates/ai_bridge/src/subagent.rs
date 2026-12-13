@@ -1,5 +1,5 @@
 use ipc_proto::messages::{AgentAction, DiffError};
-use ipc_proto::types::{DomEpoch, SemanticDiff, SemanticSnapshot, TabId};
+use ipc_proto::types::{DomEpoch, ObservedSnapshot, SemanticDiff, SnapshotEpochs, TabId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -103,23 +103,43 @@ pub struct SubagentArtifact {
 #[async_trait::async_trait]
 pub trait SubagentTabHandle: Send + Sync {
     fn tab_id(&self) -> TabId;
-    async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String>;
+    async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String>;
     async fn capture_som_png_base64(&self) -> Result<String, String>;
+    /// Diff from the observation at `since`; the returned
+    /// pair is where the diff lands and must equal the pair
+    /// being presented before the diff may be framed
+    /// (Dot P2-03 on PR #86).
     async fn diff_since(
         &self,
-        since_epoch: DomEpoch,
-    ) -> Result<Result<SemanticDiff, DiffError>, String>;
+        since: SnapshotEpochs,
+    ) -> Result<(Result<SemanticDiff, DiffError>, SnapshotEpochs), String>;
     async fn navigate(
         &self,
         policy: &mut PolicyEngine,
         url: &str,
-    ) -> Result<SemanticSnapshot, String>;
+    ) -> Result<ObservedSnapshot, String>;
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         action: AgentAction,
-    ) -> Result<SemanticSnapshot, String>;
+    ) -> Result<ObservedSnapshot, String>;
+}
+
+/// A diff may be framed only when it is bound to the exact
+/// observation pair being presented: base is the previous
+/// DOM epoch, and both the diff's new epoch and the
+/// renderer's destination pair equal the current pair
+/// (Dot P2-03 on PR #86). A scroll-only layout advance
+/// between the diff and the snapshot therefore falls back
+/// to a full snapshot instead of framing a mismatched diff.
+fn diff_matches_observation(
+    prev: SnapshotEpochs,
+    current: SnapshotEpochs,
+    diff: &SemanticDiff,
+    destination: SnapshotEpochs,
+) -> bool {
+    diff.base_epoch == prev.dom && diff.new_epoch == current.dom && destination == current
 }
 
 pub struct BrowserSubagent {
@@ -169,7 +189,7 @@ impl BrowserSubagent {
         // Epoch + URL of the last observation framed for the LLM, so a
         // later step on the same URL can observe a compact SemanticDiff
         // instead of a full snapshot.
-        let mut last_observed: Option<(DomEpoch, String)> = None;
+        let mut last_observed: Option<(SnapshotEpochs, String)> = None;
         // Index in `history` of the latest full-snapshot observation,
         // or None when no snapshot is in the (trimmed) history. A diff
         // is only sent while this is Some: the snapshot is the oldest
@@ -235,7 +255,7 @@ impl BrowserSubagent {
             if Instant::now() >= deadline {
                 return self.finish_artifact(
                     SubagentStatus::BudgetExhausted,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     Value::Null,
                     "Subagent time budget exceeded before done condition was met.".into(),
                     trace,
@@ -247,7 +267,7 @@ impl BrowserSubagent {
             {
                 return self.finish_artifact(
                     cancelled_status,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     Value::Null,
                     "Task cancelled by user.".into(),
                     trace,
@@ -301,21 +321,30 @@ impl BrowserSubagent {
             // to a full snapshot in the same turn the reference
             // would be trimmed.
             let (observation, is_snapshot) = match &last_observed {
-                Some((prev_epoch, prev_url))
+                Some((prev_epochs, prev_url))
                     if *prev_url == current_snap.url
-                        && *prev_epoch != current_snap.epoch
+                        && prev_epochs.dom != current_snap.epoch
                         && !needs_vision
                         && snapshot_survives_this_step(snapshot_index, history.len(), 12)
                         && !prev_observation_truncated =>
                 {
-                    match tab.diff_since(*prev_epoch).await {
-                        Ok(Ok(diff)) => (self.framer.frame_diff(&diff), false),
-                        _ => (self.framer.frame_snapshot(&current_snap), true),
+                    match tab.diff_since(*prev_epochs).await {
+                        Ok((Ok(diff), destination))
+                            if diff_matches_observation(
+                                *prev_epochs,
+                                current_snap.epochs(),
+                                &diff,
+                                destination,
+                            ) =>
+                        {
+                            (self.framer.frame_diff(&diff), false)
+                        }
+                        _ => (self.framer.frame_observed_snapshot(&current_snap), true),
                     }
                 }
-                _ => (self.framer.frame_snapshot(&current_snap), true),
+                _ => (self.framer.frame_observed_snapshot(&current_snap), true),
             };
-            last_observed = Some((current_snap.epoch, current_snap.url.clone()));
+            last_observed = Some((current_snap.epochs(), current_snap.url.clone()));
             prev_observation_truncated = self.framer.was_truncated(&observation);
 
             let mut obs_parts = vec![ContentPart::Text(observation)];
@@ -343,7 +372,7 @@ impl BrowserSubagent {
             let resp = match router
                 .complete_for_tier(
                     tier,
-                    &current_snap.url,
+                    &current_snap.url.clone(),
                     history.clone(),
                     crate::tools::subagent_browser_tools(),
                     Some(ReasoningEffort::Low),
@@ -354,7 +383,7 @@ impl BrowserSubagent {
                 Err(err) => {
                     return self.finish_artifact(
                         SubagentStatus::NeedsHumanIntervention,
-                        current_snap.url,
+                        current_snap.url.clone(),
                         Value::Null,
                         format!("Model provider failure on step {step}: {err}"),
                         trace,
@@ -371,7 +400,7 @@ impl BrowserSubagent {
             let Some((call_id, tool_name, args)) = first_tool_call(&resp.parts) else {
                 return self.finish_artifact(
                     SubagentStatus::NeedsHumanIntervention,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     Value::Null,
                     "Subagent stopped without calling finish_task or a browser action.".into(),
                     trace,
@@ -383,7 +412,7 @@ impl BrowserSubagent {
                 let extracted = args.get("result").cloned().unwrap_or(Value::Null);
                 return self.finish_artifact(
                     SubagentStatus::Succeeded,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     extracted,
                     summary,
                     trace,
@@ -403,17 +432,18 @@ impl BrowserSubagent {
                     .await;
                 return self.finish_artifact(
                     SubagentStatus::NeedsHumanIntervention,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     Value::Null,
                     reason,
                     trace,
                 );
             }
 
-            let epoch_before = current_snap.epoch;
+            let epochs_before = current_snap.epochs();
+            let epoch_before = epochs_before.dom;
             let exec_result = match crate::tools::parse_agent_action(&tool_name, &args) {
                 Ok(action) => {
-                    tab.execute_gated_action(&mut self.policy, epoch_before, action)
+                    tab.execute_gated_action(&mut self.policy, epochs_before, action)
                         .await
                 }
                 Err(parse_err) => Err(parse_err),
@@ -422,7 +452,11 @@ impl BrowserSubagent {
             let (tool_msg, is_error) = match exec_result {
                 Ok(next_snap) => {
                     let epoch_after = next_snap.epoch;
-                    if epoch_after == epoch_before {
+                    // A scroll action legitimately moves
+                    // only the layout epoch; the stuck-loop
+                    // streak counts a fully unchanged pair,
+                    // not an unchanged DOM (ADR-0070).
+                    if next_snap.epochs() == epochs_before {
                         unchanged_epoch_streak += 1;
                     } else {
                         unchanged_epoch_streak = 0;
@@ -474,13 +508,15 @@ impl BrowserSubagent {
                     .progress_tx
                     .send(SubagentProgressEvent::VisionEscalation {
                         step,
-                        reason: "Two consecutive actions did not mutate DomEpoch".into(),
+                        reason:
+                            "Two consecutive actions changed neither DomEpoch nor LayoutPaintEpoch"
+                                .into(),
                     })
                     .await;
             } else if unchanged_epoch_streak >= 4 {
                 return self.finish_artifact(
                     SubagentStatus::NeedsHumanIntervention,
-                    current_snap.url,
+                    current_snap.url.clone(),
                     Value::Null,
                     "Stopped automatically: page state remained unchanged after visual retry."
                         .into(),
@@ -491,7 +527,7 @@ impl BrowserSubagent {
 
         self.finish_artifact(
             SubagentStatus::BudgetExhausted,
-            current_snap.url,
+            current_snap.url.clone(),
             Value::Null,
             format!(
                 "Reached max_steps ({}) before done condition was met.",
@@ -504,7 +540,7 @@ impl BrowserSubagent {
     async fn await_if_user_taken_over(
         &mut self,
         tab: &dyn SubagentTabHandle,
-        current_snap: &mut SemanticSnapshot,
+        current_snap: &mut ObservedSnapshot,
     ) -> Result<(), SubagentStatus> {
         let mut paused_once = false;
         loop {
@@ -638,7 +674,8 @@ fn snapshot_survives_this_step(
 mod tests {
     use super::*;
     use ipc_proto::types::{
-        AgentNodeId, Rect, SemanticNode, SemanticRole, TaintedText, VisibilityState,
+        AgentNodeId, LayoutPaintEpoch, Rect, SemanticNode, SemanticRole, TaintedText,
+        VisibilityState,
     };
 
     fn text_message(role: MessageRole, text: &str) -> ChatMessage {
@@ -800,5 +837,47 @@ mod tests {
             "a diff inside the budget must not carry the marker"
         );
         assert!(!roomy.was_truncated(&framed));
+    }
+    #[test]
+    fn diff_destination_pair_mismatch_rejected() {
+        // Dot P2-03: a diff landing on a different layout
+        // epoch than the observation being presented (a
+        // scroll landed in between) must not be framed.
+        let prev = SnapshotEpochs {
+            dom: DomEpoch(2),
+            layout: LayoutPaintEpoch(5),
+        };
+        let current = SnapshotEpochs {
+            dom: DomEpoch(3),
+            layout: LayoutPaintEpoch(7),
+        };
+        let diff = SemanticDiff {
+            base_epoch: DomEpoch(2),
+            new_epoch: DomEpoch(3),
+            added: Vec::new(),
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert!(diff_matches_observation(prev, current, &diff, current));
+        let scrolled_destination = SnapshotEpochs {
+            dom: DomEpoch(3),
+            layout: LayoutPaintEpoch(6),
+        };
+        assert!(!diff_matches_observation(
+            prev,
+            current,
+            &diff,
+            scrolled_destination
+        ));
+        let wrong_base = SemanticDiff {
+            base_epoch: DomEpoch(1),
+            ..diff.clone()
+        };
+        assert!(!diff_matches_observation(
+            prev,
+            current,
+            &wrong_base,
+            current
+        ));
     }
 }

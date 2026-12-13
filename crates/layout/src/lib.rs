@@ -458,6 +458,7 @@ mod tests {
         let tree_open = LayoutTree {
             root: LayoutBoxId(0),
             epoch: DomEpoch(1),
+            layout_epoch: ipc_proto::types::LayoutPaintEpoch(0),
             boxes: vec![root.clone(), btn.clone(), inner_span.clone(), modal.clone()],
         };
         let snap1 = extractor.extract(
@@ -480,6 +481,7 @@ mod tests {
         let tree_modal = LayoutTree {
             root: LayoutBoxId(0),
             epoch: DomEpoch(2),
+            layout_epoch: ipc_proto::types::LayoutPaintEpoch(0),
             boxes: vec![root, btn, inner_span, modal],
         };
         let snap2 = extractor.extract(

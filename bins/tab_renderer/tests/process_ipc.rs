@@ -563,7 +563,7 @@ async fn click_on_link_navigates_to_second_page() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: link.id,
                 button: MouseButton::Left,
@@ -795,7 +795,7 @@ async fn ai_type_text_append_and_press_enter_gates_form_submission() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::TypeText {
                 node_id: input.id,
                 text: "browser".into(),
@@ -1044,6 +1044,7 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     let cx = button.bounds.x + button.bounds.width * 0.5;
     let cy = button.bounds.y + button.bounds.height * 0.5;
     let epoch_before = snap.epoch;
+    let epochs_before = snap.epochs();
 
     // Drain stale pushes from the navigation so the await below only
     // sees post-click events.
@@ -1079,11 +1080,15 @@ async fn real_renderer_diff_since_returns_only_mutated_node_after_click() {
     // 6. The diff since the pre-click epoch must carry the mutation
     // and only the mutation: "After" in updated/added, the untouched
     // static heading absent, nothing removed.
-    let diff = client
-        .diff_since(epoch_before)
+    let (diff, destination) = client
+        .diff_since(epochs_before)
         .await
-        .expect("diff_since RPC must answer")
-        .expect("diff_since must return Ok(diff)");
+        .expect("diff_since RPC must answer");
+    let diff = diff.expect("diff_since must return Ok(diff)");
+    assert_eq!(
+        destination.dom, new_epoch,
+        "diff destination pair must land on the post-click DOM epoch"
+    );
     assert_eq!(diff.base_epoch, epoch_before);
     assert_eq!(diff.new_epoch, new_epoch);
     assert!(
@@ -1453,6 +1458,7 @@ async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
     let cx = button.bounds.x + button.bounds.width * 0.5;
     let cy = button.bounds.y + button.bounds.height * 0.5;
     let epoch_before = snap.epoch;
+    let epochs_before = snap.epochs();
 
     // Drain stale pushes from the navigation so the await below only
     // sees post-click events.
@@ -1487,11 +1493,15 @@ async fn real_renderer_dynamic_dom_create_and_remove_produces_semantic_diff() {
 
     // 6. The diff since the pre-click epoch must report the removal
     // of #old and the addition of the new "NewBtn" button.
-    let diff = client
-        .diff_since(epoch_before)
+    let (diff, destination) = client
+        .diff_since(epochs_before)
         .await
-        .expect("diff_since RPC must answer")
-        .expect("diff_since must return Ok(diff)");
+        .expect("diff_since RPC must answer");
+    let diff = diff.expect("diff_since must return Ok(diff)");
+    assert_eq!(
+        destination.dom, new_epoch,
+        "diff destination pair must land on the post-click DOM epoch"
+    );
     assert_eq!(diff.base_epoch, epoch_before);
     assert_eq!(diff.new_epoch, new_epoch);
     assert!(
@@ -2388,7 +2398,7 @@ async fn click_on_nested_button_inside_anchor_navigates_in_real_renderer() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -2503,7 +2513,7 @@ async fn query_selector_all_updates_multiple_elements_on_button_click_in_real_re
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -2649,7 +2659,7 @@ async fn event_delegation_with_matches_and_closest_updates_dom_in_real_renderer(
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -2790,7 +2800,7 @@ async fn element_traversal_updates_sibling_status_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -2936,7 +2946,7 @@ async fn element_insert_before_and_remove_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3082,7 +3092,7 @@ async fn element_clone_and_replace_child_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3227,7 +3237,7 @@ async fn element_remove_attribute_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3363,7 +3373,7 @@ async fn element_contains_and_boundary_children_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3498,7 +3508,7 @@ async fn element_property_accessors_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3634,7 +3644,7 @@ async fn element_value_and_checked_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3770,7 +3780,7 @@ async fn document_body_and_child_element_count_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -3909,7 +3919,7 @@ async fn document_head_and_title_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4045,7 +4055,7 @@ async fn get_elements_by_tag_and_class_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4181,7 +4191,7 @@ async fn element_toggle_attribute_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4321,7 +4331,7 @@ async fn element_before_and_after_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4462,7 +4472,7 @@ async fn element_prepend_and_replace_with_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4603,7 +4613,7 @@ async fn element_append_and_replace_children_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4749,7 +4759,7 @@ async fn element_insert_adjacent_element_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -4893,7 +4903,7 @@ async fn element_is_connected_and_node_identity_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5037,7 +5047,7 @@ async fn element_focus_and_active_element_update_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5175,7 +5185,7 @@ async fn element_class_list_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5322,7 +5332,7 @@ async fn element_first_child_and_sibling_accessors_update_dom_in_real_renderer()
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5467,7 +5477,7 @@ async fn document_create_text_node_updates_dom_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5620,7 +5630,7 @@ async fn node_value_updates_text_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5769,7 +5779,7 @@ async fn dataset_updates_data_attributes_in_real_renderer() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::Click {
                 node_id: button.id,
                 button: MouseButton::Left,
@@ -5903,7 +5913,7 @@ async fn scroll_to_node_below_viewport_brings_target_into_view_without_focus() {
     client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::ScrollToNode { node_id: button_id },
         )
         .await
@@ -5988,6 +5998,7 @@ async fn human_scroll_presents_new_frame_to_shell() {
     let snap = client.snapshot(false).await.expect("snapshot");
     assert_eq!(snap.scroll_offset, (0.0, 0.0), "page must start unscrolled");
     let epoch_before = snap.epoch;
+    let layout_before = snap.layout_epoch;
 
     while push_rx.try_recv().is_ok() {}
     client
@@ -5997,7 +6008,15 @@ async fn human_scroll_presents_new_frame_to_shell() {
     let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match push_rx.recv().await {
-                Some(RendererToShell::FramePresented { epoch, .. }) if epoch.0 > epoch_before.0 => {
+                Some(RendererToShell::FramePresented {
+                    epoch,
+                    layout_epoch,
+                    ..
+                }) if layout_epoch.0 > layout_before.0 => {
+                    assert_eq!(
+                        epoch, epoch_before,
+                        "human scroll must not mutate DOM epoch"
+                    );
                     break epoch;
                 }
                 Some(_) => continue,
@@ -6023,6 +6042,104 @@ async fn human_scroll_presents_new_frame_to_shell() {
         "no modal prompt expected for human scroll"
     );
 
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+#[tokio::test]
+async fn human_scroll_invalidates_stale_action_snapshot_without_dom_change() {
+    // ADR-0070 end to end: observe a button, human-scroll
+    // (layout epoch moves, DOM epoch does not), then the
+    // action naming the old epoch pair must be denied
+    // before dispatch; a fresh observation clicks fine.
+    let page = "<!DOCTYPE html><html><head><title>Scroll Stale</title></head><body>\
+        <button id=\"go\" style=\"display:block; width:120px; height:40px\">Continue</button>\
+        <div style=\"height:2000px\"></div></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page,
+        Arc::clone(&page2_loads),
+    ));
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("scroll_stale_action").await;
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page_url)
+        .await
+        .expect("navigate");
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let button = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Continue"))
+        .expect("Continue button")
+        .id;
+    let observed = snap.epochs();
+    while push_rx.try_recv().is_ok() {}
+    client
+        .send_human_scroll(100.0, 100.0, 0.0, 10.0)
+        .await
+        .expect("human scroll");
+    // Channel sync on the layout-epoch push: no fixed sleep.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match push_rx.recv().await {
+                Some(RendererToShell::LayoutPaintEpochAdvanced {
+                    epoch,
+                    new_layout_epoch,
+                }) => {
+                    assert_eq!(epoch, observed.dom, "scroll must not mutate DOM epoch");
+                    assert!(new_layout_epoch.0 > observed.layout.0);
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("push channel closed before LayoutPaintEpochAdvanced"),
+            }
+        }
+    })
+    .await
+    .expect("layout epoch push timed out");
+    let stale = client
+        .execute_gated_action(
+            &mut policy,
+            observed,
+            AgentAction::Click {
+                node_id: button,
+                button: MouseButton::Left,
+            },
+        )
+        .await;
+    assert!(
+        stale.is_err(),
+        "action from before the scroll must be denied: {stale:?}"
+    );
+    let fresh = client.snapshot(false).await.expect("fresh snapshot");
+    assert_eq!(fresh.epoch, observed.dom);
+    assert!(fresh.layout_epoch.0 > observed.layout.0);
+    client
+        .execute_gated_action(
+            &mut policy,
+            fresh.epochs(),
+            AgentAction::Click {
+                node_id: button,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("fresh observation clicks");
+    assert!(modal_rx.try_recv().is_err(), "no modal expected");
     shutdown_renderer(&client, &mut child).await;
     drop(client);
     http_server.abort();
@@ -6062,6 +6179,7 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
         .await
         .expect("navigate to test page");
     let snap = client.snapshot(false).await.expect("snapshot");
+    let epochs_before = snap.epochs();
     let epoch_before = snap.epoch;
 
     // Drain navigation pushes (NavigationCommitted / FramePresented /
@@ -6082,7 +6200,7 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            epoch_before,
+            epochs_before,
             AgentAction::ScrollBy {
                 delta_x: 0.0,
                 delta_y: 300.0,
@@ -6090,13 +6208,18 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
         )
         .await
         .expect("scroll-by action");
+    assert_eq!(
+        snap.epoch, epoch_before,
+        "scroll-by must not advance the DOM epoch"
+    );
     assert!(
-        snap.epoch.0 > epoch_before.0,
-        "scroll-by must advance the epoch, {} -> {}",
-        epoch_before.0,
-        snap.epoch.0
+        snap.layout_epoch.0 > epochs_before.layout.0,
+        "scroll-by must advance the layout epoch, {} -> {}",
+        epochs_before.layout.0,
+        snap.layout_epoch.0
     );
     let action_epoch = snap.epoch;
+    let action_layout_epoch = snap.layout_epoch;
 
     // 5. A FramePresented for the action epoch must arrive on the push
     // channel. Bounded wait only as a failure detector: on current
@@ -6104,7 +6227,11 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     let frame_epoch = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match push_rx.recv().await {
-                Some(RendererToShell::FramePresented { epoch, .. }) => break epoch,
+                Some(RendererToShell::FramePresented {
+                    epoch,
+                    layout_epoch,
+                    ..
+                }) => break (epoch, layout_epoch),
                 Some(_) => continue,
                 None => panic!("push channel closed before FramePresented"),
             }
@@ -6113,8 +6240,21 @@ async fn scroll_by_action_presents_fresh_frame_for_new_epoch() {
     .await
     .expect("FramePresented after scroll-by timed out: desktop would keep stale pixels");
     assert_eq!(
-        frame_epoch, action_epoch,
-        "presented frame must carry the post-scroll epoch"
+        frame_epoch.0, action_epoch,
+        "presented frame must carry the post-scroll DOM epoch"
+    );
+    // Dot P3-02: the DOM epoch alone cannot distinguish
+    // pre/post-scroll; the frame's layout epoch must be the
+    // post-scroll one, strictly past the pre-action pair.
+    assert_eq!(
+        frame_epoch.1, action_layout_epoch,
+        "presented frame must carry the post-scroll layout epoch"
+    );
+    assert!(
+        frame_epoch.1 .0 > epochs_before.layout.0,
+        "frame layout epoch {} must advance past pre-scroll {}",
+        frame_epoch.1 .0,
+        epochs_before.layout.0
     );
     assert!(
         modal_rx.try_recv().is_err(),
@@ -6166,7 +6306,7 @@ async fn navigation_resets_scroll_and_history_traversal_restores_it() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::ScrollBy {
                 delta_x: 0.0,
                 delta_y: 300.0,
@@ -6260,7 +6400,7 @@ async fn select_option_rejects_value_not_offered_by_dropdown() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::SelectOption {
                 node_id: select_id,
                 option_value: "blue".to_string(),
@@ -6281,7 +6421,7 @@ async fn select_option_rejects_value_not_offered_by_dropdown() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::SelectOption {
                 node_id: select_id,
                 option_value: "Purple".to_string(),
@@ -6292,7 +6432,7 @@ async fn select_option_rejects_value_not_offered_by_dropdown() {
     let snap = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::SelectOption {
                 node_id: select_id,
                 option_value: "blue".to_string(),
@@ -6305,7 +6445,7 @@ async fn select_option_rejects_value_not_offered_by_dropdown() {
     let result = client
         .execute_gated_action(
             &mut policy,
-            snap.epoch,
+            snap.epochs(),
             AgentAction::SelectOption {
                 node_id: select_id,
                 option_value: "green".to_string(),
@@ -6373,7 +6513,7 @@ async fn right_and_middle_clicks_do_not_run_primary_click_handler() {
         .find(|n| n.name.as_untrusted_str().contains("Go"))
         .expect("button in snapshot");
     let button_id = button.id;
-    let mut epoch = snap.epoch;
+    let mut epoch = snap.epochs();
 
     for button_kind in [MouseButton::Right, MouseButton::Middle] {
         let result = client
@@ -6391,7 +6531,7 @@ async fn right_and_middle_clicks_do_not_run_primary_click_handler() {
             "{button_kind:?} click must be rejected, got {result:?}"
         );
         let snap = client.snapshot(false).await.expect("snapshot after reject");
-        epoch = snap.epoch;
+        epoch = snap.epochs();
         assert!(
             snap.nodes
                 .iter()
@@ -6456,7 +6596,7 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
     let snap = client.snapshot(false).await.expect("snapshot");
 
     let first = client
-        .capture_frame_png(&mut policy, snap.epoch, 800, 600, 1.0)
+        .capture_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
         .await
         .expect("capture png");
     assert_eq!((first.width, first.height), (800, 600));
@@ -6476,7 +6616,7 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
     }
 
     let second = client
-        .capture_frame_png(&mut policy, snap.epoch, 800, 600, 1.0)
+        .capture_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
         .await
         .expect("capture png again");
     assert_eq!(first.png, second.png, "capture must be byte-identical");
@@ -6485,7 +6625,10 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
     let stale = client
         .capture_frame_png(
             &mut policy,
-            ipc_proto::types::DomEpoch(snap.epoch.0 + 99),
+            ipc_proto::types::SnapshotEpochs {
+                dom: ipc_proto::types::DomEpoch(snap.epoch.0 + 99),
+                layout: snap.layout_epoch,
+            },
             800,
             600,
             1.0,
@@ -6495,7 +6638,7 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
 
     // Oversized viewport: denied by policy.
     let oversized = client
-        .capture_frame_png(&mut policy, snap.epoch, 100_000, 100_000, 1.0)
+        .capture_frame_png(&mut policy, snap.epochs(), 100_000, 100_000, 1.0)
         .await;
     assert!(oversized.is_err(), "oversized capture must be denied");
 

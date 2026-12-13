@@ -6,6 +6,28 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- ScrollClip-aware hit-testing + `LayoutPaintEpoch`
+  (PR6, ADR-0070): layout/paint epoch advances on every
+  scroll/resize/reflow commit while `DomEpoch` advances
+  only on DOM mutation; observations carry the pair
+  (`ObservedSnapshot`/`SnapshotEpochs`), policy hard-denies
+  a stale layout epoch before IPC (re-checked after modal
+  confirmation, approval key binds both halves), and the
+  renderer re-checks both at dispatch, so a scroll without
+  a DOM mutation invalidates a stale action snapshot
+  fail-safe. Captures name the pair too. Clip-stack
+  actionability pinned by tests: clipped-away targets
+  refuse as `Clipped`, partially clipped targets click
+  inside the clip, fixed/clip-escaped children outside a
+  scroll container stay actionable, a clipped-away
+  occluder does not block, and `pointer-events: none`
+  with explicit `auto` descendants follows spec. CI
+  format gate no longer formats-then-restores the
+  append-only redteam file: `scripts/fmt_check.sh`
+  rustfmt-checks every tracked `.rs` except that file
+  (stable rustfmt `ignore` is nightly-only), locally and
+  in CI, redteam bytes unchanged. 11 new tests;
+  workspace 452 -> 463 tests.
 - Overflow/scroll clipping + verified visual-diff hook
   (PR5, ADR-0069): `overflow` parses per axis in
   `dom_css` (shorthand one/two values, independent

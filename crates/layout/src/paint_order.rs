@@ -1,6 +1,8 @@
 use crate::style_parser::{OverflowValue, Rgba, TextAlignValue};
 use crate::taint_filter::ComputedVisualStyle;
-use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, SemanticRole, VisibilityState};
+use ipc_proto::types::{
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SemanticRole, VisibilityState,
+};
 use std::rc::Rc;
 
 /// Minimum composited alpha for a painted surface to count
@@ -259,6 +261,13 @@ pub struct LayoutTree {
     /// epoch the agent observed. `layout_document` without
     /// an epoch argument records `DomEpoch(0)`.
     pub epoch: DomEpoch,
+    /// Layout/paint epoch of this tree (ADR-0070): the
+    /// renderer stamps it on every commit (scroll, resize,
+    /// reflow); a bare `layout_document` records
+    /// `LayoutPaintEpoch(0)`. Paired actionability checks
+    /// refuse when the observed layout epoch differs, even
+    /// with an unchanged DOM.
+    pub layout_epoch: LayoutPaintEpoch,
 }
 
 impl LayoutTree {
