@@ -29,8 +29,15 @@ failed Navigate fetch never answered its RPC.
    others enforce.
 2. **Form-action sidecar.** `ObservedSnapshot`
    gains `form_actions`, a policy-only sidecar like
-   `readonly_nodes` (tainted, 512-char-truncated,
-   never framed for the model), set only for submit
+   `readonly_nodes` (tainted, carried whole, never
+   framed for the model; Dot #107 loop1: the value
+   is the final submission URL from the shared
+   `Document::form_submission_url` builder — encoded
+   fields included — and a sibling
+   `link_destinations` sidecar carries whole hrefs,
+   since the snapshot `href` is 512-char-truncated
+   for the model while the renderer navigates to
+   the full attribute), set only for submit
    controls and implicit-submission text inputs
    inside a GET form with an `action` — mirroring
    exactly the destination `js_runtime` navigates
@@ -48,7 +55,12 @@ failed Navigate fetch never answered its RPC.
    Navigate); `GoBack/GoForward` carry
    `expected_target` and the renderer refuses to
    move if history changed since the peek. Reload
-   is gated on the current URL; `about:blank` and
+   is gated on the displayed document URL and the
+   IPC binds that URL + navigation id (Dot #107
+   loop1 P1): after a Back whose entry redirected
+   A -> B, the renderer fetches the evaluated B,
+   never the entry's A, and refuses on a navigation
+   mismatch. `about:blank` and
    the history bound are in-budget no-ops. All
    three return the fresh ObservationEnvelope.
 4. **Agent tool.** `navigate_history`

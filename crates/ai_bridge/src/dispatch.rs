@@ -358,6 +358,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(1),

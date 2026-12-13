@@ -18,8 +18,18 @@ pub enum ShellToRenderer {
     Navigate {
         url: String,
     },
+    /// Re-fetch the displayed document. Bound to the
+    /// exact URL + navigation policy evaluated (Dot
+    /// #107 loop1 P1): after a Back whose entry
+    /// redirected A -> B, the displayed document is B
+    /// while the history entry still names A — the
+    /// renderer must fetch the evaluated B, never the
+    /// entry's A, and refuse when the navigation moved
+    /// since evaluation.
     Reload {
         bypass_cache: bool,
+        expected_url: String,
+        expected_navigation: NavigationId,
     },
     /// Reveal the exact history entry a traversal
     /// would land on, without moving (ADR-0082): the

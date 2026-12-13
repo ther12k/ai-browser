@@ -124,6 +124,10 @@ impl NavHistory {
         }
     }
 
+    /// Test-only since Dot #107 loop1 P1: production
+    /// Reload fetches the policy-bound document URL,
+    /// never the history entry (pre-redirect) URL.
+    #[cfg(test)]
     fn current(&self) -> &str {
         &self.entries[self.cursor]
     }
@@ -388,9 +392,11 @@ impl RendererState {
     }
 
     /// GET form destinations by submitting node
-    /// (ADR-0082), in document order, tainted and
-    /// truncated like `href`: the policy-only sidecar
-    /// `ObservedSnapshot::form_actions`.
+    /// (ADR-0082), in document order: the policy-only
+    /// sidecar `ObservedSnapshot::form_actions`. The
+    /// final submission URL rides WHOLE (Dot #107
+    /// loop1 P2) — policy must measure the full
+    /// encoded query, never a 512-char prefix.
     fn form_actions(&self) -> Vec<(AgentNodeId, TaintedText)> {
         let mut boxes: Vec<_> = self
             .layout_tree
@@ -405,7 +411,7 @@ impl RendererState {
                     (
                         b.doc_order,
                         id,
-                        TaintedText::from_untrusted(action.chars().take(512).collect()),
+                        TaintedText::from_untrusted(action.to_string()),
                     )
                 })
             })
@@ -415,6 +421,35 @@ impl RendererState {
             .into_iter()
             .map(|(_, id, action)| (id, action))
             .collect()
+    }
+
+    /// Full link destinations by node (Dot #107 loop1
+    /// P2), in document order: the policy-only sidecar
+    /// `ObservedSnapshot::link_destinations`. The
+    /// snapshot `href` stays 512-char-truncated for
+    /// the model; policy gates the whole attribute
+    /// the renderer would actually navigate to.
+    fn link_destinations(&self) -> Vec<(AgentNodeId, TaintedText)> {
+        let mut boxes: Vec<_> = self
+            .layout_tree
+            .boxes
+            .iter()
+            .filter_map(|b| {
+                let href = b.raw_href.as_deref()?;
+                if href.trim().is_empty() {
+                    return None;
+                }
+                b.agent_id.map(|id| {
+                    (
+                        b.doc_order,
+                        id,
+                        TaintedText::from_untrusted(href.to_string()),
+                    )
+                })
+            })
+            .collect();
+        boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
+        boxes.into_iter().map(|(_, id, href)| (id, href)).collect()
     }
 
     /// Relayout after a DOM mutation: both epochs advance.
@@ -2789,6 +2824,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // can hard-deny typing before IPC.
                 let readonly_nodes = state.readonly_node_ids();
                 let form_actions = state.form_actions();
+                let link_destinations = state.link_destinations();
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -2801,6 +2837,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 content_valid: true,
                                 readonly_nodes,
                                 form_actions,
+                                link_destinations,
                             },
                             navigation_id: state.navigation_id,
                         },
@@ -3162,24 +3199,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ShellToRenderer::Reload { bypass_cache: _ } => {
-                // Re-fetch the current document without pushing a new
-                // history entry (Traverse): the JS context is reset
-                // and inline scripts re-run inside navigate_to. A
-                // non-HTTP document (about:blank) has nothing to
-                // re-fetch, so answer immediately with the current
-                // document instead of hanging the RPC caller. The
-                // renderer holds no cache, so bypass_cache is ignored.
-                // The history cursor tracks the current document
-                // (every Push records the fetched final URL and every
-                // Traverse moves the cursor onto the document it
-                // loads), so `current()` is the URL to re-fetch.
-                let current_url = state.nav_history.current().to_string();
-                if is_http_url(&current_url) {
+            ShellToRenderer::Reload {
+                bypass_cache: _,
+                expected_url,
+                expected_navigation,
+            } => {
+                // Re-fetch the displayed document without pushing a
+                // new history entry (Traverse): the JS context is
+                // reset and inline scripts re-run inside
+                // navigate_to. A non-HTTP document (about:blank)
+                // has nothing to re-fetch, so answer immediately
+                // with the current document instead of hanging the
+                // RPC caller. The renderer holds no cache, so
+                // bypass_cache is ignored.
+                // Dot #107 loop1 P1: fetch the exact URL policy
+                // evaluated, bound to its navigation — never
+                // `nav_history.current()`, which still names the
+                // pre-redirect entry (A) when a Back traversal
+                // landed on the redirect target (B) policy
+                // approved. A navigation/URL mismatch since
+                // evaluation refuses (answers current document).
+                let bound =
+                    state.navigation_id == expected_navigation && state.doc.url == expected_url;
+                if bound && is_http_url(&expected_url) {
                     if state
                         .navigate_to(
                             &mut stream,
-                            &current_url,
+                            &expected_url,
                             req_id,
                             HistoryMode::Traverse {
                                 restore_scroll: state.scroll_offset,

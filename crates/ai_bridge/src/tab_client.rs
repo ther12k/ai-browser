@@ -47,6 +47,7 @@ fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
         layout_epoch: LayoutPaintEpoch(0),
         readonly_nodes: Vec::new(),
         form_actions: Vec::new(),
+        link_destinations: Vec::new(),
         snapshot: SemanticSnapshot {
             epoch: DomEpoch(0),
             url: String::new(),
@@ -116,6 +117,7 @@ pub(crate) fn invalidate_observed(
             content_valid: false,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
             layout_epoch: layout,
             snapshot: SemanticSnapshot {
                 epoch: dom,
@@ -684,11 +686,19 @@ impl GatedTabClient {
     ) -> Result<ObservationEnvelope, String> {
         let envelope = self.snapshot(false).await?;
         let target = envelope.url.clone();
+        // Dot #107 loop1 P1: bind the IPC to the exact
+        // document URL + navigation policy evaluates,
+        // so the renderer can never fetch the history
+        // entry's pre-redirect URL instead.
         self.gated_history(
             policy,
             "reload",
-            Some(target),
-            ShellToRenderer::Reload { bypass_cache },
+            Some(target.clone()),
+            ShellToRenderer::Reload {
+                bypass_cache,
+                expected_url: target,
+                expected_navigation: envelope.navigation_id,
+            },
         )
         .await
     }
@@ -1094,6 +1104,7 @@ mod tests {
             content_valid: valid,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
             layout_epoch: LayoutPaintEpoch(layout),
             snapshot: SemanticSnapshot {
                 epoch: DomEpoch(dom),

@@ -6993,3 +6993,101 @@ async fn history_traversal_cross_origin_confirms_blocked_denies_and_failed_navig
     server_b.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (Dot #107 loop1 P1): Reload after a Back
+/// traversal whose entry redirected A -> B must fetch
+/// the evaluated document URL B first — never the
+/// history entry's pre-redirect A. The entry serves
+/// 200 when first pushed, then starts redirecting, so
+/// Back lands on B while history still names A.
+#[tokio::test]
+async fn reload_after_back_redirect_fetches_evaluated_document_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let redirect_entry = Arc::new(AtomicBool::new(false));
+    let server = {
+        let paths = Arc::clone(&paths);
+        let redirect_entry = Arc::clone(&redirect_entry);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let paths = Arc::clone(&paths);
+                let redirect_entry = Arc::clone(&redirect_entry);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    paths.lock().expect("paths lock").push(path.clone());
+                    let response = if path == "/entry" && redirect_entry.load(Ordering::SeqCst) {
+                        "HTTP/1.1 302 Found\r\nLocation: /final\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let title = path.trim_start_matches('/');
+                        let html = format!(
+                            "<!DOCTYPE html><html><head><title>{title}</title></head>\
+                             <body><h1>{title}</h1></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("reload_redirect").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut policy = PolicyEngine::new(SessionPolicy::default());
+    client
+        .navigate(&mut policy, &format!("{origin}/entry"))
+        .await
+        .expect("navigate entry (200, pushed as /entry)");
+    client
+        .navigate(&mut policy, &format!("{origin}/other"))
+        .await
+        .expect("navigate other");
+    // The entry now redirects: Back fetches /entry,
+    // lands on /final, history cursor still names
+    // /entry, displayed document is /final.
+    redirect_entry.store(true, Ordering::SeqCst);
+    let snap = client.go_back(&mut policy).await.expect("go back");
+    assert_eq!(snap.url, format!("{origin}/final"), "back landed on B");
+    paths.lock().expect("paths lock").clear();
+
+    let snap = client
+        .reload(&mut policy, false)
+        .await
+        .expect("reload evaluated document");
+    assert_eq!(snap.url, format!("{origin}/final"), "still on B");
+    let requested = paths.lock().expect("paths lock").clone();
+    assert_eq!(
+        requested,
+        vec!["/final".to_string()],
+        "reload must fetch the evaluated URL B first, never entry A"
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

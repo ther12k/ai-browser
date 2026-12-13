@@ -34,7 +34,7 @@
 //! policy, taint, epoch, or ref-table authority leaking into the
 //! engine. (One deliberate mirror, not a decision: form GET
 //! serialization excludes password fields, matching the host policy
-//! invariant documented at `form_query_string`; it can only ever
+//! invariant in `dom_css::Document::form_submission_url`; it can only ever
 //! *withhold* data from a reported URL, never authorize anything.)
 
 //! # Resource caps — what is and is not capped
@@ -776,44 +776,12 @@ impl JsRuntime {
                 // no query string. (Review 1/3 on PR #4.)
                 if !self.bridge.default_prevented.get() {
                     if let Some(form_id) = form_id {
-                        let is_post = doc
-                            .get_attribute(form_id, "method")
-                            .map(|m| m.trim().eq_ignore_ascii_case("post"))
-                            .unwrap_or(false);
-                        if !is_post {
-                            if let Some(action) = doc.get_attribute(form_id, "action") {
-                                let query = self.form_query_string(doc, form_id);
-                                // Fields go in the query component,
-                                // before any fragment (bug #55):
-                                // split the fragment off, append to
-                                // the query, then re-attach it.
-                                let url_with_query = if query.is_empty() {
-                                    action.clone()
-                                } else {
-                                    let (base, fragment) = match action.split_once('#') {
-                                        Some((base, frag)) => {
-                                            (base.to_string(), format!("#{frag}"))
-                                        }
-                                        None => (action.clone(), String::new()),
-                                    };
-                                    // Separator from the existing
-                                    // query component (PR #68
-                                    // reviews): no query -> `?`;
-                                    // empty query or trailing `&`
-                                    // -> none; otherwise `&`. A
-                                    // `?`/`&` in the path or inside
-                                    // a query value is not a
-                                    // separator.
-                                    let sep = match base.split_once('?') {
-                                        None => "?",
-                                        Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
-                                        Some(_) => "&",
-                                    };
-                                    format!("{base}{sep}{query}{fragment}")
-                                };
-                                report.requested_navigation = Some(url_with_query);
-                            }
-                        }
+                        // Dot #107 loop1 P2: the ONE shared
+                        // submission-URL builder (dom_css)
+                        // that policy also evaluates — POST
+                        // and action-less forms return
+                        // `None` there, fail-safe.
+                        report.requested_navigation = doc.form_submission_url(form_id);
                     }
                 }
                 self.focus_node(doc, dom_id);
@@ -921,31 +889,5 @@ impl JsRuntime {
         for n in &mut doc.nodes {
             n.focused = n.id == target;
         }
-    }
-
-    /// Builds the `name=value&...` query string for a `<form>` GET
-    /// submission: every descendant `<input>` / `<textarea>` with a
-    /// non-empty `name`, in document order, URL-form-encoded.
-    ///
-    /// Password fields are NEVER included: `PolicyEngine` hard-denies
-    /// AI `TypeText` on password inputs (`PasswordFieldForbidden`) and
-    /// `tab_renderer` returns `SensitiveFieldBlocked` for them, so
-    /// submitting a password value in a GET query string — where it
-    /// would land in the URL, history, and server logs — would
-    /// contradict the same invariant. (This is the explicit resolution
-    /// of the ambiguous password parenthetical in the Task 13 brief:
-    /// exclude `type="password"` inputs unconditionally, include every
-    /// other named input.)
-    fn form_query_string(&self, doc: &Document, form_id: DomNodeId) -> String {
-        // Dot #105 loop3 P2: serialize the ONE shared
-        // collector (dom_css::form_data_entries) that
-        // the renderer also fingerprints for Enter
-        // authorization — submission and approval can
-        // never disagree about the data set.
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for entry in doc.form_data_entries(form_id) {
-            serializer.append_pair(&entry.name, &entry.value);
-        }
-        serializer.finish()
     }
 }

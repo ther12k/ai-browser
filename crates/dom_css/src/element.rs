@@ -20,6 +20,26 @@ pub struct FormDataEntry {
     pub value: String,
 }
 
+/// `application/x-www-form-urlencoded` component
+/// encoding, byte-identical to
+/// `url::form_urlencoded::Serializer` (space -> `+`,
+/// alphanumerics and `* - . _` literal, everything
+/// else `%XX` uppercase) so the shared submission URL
+/// needs no `url` dependency in this crate.
+fn form_urlencode(component: &str) -> String {
+    let mut out = String::with_capacity(component.len());
+    for byte in component.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -911,6 +931,54 @@ impl Document {
             stack.extend(children.iter().rev().copied());
         }
         entries
+    }
+
+    /// The exact GET submission destination for a form
+    /// (Dot #107 loop1 P2): `action` plus the encoded
+    /// submitted data set from the ONE shared collector,
+    /// inserted into the query component before any
+    /// fragment. `js_runtime` navigates to this string
+    /// and policy evaluates this same string, so the
+    /// long-query exfiltration check measures the final
+    /// encoded query — fields appended at submit time
+    /// included — never the bare `action`. `None` for
+    /// POST (never submitted as GET: field values would
+    /// leak into the URL/history) and for a form without
+    /// `action` (does not navigate in this codebase).
+    pub fn form_submission_url(&self, form_id: DomNodeId) -> Option<String> {
+        let is_post = self
+            .get_attribute(form_id, "method")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
+        if is_post {
+            return None;
+        }
+        let action = self.get_attribute(form_id, "action")?;
+        let query = self
+            .form_data_entries(form_id)
+            .iter()
+            .map(|e| format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        if query.is_empty() {
+            return Some(action);
+        }
+        // Fields go in the query component, before any
+        // fragment (bug #55).
+        let (base, fragment) = match action.split_once('#') {
+            Some((base, frag)) => (base.to_string(), format!("#{frag}")),
+            None => (action, String::new()),
+        };
+        // Separator from the existing query component
+        // (PR #68 reviews): no query -> `?`; empty query
+        // or trailing `&` -> none; otherwise `&`. A
+        // `?`/`&` in the path or inside a query value is
+        // not a separator.
+        let sep = match base.split_once('?') {
+            None => "?",
+            Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
+            Some(_) => "&",
+        };
+        Some(format!("{base}{sep}{query}{fragment}"))
     }
 
     /// Returns the `checked` status of node `id`, or `false` if the

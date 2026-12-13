@@ -3778,6 +3778,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
         };
         let err = snapshot_boxes(&snapshot).expect_err("65 boxes must refuse");
         assert!(err.contains("truncate"), "{err}");
@@ -3883,6 +3884,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
         };
         let boxes = snapshot_boxes(&snapshot).expect("boxes extract");
         assert_eq!(boxes.len(), 3, "duplicate box must be preserved");

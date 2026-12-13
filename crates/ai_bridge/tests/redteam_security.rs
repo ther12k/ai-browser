@@ -869,6 +869,7 @@ fn redteam_readonly_typing_hard_denied_by_policy() {
         layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
         readonly_nodes: vec![AgentNodeId(7)],
         form_actions: Vec::new(),
+        link_destinations: Vec::new(),
         content_valid: true,
     };
     let epochs = ipc_proto::types::SnapshotEpochs {
@@ -1053,6 +1054,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
             AgentNodeId(1),
             TaintedText::from_untrusted("https://evil.example/collect".to_string()),
         )],
+        link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session.clone());
     assert_eq!(
@@ -1078,6 +1080,7 @@ fn redteam_blocked_origin_link_form_and_history_hard_denied() {
         content_valid: true,
         readonly_nodes: Vec::new(),
         form_actions: Vec::new(),
+        link_destinations: Vec::new(),
     };
     let mut engine = PolicyEngine::new(session);
     assert_eq!(

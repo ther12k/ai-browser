@@ -9,12 +9,14 @@ move to a release section when merged via PR.
 - Policy-gated multi-document navigation & history
   (ADR-0082, closes #106): one shared destination
   gate (scheme/blocked/restricted/cross-origin/
-  exfiltration) for Navigate, link click,
+  exfiltration, on whole hrefs and final encoded
+  GET submission URLs) for Navigate, link click,
   Enter-on-link, form submission, and history
   traversal; `form_actions` sidecar for GET submit
   controls/text inputs (submit click now confirms);
   `PeekHistory` + `expected_target`-bound
-  GoBack/GoForward and gated Reload returning
+  GoBack/GoForward and URL/navigation-bound gated
+  Reload returning
   ObservationEnvelope; `navigate_history` subagent
   tool; `NavigationFailed` RPC reply for failed
   Navigate fetches; corpus `history` step kind +

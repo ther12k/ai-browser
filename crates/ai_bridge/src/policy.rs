@@ -171,6 +171,16 @@ pub struct PolicyEngine {
     granted_approvals: HashSet<ApprovalKey>,
 }
 
+/// Policy-only snapshot sidecars (ADR-0073/0082):
+/// readonly ids, final GET submission URLs, and
+/// whole link hrefs, bundled so the evaluation
+/// entry points stay one argument wide.
+struct SnapshotSidecars<'a> {
+    readonly_nodes: &'a [AgentNodeId],
+    form_actions: &'a [(AgentNodeId, TaintedText)],
+    link_destinations: &'a [(AgentNodeId, TaintedText)],
+}
+
 impl PolicyEngine {
     pub fn new(policy: SessionPolicy) -> Self {
         Self {
@@ -377,7 +387,17 @@ impl PolicyEngine {
         // is still refused there (`NodeReadOnly`,
         // ADR-0073). Form destinations are gated on
         // the live epochs path (ADR-0082).
-        self.evaluate_action_inner(expected_epoch, None, action, snapshot, &[], &[])
+        self.evaluate_action_inner(
+            expected_epoch,
+            None,
+            action,
+            snapshot,
+            SnapshotSidecars {
+                readonly_nodes: &[],
+                form_actions: &[],
+                link_destinations: &[],
+            },
+        )
     }
 
     /// Evaluate an action against the full epoch pair the
@@ -408,8 +428,11 @@ impl PolicyEngine {
             Some(observed.layout_epoch),
             action,
             &observed.snapshot,
-            &observed.readonly_nodes,
-            &observed.form_actions,
+            SnapshotSidecars {
+                readonly_nodes: &observed.readonly_nodes,
+                form_actions: &observed.form_actions,
+                link_destinations: &observed.link_destinations,
+            },
         )
     }
 
@@ -419,9 +442,13 @@ impl PolicyEngine {
         layout_epoch: Option<LayoutPaintEpoch>,
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
-        readonly_nodes: &[AgentNodeId],
-        form_actions: &[(AgentNodeId, TaintedText)],
+        sidecars: SnapshotSidecars<'_>,
     ) -> PolicyDecision {
+        let SnapshotSidecars {
+            readonly_nodes,
+            form_actions,
+            link_destinations,
+        } = sidecars;
         // ADR-0082 sidecar lookup: the GET destination
         // this node would submit to, if any.
         let form_action_for = |id: AgentNodeId| {
@@ -429,6 +456,15 @@ impl PolicyEngine {
                 .iter()
                 .find(|(node_id, _)| *node_id == id)
                 .map(|(_, action)| action)
+        };
+        // Dot #107 loop1 P2: the WHOLE href for policy;
+        // the snapshot `href` is 512-char-truncated for
+        // the model and only a legacy fallback.
+        let link_destination_for = |id: AgentNodeId| {
+            link_destinations
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .map(|(_, href)| href)
         };
         if self.actions_this_turn >= self.policy.max_actions_per_turn {
             return PolicyDecision::HardDeny(PolicyViolation::ActionBudgetExceeded(
@@ -535,7 +571,8 @@ impl PolicyEngine {
                             {
                                 reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
                             }
-                            if let Some(href) = &node.href {
+                            if let Some(href) = link_destination_for(node.id).or(node.href.as_ref())
+                            {
                                 if let Some(violation) = self.page_destination_gate(
                                     &snapshot.url,
                                     href.as_untrusted_str(),
@@ -660,7 +697,7 @@ impl PolicyEngine {
                     reasons.push(RiskReason::HighImpactButtonLabel(kw.clone()));
                 }
 
-                if let Some(href) = &node.href {
+                if let Some(href) = link_destination_for(node.id).or(node.href.as_ref()) {
                     if let Some(violation) = self.page_destination_gate(
                         &snapshot.url,
                         href.as_untrusted_str(),
@@ -1202,6 +1239,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
         }
     }
 
@@ -1640,6 +1678,7 @@ mod tests {
             content_valid: true,
             readonly_nodes: Vec::new(),
             form_actions: Vec::new(),
+            link_destinations: Vec::new(),
         }
     }
 
@@ -1788,6 +1827,72 @@ mod tests {
                 assert_eq!(req.reasons, vec![RiskReason::FormSubmission]);
             }
             other => panic!("same-origin submit click must confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn destination_gate_full_url_and_final_get_query_exfiltration_confirms() {
+        // Dot #107 loop1 P2 x2: policy evaluated only
+        // the 512-char-truncated href/action, and the
+        // bare action query without submitted fields —
+        // a long path could hide a >256-byte exfiltration
+        // query past the truncation. The sidecars now
+        // carry the whole href and the final submission
+        // URL (encoded fields included).
+        let long_path = "a".repeat(600);
+        let blob = "b".repeat(300);
+        // Link: snapshot href truncated at 512 (no query
+        // visible), sidecar whole.
+        let mut link = node(true, VisibilityState::Visible);
+        link.role = SemanticRole::Link;
+        let full_href = format!("https://other.test/{long_path}?dump={blob}");
+        link.href = Some(TaintedText::from_untrusted(
+            full_href.chars().take(512).collect(),
+        ));
+        let mut observed = observed_snapshot("https://example.test/");
+        observed.snapshot.nodes = vec![link];
+        observed.link_destinations = vec![(AgentNodeId(1), TaintedText::from_untrusted(full_href))];
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &observed,
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                req.reasons.iter().any(|r| matches!(
+                    r,
+                    RiskReason::SuspectedUrlExfiltration { query_len } if *query_len > 256
+                )),
+                "full href query must warn: {req:?}"
+            ),
+            other => panic!("long-query link click must confirm, got {other:?}"),
+        }
+        // Form: bare action has no query at all; the
+        // final submission URL carries the encoded
+        // field payload past the threshold.
+        let mut submit = node(true, VisibilityState::Visible);
+        submit.name = TaintedText::from_untrusted("Go".to_string());
+        let final_url = format!("https://other.test/{long_path}?data={blob}");
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::Click {
+                node_id: AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+            &observed_with_form(submit, &final_url),
+        ) {
+            PolicyDecision::RequireConfirmation(req) => assert!(
+                req.reasons.iter().any(|r| matches!(
+                    r,
+                    RiskReason::SuspectedUrlExfiltration { query_len } if *query_len > 256
+                )),
+                "final GET query must warn: {req:?}"
+            ),
+            other => panic!("long-query submit click must confirm, got {other:?}"),
         }
     }
 

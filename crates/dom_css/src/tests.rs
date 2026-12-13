@@ -2285,3 +2285,31 @@ fn form_data_entries_shared_collector_textarea_and_select_empty() {
         ]
     );
 }
+
+#[test]
+fn form_submission_url_appends_encoded_fields_before_fragment() {
+    // Dot #107 loop1 P2: policy must measure the final
+    // encoded query, fields included — one shared
+    // builder for submission and policy evaluation.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"a\" action=\"https://other.test/go?src=ad#frag\">\
+         <input name=\"q\" value=\"a b&amp;c\">\
+         <input name=\"uni\" value=\"é\">\
+         <input type=\"password\" name=\"pw\" value=\"secret\"></form>\
+         <form id=\"b\" action=\"/plain\"><input name=\"x\" value=\"1\"></form>\
+         <form id=\"c\" action=\"/post\" method=\"post\">\
+         <input name=\"x\" value=\"1\"></form>\
+         <form id=\"d\"><input name=\"x\" value=\"1\"></form>\
+         </body></html>",
+    );
+    let url = |id: &str| doc.form_submission_url(doc.get_element_by_id(id).expect("form"));
+    assert_eq!(
+        url("a").as_deref(),
+        Some("https://other.test/go?src=ad&q=a+b%26c&uni=%C3%A9#frag")
+    );
+    assert_eq!(url("b").as_deref(), Some("/plain?x=1"));
+    assert_eq!(url("c"), None, "POST never submits as GET");
+    assert_eq!(url("d"), None, "action-less form does not navigate");
+}
