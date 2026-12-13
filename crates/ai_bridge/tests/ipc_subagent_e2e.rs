@@ -27,8 +27,8 @@ use async_trait::async_trait;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{IpcEnvelope, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId, TaintedText,
-    VisibilityState,
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, SemanticNode, SemanticRole,
+    SemanticSnapshot, TabId, TaintedText, VisibilityState,
 };
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -112,7 +112,10 @@ async fn mock_renderer(
                 let reply = IpcEnvelope {
                     tab_id,
                     request_id: req_id,
-                    payload: RendererToShell::SemanticTree(snapshot(epoch, &url)),
+                    payload: RendererToShell::SemanticTree(ObservedSnapshot {
+                        snapshot: snapshot(epoch, &url),
+                        layout_epoch: LayoutPaintEpoch(epoch.0),
+                    }),
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
                     break;
@@ -132,6 +135,7 @@ async fn mock_renderer(
                         url: url.clone(),
                         title: TaintedText::from_untrusted("Test Page".to_string()),
                         epoch,
+                        layout_epoch: LayoutPaintEpoch(epoch.0),
                     },
                 };
                 if write_frame(&mut stream, &reply).await.is_err() {
@@ -140,10 +144,16 @@ async fn mock_renderer(
             }
             ShellToRenderer::PerformAction {
                 expected_epoch,
+                expected_layout_epoch,
                 action,
             } => {
                 let epoch = *shared_epoch.lock().expect("mock epoch lock");
-                let result = if expected_epoch != epoch {
+                let result = if expected_layout_epoch != LayoutPaintEpoch(epoch.0) {
+                    Err(ipc_proto::messages::ActionError::StaleLayoutEpoch {
+                        expected: expected_layout_epoch,
+                        actual: LayoutPaintEpoch(epoch.0),
+                    })
+                } else if expected_epoch != epoch {
                     Err(ipc_proto::messages::ActionError::StaleEpoch {
                         expected: expected_epoch,
                         actual: epoch,
@@ -161,6 +171,7 @@ async fn mock_renderer(
                             *shared_epoch.lock().expect("mock epoch lock") = new_epoch;
                             Ok(ipc_proto::messages::ActionOutcome {
                                 new_epoch,
+                                new_layout_epoch: LayoutPaintEpoch(new_epoch.0),
                                 triggered_navigation: false,
                                 focused_node: None,
                             })
@@ -169,6 +180,7 @@ async fn mock_renderer(
                             // page never changes, so the epoch stays put.
                             Ok(ipc_proto::messages::ActionOutcome {
                                 new_epoch: epoch,
+                                new_layout_epoch: LayoutPaintEpoch(epoch.0),
                                 triggered_navigation: false,
                                 focused_node: None,
                             })
@@ -199,6 +211,7 @@ async fn mock_renderer(
                         request_id: None,
                         payload: RendererToShell::DomEpochAdvanced {
                             new_epoch,
+                            layout_epoch: LayoutPaintEpoch(new_epoch.0),
                             interactive_nodes_changed: true,
                         },
                     };
@@ -250,6 +263,7 @@ async fn mock_renderer(
                             stride: 400,
                         },
                         epoch,
+                        layout_epoch: LayoutPaintEpoch(epoch.0),
                         som_boxes: Vec::new(),
                     },
                 };

@@ -213,7 +213,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
         let frame = client
             .capture_frame_png(
                 &mut policy,
-                snap.epoch,
+                snap.epochs(),
                 args.viewport_width,
                 args.viewport_height,
                 args.scale,

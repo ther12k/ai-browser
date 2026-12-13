@@ -55,16 +55,14 @@ jobs:
           # correctly invalidates the cache
           shared-key: "ci"
 
-      # Format gate excludes the append-only, sha-pinned
-      # redteam file: rustfmt would rewrite its base bytes.
+      # Format gate with clean isolation of the append-only,
+      # sha-pinned redteam file: the script rustfmt-checks
+      # every tracked .rs file except the redteam suite.
+      # The protected file is never
+      # formatted or restored (stable rustfmt's `ignore`
+      # key is nightly-only, so it cannot exclude it).
       - name: Check formatting (gate)
-        run: |
-          cargo fmt --all
-          git diff --exit-code -- . ':!crates/ai_bridge/tests/redteam_security.rs'
-          # Restore the protected file to its checked-out
-          # bytes so later steps compile/test the exact
-          # committed file, not the reformatted copy.
-          git checkout -- crates/ai_bridge/tests/redteam_security.rs
+        run: scripts/fmt_check.sh
 
       - name: Clippy (gate, zero warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -19,8 +19,8 @@ use ai_bridge::framing::NonceFramer;
 use ipc_proto::framing::{read_frame, write_frame, FramingError, MAX_FRAME_BYTES};
 use ipc_proto::messages::{AgentAction, IpcEnvelope, MouseButton, ShellToRenderer};
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot, TabId, TaintedText,
-    VisibilityState,
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SemanticNode, SemanticRole, SemanticSnapshot,
+    TabId, TaintedText, VisibilityState,
 };
 
 fn sample_envelope() -> IpcEnvelope<ShellToRenderer> {
@@ -29,6 +29,7 @@ fn sample_envelope() -> IpcEnvelope<ShellToRenderer> {
         request_id: None,
         payload: ShellToRenderer::PerformAction {
             expected_epoch: DomEpoch(7),
+            expected_layout_epoch: LayoutPaintEpoch(9),
             action: AgentAction::Click {
                 node_id: AgentNodeId(42),
                 button: MouseButton::Left,

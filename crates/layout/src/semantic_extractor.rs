@@ -1321,6 +1321,7 @@ impl SemanticExtractor {
             root: LayoutBoxId(0),
             boxes,
             epoch,
+            layout_epoch: ipc_proto::types::LayoutPaintEpoch(0),
         }
     }
 

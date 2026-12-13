@@ -71,6 +71,11 @@ pub enum ShellWakeEvent {
         title: TaintedText,
         epoch: DomEpoch,
     },
+    /// Scroll/resize/reflow moved the layout/paint epoch
+    /// only (ADR-0070): redraw, no DOM epoch change.
+    LayoutPaintEpochAdvanced {
+        tab_id: TabId,
+    },
 }
 
 /// wgpu + egui state created once the window exists (`ApplicationHandler::resumed`).
@@ -708,6 +713,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
             ShellWakeEvent::FramePresented { frame, .. } => {
                 self.pending_frame = Some(frame);
             }
+            ShellWakeEvent::LayoutPaintEpochAdvanced { .. } => {}
         }
         if let Some(win) = &self.window {
             win.request_redraw();
@@ -1156,14 +1162,17 @@ async fn run_ipc_bridge(
                         frame,
                     })
                 }
-                RendererToShell::NavigationCommitted { url, title, epoch } => {
-                    Some(ShellWakeEvent::NavigationCommitted {
-                        tab_id: TabId(1),
-                        url,
-                        title,
-                        epoch,
-                    })
+                RendererToShell::LayoutPaintEpochAdvanced { .. } => {
+                    Some(ShellWakeEvent::LayoutPaintEpochAdvanced { tab_id: TabId(1) })
                 }
+                RendererToShell::NavigationCommitted {
+                    url, title, epoch, ..
+                } => Some(ShellWakeEvent::NavigationCommitted {
+                    tab_id: TabId(1),
+                    url,
+                    title,
+                    epoch,
+                }),
                 _ => None,
             };
             if let Some(event) = event {

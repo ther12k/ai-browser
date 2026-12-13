@@ -1,6 +1,6 @@
 use crate::types::{
-    AgentNodeId, DomEpoch, Rect, RequestId, SemanticDiff, SemanticSnapshot, ShmFrameDescriptor,
-    TabId, TaintedText,
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId, SemanticDiff,
+    ShmFrameDescriptor, TabId, TaintedText,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,10 @@ pub enum ShellToRenderer {
     /// of a mutated page).
     CaptureFramePng {
         expected_epoch: DomEpoch,
+        /// Layout/paint epoch the observation was taken at
+        /// (ADR-0070): a scroll/resize/reflow since then
+        /// rejects the capture as stale, DOM unchanged or not.
+        expected_layout_epoch: LayoutPaintEpoch,
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
@@ -87,6 +91,12 @@ pub enum ShellToRenderer {
     // --- AI Execution (already policy-approved in browser_shell) ---
     PerformAction {
         expected_epoch: DomEpoch,
+        /// Layout/paint epoch the action snapshot was taken
+        /// at (ADR-0070), verified together with
+        /// `expected_epoch` in policy and again in the
+        /// renderer: a scroll without a DOM mutation still
+        /// invalidates the action.
+        expected_layout_epoch: LayoutPaintEpoch,
         action: AgentAction,
     },
 }
@@ -140,12 +150,13 @@ pub enum AgentAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RendererToShell {
     // --- RPC Responses (paired with RequestId) ---
-    SemanticTree(SemanticSnapshot),
+    SemanticTree(ObservedSnapshot),
     SemanticDiff(Result<SemanticDiff, DiffError>),
     ActionResult(Result<ActionOutcome, ActionError>),
     ViewportCaptured {
         frame: ShmFrameDescriptor,
         epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
         /// Maps badge index -> (AgentNodeId, viewport Rect) for multimodal grounding.
         som_boxes: Vec<(AgentNodeId, Rect)>,
     },
@@ -160,14 +171,26 @@ pub enum RendererToShell {
         url: String,
         title: TaintedText,
         epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
     },
     DomEpochAdvanced {
         new_epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
         interactive_nodes_changed: bool,
+    },
+    /// Scroll/resize/reflow committed a new layout/paint
+    /// epoch without mutating the DOM (ADR-0070). The DOM
+    /// epoch is carried unchanged so receivers can refresh
+    /// the live epoch pair atomically; any action snapshot
+    /// taken at the previous layout epoch is now stale.
+    LayoutPaintEpochAdvanced {
+        epoch: DomEpoch,
+        new_layout_epoch: LayoutPaintEpoch,
     },
     FramePresented {
         frame: ShmFrameDescriptor,
         epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
     },
     /// Emitted when the page exposes structured JSON over XHR/fetch for zero-scrape reading.
     StructuredApiIntercepted {
@@ -180,6 +203,9 @@ pub enum RendererToShell {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionOutcome {
     pub new_epoch: DomEpoch,
+    /// Layout/paint epoch after the action's relayout.
+    /// Scroll actions advance only this half of the pair.
+    pub new_layout_epoch: LayoutPaintEpoch,
     pub triggered_navigation: bool,
     pub focused_node: Option<AgentNodeId>,
 }
@@ -190,6 +216,13 @@ pub enum ActionError {
     StaleEpoch {
         expected: DomEpoch,
         actual: DomEpoch,
+    },
+    /// Layout/paint moved (scroll/resize/reflow) between
+    /// observation and action, DOM unchanged or not; the
+    /// agent must re-observe before acting (ADR-0070).
+    StaleLayoutEpoch {
+        expected: LayoutPaintEpoch,
+        actual: LayoutPaintEpoch,
     },
     NodeNotFound(AgentNodeId),
     NodeNotInteractive(AgentNodeId),
@@ -243,6 +276,11 @@ pub enum CaptureError {
     StaleEpoch {
         expected: DomEpoch,
         actual: DomEpoch,
+    },
+    /// Layout/paint moved between observation and capture.
+    StaleLayoutEpoch {
+        expected: LayoutPaintEpoch,
+        actual: LayoutPaintEpoch,
     },
     /// Viewport/scale outside the raster caps.
     ViewportOutOfBounds { width: u32, height: u32 },

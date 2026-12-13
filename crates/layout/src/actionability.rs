@@ -22,7 +22,7 @@ use crate::paint_order::{
     LayoutTree, PaintItem,
 };
 use crate::taint_filter::TaintFilterConfig;
-use ipc_proto::types::{AgentNodeId, DomEpoch, Rect};
+use ipc_proto::types::{AgentNodeId, DomEpoch, LayoutPaintEpoch, Rect, SnapshotEpochs};
 
 /// Why a target can or cannot be acted on at the
 /// expected epoch. Every variant except `Actionable` is
@@ -67,6 +67,14 @@ pub enum Actionability {
     StaleEpoch {
         expected: DomEpoch,
         actual: DomEpoch,
+    },
+    /// The layout/paint epoch moved since observation —
+    /// scroll, resize, or reflow, with or without a DOM
+    /// mutation (ADR-0070). Same fail-safe as `StaleEpoch`:
+    /// the observed click point/clip/occlusion is stale.
+    StaleLayoutEpoch {
+        expected: LayoutPaintEpoch,
+        actual: LayoutPaintEpoch,
     },
     /// Snapshot extraction ran out of its bounded
     /// actionability work budget before this target could
@@ -338,8 +346,44 @@ pub fn check_actionability(
     viewport: Rect,
     scroll_offset: (f32, f32),
 ) -> Actionability {
+    // Legacy DOM-epoch-only entry point (the append-only
+    // redteam suite pins this signature). Live dispatch
+    // uses `check_actionability_epochs`, which also binds
+    // the layout/paint epoch; nothing in the renderer may
+    // dispatch through this wrapper.
+    check_actionability_epochs(
+        tree,
+        SnapshotEpochs {
+            dom: expected_epoch,
+            layout: tree.layout_epoch,
+        },
+        target,
+        viewport,
+        scroll_offset,
+    )
+}
+
+/// [`check_actionability`] bound to the full epoch pair
+/// the agent observed (ADR-0070): a scroll/resize/reflow
+/// since observation refuses as `StaleLayoutEpoch` even
+/// when the DOM epoch still matches.
+pub fn check_actionability_epochs(
+    tree: &LayoutTree,
+    expected: SnapshotEpochs,
+    target: AgentNodeId,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+) -> Actionability {
     let paint_list = build_paint_list(tree, viewport, scroll_offset);
-    check_actionability_with_paint_list(tree, &paint_list, expected_epoch, target, viewport)
+    check_actionability_inner(
+        tree,
+        &paint_list,
+        None,
+        None,
+        expected,
+        TargetRef::Agent(target),
+        viewport,
+    )
 }
 
 /// [`check_actionability`] against a paint list the
@@ -358,7 +402,10 @@ pub fn check_actionability_with_paint_list(
         paint_list,
         None,
         None,
-        expected_epoch,
+        SnapshotEpochs {
+            dom: expected_epoch,
+            layout: tree.layout_epoch,
+        },
         TargetRef::Agent(target),
         viewport,
     )
@@ -387,7 +434,10 @@ pub(crate) fn check_actionability_budgeted(
         paint_list,
         Some(index),
         Some(budget),
-        expected_epoch,
+        SnapshotEpochs {
+            dom: expected_epoch,
+            layout: tree.layout_epoch,
+        },
         TargetRef::Indexed {
             box_id: target_box,
             paint_idx: target_paint_idx,
@@ -447,7 +497,7 @@ fn check_actionability_inner(
     paint_list: &[PaintItem],
     index: Option<&HitTestIndex<'_>>,
     mut budget: Option<&mut ActionabilityWorkBudget>,
-    expected_epoch: DomEpoch,
+    expected: SnapshotEpochs,
     target: TargetRef,
     viewport: Rect,
 ) -> Actionability {
@@ -457,10 +507,16 @@ fn check_actionability_inner(
     //    shortcut — `layout_document` without an epoch
     //    records `DomEpoch(0)` and only matches a caller
     //    that honestly expects 0.
-    if expected_epoch != tree.epoch {
+    if expected.dom != tree.epoch {
         return Actionability::StaleEpoch {
-            expected: expected_epoch,
+            expected: expected.dom,
             actual: tree.epoch,
+        };
+    }
+    if expected.layout != tree.layout_epoch {
+        return Actionability::StaleLayoutEpoch {
+            expected: expected.layout,
+            actual: tree.layout_epoch,
         };
     }
     // Base cost of one check, so the number of checks a
@@ -1176,6 +1232,145 @@ mod tests {
             budget.spent() <= ACTIONABILITY_WORK_UNITS_PER_SNAPSHOT_NODE,
             "one ordinary check spends {} units",
             budget.spent()
+        );
+    }
+
+    #[test]
+    fn actionability_fixed_child_escaping_scroll_container_is_actionable() {
+        // position:fixed inside an overflow:auto container,
+        // placed outside the container's clip: fixed escapes
+        // ancestor clip/scroll (PR5), so the button stays
+        // clickable where it paints.
+        let (tree, id) = tree_with_button(
+            "<div style=\"width:200px; height:50px; overflow:auto\">\
+             <div style=\"height:400px\"></div>\
+             <button style=\"position:fixed; left:300px; top:100px; width:100px; height:40px\">Pay</button></div>",
+            "Pay",
+        );
+        assert!(
+            check(&tree, id).is_actionable(),
+            "fixed child outside the scroll clip is actionable: {:?}",
+            check(&tree, id)
+        );
+    }
+
+    #[test]
+    fn actionability_absolute_clip_escape_child_is_actionable() {
+        // Static overflow:hidden ancestor is not the
+        // containing block of the absolute button, so it
+        // neither clips nor blocks it (clip-escape, PR5).
+        let (tree, id) = tree_with_button(
+            "<div style=\"width:200px; height:50px; overflow:hidden\">\
+             <button style=\"position:absolute; left:300px; top:100px; width:100px; height:40px\">Pay</button></div>",
+            "Pay",
+        );
+        assert!(
+            check(&tree, id).is_actionable(),
+            "clip-escaped absolute child is actionable: {:?}",
+            check(&tree, id)
+        );
+    }
+
+    #[test]
+    fn actionability_clipped_occluder_does_not_block_target() {
+        // The overlay's unclipped box covers the button, but
+        // its own overflow:hidden ancestor clips it away:
+        // hit-testing follows the clip stack, so the button
+        // is not occluded by a box that never paints there.
+        let (tree, id) = tree_with_button(
+            &format!(
+                "<div style=\"{STAGE}\"><button style=\"{BTN}\">Pay</button>\
+                 <div style=\"position:absolute; left:300px; top:0; width:50px; height:50px; overflow:hidden\">\
+                 <div style=\"position:absolute; left:-300px; top:0; width:400px; height:200px; \
+                 background-color:#111111\"></div></div></div>"
+            ),
+            "Pay",
+        );
+        assert!(
+            check(&tree, id).is_actionable(),
+            "clipped-away overlay must not occlude: {:?}",
+            check(&tree, id)
+        );
+    }
+
+    #[test]
+    fn actionability_partially_clipped_target_picks_point_inside_clip() {
+        // Half the button is clipped by the container; the
+        // visible half stays actionable and the click point
+        // lies inside the clip, never in the clipped half.
+        let (tree, id) = tree_with_button(
+            "<div style=\"width:100px; height:100px; overflow:hidden\">\
+             <button style=\"width:200px; height:40px\">Pay</button></div>",
+            "Pay",
+        );
+        match check(&tree, id) {
+            Actionability::Actionable { point } => {
+                assert!(point.0 < 100.0, "point {point:?} inside the clip");
+            }
+            other => panic!("partially clipped button stays actionable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn actionability_pointer_events_auto_target_under_none_parent_is_actionable() {
+        // pointer-events is inherited but an explicit auto
+        // on the target re-enables hit-testing for it, even
+        // under a none parent (CSS UI): the button itself
+        // is the descendant that opts back in.
+        let (tree, id) = tree_with_button(
+            &format!(
+                "<div style=\"{STAGE}; pointer-events:none\">\
+                 <button style=\"{BTN}; pointer-events:auto\">Pay</button></div>"
+            ),
+            "Pay",
+        );
+        assert!(
+            check(&tree, id).is_actionable(),
+            "explicit pointer-events:auto target is actionable: {:?}",
+            check(&tree, id)
+        );
+    }
+
+    #[test]
+    fn actionability_stale_layout_epoch_scroll_without_dom_change_is_rejected() {
+        // Scroll/resize/reflow moves only the layout epoch:
+        // same DOM epoch, different layout epoch must refuse
+        // fail-safe instead of clicking at stale geometry.
+        let (mut tree, id) = tree_with_button(
+            &format!("<div style=\"{STAGE}\"><button style=\"{BTN}\">Pay</button></div>"),
+            "Pay",
+        );
+        tree.layout_epoch = LayoutPaintEpoch(2);
+        assert_eq!(
+            check_actionability_epochs(
+                &tree,
+                SnapshotEpochs {
+                    dom: DomEpoch(0),
+                    layout: LayoutPaintEpoch(1),
+                },
+                id,
+                viewport(),
+                (0.0, 0.0),
+            ),
+            Actionability::StaleLayoutEpoch {
+                expected: LayoutPaintEpoch(1),
+                actual: LayoutPaintEpoch(2),
+            },
+            "layout-only change invalidates the observed snapshot"
+        );
+        assert!(
+            check_actionability_epochs(
+                &tree,
+                SnapshotEpochs {
+                    dom: DomEpoch(0),
+                    layout: LayoutPaintEpoch(2),
+                },
+                id,
+                viewport(),
+                (0.0, 0.0),
+            )
+            .is_actionable(),
+            "matching epoch pair stays actionable"
         );
     }
 }

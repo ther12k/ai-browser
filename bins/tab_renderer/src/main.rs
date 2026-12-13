@@ -10,9 +10,12 @@ use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, IpcEnvelope,
     MouseButton, RendererToShell, ShellToRenderer,
 };
-use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, RequestId, SemanticRole, TabId, TaintedText};
+use ipc_proto::types::{
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId, SemanticRole,
+    SnapshotEpochs, TabId, TaintedText,
+};
 use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
-use layout::actionability::{check_actionability, Actionability};
+use layout::actionability::{check_actionability_epochs, Actionability};
 use layout::diff_ring::SemanticHistory;
 use layout::paint_order::{build_paint_list, hit_test_topmost, interactive_ancestor, LayoutTree};
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
@@ -167,6 +170,10 @@ struct RendererState {
     /// entries whose box vanished are pruned on relayout.
     container_scroll: std::collections::HashMap<AgentNodeId, (f32, f32)>,
     epoch: DomEpoch,
+    /// Layout/paint epoch (ADR-0070): advances on every
+    /// commit, including scroll/resize/reflow commits that
+    /// leave `epoch` untouched.
+    layout_epoch: LayoutPaintEpoch,
     /// Bounded per-epoch CSS diagnostics (local telemetry,
     /// never sent over IPC).
     css_diagnostics: CssDiagnostics,
@@ -198,12 +205,13 @@ impl RendererState {
             "<html><head><title>New Tab</title></head><body><h1>AI-Native Browser</h1></body></html>",
         );
         let mut css_diagnostics = CssDiagnostics::new(DomEpoch(1));
-        let layout_tree = SemanticExtractor::layout_document_with_diagnostics(
+        let mut layout_tree = SemanticExtractor::layout_document_with_diagnostics(
             &doc,
             viewport,
             DomEpoch(1),
             &mut css_diagnostics,
         );
+        layout_tree.layout_epoch = LayoutPaintEpoch(1);
         let extractor = SemanticExtractor::new(TaintFilterConfig::default());
         let mut history = SemanticHistory::new(32);
         let initial_snap = extractor.extract(
@@ -234,12 +242,36 @@ impl RendererState {
             scroll_offset: (0.0, 0.0),
             container_scroll: std::collections::HashMap::new(),
             epoch: DomEpoch(1),
+            layout_epoch: LayoutPaintEpoch(1),
             css_diagnostics,
         }
     }
 
+    #[cfg(test)]
+    fn epochs(&self) -> SnapshotEpochs {
+        SnapshotEpochs {
+            dom: self.epoch,
+            layout: self.layout_epoch,
+        }
+    }
+
+    /// Relayout after a DOM mutation: both epochs advance.
     fn relayout_and_commit(&mut self) -> (DomEpoch, bool) {
-        self.epoch = DomEpoch(self.epoch.0 + 1);
+        let (epoch, _, interactive) = self.commit_layout(true);
+        (epoch, interactive)
+    }
+
+    /// Commit one layout/paint state (ADR-0070). The
+    /// layout epoch always advances — scroll, resize, and
+    /// reflow all move geometry — while the DOM epoch
+    /// advances only when `dom_changed`. A scroll-only
+    /// commit therefore invalidates action snapshots taken
+    /// before it without pretending the DOM mutated.
+    fn commit_layout(&mut self, dom_changed: bool) -> (DomEpoch, LayoutPaintEpoch, bool) {
+        if dom_changed {
+            self.epoch = DomEpoch(self.epoch.0 + 1);
+        }
+        self.layout_epoch = LayoutPaintEpoch(self.layout_epoch.0 + 1);
         self.layout_tree = SemanticExtractor::layout_document_with_diagnostics(
             &self.doc,
             self.viewport,
@@ -257,6 +289,7 @@ impl RendererState {
             .filter_map(|b| b.agent_id)
             .collect();
         self.container_scroll.retain(|id, _| live.contains(id));
+        self.layout_tree.layout_epoch = self.layout_epoch;
         self.layout_tree
             .apply_container_scroll(&self.container_scroll);
         let snap = self.extractor.extract(
@@ -272,7 +305,11 @@ impl RendererState {
             },
         );
         let report = self.history.commit(snap);
-        (report.epoch, report.interactive_nodes_changed)
+        (
+            report.epoch,
+            self.layout_epoch,
+            report.interactive_nodes_changed,
+        )
     }
 
     /// Reusable navigation flow shared by `ShellToRenderer::Navigate`
@@ -355,11 +392,12 @@ impl RendererState {
                     url: resp.final_url,
                     title: TaintedText::from_untrusted(self.doc.title.clone()),
                     epoch: new_epoch,
+                    layout_epoch: self.layout_epoch,
                 },
             },
         )
         .await;
-        self.push_frame_presented(stream, new_epoch).await;
+        self.push_frame_presented(stream).await;
         Some(new_epoch)
     }
 
@@ -397,23 +435,28 @@ impl RendererState {
                     url: "about:blank".to_string(),
                     title: TaintedText::from_untrusted(self.doc.title.clone()),
                     epoch: new_epoch,
+                    layout_epoch: self.layout_epoch,
                 },
             },
         )
         .await;
-        self.push_frame_presented(stream, new_epoch).await;
+        self.push_frame_presented(stream).await;
         new_epoch
     }
 
     /// Best-effort FramePresented push for the current layout epoch.
-    async fn push_frame_presented(&self, stream: &mut TcpStream, epoch: DomEpoch) {
+    async fn push_frame_presented(&self, stream: &mut TcpStream) {
         if let Some(frame) = self.rasterize_to_shm() {
             let _ = write_frame(
                 stream,
                 &IpcEnvelope {
                     tab_id: self.tab_id,
                     request_id: None,
-                    payload: RendererToShell::FramePresented { frame, epoch },
+                    payload: RendererToShell::FramePresented {
+                        frame,
+                        epoch: self.epoch,
+                        layout_epoch: self.layout_epoch,
+                    },
                 },
             )
             .await;
@@ -422,15 +465,35 @@ impl RendererState {
 
     /// Best-effort DomEpochAdvanced push (unsolicited, e.g. after a
     /// human pointer click mutates the DOM).
-    async fn push_epoch_advanced(&self, stream: &mut TcpStream, new_epoch: DomEpoch) {
+    async fn push_epoch_advanced(&self, stream: &mut TcpStream) {
         let _ = write_frame(
             stream,
             &IpcEnvelope {
                 tab_id: self.tab_id,
                 request_id: None,
                 payload: RendererToShell::DomEpochAdvanced {
-                    new_epoch,
+                    new_epoch: self.epoch,
+                    layout_epoch: self.layout_epoch,
                     interactive_nodes_changed: true,
+                },
+            },
+        )
+        .await;
+    }
+
+    /// Best-effort layout/paint epoch push after a
+    /// scroll/resize/reflow commit with no DOM mutation,
+    /// so the bridge's live epoch pair stays current and
+    /// stale action snapshots deny in policy (ADR-0070).
+    async fn push_layout_epoch_advanced(&self, stream: &mut TcpStream) {
+        let _ = write_frame(
+            stream,
+            &IpcEnvelope {
+                tab_id: self.tab_id,
+                request_id: None,
+                payload: RendererToShell::LayoutPaintEpochAdvanced {
+                    epoch: self.epoch,
+                    new_layout_epoch: self.layout_epoch,
                 },
             },
         )
@@ -459,6 +522,7 @@ impl RendererState {
                         url: self.doc.url.clone(),
                         title: TaintedText::from_untrusted(self.doc.title.clone()),
                         epoch: self.epoch,
+                        layout_epoch: self.layout_epoch,
                     },
                 },
             )
@@ -477,15 +541,21 @@ impl RendererState {
     /// rejected, never silently captured.
     fn capture_frame_png(
         &self,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
     ) -> Result<CapturedFramePng, CaptureError> {
-        if expected_epoch != self.epoch {
+        if expected.dom != self.epoch {
             return Err(CaptureError::StaleEpoch {
-                expected: expected_epoch,
+                expected: expected.dom,
                 actual: self.epoch,
+            });
+        }
+        if expected.layout != self.layout_epoch {
+            return Err(CaptureError::StaleLayoutEpoch {
+                expected: expected.layout,
+                actual: self.layout_epoch,
             });
         }
         let viewport = Rect {
@@ -606,13 +676,24 @@ impl RendererState {
     async fn execute_action(
         &mut self,
         stream: &mut TcpStream,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         action: AgentAction,
     ) -> Result<ActionOutcome, ActionError> {
-        if expected_epoch != self.epoch {
+        if expected.dom != self.epoch {
             return Err(ActionError::StaleEpoch {
-                expected: expected_epoch,
+                expected: expected.dom,
                 actual: self.epoch,
+            });
+        }
+        // Defense-in-depth for ADR-0070: policy already
+        // verified the pair, but the renderer re-checks
+        // both halves at dispatch — a scroll/resize/reflow
+        // since observation refuses even with an unchanged
+        // DOM, before any action branch runs.
+        if expected.layout != self.layout_epoch {
+            return Err(ActionError::StaleLayoutEpoch {
+                expected: expected.layout,
+                actual: self.layout_epoch,
             });
         }
 
@@ -622,9 +703,10 @@ impl RendererState {
             let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
             self.scroll_offset.0 = (self.scroll_offset.0 + delta_x).max(0.0);
             self.scroll_offset.1 = (self.scroll_offset.1 + delta_y).max(0.0);
-            let (new_epoch, _) = self.relayout_and_commit();
+            let (new_epoch, _, _) = self.commit_layout(false);
             return Ok(ActionOutcome {
                 new_epoch,
+                new_layout_epoch: self.layout_epoch,
                 triggered_navigation: false,
                 focused_node: None,
             });
@@ -698,9 +780,10 @@ impl RendererState {
                 },
             );
             self.container_scroll.insert(node_id, next);
-            let (new_epoch, _) = self.relayout_and_commit();
+            let (new_epoch, _, _) = self.commit_layout(false);
             return Ok(ActionOutcome {
                 new_epoch,
+                new_layout_epoch: self.layout_epoch,
                 triggered_navigation: false,
                 focused_node: None,
             });
@@ -768,9 +851,10 @@ impl RendererState {
             // into view and must not jump to their viewport
             // coordinates as if they were document space.
             if target_box.in_fixed_subtree {
-                let (new_epoch, _) = self.relayout_and_commit();
+                let (new_epoch, _, _) = self.commit_layout(false);
                 return Ok(ActionOutcome {
                     new_epoch,
+                    new_layout_epoch: self.layout_epoch,
                     triggered_navigation: false,
                     focused_node: None,
                 });
@@ -886,9 +970,10 @@ impl RendererState {
                 }
             }
             self.scroll_offset = (ox.max(0.0), oy.max(0.0));
-            let (new_epoch, _) = self.relayout_and_commit();
+            let (new_epoch, _, _) = self.commit_layout(false);
             return Ok(ActionOutcome {
                 new_epoch,
+                new_layout_epoch: self.layout_epoch,
                 triggered_navigation: false,
                 focused_node: None,
             });
@@ -935,9 +1020,9 @@ impl RendererState {
         // opaque) blocks exactly as it would a human.
         // Password and mouse-button rejections above keep
         // their established precedence.
-        let actionability = check_actionability(
+        let actionability = check_actionability_epochs(
             &self.layout_tree,
-            expected_epoch,
+            expected,
             target_id,
             self.viewport,
             self.scroll_offset,
@@ -1003,6 +1088,9 @@ impl RendererState {
             }
             Actionability::StaleEpoch { expected, actual } => {
                 return Err(ActionError::StaleEpoch { expected, actual });
+            }
+            Actionability::StaleLayoutEpoch { expected, actual } => {
+                return Err(ActionError::StaleLayoutEpoch { expected, actual });
             }
             // Unreachable from the unbudgeted dispatch
             // check above; if a budgeted check ever feeds
@@ -1137,6 +1225,7 @@ impl RendererState {
                 {
                     return Ok(ActionOutcome {
                         new_epoch,
+                        new_layout_epoch: self.layout_epoch,
                         triggered_navigation: true,
                         focused_node: Some(target_id),
                     });
@@ -1147,6 +1236,7 @@ impl RendererState {
         let (new_epoch, _) = self.relayout_and_commit();
         Ok(ActionOutcome {
             new_epoch,
+            new_layout_epoch: self.layout_epoch,
             triggered_navigation: false,
             focused_node: Some(target_id),
         })
@@ -1191,19 +1281,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     width: width as f32,
                     height: height as f32,
                 };
-                let (new_epoch, interactive_nodes_changed) = state.relayout_and_commit();
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: None,
-                        payload: RendererToShell::DomEpochAdvanced {
-                            new_epoch,
-                            interactive_nodes_changed,
-                        },
-                    },
-                )
-                .await?;
+                // Resize is layout/paint only: the DOM did
+                // not mutate, but every observed action
+                // snapshot is stale (ADR-0070).
+                state.commit_layout(false);
+                state.push_layout_epoch_advanced(&mut stream).await;
             }
             ShellToRenderer::Navigate { url } => {
                 let _ = state
@@ -1231,7 +1313,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &IpcEnvelope {
                         tab_id,
                         request_id: req_id,
-                        payload: RendererToShell::SemanticTree(snap),
+                        payload: RendererToShell::SemanticTree(ObservedSnapshot {
+                            snapshot: snap,
+                            layout_epoch: state.layout_epoch,
+                        }),
                     },
                 )
                 .await?;
@@ -1273,6 +1358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             payload: RendererToShell::ViewportCaptured {
                                 frame,
                                 epoch: state.epoch,
+                                layout_epoch: state.layout_epoch,
                                 som_boxes,
                             },
                         },
@@ -1282,12 +1368,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ShellToRenderer::CaptureFramePng {
                 expected_epoch,
+                expected_layout_epoch,
                 viewport_width,
                 viewport_height,
                 scale,
             } => {
-                let result =
-                    state.capture_frame_png(expected_epoch, viewport_width, viewport_height, scale);
+                let result = state.capture_frame_png(
+                    SnapshotEpochs {
+                        dom: expected_epoch,
+                        layout: expected_layout_epoch,
+                    },
+                    viewport_width,
+                    viewport_height,
+                    scale,
+                );
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -1319,10 +1413,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ShellToRenderer::PerformAction {
                 expected_epoch,
+                expected_layout_epoch,
                 action,
             } => {
                 let result = state
-                    .execute_action(&mut stream, expected_epoch, action)
+                    .execute_action(
+                        &mut stream,
+                        SnapshotEpochs {
+                            dom: expected_epoch,
+                            layout: expected_layout_epoch,
+                        },
+                        action,
+                    )
                     .await;
                 let outcome = result
                     .as_ref()
@@ -1338,25 +1440,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
                 if let Some((new_epoch, triggered_navigation)) = outcome {
-                    let _ = write_frame(
-                        &mut stream,
-                        &IpcEnvelope {
-                            tab_id,
-                            request_id: None,
-                            payload: RendererToShell::DomEpochAdvanced {
-                                new_epoch,
-                                interactive_nodes_changed: true,
-                            },
-                        },
-                    )
-                    .await;
+                    // Scroll actions advance only the layout
+                    // epoch; everything else also mutated
+                    // (or may have mutated) the DOM.
+                    if new_epoch != expected_epoch {
+                        state.push_epoch_advanced(&mut stream).await;
+                    } else {
+                        state.push_layout_epoch_advanced(&mut stream).await;
+                    }
                     // Non-navigating actions (scroll, type, click, ...)
                     // relayout but previously presented no frame, so
                     // the desktop kept stale pixels (#58). Navigation
                     // already presented its frame inside navigate_to;
                     // presenting again would duplicate it.
                     if !triggered_navigation {
-                        state.push_frame_presented(&mut stream, new_epoch).await;
+                        state.push_frame_presented(&mut stream).await;
                     }
                 }
             }
@@ -1400,9 +1498,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             if !navigated {
-                                let (new_epoch, _) = state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream, new_epoch).await;
-                                state.push_frame_presented(&mut stream, new_epoch).await;
+                                state.relayout_and_commit();
+                                state.push_epoch_advanced(&mut stream).await;
+                                state.push_frame_presented(&mut stream).await;
                             }
                         }
                     }
@@ -1421,9 +1519,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // the new frame, or the visible page never
                 // updates (PR #65 review P2).
                 state.apply_human_scroll(x, y, delta_x, delta_y);
-                let (new_epoch, _) = state.relayout_and_commit();
-                state.push_epoch_advanced(&mut stream, new_epoch).await;
-                state.push_frame_presented(&mut stream, new_epoch).await;
+                // Human scroll moves paint only: layout
+                // epoch advances, DOM epoch does not, and
+                // any agent action snapshot from before the
+                // scroll is stale (ADR-0070).
+                state.commit_layout(false);
+                state.push_layout_epoch_advanced(&mut stream).await;
+                state.push_frame_presented(&mut stream).await;
             }
             ShellToRenderer::HumanKeyInput { key, modifiers: _ } => {
                 // Human Take Over typing: acts on the currently focused
@@ -1457,9 +1559,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 if !navigated {
-                                    let (new_epoch, _) = state.relayout_and_commit();
-                                    state.push_epoch_advanced(&mut stream, new_epoch).await;
-                                    state.push_frame_presented(&mut stream, new_epoch).await;
+                                    state.relayout_and_commit();
+                                    state.push_epoch_advanced(&mut stream).await;
+                                    state.push_frame_presented(&mut stream).await;
                                 }
                             }
                         }
@@ -1477,9 +1579,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .is_ok()
                             {
-                                let (new_epoch, _) = state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream, new_epoch).await;
-                                state.push_frame_presented(&mut stream, new_epoch).await;
+                                state.relayout_and_commit();
+                                state.push_epoch_advanced(&mut stream).await;
+                                state.push_frame_presented(&mut stream).await;
                             }
                         }
                         _ if key.chars().count() == 1 => {
@@ -1496,9 +1598,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .is_ok()
                             {
-                                let (new_epoch, _) = state.relayout_and_commit();
-                                state.push_epoch_advanced(&mut stream, new_epoch).await;
-                                state.push_frame_presented(&mut stream, new_epoch).await;
+                                state.relayout_and_commit();
+                                state.push_epoch_advanced(&mut stream).await;
+                                state.push_frame_presented(&mut stream).await;
                             }
                         }
                         _ => {}
@@ -1780,7 +1882,10 @@ mod tests {
         let result = state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::Click {
                     node_id: target,
                     button: MouseButton::Left,
@@ -1817,7 +1922,10 @@ mod tests {
         let result = state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::TypeText {
                     node_id: target,
                     text: "Rizky".to_string(),
@@ -1860,7 +1968,10 @@ mod tests {
         let result = state
             .execute_action(
                 &mut stream,
-                stale,
+                SnapshotEpochs {
+                    dom: stale,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::Click {
                     node_id: target,
                     button: MouseButton::Left,
@@ -1891,7 +2002,10 @@ mod tests {
         let result = state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::Click {
                     node_id: target,
                     button: MouseButton::Left,
@@ -2005,7 +2119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn renderer_scroll_container_action_advances_epoch() {
+    async fn renderer_scroll_container_action_advances_layout_epoch_only() {
         let (mut state, mut stream, shm_dir) =
             state_with_html("scroll_container", SCROLLER_HTML).await;
         let container = container_id(&state);
@@ -2013,7 +2127,10 @@ mod tests {
         let outcome = state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::ScrollContainer {
                     node_id: container,
                     delta_x: 0.0,
@@ -2022,7 +2139,11 @@ mod tests {
             )
             .await
             .expect("scroll container succeeds");
-        assert!(outcome.new_epoch.0 > epoch.0, "scroll advances epoch");
+        assert_eq!(outcome.new_epoch, epoch, "scroll does not mutate the DOM");
+        assert!(
+            outcome.new_layout_epoch.0 > 1,
+            "scroll advances the layout epoch"
+        );
         // Clamped to content extent: 140 content - 50 box.
         assert_eq!(state.container_scroll.get(&container), Some(&(0.0, 90.0)));
         let snap = state.history.latest().expect("snapshot");
@@ -2046,7 +2167,10 @@ mod tests {
         let result = state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::ScrollContainer {
                     node_id: button,
                     delta_x: 0.0,
@@ -2070,7 +2194,10 @@ mod tests {
         state
             .execute_action(
                 &mut stream,
-                epoch,
+                SnapshotEpochs {
+                    dom: epoch,
+                    layout: state.layout_epoch,
+                },
                 AgentAction::ScrollToNode { node_id: button },
             )
             .await
@@ -2088,6 +2215,68 @@ mod tests {
             .find(|n| n.id == button)
             .expect("button in snapshot");
         assert!(node.actionable);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_action_after_scroll_only_commit_returns_stale_layout_epoch() {
+        // ADR-0070 core case: a scroll/resize/reflow commit
+        // moves only the layout epoch. An action naming the
+        // pre-scroll pair must refuse in the renderer even
+        // though its DOM epoch still matches.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "stale_layout_epoch",
+            "<button style=\"width:200px; height:40px\">Pay</button>",
+        )
+        .await;
+        let target = agent_id_named(&state, "Pay");
+        let observed = state.epochs();
+        state.commit_layout(false);
+        assert_eq!(state.epoch, observed.dom, "DOM epoch unchanged by scroll");
+        let result = state
+            .execute_action(
+                &mut stream,
+                observed,
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ActionError::StaleLayoutEpoch {
+                expected: observed.layout,
+                actual: state.layout_epoch,
+            },
+            "scroll without DOM mutation invalidates the action snapshot"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_by_advances_layout_epoch_without_dom_epoch() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_by_epochs",
+            "<div style=\"height:2000px\"></div><button style=\"width:200px; height:40px\">Pay</button>",
+        )
+        .await;
+        let observed = state.epochs();
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                observed,
+                AgentAction::ScrollBy {
+                    delta_x: 0.0,
+                    delta_y: 300.0,
+                },
+            )
+            .await
+            .expect("scroll by succeeds");
+        assert_eq!(outcome.new_epoch, observed.dom);
+        assert_eq!(outcome.new_layout_epoch.0, observed.layout.0 + 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

@@ -1,6 +1,7 @@
 use ipc_proto::messages::AgentAction;
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, SemanticNode, SemanticRole, SemanticSnapshot, VisibilityState,
+    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, SemanticNode, SemanticRole,
+    SemanticSnapshot, SnapshotEpochs, VisibilityState,
 };
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -23,6 +24,10 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApprovalKey {
     pub epoch: DomEpoch,
+    /// Layout/paint half of the approval binding: an
+    /// approval granted before a scroll/resize/reflow must
+    /// not replay against moved geometry (ADR-0070).
+    pub layout_epoch: LayoutPaintEpoch,
     pub target_node: Option<AgentNodeId>,
     pub action_kind: &'static str,
 }
@@ -57,6 +62,8 @@ pub enum PolicyViolation {
     NonActionableTarget(u32),
     #[error("snapshot epoch mismatch: action={action}, latest={latest}")]
     StaleSnapshotEpoch { action: u64, latest: u64 },
+    #[error("layout/paint epoch mismatch: action={action}, latest={latest}")]
+    StaleLayoutPaintEpoch { action: u64, latest: u64 },
     #[error("per-turn agent action limit ({0}) exceeded")]
     ActionBudgetExceeded(u32),
     #[error("capture viewport {0}x{1} exceeds the raster caps")]
@@ -196,6 +203,7 @@ impl PolicyEngine {
         self.finalize_decision(
             ApprovalKey {
                 epoch,
+                layout_epoch: LayoutPaintEpoch(0),
                 target_node: None,
                 action_kind: "navigate",
             },
@@ -204,9 +212,48 @@ impl PolicyEngine {
         )
     }
 
+    /// Legacy DOM-epoch-only evaluation (the append-only
+    /// redteam suite pins this signature). Live dispatch
+    /// uses [`PolicyEngine::evaluate_action_epochs`], which
+    /// also binds the layout/paint epoch.
     pub fn evaluate_action(
         &mut self,
         expected_epoch: DomEpoch,
+        action: &AgentAction,
+        snapshot: &SemanticSnapshot,
+    ) -> PolicyDecision {
+        self.evaluate_action_inner(expected_epoch, None, action, snapshot)
+    }
+
+    /// Evaluate an action against the full epoch pair the
+    /// agent observed (ADR-0070): both the DOM epoch and
+    /// the layout/paint epoch must match the live observed
+    /// snapshot, so a scroll/resize/reflow without a DOM
+    /// mutation hard-denies the stale action before IPC.
+    pub fn evaluate_action_epochs(
+        &mut self,
+        expected: SnapshotEpochs,
+        action: &AgentAction,
+        observed: &ObservedSnapshot,
+    ) -> PolicyDecision {
+        if expected.layout != observed.layout_epoch {
+            return PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: expected.layout.0,
+                latest: observed.layout_epoch.0,
+            });
+        }
+        self.evaluate_action_inner(
+            expected.dom,
+            Some(observed.layout_epoch),
+            action,
+            &observed.snapshot,
+        )
+    }
+
+    fn evaluate_action_inner(
+        &mut self,
+        expected_epoch: DomEpoch,
+        layout_epoch: Option<LayoutPaintEpoch>,
         action: &AgentAction,
         snapshot: &SemanticSnapshot,
     ) -> PolicyDecision {
@@ -355,6 +402,7 @@ impl PolicyEngine {
         self.finalize_decision(
             ApprovalKey {
                 epoch: snapshot.epoch,
+                layout_epoch: layout_epoch.unwrap_or(LayoutPaintEpoch(0)),
                 target_node: Some(target_id),
                 action_kind,
             },
@@ -371,6 +419,33 @@ impl PolicyEngine {
     /// raster caps. Tainted/hidden content is kept out of
     /// the frame by the renderer's display-list taint gate,
     /// the same honesty rules as the semantic snapshot.
+    /// Paired-epoch capture evaluation (ADR-0070): the
+    /// layout/paint epoch must match too, or the frame
+    /// would show scrolled/resized geometry the agent
+    /// never observed.
+    pub fn evaluate_capture_epochs(
+        &mut self,
+        expected: SnapshotEpochs,
+        observed: &ObservedSnapshot,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+    ) -> PolicyDecision {
+        if expected.layout != observed.layout_epoch {
+            return PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: expected.layout.0,
+                latest: observed.layout_epoch.0,
+            });
+        }
+        self.evaluate_capture(
+            expected.dom,
+            &observed.snapshot,
+            viewport_width,
+            viewport_height,
+            scale,
+        )
+    }
+
     pub fn evaluate_capture(
         &mut self,
         expected_epoch: DomEpoch,
@@ -671,5 +746,76 @@ mod tests {
             ),
             PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch { .. })
         ));
+    }
+
+    fn observed(node: SemanticNode, layout: u64) -> ObservedSnapshot {
+        ObservedSnapshot {
+            snapshot: snapshot(node),
+            layout_epoch: LayoutPaintEpoch(layout),
+        }
+    }
+
+    #[test]
+    fn policy_stale_layout_epoch_click_hard_denied_without_dom_change() {
+        // Scroll moved only the layout epoch (1 -> 2); the
+        // DOM epoch still matches, yet the observed action
+        // snapshot is stale and must hard-deny (ADR-0070).
+        let observed = observed(node(true, VisibilityState::Visible), 2);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                SnapshotEpochs {
+                    dom: DomEpoch(1),
+                    layout: LayoutPaintEpoch(1),
+                },
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: 1,
+                latest: 2,
+            })
+        );
+        // The matching pair still auto-allows.
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                SnapshotEpochs {
+                    dom: DomEpoch(1),
+                    layout: LayoutPaintEpoch(2),
+                },
+                &AgentAction::Click {
+                    node_id: AgentNodeId(1),
+                    button: MouseButton::Left,
+                },
+                &observed,
+            ),
+            PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_stale_layout_epoch_capture_hard_denied() {
+        let observed = observed(node(true, VisibilityState::Visible), 3);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_capture_epochs(
+                SnapshotEpochs {
+                    dom: DomEpoch(1),
+                    layout: LayoutPaintEpoch(2),
+                },
+                &observed,
+                800,
+                600,
+                1.0,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: 2,
+                latest: 3,
+            })
+        );
     }
 }

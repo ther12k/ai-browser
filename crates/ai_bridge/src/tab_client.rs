@@ -2,7 +2,7 @@
 //!
 //! Correlates `ShellToRenderer` / `RendererToShell` RPCs over
 //! `ipc_proto::framing` (length-prefixed postcard `IpcEnvelope`s, matching
-//! `bins/tab_renderer`), keeps a live `watch::Receiver<SemanticSnapshot>` so
+//! `bins/tab_renderer`), keeps a live `watch::Receiver<ObservedSnapshot>` so
 //! `dispatch_gated_action` / `dispatch_gated_navigate` always evaluate policy
 //! against the freshest DOM epoch (zero-TOCTOU), and forwards unsolicited
 //! push events to `browser_shell`.
@@ -27,7 +27,10 @@ use ipc_proto::messages::{
     AgentAction, CapturedFramePng, DiffError, IpcEnvelope, MouseButton, RendererToShell,
     ShellToRenderer,
 };
-use ipc_proto::types::{DomEpoch, RequestId, SemanticDiff, SemanticSnapshot, TabId, TaintedText};
+use ipc_proto::types::{
+    DomEpoch, LayoutPaintEpoch, ObservedSnapshot, RequestId, SemanticDiff, SemanticSnapshot,
+    SnapshotEpochs, TabId, TaintedText,
+};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -37,21 +40,24 @@ use crate::subagent::SubagentTabHandle;
 
 /// Placeholder snapshot used to seed the live watch channel until the first
 /// real `SemanticTree` arrives from the renderer.
-fn placeholder_snapshot(tab_id: TabId) -> SemanticSnapshot {
+fn placeholder_snapshot(tab_id: TabId) -> ObservedSnapshot {
     let _ = tab_id;
-    SemanticSnapshot {
-        epoch: DomEpoch(0),
-        url: String::new(),
-        title: TaintedText::from_untrusted(String::new()),
-        viewport: ipc_proto::types::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
+    ObservedSnapshot {
+        layout_epoch: LayoutPaintEpoch(0),
+        snapshot: SemanticSnapshot {
+            epoch: DomEpoch(0),
+            url: String::new(),
+            title: TaintedText::from_untrusted(String::new()),
+            viewport: ipc_proto::types::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            scroll_offset: (0.0, 0.0),
+            nodes: Vec::new(),
+            has_opaque_canvas_or_webgl: false,
         },
-        scroll_offset: (0.0, 0.0),
-        nodes: Vec::new(),
-        has_opaque_canvas_or_webgl: false,
     }
 }
 
@@ -61,8 +67,8 @@ pub struct GatedTabClient {
     write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
     pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
     next_request_id: AtomicU64,
-    snapshot_tx: watch::Sender<SemanticSnapshot>,
-    snapshot_rx: watch::Receiver<SemanticSnapshot>,
+    snapshot_tx: watch::Sender<ObservedSnapshot>,
+    snapshot_rx: watch::Receiver<ObservedSnapshot>,
     modal_tx: mpsc::Sender<ModalPrompt>,
     /// Directory holding `<shm_key>.rgba` frame files, when the caller can
     /// provide it. With `None`, `capture_som_png_base64` falls back to the
@@ -156,7 +162,7 @@ impl GatedTabClient {
     }
 
     /// Live snapshot receiver for zero-TOCTOU policy evaluation.
-    pub fn live_snapshot_receiver(&self) -> watch::Receiver<SemanticSnapshot> {
+    pub fn live_snapshot_receiver(&self) -> watch::Receiver<ObservedSnapshot> {
         self.snapshot_rx.clone()
     }
 
@@ -167,7 +173,7 @@ impl GatedTabClient {
     pub async fn capture_frame_png(
         &self,
         policy: &mut PolicyEngine,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
@@ -175,9 +181,9 @@ impl GatedTabClient {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
-        dispatch::dispatch_gated_capture(
+        dispatch::dispatch_gated_capture_epochs(
             policy,
-            expected_epoch,
+            expected,
             viewport_width,
             viewport_height,
             scale,
@@ -210,19 +216,13 @@ impl GatedTabClient {
     pub async fn capture_verified_frame_png(
         &self,
         policy: &mut PolicyEngine,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
     ) -> Result<crate::visual_verify::VerifiedFrame, String> {
         let capture = self
-            .capture_frame_png(
-                policy,
-                expected_epoch,
-                viewport_width,
-                viewport_height,
-                scale,
-            )
+            .capture_frame_png(policy, expected, viewport_width, viewport_height, scale)
             .await?;
         crate::visual_verify::VerifiedFrame::from_capture(capture).map_err(|err| err.to_string())
     }
@@ -342,7 +342,7 @@ impl GatedTabClient {
     /// after traversing, or immediately with the current document at
     /// a history bound / on a non-HTTP URL — so this never hangs on a
     /// no-op traversal.
-    async fn navigate_history(&self, payload: ShellToRenderer) -> Result<SemanticSnapshot, String> {
+    async fn navigate_history(&self, payload: ShellToRenderer) -> Result<ObservedSnapshot, String> {
         match self.send_request(payload).await? {
             RendererToShell::NavigationCommitted { .. } => self.snapshot(false).await,
             other => Err(format!(
@@ -352,19 +352,19 @@ impl GatedTabClient {
     }
 
     /// Go back one entry in the tab's session history.
-    pub async fn go_back(&self) -> Result<SemanticSnapshot, String> {
+    pub async fn go_back(&self) -> Result<ObservedSnapshot, String> {
         self.navigate_history(ShellToRenderer::GoBack).await
     }
 
     /// Go forward one entry in the tab's session history.
-    pub async fn go_forward(&self) -> Result<SemanticSnapshot, String> {
+    pub async fn go_forward(&self) -> Result<ObservedSnapshot, String> {
         self.navigate_history(ShellToRenderer::GoForward).await
     }
 
     /// Re-fetch the current document. `bypass_cache` is accepted for
     /// API compatibility; the renderer holds no cache, so it is
     /// ignored there.
-    pub async fn reload(&self, bypass_cache: bool) -> Result<SemanticSnapshot, String> {
+    pub async fn reload(&self, bypass_cache: bool) -> Result<ObservedSnapshot, String> {
         self.navigate_history(ShellToRenderer::Reload { bypass_cache })
             .await
     }
@@ -424,7 +424,7 @@ impl GatedTabClient {
 async fn reader_loop(
     mut read_half: tokio::net::tcp::OwnedReadHalf,
     pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
-    snapshot_tx: watch::Sender<SemanticSnapshot>,
+    snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
 ) {
@@ -446,21 +446,54 @@ async fn reader_loop(
         // Keep the live snapshot current for zero-TOCTOU dispatch, even for
         // messages that are also RPC responses.
         match &msg {
-            RendererToShell::SemanticTree(snap) => {
-                let _ = snapshot_tx.send(snap.clone());
+            RendererToShell::SemanticTree(observed) => {
+                let _ = snapshot_tx.send(observed.clone());
             }
-            RendererToShell::DomEpochAdvanced { new_epoch, .. } => {
-                snapshot_tx.send_modify(|snap| snap.epoch = *new_epoch);
-            }
-            RendererToShell::NavigationCommitted { url, title, epoch } => {
-                snapshot_tx.send_modify(|snap| {
-                    snap.url = url.clone();
-                    snap.title = title.clone();
-                    snap.epoch = *epoch;
+            RendererToShell::DomEpochAdvanced {
+                new_epoch,
+                layout_epoch,
+                ..
+            } => {
+                snapshot_tx.send_modify(|observed| {
+                    observed.snapshot.epoch = *new_epoch;
+                    observed.layout_epoch = *layout_epoch;
                 });
             }
-            RendererToShell::ViewportCaptured { epoch, .. } => {
-                snapshot_tx.send_modify(|snap| snap.epoch = *epoch);
+            RendererToShell::LayoutPaintEpochAdvanced {
+                epoch,
+                new_layout_epoch,
+            } => {
+                // Scroll/resize/reflow without a DOM
+                // mutation: refresh the live pair so a
+                // stale action snapshot hard-denies in
+                // policy before IPC (ADR-0070).
+                snapshot_tx.send_modify(|observed| {
+                    observed.snapshot.epoch = *epoch;
+                    observed.layout_epoch = *new_layout_epoch;
+                });
+            }
+            RendererToShell::NavigationCommitted {
+                url,
+                title,
+                epoch,
+                layout_epoch,
+            } => {
+                snapshot_tx.send_modify(|observed| {
+                    observed.snapshot.url = url.clone();
+                    observed.snapshot.title = title.clone();
+                    observed.snapshot.epoch = *epoch;
+                    observed.layout_epoch = *layout_epoch;
+                });
+            }
+            RendererToShell::ViewportCaptured {
+                epoch,
+                layout_epoch,
+                ..
+            } => {
+                snapshot_tx.send_modify(|observed| {
+                    observed.snapshot.epoch = *epoch;
+                    observed.layout_epoch = *layout_epoch;
+                });
             }
             _ => {}
         }
@@ -505,7 +538,7 @@ impl SubagentTabHandle for GatedTabClient {
         }
     }
 
-    async fn snapshot(&self, viewport_only: bool) -> Result<SemanticSnapshot, String> {
+    async fn snapshot(&self, viewport_only: bool) -> Result<ObservedSnapshot, String> {
         match self
             .send_request(ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -513,9 +546,9 @@ impl SubagentTabHandle for GatedTabClient {
             })
             .await?
         {
-            RendererToShell::SemanticTree(snap) => {
-                let _ = self.snapshot_tx.send(snap.clone());
-                Ok(snap)
+            RendererToShell::SemanticTree(observed) => {
+                let _ = self.snapshot_tx.send(observed.clone());
+                Ok(observed)
             }
             other => Err(format!(
                 "unexpected IPC response to GetSemanticTree: {other:?}"
@@ -541,9 +574,13 @@ impl SubagentTabHandle for GatedTabClient {
             RendererToShell::ViewportCaptured {
                 frame,
                 epoch,
+                layout_epoch,
                 som_boxes,
             } => {
-                let _ = self.snapshot_tx.send_modify(|snap| snap.epoch = epoch);
+                let _ = self.snapshot_tx.send_modify(|observed| {
+                    observed.snapshot.epoch = epoch;
+                    observed.layout_epoch = layout_epoch;
+                });
                 let Some(shm_dir) = &self.shm_dir else {
                     let descriptor = serde_json::json!({
                         "shm_key": frame.shm_key,
@@ -613,7 +650,7 @@ impl SubagentTabHandle for GatedTabClient {
         &self,
         policy: &mut PolicyEngine,
         url: &str,
-    ) -> Result<SemanticSnapshot, String> {
+    ) -> Result<ObservedSnapshot, String> {
         // Capture the dispatcher-approved message; it is only written to the
         // wire after dispatch returns Ok (denied/rejected => never sent).
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
@@ -646,15 +683,15 @@ impl SubagentTabHandle for GatedTabClient {
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
-        expected_epoch: DomEpoch,
+        expected: SnapshotEpochs,
         action: AgentAction,
-    ) -> Result<SemanticSnapshot, String> {
+    ) -> Result<ObservedSnapshot, String> {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
-        dispatch::dispatch_gated_action(
+        dispatch::dispatch_gated_action_epochs(
             policy,
-            expected_epoch,
+            expected,
             action,
             &live_rx,
             &self.modal_tx,

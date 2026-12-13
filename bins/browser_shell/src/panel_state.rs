@@ -381,7 +381,7 @@ mod tests {
     use super::*;
     use ai_bridge::policy::{ApprovalKey, ApprovalRequest};
     use ai_bridge::provider::ModelTier;
-    use ipc_proto::types::AgentNodeId;
+    use ipc_proto::types::{AgentNodeId, LayoutPaintEpoch};
     use tokio::sync::oneshot;
 
     fn started_panel() -> TabSidePanelState {
@@ -402,6 +402,7 @@ mod tests {
             request: ApprovalRequest {
                 approval_key: ApprovalKey {
                     epoch,
+                    layout_epoch: LayoutPaintEpoch(1),
                     target_node: Some(AgentNodeId(2)),
                     action_kind: "click",
                 },

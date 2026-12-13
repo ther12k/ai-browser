@@ -16,11 +16,67 @@ pub struct RequestId(pub u64);
 #[repr(transparent)]
 pub struct AgentNodeId(pub u32);
 
-/// Incremented on every layout commit or DOM mutation affecting interactive nodes.
-/// Used for optimistic concurrency checks when executing AI actions.
+/// Incremented on every DOM mutation affecting interactive nodes
+/// (navigation, script/action/human-input mutation). Pure paint
+/// changes — scroll, resize, reflow — do NOT advance it; they
+/// advance [`LayoutPaintEpoch`] instead (ADR-0070). Used for
+/// optimistic concurrency checks when executing AI actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct DomEpoch(pub u64);
+
+/// Incremented on every layout/paint commit: scroll (document
+/// or scroll container), viewport resize, and any reflow,
+/// including the relayout that follows a DOM mutation. An
+/// action observed at one layout epoch must never dispatch
+/// against another, even when the DOM itself is unchanged —
+/// the click point, clip, and occlusion the agent saw may all
+/// have moved (ADR-0070). `LayoutPaintEpoch(0)` is the
+/// epoch-less default of a bare layout; a live renderer starts
+/// at 1, so a legacy caller that cannot name a layout epoch
+/// fails closed at dispatch instead of guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct LayoutPaintEpoch(pub u64);
+
+/// The epoch pair one observation was taken at. Agent actions
+/// and captures name both halves; policy and the renderer
+/// verify both, so a scroll/resize/reflow without a DOM
+/// mutation still invalidates a stale action snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SnapshotEpochs {
+    pub dom: DomEpoch,
+    pub layout: LayoutPaintEpoch,
+}
+
+/// A semantic snapshot plus the layout/paint epoch it was
+/// extracted at. The layout epoch rides beside the snapshot
+/// rather than inside it: `SemanticSnapshot` keeps its exact
+/// established shape (the append-only redteam suite builds it
+/// literally), while every live observation still carries the
+/// pair an action must name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedSnapshot {
+    pub snapshot: SemanticSnapshot,
+    pub layout_epoch: LayoutPaintEpoch,
+}
+
+impl ObservedSnapshot {
+    pub fn epochs(&self) -> SnapshotEpochs {
+        SnapshotEpochs {
+            dom: self.snapshot.epoch,
+            layout: self.layout_epoch,
+        }
+    }
+}
+
+impl std::ops::Deref for ObservedSnapshot {
+    type Target = SemanticSnapshot;
+
+    fn deref(&self) -> &SemanticSnapshot {
+        &self.snapshot
+    }
+}
 
 /// Marker newtype for text extracted from untrusted web content.
 /// `ai_bridge` must serialize this only inside explicit untrusted-data delimiters.
