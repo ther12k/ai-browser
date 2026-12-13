@@ -8,6 +8,7 @@ license.workspace = true
 ipc_proto.workspace = true
 compositor = { workspace = true, features = ["gpu"] }
 ai_bridge.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 wgpu.workspace = true
 winit.workspace = true

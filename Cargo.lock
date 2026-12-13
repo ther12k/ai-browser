@@ -397,6 +397,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "ipc_proto",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

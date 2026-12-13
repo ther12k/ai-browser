@@ -12,6 +12,16 @@
 //! `file://` is rejected unless `--allow-file-fixture` is
 //! given; even then the renderer never fetches `file://` —
 //! the shell serves the fixture over loopback HTTP.
+//!
+//! Benchmark mode (ADR-0074):
+//! `browser_shell --headless --benchmark --corpus tests/corpus`
+//! runs the sanitized offline corpus through the same
+//! gated pipeline with scripted steps (no LLM), prints a
+//! JSON scorecard line per fixture plus a summary, and
+//! exits non-zero when any fixture fails its committed
+//! baseline. `--promote-baseline` is the explicit
+//! operator flag that rewrites baselines; CI never
+//! passes it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -93,6 +103,132 @@ pub fn parse_headless_args(args: &[String]) -> Result<Option<HeadlessArgs>, Stri
     }))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchmarkArgs {
+    pub corpus_dir: PathBuf,
+    pub promote_baseline: bool,
+    pub only_fixture: Option<String>,
+    pub latency_samples: usize,
+}
+
+/// Which headless command the CLI asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeadlessCommand {
+    Capture(HeadlessArgs),
+    Benchmark(BenchmarkArgs),
+}
+
+pub fn parse_headless_command(args: &[String]) -> Result<Option<HeadlessCommand>, String> {
+    if args.iter().any(|a| a == "--benchmark") {
+        return parse_benchmark_args(args).map(|parsed| parsed.map(HeadlessCommand::Benchmark));
+    }
+    parse_headless_args(args).map(|parsed| parsed.map(HeadlessCommand::Capture))
+}
+
+pub fn parse_benchmark_args(args: &[String]) -> Result<Option<BenchmarkArgs>, String> {
+    if !args.iter().any(|a| a == "--benchmark") {
+        return Ok(None);
+    }
+    if !args.iter().any(|a| a == "--headless") {
+        return Err("--benchmark requires --headless".to_string());
+    }
+    let mut corpus_dir = None;
+    let mut promote_baseline = false;
+    let mut only_fixture = None;
+    let mut latency_samples = ai_bridge::corpus::DEFAULT_LATENCY_SAMPLES;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--headless" | "--benchmark" => {}
+            "--promote-baseline" => promote_baseline = true,
+            "--corpus" => {
+                i += 1;
+                corpus_dir = Some(PathBuf::from(args.get(i).ok_or("--corpus needs a value")?));
+            }
+            "--fixture" => {
+                i += 1;
+                only_fixture = Some(args.get(i).ok_or("--fixture needs a value")?.clone());
+            }
+            "--latency-samples" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--latency-samples needs a value")?;
+                latency_samples = raw
+                    .parse()
+                    .map_err(|_| format!("bad --latency-samples {raw}"))?;
+                if latency_samples > ai_bridge::corpus::MAX_LATENCY_SAMPLES {
+                    return Err(format!(
+                        "--latency-samples {raw} exceeds the {} cap",
+                        ai_bridge::corpus::MAX_LATENCY_SAMPLES
+                    ));
+                }
+            }
+            other => return Err(format!("unknown benchmark argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Some(BenchmarkArgs {
+        corpus_dir: corpus_dir.ok_or("--benchmark requires --corpus <dir>")?,
+        promote_baseline,
+        only_fixture,
+        latency_samples,
+    }))
+}
+
+fn locate_tab_renderer() -> Result<PathBuf, String> {
+    let renderer_exe = std::env::var_os("AI_BROWSER_TAB_RENDERER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("tab_renderer")))
+        })
+        .ok_or("cannot locate tab_renderer binary")?;
+    if !renderer_exe.exists() {
+        return Err(format!(
+            "tab_renderer binary not found at {} (build it first: cargo build -p tab_renderer)",
+            renderer_exe.display()
+        ));
+    }
+    Ok(renderer_exe)
+}
+
+/// Run the corpus benchmark and print the scorecard:
+/// one JSON line per fixture, then the summary line.
+/// Returns `Err` naming the failed fixtures when any
+/// verdict is not `pass`, after printing, so CI logs
+/// always carry the numbers.
+pub async fn run_benchmark(args: BenchmarkArgs) -> Result<String, String> {
+    let mut options = ai_bridge::corpus::BenchmarkOptions::new(locate_tab_renderer()?);
+    options.promote_baseline = args.promote_baseline;
+    options.only_fixture = args.only_fixture;
+    options.latency_samples = args.latency_samples;
+    let report = ai_bridge::corpus::run_corpus_benchmark(&args.corpus_dir, &options).await?;
+    for fixture in &report.fixtures {
+        println!(
+            "{}",
+            serde_json::to_string(fixture).map_err(|err| format!("scorecard JSON: {err}"))?
+        );
+    }
+    println!("{}", serde_json::json!({ "summary": report.summary }));
+    if report.all_passed() {
+        Ok(format!(
+            "corpus benchmark passed: {}/{} fixtures, score {}",
+            report.summary.passed, report.summary.fixtures, report.summary.score
+        ))
+    } else {
+        let failed: Vec<&str> = report
+            .fixtures
+            .iter()
+            .filter(|fixture| fixture.verdict != "pass")
+            .map(|fixture| fixture.fixture.as_str())
+            .collect();
+        Err(format!(
+            "corpus benchmark failed fixtures: {}",
+            failed.join(", ")
+        ))
+    }
+}
+
 fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split('/').next()?;
@@ -161,20 +297,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
     let addr = listener
         .local_addr()
         .map_err(|err| format!("IPC listener addr: {err}"))?;
-    let renderer_exe = std::env::var_os("AI_BROWSER_TAB_RENDERER")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("tab_renderer")))
-        })
-        .ok_or("cannot locate tab_renderer binary")?;
-    if !renderer_exe.exists() {
-        return Err(format!(
-            "tab_renderer binary not found at {}",
-            renderer_exe.display()
-        ));
-    }
+    let renderer_exe = locate_tab_renderer()?;
     let shm_dir = std::env::temp_dir().join(format!("ai_browser_headless_{}", std::process::id()));
     std::fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir: {err}"))?;
     let mut child = tokio::process::Command::new(&renderer_exe)
@@ -291,5 +414,39 @@ mod tests {
         ]))
         .expect_err("oversized viewport rejected");
         assert!(err.contains("4096"), "{err}");
+    }
+
+    #[test]
+    fn benchmark_args_parse_and_require_headless_corpus() {
+        let parsed = parse_benchmark_args(&args(&[
+            "--headless",
+            "--benchmark",
+            "--corpus",
+            "tests/corpus",
+            "--fixture",
+            "login-form",
+        ]))
+        .expect("parse")
+        .expect("benchmark");
+        assert_eq!(parsed.corpus_dir, PathBuf::from("tests/corpus"));
+        assert_eq!(parsed.only_fixture.as_deref(), Some("login-form"));
+        assert!(!parsed.promote_baseline);
+
+        let err = parse_benchmark_args(&args(&["--benchmark", "--corpus", "tests/corpus"]))
+            .expect_err("benchmark without headless rejected");
+        assert!(err.contains("--headless"), "{err}");
+        let err = parse_benchmark_args(&args(&["--headless", "--benchmark"]))
+            .expect_err("benchmark without corpus rejected");
+        assert!(err.contains("--corpus"), "{err}");
+        let err = parse_benchmark_args(&args(&[
+            "--headless",
+            "--benchmark",
+            "--corpus",
+            "tests/corpus",
+            "--latency-samples",
+            "100000",
+        ]))
+        .expect_err("oversized latency samples rejected");
+        assert!(err.contains("cap"), "{err}");
     }
 }

@@ -1,0 +1,33 @@
+{
+  "fixture": "search-results",
+  "steps_total": 7,
+  "steps_passed": 7,
+  "actions": 4,
+  "epoch_start": 2,
+  "epoch_end": 5,
+  "initial_frame_sha256": "3363c456b07888c07a646a0add1ab4f14859b199e965d0ae0d034cbfaa5cf4c1",
+  "frame_sha256": "01fed649cc3fbe746bb26dbbfe8ccab6e33bc3b3f80e97981afcd9837e94dae1",
+  "png_diff_percent": 17.6563,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional widget detail",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "This fictional widget exists only inside the corpus.",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 19.0
+    }
+  ]
+}

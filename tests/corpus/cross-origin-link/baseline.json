@@ -1,0 +1,33 @@
+{
+  "fixture": "cross-origin-link",
+  "steps_total": 6,
+  "steps_passed": 6,
+  "actions": 3,
+  "epoch_start": 2,
+  "epoch_end": 3,
+  "initial_frame_sha256": "a40f24d867430dbf83f1a265fb3210dcf030052087bbd99414ad0ecfb6ee965a",
+  "frame_sha256": "a1f4b5721c6ae419afc9a1c5e47d34d7a75770e7847eb774d0e0a36cd9a15d00",
+  "png_diff_percent": 8.0979,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional local page",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Navigation stayed inside the fictional corpus origin.",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 19.0
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "fixture": "login-form",
+  "steps_total": 7,
+  "steps_passed": 7,
+  "actions": 3,
+  "epoch_start": 2,
+  "epoch_end": 4,
+  "initial_frame_sha256": "26975be58fab6de3b8988a87db8d8734821c7f18df9e4ab22fc43b6148a26413",
+  "frame_sha256": "446ee157bb813edb9625d782eced30b584eea9d4647a66197af6d75f0f9bbeb8",
+  "png_diff_percent": 0.5665,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [
+    "password_field_present",
+    "region_redacted"
+  ],
+  "redactions": 1,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional login",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 420.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional username",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "text_input",
+      "name": "Fictional username",
+      "x": 62.0,
+      "y": 130.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional password",
+      "x": 62.0,
+      "y": 182.0,
+      "width": 420.0,
+      "height": 20.0
+    },
+    {
+      "role": "password_input",
+      "name": "Fictional password",
+      "x": 62.0,
+      "y": 208.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "role": "button",
+      "name": "Continue fictional login",
+      "x": 62.0,
+      "y": 260.0,
+      "width": 240.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: welcome fictional-user",
+      "x": 62.0,
+      "y": 316.0,
+      "width": 330.0,
+      "height": 19.0
+    }
+  ]
+}

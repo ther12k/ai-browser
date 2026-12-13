@@ -1,0 +1,45 @@
+# Corpus benchmark (fictional fixtures only)
+
+Eight fictional, offline fixtures lock the observe -> verify -> act ->
+verify loop through the real dispatch, policy, renderer, and verified
+frame path. No page here is copied from a real site; every page is
+labeled fictional, every script is inline, and the only absolute URLs
+allowed are loopback. A sanitization gate in `ai_bridge::corpus`
+refuses the run if a fixture gains an external URL, a subresource
+reference, a credential/email/phone/card pattern, an oversized file,
+or a page without the fictional label.
+
+Fixtures: `login-form` (password typing refused), `search-results`
+(disabled control refused, form submit, local link), `confirm-dialog`
+(high-impact confirmation rejected, then explicitly approved),
+`scroll-list` (below-fold target absent, scroll container reveals it),
+`occluded-overlay` (transparent overlay blocks the click until
+closed), `hidden-injection` (hidden/camouflaged/aria-hidden text
+absent from the snapshot and redacted in the frame), `textarea-note`
+(readonly typing refused, multiline value verified), and
+`cross-origin-link` (cross-origin click and navigate both require
+confirmation and are rejected; local navigation still works).
+
+Run it headless:
+
+```sh
+cargo build -p browser_shell -p tab_renderer --locked
+./target/debug/browser_shell --headless --benchmark --corpus tests/corpus
+```
+
+The scorecard prints one JSON line per fixture plus a summary:
+steps, actions, epoch range, initial/final frame hashes, PNG diff
+percent between the initial and final frames, layout-box accuracy
+against the baseline boxes, taint flags, redaction count, and
+capture / hit-test latency p95. Deterministic fields must match each
+fixture's committed `baseline.json` in both directions — a regression
+and an unexpected improvement both fail. Latency is reported, never
+gated. Promote a baseline only explicitly, after reviewing the diff:
+
+```sh
+./target/debug/browser_shell --headless --benchmark --corpus tests/corpus --promote-baseline
+```
+
+This benchmark exercises the engine, policy, and loop with scripted
+steps and no LLM. It does not measure model quality; the subagent
+loop is tested separately.
