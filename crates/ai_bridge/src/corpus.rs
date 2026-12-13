@@ -1547,7 +1547,18 @@ pub struct CorpusBaseline {
     pub epoch_end: u64,
     pub initial_frame_sha256: String,
     pub frame_sha256: String,
-    pub png_diff_percent: f64,
+    /// Percent of pixels that changed between the
+    /// fixture's initial frame and its final frame —
+    /// i.e. how much the task itself visibly changed
+    /// the page. This is NOT a diff against the
+    /// baseline or Chromium: a large value (e.g.
+    /// search-results 17.6563%) is expected when the
+    /// task replaces most of the page, and it is gated
+    /// by exact comparison to this recorded baseline
+    /// value, so score 100 with 17.6563% is consistent.
+    /// The old ambiguous name is accepted on read.
+    #[serde(alias = "png_diff_percent")]
+    pub initial_to_final_png_change_percent: f64,
     pub layout_box_accuracy_percent: f64,
     pub layout_box_max_delta_px: f64,
     pub taint_flags: Vec<String>,
@@ -1569,7 +1580,10 @@ pub struct FixtureScorecard {
     pub epoch_end: u64,
     pub initial_frame_sha256: String,
     pub frame_sha256: String,
-    pub png_diff_percent: f64,
+    /// Initial-to-final frame pixel-change percent
+    /// (task-visible change, not a baseline/Chromium
+    /// diff); see [`CorpusBaseline`].
+    pub initial_to_final_png_change_percent: f64,
     pub layout_box_accuracy_percent: f64,
     pub layout_box_max_delta_px: f64,
     pub taint_flags: Vec<String>,
@@ -1591,7 +1605,7 @@ impl FixtureScorecard {
             epoch_end: 0,
             initial_frame_sha256: String::new(),
             frame_sha256: String::new(),
-            png_diff_percent: 0.0,
+            initial_to_final_png_change_percent: 0.0,
             layout_box_accuracy_percent: 0.0,
             layout_box_max_delta_px: 0.0,
             taint_flags: Vec::new(),
@@ -1613,7 +1627,7 @@ impl FixtureScorecard {
             epoch_end: self.epoch_end,
             initial_frame_sha256: self.initial_frame_sha256.clone(),
             frame_sha256: self.frame_sha256.clone(),
-            png_diff_percent: self.png_diff_percent,
+            initial_to_final_png_change_percent: self.initial_to_final_png_change_percent,
             layout_box_accuracy_percent: self.layout_box_accuracy_percent,
             layout_box_max_delta_px: self.layout_box_max_delta_px,
             taint_flags: self.taint_flags.clone(),
@@ -1777,10 +1791,28 @@ pub fn compare_to_baseline(actual: &FixtureScorecard, baseline: &CorpusBaseline)
             "{fixture}: final frame sha256 changed (promote the baseline explicitly after reviewing the paint change)"
         ));
     }
-    if (actual.png_diff_percent - baseline.png_diff_percent).abs() > 0.01 {
+    // The initial-to-final change percent is a ratio:
+    // anything non-finite or outside 0..=100 (including
+    // the -1.0 "could not compute" sentinel) fails
+    // outright, on either side, before the exact-value
+    // comparison below.
+    for (label, value) in [
+        ("actual", actual.initial_to_final_png_change_percent),
+        ("baseline", baseline.initial_to_final_png_change_percent),
+    ] {
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            problems.push(format!(
+                "{fixture}: {label} initial_to_final_png_change_percent {value} is outside 0..=100"
+            ));
+        }
+    }
+    if (actual.initial_to_final_png_change_percent - baseline.initial_to_final_png_change_percent)
+        .abs()
+        > 0.01
+    {
         problems.push(format!(
-            "{fixture}: png_diff_percent {} != baseline {}",
-            actual.png_diff_percent, baseline.png_diff_percent
+            "{fixture}: initial_to_final_png_change_percent {} != baseline {} (initial-to-final task-visible change, gated by exact baseline value)",
+            actual.initial_to_final_png_change_percent, baseline.initial_to_final_png_change_percent
         ));
     }
     if baseline.expected_boxes.is_empty() {
@@ -2715,31 +2747,41 @@ fn finish_scorecard(
     _actual_boxes: Vec<ExpectedBox>,
     capture_latency_p95_ms: f64,
     hit_test_latency_p95_ms: f64,
-    failures: Vec<String>,
+    mut failures: Vec<String>,
 ) -> FixtureScorecard {
-    let (frame_sha256, png_diff_percent, taint_flags, redactions) = match final_frame {
-        Some(frame) => {
-            let diff = compositor::visual_diff::visual_diff_png(initial_frame.png(), frame.png())
-                .map(|report| round4(report.differing_ratio * 100.0))
-                .unwrap_or(-1.0);
-            (
-                frame.sha256().to_string(),
-                diff,
-                frame
-                    .taint_flags()
-                    .map(|flags| {
-                        flags
-                            .names()
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-                frame.redacted_regions().len(),
-            )
-        }
-        None => (String::new(), 0.0, Vec::new(), 0),
-    };
+    let (frame_sha256, initial_to_final_png_change_percent, taint_flags, redactions) =
+        match final_frame {
+            Some(frame) => {
+                let diff = match compositor::visual_diff::visual_diff_png(
+                    initial_frame.png(),
+                    frame.png(),
+                ) {
+                    Ok(report) => round4(report.differing_ratio * 100.0),
+                    Err(_) => {
+                        failures.push(format!(
+                            "{name}: initial-to-final PNG change could not be computed"
+                        ));
+                        -1.0
+                    }
+                };
+                (
+                    frame.sha256().to_string(),
+                    diff,
+                    frame
+                        .taint_flags()
+                        .map(|flags| {
+                            flags
+                                .names()
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                    frame.redacted_regions().len(),
+                )
+            }
+            None => (String::new(), 0.0, Vec::new(), 0),
+        };
     FixtureScorecard {
         fixture: name.to_string(),
         steps_total: task.steps.len(),
@@ -2749,7 +2791,7 @@ fn finish_scorecard(
         epoch_end,
         initial_frame_sha256: initial_frame.sha256().to_string(),
         frame_sha256,
-        png_diff_percent,
+        initial_to_final_png_change_percent,
         // Filled by the baseline comparison (or promotion)
         // in `execute_fixture`.
         layout_box_accuracy_percent: 0.0,
@@ -3288,7 +3330,7 @@ mod tests {
             epoch_end: 5,
             initial_frame_sha256: "a".repeat(64),
             frame_sha256: "b".repeat(64),
-            png_diff_percent: 1.25,
+            initial_to_final_png_change_percent: 1.25,
             layout_box_accuracy_percent: 100.0,
             layout_box_max_delta_px: 0.0,
             taint_flags: vec!["region_redacted".to_string()],
@@ -3337,6 +3379,31 @@ mod tests {
         let problems = compare_to_baseline(&actual, &stale_baseline);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("promote"), "{problems:?}");
+    }
+
+    #[test]
+    fn initial_to_final_png_change_is_range_gated_and_old_name_reads() {
+        // Gemini slice 2: 17.6563% at score 100 is the
+        // task-visible initial-to-final change, gated by
+        // exact baseline value — not a regression signal.
+        // Out-of-range/sentinel values fail outright.
+        let mut actual = scorecard();
+        actual.initial_to_final_png_change_percent = 17.6563;
+        let baseline = actual.to_baseline(one_box());
+        assert!(compare_to_baseline(&actual, &baseline).is_empty());
+        actual.initial_to_final_png_change_percent = -1.0;
+        let problems = compare_to_baseline(&actual, &baseline);
+        assert!(
+            problems.iter().any(|p| p.contains("outside 0..=100")),
+            "{problems:?}"
+        );
+        // Baselines written under the old ambiguous name
+        // still deserialize.
+        let json = serde_json::to_string(&baseline)
+            .expect("baseline json")
+            .replace("initial_to_final_png_change_percent", "png_diff_percent");
+        let read: CorpusBaseline = serde_json::from_str(&json).expect("old-name baseline reads");
+        assert_eq!(read.initial_to_final_png_change_percent, 17.6563);
     }
 
     #[test]

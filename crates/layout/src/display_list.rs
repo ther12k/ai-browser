@@ -1551,6 +1551,61 @@ mod tests {
     }
 
     #[test]
+    fn form_control_clipping_holds_in_rasterized_pixels() {
+        // Gemini slice 2: #89 proved the PushClip op;
+        // this proves the rasterizer honours it — no
+        // glyph pixel may land right of either control,
+        // while glyphs still paint inside the content box.
+        let doc = focused_doc(
+            "<div><input id=\"f\" type=\"text\" size=\"5\" value=\"WWWWWWWWWW\"></div>\
+             <div><input type=\"submit\" value=\"WWWWWWWWWW\" style=\"width:60px\"></div>",
+            "f",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let list = build_display_list(&tree, viewport(), (0.0, 0.0));
+        let mut backend = CpuRasterBackend::new().expect("backend");
+        let frame = backend
+            .rasterize(
+                &list,
+                RasterTarget {
+                    width: 400,
+                    height: 200,
+                    scale: 1.0,
+                },
+            )
+            .expect("raster");
+        let dark = |x: u32, y: u32| {
+            let off = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+            frame.pixels[off] < 100
+        };
+        let controls: Vec<_> = tree
+            .boxes
+            .iter()
+            .filter(|b| {
+                matches!(b.role, Some(SemanticRole::TextInput { .. })) || b.control_label.is_some()
+            })
+            .collect();
+        assert_eq!(controls.len(), 2, "input + submit boxes");
+        for control in controls {
+            let right = (control.border_box.x + control.border_box.width).ceil() as u32;
+            let top = control.border_box.y.floor().max(0.0) as u32;
+            let bottom = (control.border_box.y + control.border_box.height).ceil() as u32;
+            assert!(
+                (right + 1..400).all(|x| (top..bottom).all(|y| !dark(x, y))),
+                "no glyph pixel right of control ending at x={right}"
+            );
+            let cx0 = control.content_box.x.floor().max(0.0) as u32;
+            let cx1 = (control.content_box.x + control.content_box.width).ceil() as u32;
+            let cy0 = control.content_box.y.floor().max(0.0) as u32;
+            let cy1 = (control.content_box.y + control.content_box.height).ceil() as u32;
+            assert!(
+                (cx0..cx1).any(|x| (cy0..cy1).any(|y| dark(x, y))),
+                "glyphs still paint inside the content box"
+            );
+        }
+    }
+
+    #[test]
     fn display_list_submit_and_button_input_labels_paint_clipped() {
         // Dot #89 loop 2 P3: input[type=submit|button]
         // has no text child, so the box paints its label

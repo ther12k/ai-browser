@@ -7,7 +7,7 @@
   "epoch_end": 3,
   "initial_frame_sha256": "97aca308e8d4c14f07118dbcd9f15de5aa20ce6d98435fcbbcd5a2b401a3d534",
   "frame_sha256": "55ab4da17b9a876a44b0f5f60ac096b20df782f70a98ef833c5e97ab70d1ab1f",
-  "png_diff_percent": 0.3729,
+  "initial_to_final_png_change_percent": 0.3729,
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "taint_flags": [],
