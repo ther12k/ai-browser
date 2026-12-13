@@ -6,6 +6,23 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Changed
+- Security/subprocess/diff P1 cleanup (ADR-0079,
+  Gemini Neon 93 residual, closes #100): deserialized
+  inbound frame origins must be canonical
+  `FrameOrigin::of_url` round-trips (numeric-IP and
+  other non-canonical spellings hard-deny at policy,
+  redteam append-only); `VerifiedProvenancedCapture`
+  token makes the just-verified frame path
+  unforgeable; Chromium oracle cleanup signals the
+  process group via `libc::kill` with errno-based
+  ESRCH classification under one unified 5s cleanup
+  deadline (no external `kill`, no stderr parsing);
+  form raster clipping asserted at the content box
+  (padding ring included); real-pipeline proof that
+  layout-only and readonly-only changes surface in
+  `diff_since_observed`. Tests 605 -> 608.
+
+### Changed
 - Fontdue pair kerning + shared text measure
   (ADR-0078, Gemini sequence slice 4): compositor
   `text_width` and paint pen apply pair kerning
