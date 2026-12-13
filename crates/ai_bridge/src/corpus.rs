@@ -42,8 +42,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton};
-use ipc_proto::types::{ObservationEnvelope, ObservedSnapshot, SemanticNode, SemanticRole, TabId};
+use ipc_proto::messages::{AgentAction, KeyboardKey, MouseButton, ScrollAlignment};
+use ipc_proto::types::{
+    DomEpoch, FrameProvenance, ObservationEnvelope, ObservedSnapshot, SemanticNode, SemanticRole,
+    TabId, VisibilityState,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -78,6 +81,20 @@ pub const MAX_LATENCY_SAMPLES: usize = 50;
 /// giving a nearest-rank p95; `--latency-samples` raises
 /// it up to the cap for a finer distribution.
 pub const DEFAULT_LATENCY_SAMPLES: usize = 10;
+
+/// Build profile of this benchmark binary (ADR-0083):
+/// `debug` or `release`, from `cfg!(debug_assertions)`.
+/// Reported on every scorecard/report so release p95
+/// numbers are never mistaken for debug ones; never
+/// part of the baseline (the same baseline gates both
+/// profiles).
+pub fn build_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
 /// Layout-box accuracy tolerance, matching the Chromium
 /// oracle threshold (ADR-0071).
 pub const LAYOUT_BOX_TOLERANCE_PX: f64 = 2.0;
@@ -262,6 +279,18 @@ pub enum CorpusStep {
         #[serde(default)]
         expect: StepExpect,
     },
+    /// Aligned scroll-into-view (ADR-0083): block/inline
+    /// start|center|end|nearest, default nearest.
+    ScrollIntoView {
+        role: CorpusRole,
+        name: String,
+        #[serde(default)]
+        block: ScrollAlignment,
+        #[serde(default)]
+        inline: ScrollAlignment,
+        #[serde(default)]
+        expect: StepExpect,
+    },
     ScrollContainer {
         role: CorpusRole,
         name: String,
@@ -291,6 +320,10 @@ pub enum CorpusStep {
         present: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actionable: Option<bool>,
+        /// Snapshot visibility is exactly `Visible`
+        /// (fully in view, unoccluded) when true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value_equals: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +388,7 @@ impl CorpusStep {
             CorpusStep::Click { .. } => "click",
             CorpusStep::TypeText { .. } => "type_text",
             CorpusStep::ScrollToNode { .. } => "scroll_to_node",
+            CorpusStep::ScrollIntoView { .. } => "scroll_into_view",
             CorpusStep::ScrollContainer { .. } => "scroll_container",
             CorpusStep::Navigate { .. } => "navigate",
             CorpusStep::ExpectNode { .. } => "expect_node",
@@ -371,6 +405,7 @@ impl CorpusStep {
             CorpusStep::Click { .. }
                 | CorpusStep::TypeText { .. }
                 | CorpusStep::ScrollToNode { .. }
+                | CorpusStep::ScrollIntoView { .. }
                 | CorpusStep::ScrollContainer { .. }
                 | CorpusStep::Navigate { .. }
                 | CorpusStep::SelectOption { .. }
@@ -400,6 +435,7 @@ fn step_allowed_keys(kind: &str) -> Option<&'static [&'static str]> {
             "confirm",
         ]),
         "scroll_to_node" => Some(&["kind", "role", "name", "expect"]),
+        "scroll_into_view" => Some(&["kind", "role", "name", "block", "inline", "expect"]),
         "scroll_container" => Some(&["kind", "role", "name", "delta_x", "delta_y", "expect"]),
         "navigate" => Some(&["kind", "url", "expect", "confirm"]),
         "expect_node" => Some(&[
@@ -408,6 +444,7 @@ fn step_allowed_keys(kind: &str) -> Option<&'static [&'static str]> {
             "name",
             "present",
             "actionable",
+            "visible",
             "value_equals",
             "focused",
             "disabled",
@@ -644,6 +681,12 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 check_name(index, name)?;
                 check_expect_confirm(index, expect, None)?;
             }
+            CorpusStep::ScrollIntoView { name, expect, .. } => {
+                // block/inline are typed ScrollAlignment:
+                // an unknown spelling already failed serde.
+                check_name(index, name)?;
+                check_expect_confirm(index, expect, None)?;
+            }
             CorpusStep::ScrollContainer {
                 name,
                 delta_x,
@@ -677,6 +720,7 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 name,
                 present,
                 actionable,
+                visible,
                 value_equals,
                 focused,
                 disabled,
@@ -686,6 +730,7 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 check_name(index, name)?;
                 if !present
                     && (actionable.is_some()
+                        || visible.is_some()
                         || value_equals.is_some()
                         || focused.is_some()
                         || disabled.is_some()
@@ -1641,6 +1686,15 @@ pub struct CorpusBaseline {
     pub layout_box_max_delta_px: f64,
     pub taint_flags: Vec<String>,
     pub redactions: usize,
+    /// Final-frame visual verification (ADR-0083) held
+    /// when this baseline was promoted. Baselines
+    /// promoted before the field existed read as `true`
+    /// (they were recorded through the same verified
+    /// capture path), so existing baselines need no
+    /// rewrite; a hand-edited `false` mismatches every
+    /// verified run and fails the comparison.
+    #[serde(default = "default_true")]
+    pub final_frame_verified: bool,
     pub expected_boxes: Vec<ExpectedBox>,
 }
 
@@ -1668,6 +1722,21 @@ pub struct FixtureScorecard {
     pub redactions: usize,
     pub capture_latency_p95_ms: f64,
     pub hit_test_latency_p95_ms: f64,
+    /// `debug`/`release` profile of the benchmark binary
+    /// (ADR-0083); informational, never baseline-gated.
+    pub build_profile: String,
+    /// Latency samples actually taken for this fixture
+    /// (capture + hit-test pairs); the p95 fields are
+    /// meaningless without it.
+    pub latency_sample_count: usize,
+    /// Final-frame visual verification (ADR-0083):
+    /// provenance present, provenance/frame epochs equal
+    /// the final snapshot epoch pair, provenance viewport
+    /// equals the task viewport, and every deterministic
+    /// sampled recapture reproduced the final frame hash.
+    /// Gated in `compare_to_baseline` together with the
+    /// baseline frame sha256 equality.
+    pub final_frame_verified: bool,
     pub verdict: String,
     pub failures: Vec<String>,
 }
@@ -1690,6 +1759,9 @@ impl FixtureScorecard {
             redactions: 0,
             capture_latency_p95_ms: 0.0,
             hit_test_latency_p95_ms: 0.0,
+            build_profile: build_profile().to_string(),
+            latency_sample_count: 0,
+            final_frame_verified: false,
             verdict: "fail".to_string(),
             failures: vec![failure],
         }
@@ -1710,6 +1782,7 @@ impl FixtureScorecard {
             layout_box_max_delta_px: self.layout_box_max_delta_px,
             taint_flags: self.taint_flags.clone(),
             redactions: self.redactions,
+            final_frame_verified: self.final_frame_verified,
             expected_boxes,
         }
     }
@@ -1717,6 +1790,13 @@ impl FixtureScorecard {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BenchmarkSummary {
+    /// `debug`/`release` profile of the benchmark binary
+    /// (ADR-0083), so a release p95 run is labeled as
+    /// such in CI logs.
+    pub build_profile: String,
+    /// Configured latency samples per fixture; each
+    /// scorecard reports the count actually taken.
+    pub latency_sample_count: usize,
     pub fixtures: usize,
     pub passed: usize,
     pub steps_total: usize,
@@ -1867,6 +1947,24 @@ pub fn compare_to_baseline(actual: &FixtureScorecard, baseline: &CorpusBaseline)
     if actual.frame_sha256 != baseline.frame_sha256 {
         problems.push(format!(
             "{fixture}: final frame sha256 changed (promote the baseline explicitly after reviewing the paint change)"
+        ));
+    }
+    // Final-frame visual verification (ADR-0083) is
+    // gated, not just reported: an unverified final frame
+    // (missing provenance, epoch/viewport mismatch, or a
+    // nondeterministic sampled recapture) fails even when
+    // its sha256 happens to match, and a baseline recorded
+    // unverified mismatches a verified run. No weakening:
+    // promotion requires `final_frame_verified` too.
+    if !actual.final_frame_verified {
+        problems.push(format!(
+            "{fixture}: final frame was not visually verified (provenance/epoch/viewport/recapture check failed)"
+        ));
+    }
+    if actual.final_frame_verified != baseline.final_frame_verified {
+        problems.push(format!(
+            "{fixture}: final_frame_verified {} != baseline {}; promote the baseline explicitly after review",
+            actual.final_frame_verified, baseline.final_frame_verified
         ));
     }
     // The initial-to-final change percent is a ratio:
@@ -2081,6 +2179,8 @@ pub async fn run_corpus_benchmark(
         scorecards.push(scorecard);
     }
     let summary = BenchmarkSummary {
+        build_profile: build_profile().to_string(),
+        latency_sample_count: options.latency_samples,
         fixtures: scorecards.len(),
         passed: scorecards.iter().filter(|s| s.verdict == "pass").count(),
         steps_total: scorecards.iter().map(|s| s.steps_total).sum(),
@@ -2490,6 +2590,32 @@ fn verify_frame_viewport(
     Ok(())
 }
 
+/// Final-frame visual verification (ADR-0083): the
+/// final frame must carry provenance, its frame +
+/// provenance epoch pair must equal the final snapshot's
+/// epoch pair, its provenance viewport must equal the
+/// task viewport, and the deterministic sampled
+/// recaptures must have reproduced its hash. Baseline
+/// sha256 equality is gated separately in
+/// `compare_to_baseline`; both must hold.
+fn verify_final_frame(
+    provenance: Option<&FrameProvenance>,
+    frame_epoch: DomEpoch,
+    final_snapshot: &ObservedSnapshot,
+    task: &CorpusTask,
+    recapture_hash_equal: bool,
+) -> bool {
+    let Some(provenance) = provenance else {
+        return false;
+    };
+    recapture_hash_equal
+        && frame_epoch == final_snapshot.epoch
+        && provenance.dom_epoch == final_snapshot.epoch
+        && provenance.layout_paint_epoch == final_snapshot.layout_epoch
+        && provenance.viewport_width == task.viewport.width
+        && provenance.viewport_height == task.viewport.height
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_fixture(
     name: &str,
@@ -2609,6 +2735,8 @@ async fn execute_fixture(
                 Vec::new(),
                 0.0,
                 0.0,
+                0,
+                false,
                 failures,
             );
         }
@@ -2643,6 +2771,8 @@ async fn execute_fixture(
                 Vec::new(),
                 0.0,
                 0.0,
+                0,
+                false,
                 failures,
             );
         }
@@ -2667,6 +2797,7 @@ async fn execute_fixture(
     // Every sampled capture must reproduce the final
     // frame hash exactly (determinism), and epochs must
     // not move.
+    let failures_before_sampling = failures.len();
     let mut capture_samples = Vec::new();
     let mut hit_test_samples = Vec::new();
     for _ in 0..options.latency_samples {
@@ -2712,6 +2843,27 @@ async fn execute_fixture(
         }
     }
 
+    // Final-frame visual verification (ADR-0083): every
+    // sampled recapture completed with the final hash
+    // and no sampling failure, on top of provenance /
+    // epoch-pair / viewport agreement with the final
+    // snapshot. A failure here is a fixture failure in
+    // its own right, before the baseline comparison.
+    let recapture_hash_equal = capture_samples.len() == options.latency_samples
+        && failures.len() == failures_before_sampling;
+    let final_frame_verified = verify_final_frame(
+        final_frame.provenance(),
+        final_frame.epoch(),
+        &final_snapshot,
+        task,
+        recapture_hash_equal,
+    );
+    if !final_frame_verified {
+        failures.push(format!(
+            "{name}: final frame visual verification failed (provenance/epoch/viewport/recapture)"
+        ));
+    }
+    let latency_sample_count = capture_samples.len();
     let mut scorecard = finish_scorecard(
         name,
         task,
@@ -2724,6 +2876,8 @@ async fn execute_fixture(
         actual_boxes.clone(),
         p95_ms(&capture_samples),
         p95_ms(&hit_test_samples),
+        latency_sample_count,
+        final_frame_verified,
         failures,
     );
 
@@ -2743,6 +2897,7 @@ async fn execute_fixture(
                 .any(|b| !seen.insert((b.role.as_str(), b.name.as_str())))
         };
         if scorecard.failures.is_empty()
+            && scorecard.final_frame_verified
             && steps_passed == steps_total
             && !actual_boxes.is_empty()
             && !has_duplicate_boxes
@@ -2825,6 +2980,8 @@ fn finish_scorecard(
     _actual_boxes: Vec<ExpectedBox>,
     capture_latency_p95_ms: f64,
     hit_test_latency_p95_ms: f64,
+    latency_sample_count: usize,
+    final_frame_verified: bool,
     mut failures: Vec<String>,
 ) -> FixtureScorecard {
     let (frame_sha256, initial_to_final_png_change_percent, taint_flags, redactions) =
@@ -2878,6 +3035,9 @@ fn finish_scorecard(
         redactions,
         capture_latency_p95_ms,
         hit_test_latency_p95_ms,
+        build_profile: build_profile().to_string(),
+        latency_sample_count,
+        final_frame_verified,
         verdict: "fail".to_string(),
         failures,
     }
@@ -2964,6 +3124,7 @@ async fn run_step(
             name,
             present,
             actionable,
+            visible,
             value_equals,
             focused,
             disabled,
@@ -2981,6 +3142,12 @@ async fn run_step(
                                 "node actionable={} but expected {want}",
                                 node.actionable
                             ));
+                        }
+                    }
+                    if let Some(want) = visible {
+                        let is_visible = node.visibility == VisibilityState::Visible;
+                        if is_visible != *want {
+                            return Err(format!("node visible={is_visible} but expected {want}"));
                         }
                     }
                     if let Some(want) = value_equals {
@@ -3150,6 +3317,33 @@ async fn run_step(
             )
             .await
         }
+        CorpusStep::ScrollIntoView {
+            role,
+            name,
+            block,
+            inline,
+            expect,
+        } => {
+            let Some(node) = find_node(&snapshot, *role, name)? else {
+                return verify_absent(expect);
+            };
+            let action = AgentAction::ScrollIntoView {
+                node_id: node.id,
+                block: *block,
+                inline: *inline,
+            };
+            dispatch_step_action(
+                client,
+                policy,
+                confirm_state,
+                actions,
+                snapshot.epochs(),
+                action,
+                expect,
+                None,
+            )
+            .await
+        }
         CorpusStep::ScrollContainer {
             role,
             name,
@@ -3307,6 +3501,168 @@ mod tests {
         ))
         .expect("valid task parses");
         assert_eq!(task.steps.len(), 4);
+    }
+
+    #[test]
+    fn task_parser_scroll_into_view_alignment_defaults_and_validation() {
+        let task = parse_task(&task_json(
+            r#"[
+                {"kind":"scroll_into_view","role":"button","name":"Fictional deep"},
+                {"kind":"scroll_into_view","role":"button","name":"Fictional deep","block":"center","inline":"end"},
+                {"kind":"expect_node","role":"button","name":"Fictional deep","actionable":true,"visible":true,"focused":false}
+            ]"#,
+        ))
+        .expect("scroll_into_view steps parse");
+        assert!(matches!(
+            task.steps[0],
+            CorpusStep::ScrollIntoView {
+                block: ScrollAlignment::Nearest,
+                inline: ScrollAlignment::Nearest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            task.steps[1],
+            CorpusStep::ScrollIntoView {
+                block: ScrollAlignment::Center,
+                inline: ScrollAlignment::End,
+                ..
+            }
+        ));
+        // Unknown alignment spelling and unknown fields
+        // refuse at parse time, never silently default.
+        assert!(parse_task(&task_json(
+            r#"[{"kind":"scroll_into_view","role":"button","name":"Fictional deep","block":"middle"}]"#
+        ))
+        .is_err());
+        let err = parse_task(&task_json(
+            r#"[{"kind":"scroll_into_view","role":"button","name":"Fictional deep","behavior":"smooth"}]"#,
+        ))
+        .unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn final_frame_verification_and_compare_gate() {
+        use ipc_proto::types::{FrameOrigin, LayoutPaintEpoch, OriginSet, TaintFlags};
+        // verify_final_frame: every leg must hold.
+        let task: CorpusTask = serde_json::from_str(&task_json(
+            r#"[{"kind":"observe","present":["Fictional"]}]"#,
+        ))
+        .expect("task parses");
+        let snapshot = ObservedSnapshot {
+            snapshot: ipc_proto::types::SemanticSnapshot {
+                epoch: DomEpoch(5),
+                url: "http://127.0.0.1:49152/page.html".to_string(),
+                title: ipc_proto::types::TaintedText::from_untrusted("Fictional".to_string()),
+                viewport: ipc_proto::types::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                scroll_offset: (0.0, 0.0),
+                nodes: Vec::new(),
+                has_opaque_canvas_or_webgl: false,
+            },
+            layout_epoch: LayoutPaintEpoch(9),
+            content_valid: true,
+            readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
+            link_destinations: Vec::new(),
+        };
+        let primary = FrameOrigin::Tuple("http://127.0.0.1:49152".to_string());
+        let provenance = FrameProvenance {
+            dom_epoch: DomEpoch(5),
+            layout_paint_epoch: LayoutPaintEpoch(9),
+            origin_set: OriginSet::canonical(vec![primary.clone()]),
+            primary_origin: primary,
+            taint_flags: TaintFlags::NONE,
+            redacted_regions: Vec::new(),
+            viewport_width: 800,
+            viewport_height: 600,
+        };
+        assert!(verify_final_frame(
+            Some(&provenance),
+            DomEpoch(5),
+            &snapshot,
+            &task,
+            true
+        ));
+        // Missing provenance, epoch drift, viewport drift,
+        // and a nondeterministic recapture each fail.
+        assert!(!verify_final_frame(
+            None,
+            DomEpoch(5),
+            &snapshot,
+            &task,
+            true
+        ));
+        assert!(!verify_final_frame(
+            Some(&provenance),
+            DomEpoch(6),
+            &snapshot,
+            &task,
+            true
+        ));
+        let mut drifted = provenance.clone();
+        drifted.layout_paint_epoch = LayoutPaintEpoch(10);
+        assert!(!verify_final_frame(
+            Some(&drifted),
+            DomEpoch(5),
+            &snapshot,
+            &task,
+            true
+        ));
+        let mut wrong_viewport = provenance.clone();
+        wrong_viewport.viewport_width = 920;
+        assert!(!verify_final_frame(
+            Some(&wrong_viewport),
+            DomEpoch(5),
+            &snapshot,
+            &task,
+            true
+        ));
+        assert!(!verify_final_frame(
+            Some(&provenance),
+            DomEpoch(5),
+            &snapshot,
+            &task,
+            false
+        ));
+
+        // Compare gate: unverified actual fails even with
+        // a matching sha; a baseline recorded unverified
+        // mismatches; build profile / sample count never
+        // gate (debug and release share one baseline).
+        let actual = scorecard();
+        let baseline = actual.to_baseline(one_box());
+        assert!(baseline.final_frame_verified);
+        let mut unverified = actual.clone();
+        unverified.final_frame_verified = false;
+        let problems = compare_to_baseline(&unverified, &baseline);
+        assert!(
+            problems.iter().any(|p| p.contains("not visually verified")),
+            "{problems:?}"
+        );
+        let mut stale_baseline = baseline.clone();
+        stale_baseline.final_frame_verified = false;
+        let problems = compare_to_baseline(&actual, &stale_baseline);
+        assert!(
+            problems.iter().any(|p| p.contains("final_frame_verified")),
+            "{problems:?}"
+        );
+        let mut release = actual.clone();
+        release.build_profile = "release".to_string();
+        release.latency_sample_count = 50;
+        assert!(compare_to_baseline(&release, &baseline).is_empty());
+        assert!(matches!(build_profile(), "debug" | "release"));
+        // Pre-ADR-0083 baselines (no field) read verified.
+        let json = serde_json::to_string(&baseline)
+            .expect("baseline json")
+            .replace("\"final_frame_verified\":true,", "");
+        let read: CorpusBaseline = serde_json::from_str(&json).expect("old baseline reads");
+        assert!(read.final_frame_verified);
     }
 
     #[test]
@@ -3488,6 +3844,9 @@ mod tests {
             redactions: 1,
             capture_latency_p95_ms: 3.0,
             hit_test_latency_p95_ms: 1.0,
+            build_profile: build_profile().to_string(),
+            latency_sample_count: 10,
+            final_frame_verified: true,
             verdict: "pass".to_string(),
             failures: Vec::new(),
         }
@@ -3937,8 +4296,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=10).contains(&fixtures.len()),
-            "corpus must hold 5-10 fixtures, found {}",
+            (5..=11).contains(&fixtures.len()),
+            "corpus must hold 5-11 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {
@@ -3954,6 +4313,7 @@ mod tests {
                         | CorpusStep::Navigate { expect, .. }
                         | CorpusStep::ScrollContainer { expect, .. }
                         | CorpusStep::ScrollToNode { expect, .. }
+                        | CorpusStep::ScrollIntoView { expect, .. }
                         | CorpusStep::SelectOption { expect, .. }
                         | CorpusStep::PressKey { expect, .. }
                         | CorpusStep::History { expect, .. }

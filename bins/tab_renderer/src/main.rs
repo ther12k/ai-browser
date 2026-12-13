@@ -8,7 +8,8 @@ use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
-    IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
+    IpcEnvelope, MouseButton, ProvenancedCapture, RendererToShell, ScrollAlignment,
+    ShellToRenderer,
 };
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, NavigationId,
@@ -280,6 +281,52 @@ fn resolve_href(base_url: &str, href: &str) -> Option<String> {
         Some(joined.to_string())
     } else {
         None
+    }
+}
+
+/// Desired start coordinate of a target of `size` inside
+/// a clip/viewport span `[clip_start, clip_start +
+/// clip_size)` for an explicit alignment (ADR-0083).
+/// `None` for `Nearest`, whose desired start depends on
+/// the target's current position (minimal movement).
+fn aligned_target_start(
+    alignment: ScrollAlignment,
+    size: f32,
+    clip_start: f32,
+    clip_size: f32,
+) -> Option<f32> {
+    match alignment {
+        ScrollAlignment::Start => Some(clip_start),
+        ScrollAlignment::Center => Some(clip_start + (clip_size - size) / 2.0),
+        ScrollAlignment::End => Some(clip_start + clip_size - size),
+        ScrollAlignment::Nearest => None,
+    }
+}
+
+/// Shift to add to the target's current start coordinate
+/// to reach its aligned position. A scroll offset moves
+/// by the negation: increasing the offset moves the
+/// target toward smaller viewport coordinates.
+/// `Nearest` is the minimal reveal: align the start edge
+/// when the target starts before the clip or is at least
+/// clip-sized, align the end edge when it overflows the
+/// clip end, otherwise do not move.
+fn aligned_shift(
+    alignment: ScrollAlignment,
+    start: f32,
+    size: f32,
+    clip_start: f32,
+    clip_size: f32,
+) -> f32 {
+    if let Some(desired) = aligned_target_start(alignment, size, clip_start, clip_size) {
+        return desired - start;
+    }
+    if size >= clip_size || start < clip_start {
+        clip_start - start
+    } else if start + size > clip_start + clip_size {
+        clip_start + clip_size - (start + size)
+    } else {
+        0.0
     }
 }
 
@@ -1423,6 +1470,27 @@ impl RendererState {
     /// commits the layout. Fixed/top-layer boxes already
     /// live in viewport space and are left alone.
     fn reveal_box(&mut self, target_box_id: LayoutBoxId) {
+        self.reveal_box_aligned(
+            target_box_id,
+            ScrollAlignment::Nearest,
+            ScrollAlignment::Nearest,
+        );
+    }
+
+    /// Aligned scroll-into-view (ADR-0083): like
+    /// `reveal_box`, but each axis places the target at
+    /// the requested alignment inside every scroll
+    /// container (innermost first) and finally the
+    /// viewport. `Nearest` reproduces the minimal reveal
+    /// exactly; `Start`/`Center`/`End` move even an
+    /// already-visible target. Fixed boxes are left
+    /// alone; focus never changes here.
+    fn reveal_box_aligned(
+        &mut self,
+        target_box_id: LayoutBoxId,
+        block: ScrollAlignment,
+        inline: ScrollAlignment,
+    ) {
         let target = self.layout_tree.get(target_box_id);
         if target.in_fixed_subtree {
             return;
@@ -1463,23 +1531,11 @@ impl RendererState {
             let max = container.max_scroll_offset;
             let mut next = current;
             if container.overflow[0].is_scrollable() {
-                let shift = if vp.width >= clip.width || vp.x < clip.x {
-                    clip.x - vp.x
-                } else if vp.x + vp.width > clip.x + clip.width {
-                    clip.x + clip.width - (vp.x + vp.width)
-                } else {
-                    0.0
-                };
+                let shift = aligned_shift(inline, vp.x, vp.width, clip.x, clip.width);
                 next.0 = (current.0 - shift).clamp(0.0, max.0.max(0.0));
             }
             if container.overflow[1].is_scrollable() {
-                let shift = if vp.height >= clip.height || vp.y < clip.y {
-                    clip.y - vp.y
-                } else if vp.y + vp.height > clip.y + clip.height {
-                    clip.y + clip.height - (vp.y + vp.height)
-                } else {
-                    0.0
-                };
+                let shift = aligned_shift(block, vp.y, vp.height, clip.y, clip.height);
                 next.1 = (current.1 - shift).clamp(0.0, max.1.max(0.0));
             }
             self.container_scroll.insert(agent_id, next);
@@ -1494,28 +1550,43 @@ impl RendererState {
         match &final_item {
             Some(item) => {
                 let vp = item.viewport_rect;
-                if border_box.width >= self.viewport.width || vp.x < 0.0 {
-                    ox += vp.x;
-                } else if vp.x + border_box.width > self.viewport.width {
-                    ox += vp.x + border_box.width - self.viewport.width;
-                }
-                if border_box.height >= self.viewport.height || vp.y < 0.0 {
-                    oy += vp.y;
-                } else if vp.y + border_box.height > self.viewport.height {
-                    oy += vp.y + border_box.height - self.viewport.height;
-                }
+                ox -= aligned_shift(inline, vp.x, border_box.width, 0.0, self.viewport.width);
+                oy -= aligned_shift(block, vp.y, border_box.height, 0.0, self.viewport.height);
             }
             None => {
-                if border_box.width >= self.viewport.width || border_box.x < ox {
-                    ox = border_box.x;
-                } else if border_box.x + border_box.width > ox + self.viewport.width {
-                    ox = border_box.x + border_box.width - self.viewport.width;
-                }
-                if border_box.height >= self.viewport.height || border_box.y < oy {
-                    oy = border_box.y;
-                } else if border_box.y + border_box.height > oy + self.viewport.height {
-                    oy = border_box.y + border_box.height - self.viewport.height;
-                }
+                // No paint item: align from document
+                // coordinates. Nearest keeps the current
+                // offset when the box already fits inside
+                // it (the pre-ADR-0083 minimal reveal).
+                let nearest_start = |start: f32, size: f32, offset: f32, viewport: f32| {
+                    if size >= viewport || start < offset {
+                        0.0
+                    } else if start + size > offset + viewport {
+                        viewport - size
+                    } else {
+                        start - offset
+                    }
+                };
+                ox = border_box.x
+                    - match aligned_target_start(inline, border_box.width, 0.0, self.viewport.width)
+                    {
+                        Some(desired) => desired,
+                        None => {
+                            nearest_start(border_box.x, border_box.width, ox, self.viewport.width)
+                        }
+                    };
+                oy = border_box.y
+                    - match aligned_target_start(
+                        block,
+                        border_box.height,
+                        0.0,
+                        self.viewport.height,
+                    ) {
+                        Some(desired) => desired,
+                        None => {
+                            nearest_start(border_box.y, border_box.height, oy, self.viewport.height)
+                        }
+                    };
             }
         }
         self.scroll_offset = (ox.max(0.0), oy.max(0.0));
@@ -2362,11 +2433,26 @@ impl RendererState {
             });
         }
 
-        // ScrollToNode (issue #47): scroll the target's layout
-        // box into view with the minimal offset change, WITHOUT
-        // dispatching a focus event. A target with no layout
-        // box (e.g. display:none) is NodeNotFound.
-        if let AgentAction::ScrollToNode { node_id } = action {
+        // ScrollToNode (issue #47) / ScrollIntoView
+        // (ADR-0083): scroll the target's layout box into
+        // view (minimal nearest reveal, or the requested
+        // block/inline alignment), WITHOUT dispatching a
+        // focus event. A target with no layout box (e.g.
+        // display:none) is NodeNotFound. Both actions
+        // share every refusal below: password, display-none
+        // chain, hidden; occlusion never blocks.
+        let scroll_into_view = match &action {
+            AgentAction::ScrollToNode { node_id } => {
+                Some((*node_id, ScrollAlignment::Nearest, ScrollAlignment::Nearest))
+            }
+            AgentAction::ScrollIntoView {
+                node_id,
+                block,
+                inline,
+            } => Some((*node_id, *block, *inline)),
+            _ => None,
+        };
+        if let Some((node_id, block, inline)) = scroll_into_view {
             let dom_id = self
                 .doc
                 .lookup_agent_node(node_id)
@@ -2432,10 +2518,10 @@ impl RendererState {
                     focused_node: None,
                 });
             }
-            // Reveal through scroll containers first, then
-            // the document (shared minimal scroll-into-view,
-            // ADR-0073).
-            self.reveal_box(target_box.id);
+            // Reveal through scroll containers first
+            // (innermost-first), then the document, at the
+            // requested alignment (ADR-0073/0083).
+            self.reveal_box_aligned(target_box.id, block, inline);
             let (new_epoch, _, _) = self.commit_layout(false);
             return Ok(ActionOutcome {
                 new_epoch,
@@ -2453,6 +2539,7 @@ impl RendererState {
             AgentAction::ScrollBy { .. }
             | AgentAction::PressKey { .. }
             | AgentAction::ScrollToNode { .. }
+            | AgentAction::ScrollIntoView { .. }
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
@@ -2578,6 +2665,7 @@ impl RendererState {
             AgentAction::ScrollBy { .. }
             | AgentAction::PressKey { .. }
             | AgentAction::ScrollToNode { .. }
+            | AgentAction::ScrollIntoView { .. }
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
@@ -3789,6 +3877,200 @@ mod tests {
                 actual: state.layout_epoch,
             },
             "scroll without DOM mutation invalidates the action snapshot"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_into_view_center_aligns_nested_containers_innermost_first() {
+        // ADR-0083: block=center aligns inside the inner
+        // container first (scroll 80: button content
+        // y100..140 centered in the 80px clip), then the
+        // outer container (scroll 50: y80..120 centered in
+        // the 100px clip); the document cannot center it
+        // in the 760px viewport without scrolling negative,
+        // so it stays at 0. Focus never moves.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_into_view_nested",
+            "<div aria-label=\"Outer\" style=\"width:200px;height:100px;overflow:auto\">\
+             <div style=\"height:60px\"></div>\
+             <div aria-label=\"Inner\" style=\"width:200px;height:80px;overflow:auto\">\
+             <div style=\"height:100px\"></div>\
+             <button style=\"width:100px;height:40px\">Pay</button>\
+             <div style=\"height:100px\"></div></div>\
+             <div style=\"height:100px\"></div></div>",
+        )
+        .await;
+        let inner = container_id_named(&state, "Inner");
+        let outer = container_id_named(&state, "Outer");
+        let button = agent_id_named(&state, "Pay");
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: button,
+                    block: ScrollAlignment::Center,
+                    inline: ScrollAlignment::Nearest,
+                },
+            )
+            .await
+            .expect("scroll_into_view center succeeds");
+        assert_eq!(outcome.focused_node, None, "no focus change");
+        assert_eq!(
+            state.container_scroll.get(&inner),
+            Some(&(0.0, 80.0)),
+            "inner container centers the button"
+        );
+        assert_eq!(
+            state.container_scroll.get(&outer),
+            Some(&(0.0, 50.0)),
+            "outer container then centers the button"
+        );
+        assert_eq!(state.scroll_offset, (0.0, 0.0), "document clamped at 0");
+        let snap = state.history.latest().expect("snapshot");
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == button)
+            .expect("button in snapshot");
+        assert!(node.actionable, "centered button actionable");
+        assert!(!node.focused, "button not focused");
+        assert_eq!(node.bounds.y, 30.0, "button centered in outer clip");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_into_view_end_aligns_document_and_inline_end_container() {
+        // block=end: document scrolls so the button's end
+        // edge meets the viewport end (1000+40-760=280).
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_into_view_end",
+            "<div style=\"height:1000px\"></div>\
+             <button style=\"width:200px;height:40px\">Pay</button>\
+             <div style=\"height:400px\"></div>",
+        )
+        .await;
+        let button = agent_id_named(&state, "Pay");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: button,
+                    block: ScrollAlignment::End,
+                    inline: ScrollAlignment::Start,
+                },
+            )
+            .await
+            .expect("scroll_into_view end succeeds");
+        assert_eq!(state.scroll_offset, (0.0, 280.0), "end-aligned document");
+        let snap = state.history.latest().expect("snapshot");
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == button)
+            .expect("button in snapshot");
+        assert_eq!(node.bounds.y, 720.0, "button end at viewport end");
+        assert!(node.actionable && !node.focused);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+
+        // inline=end inside a horizontal scroll container:
+        // button x500..600 end-aligns in the 200px clip
+        // (container scroll x = 600-200 = 400).
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_into_view_inline_end",
+            "<div aria-label=\"Strip\" style=\"width:200px;height:50px;overflow:auto\">\
+             <div style=\"width:700px;height:50px\">\
+             <button style=\"width:100px;height:40px;margin-left:500px\">Pay</button>\
+             </div></div>",
+        )
+        .await;
+        let strip = container_id_named(&state, "Strip");
+        let button = agent_id_named(&state, "Pay");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: button,
+                    block: ScrollAlignment::Nearest,
+                    inline: ScrollAlignment::End,
+                },
+            )
+            .await
+            .expect("scroll_into_view inline end succeeds");
+        assert_eq!(
+            state.container_scroll.get(&strip),
+            Some(&(400.0, 0.0)),
+            "container end-aligns the button inline"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_scroll_into_view_refuses_password_hidden_and_fixed_noop() {
+        // Defense-in-depth parity with ScrollToNode:
+        // password and hidden targets refuse in the
+        // renderer; a fixed target is a no-op success.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "scroll_into_view_refusals",
+            "<input type=\"password\" placeholder=\"Secret\" style=\"width:200px;height:40px\">\
+             <button style=\"width:100px;height:40px;visibility:hidden\">Ghost</button>\
+             <button style=\"width:100px;height:40px;position:fixed;top:700px;left:0px\">Pin</button>\
+             <div style=\"height:2000px\"></div>",
+        )
+        .await;
+        let password = agent_id_named(&state, "Secret");
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: password,
+                    block: ScrollAlignment::Center,
+                    inline: ScrollAlignment::Center,
+                },
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ActionError::SensitiveFieldBlocked(password)
+        );
+        let ghost = agent_id_named(&state, "Ghost");
+        let result = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: ghost,
+                    block: ScrollAlignment::Center,
+                    inline: ScrollAlignment::Center,
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeHidden(ghost));
+        let pin = agent_id_named(&state, "Pin");
+        state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::ScrollIntoView {
+                    node_id: pin,
+                    block: ScrollAlignment::Center,
+                    inline: ScrollAlignment::Center,
+                },
+            )
+            .await
+            .expect("fixed target is a no-op success");
+        assert_eq!(
+            state.scroll_offset,
+            (0.0, 0.0),
+            "fixed target must not scroll the document"
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);

@@ -26,7 +26,7 @@ use ai_bridge::subagent::{
     SubagentTabHandle,
 };
 use ai_bridge::tab_client::GatedTabClient;
-use ipc_proto::messages::{AgentAction, MouseButton, RendererToShell};
+use ipc_proto::messages::{AgentAction, MouseButton, RendererToShell, ScrollAlignment};
 use ipc_proto::types::{SemanticRole, TabId, VisibilityState};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
@@ -7212,5 +7212,151 @@ async fn history_fetch_failure_errors_preserves_document_and_cursor_retry_succee
     drop(client);
     responder.abort();
     server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+#[tokio::test]
+async fn scroll_into_view_center_nested_containers_without_focus_change() {
+    // ADR-0083 Tier3: `scroll_into_view` block=center
+    // aligns a partially-clipped target through nested
+    // scroll containers (innermost first) and then the
+    // document, ending centered in the 920x760 viewport,
+    // without moving focus from a previously focused
+    // button. Geometry: document spacer 500, outer clip
+    // 220 (inner after 60), inner clip 160 (target after
+    // 150, height 40) — initially a 10px sliver is
+    // visible through both clips and the viewport.
+    let page1 = "<!DOCTYPE html><html><head><title>Fictional Scroll</title></head>\
+        <body style=\"margin:0\">\
+        <button id=\"top\" style=\"display:block;width:200px;height:40px\">Top</button>\
+        <div style=\"height:460px\"></div>\
+        <div aria-label=\"Outer\" style=\"width:460px;height:220px;overflow:auto;border:3px solid #3366aa\">\
+        <div style=\"height:60px\"></div>\
+        <div aria-label=\"Inner\" style=\"width:420px;height:160px;overflow:auto;border:2px solid #7fa6cc\">\
+        <div style=\"height:150px\"></div>\
+        <button id=\"deep\" style=\"display:block;width:260px;height:40px\">Deep target</button>\
+        <div style=\"height:200px\"></div></div>\
+        <div style=\"height:200px\"></div></div>\
+        <div style=\"height:600px\"></div></body></html>"
+        .to_string();
+    let page2_loads = Arc::new(AtomicUsize::new(0));
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_port = http_listener.local_addr().expect("http addr").port();
+    let page1_url = format!("http://127.0.0.1:{http_port}/page1");
+    let http_server = tokio::spawn(serve_history_pages(
+        http_listener,
+        page1,
+        Arc::clone(&page2_loads),
+    ));
+
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("scroll_into_view").await;
+
+    let origin = format!("http://127.0.0.1:{http_port}");
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin);
+    let mut policy = PolicyEngine::new(session);
+    client
+        .navigate(&mut policy, &page1_url)
+        .await
+        .expect("navigate to page1");
+
+    // Focus the Top button first: scroll_into_view must
+    // not move focus away from it (or onto the target).
+    let snap = client.snapshot(false).await.expect("snapshot");
+    let top_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Top"))
+        .expect("Top button in snapshot")
+        .id;
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: top_id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click Top button");
+
+    let snap = client.snapshot(false).await.expect("snapshot after click");
+    let deep = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str().contains("Deep target"))
+        .expect("Deep target sliver must be in the snapshot");
+    assert!(
+        deep.bounds.height < 40.0,
+        "clipped Deep target must start as a sliver, bounds {:?}",
+        deep.bounds
+    );
+    assert!(!deep.focused, "Deep target must start unfocused");
+    let deep_id = deep.id;
+
+    while push_rx.try_recv().is_ok() {}
+    client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::ScrollIntoView {
+                node_id: deep_id,
+                block: ScrollAlignment::Center,
+                inline: ScrollAlignment::Nearest,
+            },
+        )
+        .await
+        .expect("ScrollIntoView center action");
+
+    let snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after ScrollIntoView");
+    assert!(
+        snap.scroll_offset.1 > 0.0,
+        "document must scroll to center the target, got {:?}",
+        snap.scroll_offset
+    );
+    let deep = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == deep_id)
+        .expect("Deep target still in snapshot");
+    assert_eq!(
+        deep.visibility,
+        VisibilityState::Visible,
+        "Deep target must be fully visible, bounds {:?}",
+        deep.bounds
+    );
+    assert!(deep.actionable, "Deep target must be actionable");
+    assert_eq!(deep.bounds.height, 40.0, "Deep target fully revealed");
+    // Centered in the 760px viewport: y = (760-40)/2 = 360.
+    assert!(
+        (deep.bounds.y - 360.0).abs() <= 2.0,
+        "Deep target must be viewport-centered, bounds {:?}",
+        deep.bounds
+    );
+    assert!(!deep.focused, "ScrollIntoView must not focus the target");
+    let top = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == top_id)
+        .expect("Top button still in snapshot");
+    assert!(
+        top.focused,
+        "ScrollIntoView must not move focus from the Top button"
+    );
+    assert!(
+        modal_rx.try_recv().is_err(),
+        "no modal prompt expected for ScrollIntoView"
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    http_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }

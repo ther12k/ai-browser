@@ -621,6 +621,7 @@ impl PolicyEngine {
             AgentAction::TypeText { node_id, .. } => (*node_id, "type_text"),
             AgentAction::SelectOption { node_id, .. } => (*node_id, "select_option"),
             AgentAction::ScrollToNode { node_id } => (*node_id, "scroll_to_node"),
+            AgentAction::ScrollIntoView { node_id, .. } => (*node_id, "scroll_into_view"),
             AgentAction::ScrollContainer { node_id, .. } => (*node_id, "scroll_container"),
             AgentAction::Focus { node_id } => (*node_id, "focus"),
             AgentAction::ScrollBy { .. } | AgentAction::PressKey { .. } => unreachable!(),
@@ -655,7 +656,9 @@ impl PolicyEngine {
             || (!node.interactive
                 && !matches!(
                     action,
-                    AgentAction::ScrollToNode { .. } | AgentAction::ScrollContainer { .. }
+                    AgentAction::ScrollToNode { .. }
+                        | AgentAction::ScrollIntoView { .. }
+                        | AgentAction::ScrollContainer { .. }
                 ))
         {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
@@ -665,7 +668,8 @@ impl PolicyEngine {
         // the observed epoch — transparent overlay,
         // clipped, offscreen, hidden — is hard-denied for
         // every action that acts on it, Focus included.
-        // ScrollToNode is exempt: its purpose is to make
+        // ScrollToNode/ScrollIntoView are exempt: their
+        // purpose is to make
         // the node visible, and ScrollContainer likewise
         // (its target is often a non-interactive plain
         // container; password/unknown/disabled/
@@ -676,7 +680,9 @@ impl PolicyEngine {
         if !node.actionable
             && !matches!(
                 action,
-                AgentAction::ScrollToNode { .. } | AgentAction::ScrollContainer { .. }
+                AgentAction::ScrollToNode { .. }
+                    | AgentAction::ScrollIntoView { .. }
+                    | AgentAction::ScrollContainer { .. }
             )
         {
             return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(target_id.0));
@@ -685,6 +691,7 @@ impl PolicyEngine {
         if matches!(
             action,
             AgentAction::ScrollToNode { .. }
+                | AgentAction::ScrollIntoView { .. }
                 | AgentAction::ScrollContainer { .. }
                 | AgentAction::Focus { .. }
         ) {
@@ -1138,6 +1145,50 @@ mod tests {
                 &snap,
             ),
             PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_scroll_into_view_parity_with_scroll_to_node() {
+        use ipc_proto::messages::ScrollAlignment;
+        let action = AgentAction::ScrollIntoView {
+            node_id: AgentNodeId(1),
+            block: ScrollAlignment::Center,
+            inline: ScrollAlignment::End,
+        };
+        // Occluded / non-actionable target: allowed, like
+        // ScrollToNode — revealing it is the point.
+        let snap = snapshot(node(false, VisibilityState::PartiallyOccluded));
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(DomEpoch(1), &action, &snap),
+            PolicyDecision::AutoAllow
+        );
+        // Password target: hard deny before any modal.
+        let mut password = node(false, VisibilityState::Visible);
+        password.role = SemanticRole::TextInput { is_password: true };
+        let snap = snapshot(password);
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(DomEpoch(1), &action, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(1))
+        );
+        // Unknown node and stale epoch deny, epoch-bound
+        // exactly like ScrollToNode.
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert!(matches!(
+            engine.evaluate_action(DomEpoch(2), &action, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch { .. })
+        ));
+        let unknown = AgentAction::ScrollIntoView {
+            node_id: AgentNodeId(99),
+            block: ScrollAlignment::Nearest,
+            inline: ScrollAlignment::Nearest,
+        };
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action(DomEpoch(1), &unknown, &snap),
+            PolicyDecision::HardDeny(PolicyViolation::UnknownNode(99))
         );
     }
 
