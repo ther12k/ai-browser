@@ -6,6 +6,24 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Changed
+- VerifiedFrame redaction policy + dedup (ADR-0077,
+  Gemini sequence slice 3): coarse mask quantization
+  (64px origin grid, 256px width buckets, 64px height
+  rows, viewport-edge clip exception) is now a shared
+  `ipc_proto` contract enforced receive-side in
+  `FrameProvenance::validate`
+  (`ProvenanceError::RegionNotCoarse`); merged unions
+  re-quantize outward so renderer output always
+  conforms. PNG verification runs once per capture
+  (no second sha256 + decode in
+  `from_provenanced_capture` /
+  `capture_verified_frame_png`). One origin
+  normalization path, `FrameOrigin::of_url`, replaces
+  the renderer/policy/headless parsers (headless no
+  longer keeps userinfo/default-port/host-case
+  spellings). Tests 599 -> 603.
+
+### Changed
 - Oracle/raster/subprocess integrity (ADR-0076, Gemini
   sequence step 2): corpus `png_diff_percent` renamed
   `initial_to_final_png_change_percent` — it measures

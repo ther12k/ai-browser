@@ -163,14 +163,37 @@ impl VerifiedFrame {
     pub fn from_provenanced_capture(
         provenanced: ProvenancedCapture,
     ) -> Result<Self, VisualVerifyError> {
+        // ADR-0077: verify the actual PNG bytes exactly
+        // once. `verify_provenanced_capture` already
+        // includes `verify_capture_bytes` (sha256 +
+        // decode); routing through `from_capture` ran
+        // both a second time for no extra assurance.
         verify_provenanced_capture(&provenanced)?;
+        Ok(Self::from_verified_provenanced_capture(provenanced))
+    }
+
+    /// Build from a capture the caller has *just*
+    /// verified with [`verify_provenanced_capture`]
+    /// (ADR-0077). Crate-private so the only caller is
+    /// `capture_verified_frame_png`, immediately after
+    /// `capture_frame_png` ran the shared verification
+    /// and the provenance policy gate — the agent path
+    /// pays sha256 + decode once, not twice. External
+    /// callers must use
+    /// [`VerifiedFrame::from_provenanced_capture`].
+    pub(crate) fn from_verified_provenanced_capture(provenanced: ProvenancedCapture) -> Self {
         let ProvenancedCapture {
             capture,
             provenance,
         } = provenanced;
-        let mut frame = Self::from_capture(capture)?;
-        frame.provenance = Some(provenance);
-        Ok(frame)
+        Self {
+            png: capture.png,
+            epoch: capture.epoch,
+            sha256: capture.sha256,
+            width: capture.width,
+            height: capture.height,
+            provenance: Some(provenance),
+        }
     }
 
     /// Verify a gated capture reply. Fail closed on a sha
@@ -466,6 +489,10 @@ mod tests {
         let mut bad = provenance(3);
         bad.viewport_width = 4;
         bad.viewport_height = 4;
+        // Keep the region coarse-valid in the forged
+        // viewport (full-edge clip) so the failure is
+        // the aspect binding, not the mask policy.
+        bad.redacted_regions[0].height = 4.0;
         assert_eq!(
             VerifiedFrame::from_provenanced_capture(ProvenancedCapture {
                 capture: capture(3, [0, 0, 0, 255]),

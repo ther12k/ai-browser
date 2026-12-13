@@ -363,10 +363,11 @@ impl GatedTabClient {
 
     /// [`GatedTabClient::capture_frame_png`] wrapped as a
     /// [`crate::visual_verify::VerifiedFrame`] for the
-    /// visual-diff hook (PR5). Integrity verification is
-    /// not extra here: `capture_frame_png` already runs
-    /// the shared actual-PNG verification, and the
-    /// constructor re-runs it (ADR-0072).
+    /// visual-diff hook (PR5). Integrity verification
+    /// runs exactly once, inside `capture_frame_png`
+    /// (ADR-0077): the crate-private constructor trusts
+    /// that just-completed verification instead of
+    /// re-running sha256 + decode.
     pub async fn capture_verified_frame_png(
         &self,
         policy: &mut PolicyEngine,
@@ -378,8 +379,7 @@ impl GatedTabClient {
         let capture = self
             .capture_frame_png(policy, expected, viewport_width, viewport_height, scale)
             .await?;
-        crate::visual_verify::VerifiedFrame::from_provenanced_capture(capture)
-            .map_err(|err| err.to_string())
+        Ok(crate::visual_verify::VerifiedFrame::from_verified_provenanced_capture(capture))
     }
 
     /// Send `ShellToRenderer::Shutdown` without awaiting a reply: the

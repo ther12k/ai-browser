@@ -9,3 +9,4 @@ serde.workspace = true
 postcard.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+url.workspace = true

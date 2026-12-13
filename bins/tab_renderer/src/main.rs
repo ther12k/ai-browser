@@ -161,19 +161,6 @@ fn is_http_url(url: &str) -> bool {
     url::Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")) == Ok(true)
 }
 
-/// Frame provenance origin of a document URL (ADR-0072):
-/// tuple origin for http/https, explicit opaque for
-/// `about:blank` and anything unparseable. Mirrors
-/// `ai_bridge` policy's snapshot-origin computation.
-fn frame_origin_of(url: &str) -> FrameOrigin {
-    match url::Url::parse(url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
-            FrameOrigin::Tuple(parsed.origin().ascii_serialization())
-        }
-        _ => FrameOrigin::Opaque,
-    }
-}
-
 /// Preconditions the focus target must still satisfy
 /// after a blur handler runs (ADR-0075), mirroring the
 /// main action's validation spec.
@@ -752,7 +739,7 @@ impl RendererState {
         // subresources, so the origin set is exactly the
         // document origin today; a future loader extends
         // the set (and the cross-origin flag) here.
-        let primary_origin = frame_origin_of(&self.doc.url);
+        let primary_origin = FrameOrigin::of_url(&self.doc.url);
         let origin_set = OriginSet::canonical(vec![primary_origin.clone()]);
         if origin_set.origins.len() > MAX_FRAME_ORIGINS
             || taint_regions.regions.len() > MAX_REDACTED_REGIONS
