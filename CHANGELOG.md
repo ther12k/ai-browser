@@ -6,6 +6,42 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- VerifiedFrame provenance + deterministic tainted-region
+  redaction (step 3, ADR-0072): captures carry
+  `FrameProvenance` (DomEpoch + LayoutPaintEpoch, primary
+  origin + sorted/capped origin set, taint flags,
+  redacted regions) beside the PNG in `ProvenancedCapture`
+  (IPC shape change, renderer+shell together;
+  `CapturedFramePng` shape pinned by the append-only
+  redteam suite). The renderer computes tainted regions
+  from the capture's own layout tree (honesty-rejected
+  text, password fields, aria-hidden geometry; scroll/
+  clip-aware, grid-quantized (mask geometry does not
+  trace the tainted element), overlap-merged, canonically
+  sorted) and paints an opaque fill over each as the last
+  display ops, outside the page clip stack; clean-page
+  PNG and golden baselines unchanged. Over-cap provenance
+  (16 origins / 256 regions) refuses the capture whole.
+  Receive-side policy hard-denies stale-epoch,
+  inconsistent, foreign/blocked-origin, and >50%-redacted
+  frames before any agent consumer; `VerifiedFrame`
+  carries provenance read-only and the diff report shows
+  both sides. Rects/origins stay host-only — LLM metadata
+  is flag names + counts + epochs. No subresource loader
+  exists yet, so the origin set holds exactly the primary
+  origin and the cross-origin flag is contract-only.
+  Receive-side binding ties the reply to the exact
+  request (viewport, raw epoch, PNG dimensions vs
+  raster scale). Loop 2: shared actual-PNG
+  verification for all capture consumers (headless
+  included), coarse mask buckets (64px origin / 256px
+  width / 64px rows, secret-swap identical), merge
+  work budget + stale-ID cleanup, explicit
+  default-port origins refused. 31 new tests (incl. 3
+  append-only redteam: secret swap changes neither PNG
+  nor provenance, tainted overlay redacted + target
+  non-actionable, forged origin hard-denied);
+  workspace 497 -> 528 tests.
 - Box-sizing bridge locked + structural layout-box
   oracle vs Chromium (step 2, ADR-0071):
   `to_taffy_style` is the only element-style path

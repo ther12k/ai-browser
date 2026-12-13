@@ -1,7 +1,7 @@
 use ipc_proto::messages::AgentAction;
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, SemanticNode, SemanticRole,
-    SemanticSnapshot, SnapshotEpochs, VisibilityState,
+    AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
+    ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, VisibilityState,
 };
 use std::collections::{HashMap, HashSet};
 use url::Url;
@@ -70,6 +70,24 @@ pub enum PolicyViolation {
     ActionBudgetExceeded(u32),
     #[error("capture viewport {0}x{1} exceeds the raster caps")]
     CaptureViewportTooLarge(u32, u32),
+    /// Frame provenance is internally inconsistent
+    /// (ADR-0072): forged or version-skewed metadata is
+    /// refused, never repaired. The reason is an enum —
+    /// no origin/rect/page text rides the error.
+    #[error("frame provenance inconsistent: {0}")]
+    FrameProvenanceInconsistent(ProvenanceError),
+    /// The frame's primary origin is neither the snapshot
+    /// origin at capture request, nor the task origin,
+    /// nor allow-listed (or is block-listed). No origin
+    /// string in the error: origins are host-only.
+    #[error("frame origin is not allowed for this task")]
+    FrameOriginNotAllowed,
+    /// Redacted regions cover more than half the
+    /// viewport (ADR-0072): the frame is both useless
+    /// and suspicious, so it is refused whole instead of
+    /// handed over half-black.
+    #[error("frame redaction covers {redacted_px} of {viewport_px} viewport px")]
+    FrameRedactionTooLarge { redacted_px: u64, viewport_px: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -497,6 +515,76 @@ impl PolicyEngine {
         PolicyDecision::AutoAllow
     }
 
+    /// Evaluate a received frame's provenance before it
+    /// is handed to any agent consumer (ADR-0072). The
+    /// request-side [`PolicyEngine::evaluate_capture`]
+    /// cannot know the frame's origin/taint; this is the
+    /// receive-side hard-deny, with no
+    /// "deliver with a warning" path:
+    ///
+    /// - provenance epochs must equal the epochs the
+    ///   capture named (stale frame refused);
+    /// - provenance must be internally consistent
+    ///   ([`FrameProvenance::validate`]);
+    /// - the primary origin must be the snapshot origin
+    ///   at capture request, the task origin, or
+    ///   allow-listed, and never block-listed;
+    /// - redacted area must not exceed half the viewport.
+    ///
+    /// Does not consume action budget: the capture
+    /// request already did.
+    pub fn evaluate_frame_provenance(
+        &self,
+        provenance: &FrameProvenance,
+        expected: SnapshotEpochs,
+        snapshot_url: &str,
+    ) -> PolicyDecision {
+        if provenance.dom_epoch != expected.dom {
+            return PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch {
+                action: provenance.dom_epoch.0,
+                latest: expected.dom.0,
+            });
+        }
+        if provenance.layout_paint_epoch != expected.layout {
+            return PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: provenance.layout_paint_epoch.0,
+                latest: expected.layout.0,
+            });
+        }
+        if let Err(reason) = provenance.validate() {
+            return PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(reason));
+        }
+        let snapshot_origin = origin_of_url(snapshot_url);
+        let primary = &provenance.primary_origin;
+        let blocked = primary
+            .as_serialized()
+            .is_some_and(|origin| self.policy.blocked_origins.contains(origin));
+        let allowed = !blocked
+            && (primary == &snapshot_origin
+                || primary.as_serialized().is_some_and(|origin| {
+                    self.policy.allowed_origins.contains(origin)
+                        || self.policy.task_origin.as_deref() == Some(origin)
+                }));
+        if !allowed {
+            return PolicyDecision::HardDeny(PolicyViolation::FrameOriginNotAllowed);
+        }
+        let viewport_px =
+            u64::from(provenance.viewport_width) * u64::from(provenance.viewport_height);
+        let redacted_px = provenance.redacted_area_px();
+        // Checked: a forged area near u64::MAX must not
+        // wrap under the 50% gate.
+        if redacted_px
+            .checked_mul(2)
+            .is_none_or(|doubled| doubled > viewport_px)
+        {
+            return PolicyDecision::HardDeny(PolicyViolation::FrameRedactionTooLarge {
+                redacted_px,
+                viewport_px,
+            });
+        }
+        PolicyDecision::AutoAllow
+    }
+
     fn finalize_decision(
         &mut self,
         key: ApprovalKey,
@@ -513,6 +601,19 @@ impl PolicyEngine {
                 reasons,
             })
         }
+    }
+}
+
+/// The [`FrameOrigin`] of a snapshot URL: tuple origin
+/// for http/https, explicit opaque for anything else
+/// (`about:blank`, unparseable). Mirrors the renderer's
+/// provenance computation so the comparison is exact.
+fn origin_of_url(url: &str) -> FrameOrigin {
+    match Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            FrameOrigin::Tuple(parsed.origin().ascii_serialization())
+        }
+        _ => FrameOrigin::Opaque,
     }
 }
 
@@ -868,6 +969,153 @@ mod tests {
                 dom: 1,
                 layout: 2,
             })
+        );
+    }
+
+    fn frame_provenance(origin: &str) -> FrameProvenance {
+        use ipc_proto::types::{OriginSet, TaintFlags};
+        let primary = FrameOrigin::Tuple(origin.to_string());
+        FrameProvenance {
+            dom_epoch: DomEpoch(1),
+            layout_paint_epoch: LayoutPaintEpoch(2),
+            origin_set: OriginSet::canonical(vec![primary.clone()]),
+            primary_origin: primary,
+            taint_flags: TaintFlags::NONE,
+            redacted_regions: Vec::new(),
+            viewport_width: 800,
+            viewport_height: 600,
+        }
+    }
+
+    fn frame_epochs() -> SnapshotEpochs {
+        SnapshotEpochs {
+            dom: DomEpoch(1),
+            layout: LayoutPaintEpoch(2),
+        }
+    }
+
+    #[test]
+    fn policy_frame_provenance_snapshot_origin_allows() {
+        let engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_frame_provenance(
+                &frame_provenance("https://bank.example"),
+                frame_epochs(),
+                "https://bank.example/account",
+            ),
+            PolicyDecision::AutoAllow
+        );
+        // Task/allow-listed origin allows even when the
+        // snapshot has since navigated elsewhere.
+        let mut session = SessionPolicy::default();
+        session.task_origin = Some("https://bank.example".to_string());
+        let engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_frame_provenance(
+                &frame_provenance("https://bank.example"),
+                frame_epochs(),
+                "https://other.example/",
+            ),
+            PolicyDecision::AutoAllow
+        );
+    }
+
+    #[test]
+    fn policy_frame_provenance_foreign_origin_hard_denied() {
+        // Origin swapped after capture (forged IPC reply):
+        // not snapshot, not task, not allow-listed.
+        let engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_frame_provenance(
+                &frame_provenance("https://evil.example"),
+                frame_epochs(),
+                "https://bank.example/account",
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::FrameOriginNotAllowed)
+        );
+        // Block-listed wins even over the snapshot origin.
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://bank.example".to_string());
+        let engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_frame_provenance(
+                &frame_provenance("https://bank.example"),
+                frame_epochs(),
+                "https://bank.example/account",
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::FrameOriginNotAllowed)
+        );
+    }
+
+    #[test]
+    fn policy_frame_provenance_stale_epochs_hard_denied() {
+        let engine = PolicyEngine::new(SessionPolicy::default());
+        let mut prov = frame_provenance("https://bank.example");
+        prov.dom_epoch = DomEpoch(9);
+        assert!(matches!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::StaleSnapshotEpoch { .. })
+        ));
+        let mut prov = frame_provenance("https://bank.example");
+        prov.layout_paint_epoch = LayoutPaintEpoch(9);
+        assert!(matches!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::StaleLayoutPaintEpoch { .. })
+        ));
+    }
+
+    #[test]
+    fn policy_frame_provenance_inconsistent_and_over_redacted_hard_denied() {
+        use ipc_proto::types::TaintFlags;
+        let engine = PolicyEngine::new(SessionPolicy::default());
+        // Regions present but the flag denies it.
+        let mut prov = frame_provenance("https://bank.example");
+        prov.redacted_regions = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        }];
+        assert_eq!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
+                ProvenanceError::RedactionFlagMismatch
+            ))
+        );
+        // Over half the viewport redacted: refused whole.
+        let mut prov = frame_provenance("https://bank.example");
+        prov.taint_flags = TaintFlags::REGION_REDACTED;
+        prov.redacted_regions = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 301.0,
+        }];
+        assert_eq!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::FrameRedactionTooLarge {
+                redacted_px: 800 * 301,
+                viewport_px: 800 * 600,
+            })
+        );
+        // Exactly half is still delivered.
+        prov.redacted_regions[0].height = 300.0;
+        assert_eq!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::AutoAllow
+        );
+        // Oversized forged viewport: refused by
+        // validation before the area gate.
+        let mut prov = frame_provenance("https://bank.example");
+        prov.viewport_width = u32::MAX;
+        prov.viewport_height = u32::MAX;
+        assert_eq!(
+            engine.evaluate_frame_provenance(&prov, frame_epochs(), "https://bank.example/"),
+            PolicyDecision::HardDeny(PolicyViolation::FrameProvenanceInconsistent(
+                ProvenanceError::ViewportTooLarge
+            ))
         );
     }
 }

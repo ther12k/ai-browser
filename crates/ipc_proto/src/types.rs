@@ -203,6 +203,479 @@ pub struct SemanticDiff {
     pub removed: Vec<AgentNodeId>,
 }
 
+/// Cap on origins one frame provenance may name (ADR-0072).
+/// A frame naming more is refused whole, never truncated:
+/// a truncated origin set could hide the cross-origin
+/// subresource the set exists to expose.
+pub const MAX_FRAME_ORIGINS: usize = 16;
+
+/// Cap on redacted regions one frame provenance may name
+/// (ADR-0072). Over the cap the capture is refused, never
+/// partially redacted.
+pub const MAX_REDACTED_REGIONS: usize = 256;
+
+/// Cap on one serialized origin's length. A real
+/// `scheme://host[:port]` origin is far shorter; anything
+/// longer is not an origin the renderer produced.
+pub const MAX_ORIGIN_LEN: usize = 512;
+
+/// Cap on one capture viewport dimension (CSS px),
+/// matching the request-side policy/raster bound. A
+/// provenance naming a larger viewport was not produced
+/// by a gated capture and is refused on receipt, so the
+/// redaction-area gate never runs on forged geometry.
+pub const MAX_CAPTURE_VIEWPORT_DIM: u32 = 4096;
+
+/// One origin a captured frame's content came from
+/// (ADR-0072). `Tuple` is the ASCII serialization of a
+/// `url::Url::origin()` for http/https documents
+/// (`scheme://host[:port]`, no path/query/userinfo);
+/// `Opaque` is the explicit marker for documents without
+/// a tuple origin (`about:blank` and friends), never the
+/// string `"null"` smuggled through as a host. Origin
+/// strings come from URLs, not page text, and are still
+/// charset/length validated on receipt
+/// ([`FrameProvenance::validate`]). Host-side metadata:
+/// origins never enter the LLM context.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FrameOrigin {
+    Tuple(String),
+    Opaque,
+}
+
+impl FrameOrigin {
+    /// The serialized origin, or `None` for opaque. Policy
+    /// compares this against its allow/block/task sets,
+    /// which hold the same ASCII serialization.
+    pub fn as_serialized(&self) -> Option<&str> {
+        match self {
+            FrameOrigin::Tuple(origin) => Some(origin),
+            FrameOrigin::Opaque => None,
+        }
+    }
+}
+
+/// The origins one frame's content came from: sorted,
+/// deduplicated, capped at [`MAX_FRAME_ORIGINS`]
+/// (ADR-0072). The renderer loads no subresources today,
+/// so a live set holds exactly the primary origin; the
+/// set (and the cross-origin flag below) is the contract
+/// a future subresource loader must fill, and validation
+/// already refuses unsorted/over-cap/forged sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginSet {
+    pub origins: Vec<FrameOrigin>,
+}
+
+impl OriginSet {
+    /// Build a canonical set from raw origins: sorted and
+    /// deduplicated. The cap is *not* applied here —
+    /// over-cap sets must surface as an explicit capture
+    /// error, so callers check [`MAX_FRAME_ORIGINS`]
+    /// against the result instead of truncating.
+    pub fn canonical(mut origins: Vec<FrameOrigin>) -> Self {
+        origins.sort();
+        origins.dedup();
+        Self { origins }
+    }
+}
+
+/// What the taint gate suppressed or redacted in one
+/// captured frame (ADR-0072). Manual bitflags, no new
+/// dependency. This is the provenance metadata that may
+/// reach the LLM: flag names and counts only, never
+/// rects, origins, or page text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct TaintFlags(pub u32);
+
+impl TaintFlags {
+    pub const NONE: Self = Self(0);
+    /// Text rejected as CSS-hidden (`display:none`,
+    /// `visibility:hidden`, `hidden`), low-opacity, or
+    /// micro-font was suppressed.
+    pub const HIDDEN_TEXT_SUPPRESSED: Self = Self(1 << 0);
+    /// Text whose contrast against its background is
+    /// below the honesty floor was suppressed.
+    pub const CAMOUFLAGED_TEXT_SUPPRESSED: Self = Self(1 << 1);
+    /// The document contains a password field. Its region
+    /// is redacted when it intersects the viewport; the
+    /// value never paints (fixed dots, then redaction).
+    pub const PASSWORD_FIELD_PRESENT: Self = Self(1 << 2);
+    /// At least one region was painted over with the
+    /// opaque redaction fill. Set exactly when
+    /// `redacted_regions` is non-empty.
+    pub const REGION_REDACTED: Self = Self(1 << 3);
+    /// A subresource origin differs from the primary
+    /// origin. No subresource loader exists yet, so the
+    /// renderer never sets this today; validation keeps
+    /// the flag consistent with the origin set either way.
+    pub const CROSS_ORIGIN_SUBRESOURCE: Self = Self(1 << 4);
+    /// `aria-hidden` content was suppressed/redacted.
+    pub const ARIA_HIDDEN_SUPPRESSED: Self = Self(1 << 5);
+
+    const KNOWN: u32 = Self::HIDDEN_TEXT_SUPPRESSED.0
+        | Self::CAMOUFLAGED_TEXT_SUPPRESSED.0
+        | Self::PASSWORD_FIELD_PRESENT.0
+        | Self::REGION_REDACTED.0
+        | Self::CROSS_ORIGIN_SUBRESOURCE.0
+        | Self::ARIA_HIDDEN_SUPPRESSED.0;
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// True when no bit outside the defined flags is set.
+    /// An unknown bit means a forged or version-skewed
+    /// provenance and fails validation closed.
+    pub fn has_only_known_bits(self) -> bool {
+        self.0 & !Self::KNOWN == 0
+    }
+
+    /// Stable flag names, in bit order — the LLM-facing
+    /// form of the flags (names + counts, nothing else).
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (Self::HIDDEN_TEXT_SUPPRESSED, "hidden_text_suppressed"),
+            (
+                Self::CAMOUFLAGED_TEXT_SUPPRESSED,
+                "camouflaged_text_suppressed",
+            ),
+            (Self::PASSWORD_FIELD_PRESENT, "password_field_present"),
+            (Self::REGION_REDACTED, "region_redacted"),
+            (Self::CROSS_ORIGIN_SUBRESOURCE, "cross_origin_subresource"),
+            (Self::ARIA_HIDDEN_SUPPRESSED, "aria_hidden_suppressed"),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| self.contains(*flag))
+        .map(|(_, name)| name)
+        .collect()
+    }
+}
+
+impl std::ops::BitOr for TaintFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for TaintFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Why a [`FrameProvenance`] is inconsistent and must be
+/// hard-denied (ADR-0072). Enum only, no strings: the
+/// reason itself is safe to surface anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProvenanceError {
+    /// Origin set is empty; every document has at least
+    /// an opaque origin.
+    EmptyOriginSet,
+    /// More than [`MAX_FRAME_ORIGINS`] origins.
+    TooManyOrigins,
+    /// Origins are not sorted/deduplicated.
+    OriginSetNotCanonical,
+    /// A tuple origin is not a well-formed
+    /// `http(s)://host[:port]` ASCII serialization.
+    MalformedOrigin,
+    /// The primary origin is not a member of the set.
+    PrimaryOriginNotInSet,
+    /// More than [`MAX_REDACTED_REGIONS`] regions.
+    TooManyRegions,
+    /// A region is non-finite, non-integer, empty, or
+    /// outside the capture viewport.
+    RegionOutOfBounds,
+    /// Regions are not in canonical order, or overlap
+    /// (the renderer merges overlaps, so either means
+    /// the list was not produced by the redactor).
+    RegionsNotCanonical,
+    /// Unknown flag bits are set.
+    UnknownTaintFlags,
+    /// `REGION_REDACTED` disagrees with whether the
+    /// region list is empty.
+    RedactionFlagMismatch,
+    /// `CROSS_ORIGIN_SUBRESOURCE` disagrees with whether
+    /// the set holds an origin other than the primary.
+    CrossOriginFlagMismatch,
+    /// Viewport dimensions are zero.
+    EmptyViewport,
+    /// A viewport dimension exceeds
+    /// [`MAX_CAPTURE_VIEWPORT_DIM`].
+    ViewportTooLarge,
+}
+
+impl std::fmt::Display for ProvenanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            ProvenanceError::EmptyOriginSet => "origin set is empty",
+            ProvenanceError::TooManyOrigins => "origin set exceeds the cap",
+            ProvenanceError::OriginSetNotCanonical => "origin set is not sorted/deduplicated",
+            ProvenanceError::MalformedOrigin => "origin is not a serialized http(s) origin",
+            ProvenanceError::PrimaryOriginNotInSet => "primary origin not in origin set",
+            ProvenanceError::TooManyRegions => "redacted regions exceed the cap",
+            ProvenanceError::RegionOutOfBounds => "redacted region outside the viewport",
+            ProvenanceError::RegionsNotCanonical => "redacted regions not merged/sorted",
+            ProvenanceError::UnknownTaintFlags => "unknown taint flag bits",
+            ProvenanceError::RedactionFlagMismatch => "redaction flag disagrees with regions",
+            ProvenanceError::CrossOriginFlagMismatch => {
+                "cross-origin flag disagrees with origin set"
+            }
+            ProvenanceError::EmptyViewport => "capture viewport is empty",
+            ProvenanceError::ViewportTooLarge => "capture viewport exceeds the cap",
+        };
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for ProvenanceError {}
+
+/// Provenance of one captured frame (ADR-0072): the epoch
+/// pair it was captured at, where its content came from,
+/// what the taint gate suppressed, and which viewport
+/// regions were redacted before rasterization. Carries no
+/// page text. `redacted_regions` and `origin_set` are
+/// host-only metadata (a rect leaks the position/size of
+/// hidden content; an origin leaks navigation targets) —
+/// only [`TaintFlags::names`] and counts may reach the
+/// LLM. The renderer computes provenance and PNG from
+/// the same layout tree; the hash still covers only the
+/// PNG, so provenance is consistency- and policy-checked,
+/// not cryptographically bound to the pixels (the
+/// renderer produces both either way).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameProvenance {
+    pub dom_epoch: DomEpoch,
+    pub layout_paint_epoch: LayoutPaintEpoch,
+    /// Origin of the document itself; always a member of
+    /// `origin_set`. Policy allow/deny keys on this.
+    pub primary_origin: FrameOrigin,
+    pub origin_set: OriginSet,
+    pub taint_flags: TaintFlags,
+    /// Viewport-space (CSS px) redacted regions:
+    /// integer-snapped outward, clipped to the viewport,
+    /// overlap-merged, canonically sorted by
+    /// `(y, x, height, width)`. Deterministic: same layout
+    /// tree + viewport + scroll → same list → same PNG.
+    pub redacted_regions: Vec<Rect>,
+    /// Capture viewport the regions are expressed in
+    /// (CSS px, before raster scale), so the provenance
+    /// validates standalone.
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+}
+
+impl FrameProvenance {
+    /// Total redacted area in CSS px². Regions are
+    /// validated non-overlapping, so the sum is exact.
+    pub fn redacted_area_px(&self) -> u64 {
+        // Saturating throughout: this may run on an
+        // unvalidated (forged) provenance, and an
+        // overflowing area must read as huge, never wrap
+        // under the policy area gate.
+        self.redacted_regions.iter().fold(0u64, |acc, r| {
+            let w = if r.width.is_finite() && r.width > 0.0 {
+                r.width as u64
+            } else if r.width > 0.0 {
+                u64::MAX
+            } else {
+                0
+            };
+            let h = if r.height.is_finite() && r.height > 0.0 {
+                r.height as u64
+            } else if r.height > 0.0 {
+                u64::MAX
+            } else {
+                0
+            };
+            acc.saturating_add(w.saturating_mul(h))
+        })
+    }
+
+    /// Fail-closed consistency check (ADR-0072): caps,
+    /// canonical origin set, well-formed origins, primary
+    /// membership, integer in-viewport merged/sorted
+    /// regions, and flag/list agreement. Anything the
+    /// renderer could not have produced is refused.
+    pub fn validate(&self) -> Result<(), ProvenanceError> {
+        if self.viewport_width == 0 || self.viewport_height == 0 {
+            return Err(ProvenanceError::EmptyViewport);
+        }
+        if self.viewport_width > MAX_CAPTURE_VIEWPORT_DIM
+            || self.viewport_height > MAX_CAPTURE_VIEWPORT_DIM
+        {
+            return Err(ProvenanceError::ViewportTooLarge);
+        }
+        let origins = &self.origin_set.origins;
+        if origins.is_empty() {
+            return Err(ProvenanceError::EmptyOriginSet);
+        }
+        if origins.len() > MAX_FRAME_ORIGINS {
+            return Err(ProvenanceError::TooManyOrigins);
+        }
+        if origins.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(ProvenanceError::OriginSetNotCanonical);
+        }
+        for origin in origins {
+            if let FrameOrigin::Tuple(serialized) = origin {
+                if !is_serialized_http_origin(serialized) {
+                    return Err(ProvenanceError::MalformedOrigin);
+                }
+            }
+        }
+        if !origins.contains(&self.primary_origin) {
+            return Err(ProvenanceError::PrimaryOriginNotInSet);
+        }
+        if self.redacted_regions.len() > MAX_REDACTED_REGIONS {
+            return Err(ProvenanceError::TooManyRegions);
+        }
+        let (vw, vh) = (self.viewport_width as f32, self.viewport_height as f32);
+        for region in &self.redacted_regions {
+            let integer = [region.x, region.y, region.width, region.height]
+                .iter()
+                .all(|v| v.is_finite() && v.fract() == 0.0);
+            if !integer
+                || region.x < 0.0
+                || region.y < 0.0
+                || region.width <= 0.0
+                || region.height <= 0.0
+                || region.x + region.width > vw
+                || region.y + region.height > vh
+            {
+                return Err(ProvenanceError::RegionOutOfBounds);
+            }
+        }
+        let key = |r: &Rect| (r.y, r.x, r.height, r.width);
+        if self
+            .redacted_regions
+            .windows(2)
+            .any(|pair| key(&pair[0]) >= key(&pair[1]))
+        {
+            return Err(ProvenanceError::RegionsNotCanonical);
+        }
+        for (i, a) in self.redacted_regions.iter().enumerate() {
+            for b in &self.redacted_regions[i + 1..] {
+                let overlaps = a.x < b.x + b.width
+                    && b.x < a.x + a.width
+                    && a.y < b.y + b.height
+                    && b.y < a.y + a.height;
+                if overlaps {
+                    return Err(ProvenanceError::RegionsNotCanonical);
+                }
+            }
+        }
+        if !self.taint_flags.has_only_known_bits() {
+            return Err(ProvenanceError::UnknownTaintFlags);
+        }
+        if self.taint_flags.contains(TaintFlags::REGION_REDACTED)
+            != !self.redacted_regions.is_empty()
+        {
+            return Err(ProvenanceError::RedactionFlagMismatch);
+        }
+        let has_cross_origin = origins.iter().any(|o| *o != self.primary_origin);
+        if self
+            .taint_flags
+            .contains(TaintFlags::CROSS_ORIGIN_SUBRESOURCE)
+            != has_cross_origin
+        {
+            return Err(ProvenanceError::CrossOriginFlagMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Strict shape check for a serialized tuple origin:
+/// `http://` or `https://`, then a host (ASCII
+/// alphanumerics, `-`, `.`, or a bracketed IPv6 literal),
+/// then an optional `:port`. No path, query, fragment,
+/// userinfo, whitespace, or non-ASCII — anything else is
+/// not an origin serialization and is refused rather
+/// than sanitized.
+fn is_serialized_http_origin(origin: &str) -> bool {
+    if origin.is_empty() || origin.len() > MAX_ORIGIN_LEN || !origin.is_ascii() {
+        return false;
+    }
+    let (rest, default_port) = if let Some(rest) = origin.strip_prefix("https://") {
+        (rest, 443)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (rest, 80)
+    } else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b' ' | b'\\'))
+    {
+        return false;
+    }
+    let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
+        // Bracketed IPv6 literal, optional :port after ']'.
+        let Some((addr, after)) = stripped.split_once(']') else {
+            return false;
+        };
+        // Must parse as IPv6 *and* already be in the
+        // canonical serialization `url` would emit
+        // (compressed, lowercase): `[abcd]` is not an
+        // address, and `[0:0:0:0:0:0:0:1]` / `[::FFFF]`
+        // are not serializations a renderer produced.
+        match addr.parse::<std::net::Ipv6Addr>() {
+            Ok(parsed) if parsed.to_string() == addr => {}
+            _ => return false,
+        }
+        match after {
+            "" => (rest, None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => (rest, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        }
+    };
+    if !rest.starts_with('[')
+        && (host.is_empty()
+            || host.starts_with(['.', '-'])
+            || host.ends_with(['.', '-'])
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.')))
+    {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && (port.len() == 1 || !port.starts_with('0'))
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit())
+                // Explicit default port is not a canonical
+                // serialization (`url` omits it): refuse
+                // https://host:443 / http://host:80 rather
+                // than letting two spellings of one origin
+                // compare unequal (Dot #88 loop 2 P3-01).
+                && port
+                    .parse::<u32>()
+                    .is_ok_and(|p| (1..=65535).contains(&p) && p != default_port)
+        }
+    }
+}
+
 /// Reference to a shared-memory RGBA buffer so pixel frames never block the IPC pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShmFrameDescriptor {
@@ -211,4 +684,229 @@ pub struct ShmFrameDescriptor {
     pub height: u32,
     pub byte_len: usize,
     pub stride: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provenance() -> FrameProvenance {
+        let primary = FrameOrigin::Tuple("https://bank.example".to_string());
+        FrameProvenance {
+            dom_epoch: DomEpoch(3),
+            layout_paint_epoch: LayoutPaintEpoch(5),
+            origin_set: OriginSet::canonical(vec![primary.clone()]),
+            primary_origin: primary,
+            taint_flags: TaintFlags::HIDDEN_TEXT_SUPPRESSED | TaintFlags::REGION_REDACTED,
+            redacted_regions: vec![Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            }],
+            viewport_width: 800,
+            viewport_height: 600,
+        }
+    }
+
+    #[test]
+    fn provenance_valid_round_trips_postcard() {
+        let prov = provenance();
+        assert_eq!(prov.validate(), Ok(()));
+        assert_eq!(prov.redacted_area_px(), 4000);
+        let bytes = postcard::to_allocvec(&prov).expect("serialize");
+        let back: FrameProvenance = postcard::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(back, prov);
+        assert_eq!(
+            prov.taint_flags.names(),
+            vec!["hidden_text_suppressed", "region_redacted"]
+        );
+    }
+
+    #[test]
+    fn provenance_clean_frame_validates() {
+        let mut prov = provenance();
+        prov.taint_flags = TaintFlags::NONE;
+        prov.redacted_regions.clear();
+        assert_eq!(prov.validate(), Ok(()));
+        // Opaque (about:blank) primary with no tuple origin.
+        prov.primary_origin = FrameOrigin::Opaque;
+        prov.origin_set = OriginSet::canonical(vec![FrameOrigin::Opaque]);
+        assert_eq!(prov.validate(), Ok(()));
+    }
+
+    #[test]
+    fn provenance_inconsistencies_are_refused() {
+        let mut prov = provenance();
+        prov.origin_set.origins.clear();
+        assert_eq!(prov.validate(), Err(ProvenanceError::EmptyOriginSet));
+
+        let mut prov = provenance();
+        prov.origin_set = OriginSet {
+            origins: vec![
+                FrameOrigin::Tuple("https://b.example".into()),
+                FrameOrigin::Tuple("https://a.example".into()),
+            ],
+        };
+        prov.primary_origin = FrameOrigin::Tuple("https://a.example".into());
+        prov.taint_flags |= TaintFlags::CROSS_ORIGIN_SUBRESOURCE;
+        assert_eq!(prov.validate(), Err(ProvenanceError::OriginSetNotCanonical));
+
+        for forged in [
+            "https://bank.example/path",
+            "https://user@bank.example",
+            "javascript://bank.example",
+            "https://bank example",
+            "null",
+            "https://",
+            "https://bank.example:99999",
+            "https://[abcd]",
+            "https://[0:0:0:0:0:0:0:1]",
+            "https://[::FFFF]",
+            "https://BANK.example",
+            "https://bank.example:0443",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(forged.to_string());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(
+                prov.validate(),
+                Err(ProvenanceError::MalformedOrigin),
+                "{forged}"
+            );
+        }
+
+        let mut prov = provenance();
+        prov.primary_origin = FrameOrigin::Tuple("https://other.example".into());
+        assert_eq!(prov.validate(), Err(ProvenanceError::PrimaryOriginNotInSet));
+
+        let mut prov = provenance();
+        prov.redacted_regions[0].x = 750.0;
+        assert_eq!(prov.validate(), Err(ProvenanceError::RegionOutOfBounds));
+        let mut prov = provenance();
+        prov.redacted_regions[0].width = 10.5;
+        assert_eq!(prov.validate(), Err(ProvenanceError::RegionOutOfBounds));
+
+        let mut prov = provenance();
+        prov.redacted_regions.push(Rect {
+            x: 50.0,
+            y: 30.0,
+            width: 100.0,
+            height: 40.0,
+        });
+        assert_eq!(
+            prov.validate(),
+            Err(ProvenanceError::RegionsNotCanonical),
+            "overlapping regions were not merged"
+        );
+
+        let mut prov = provenance();
+        prov.taint_flags = TaintFlags::HIDDEN_TEXT_SUPPRESSED;
+        assert_eq!(prov.validate(), Err(ProvenanceError::RedactionFlagMismatch));
+        let mut prov = provenance();
+        prov.taint_flags |= TaintFlags::CROSS_ORIGIN_SUBRESOURCE;
+        assert_eq!(
+            prov.validate(),
+            Err(ProvenanceError::CrossOriginFlagMismatch)
+        );
+        let mut prov = provenance();
+        prov.taint_flags |= TaintFlags(1 << 20);
+        assert_eq!(prov.validate(), Err(ProvenanceError::UnknownTaintFlags));
+
+        let mut prov = provenance();
+        prov.origin_set = OriginSet::canonical(
+            (0..=MAX_FRAME_ORIGINS)
+                .map(|i| FrameOrigin::Tuple(format!("https://o{i}.example")))
+                .collect(),
+        );
+        assert_eq!(prov.validate(), Err(ProvenanceError::TooManyOrigins));
+
+        let mut prov = provenance();
+        prov.redacted_regions = (0..=MAX_REDACTED_REGIONS)
+            .map(|i| Rect {
+                x: (i % 20) as f32 * 40.0,
+                y: (i / 20) as f32 * 40.0,
+                width: 10.0,
+                height: 10.0,
+            })
+            .collect();
+        assert_eq!(prov.validate(), Err(ProvenanceError::TooManyRegions));
+    }
+
+    #[test]
+    fn provenance_oversized_viewport_and_area_overflow_refused() {
+        let mut prov = provenance();
+        prov.viewport_width = MAX_CAPTURE_VIEWPORT_DIM + 1;
+        assert_eq!(prov.validate(), Err(ProvenanceError::ViewportTooLarge));
+        let mut prov = provenance();
+        prov.viewport_height = u32::MAX;
+        assert_eq!(prov.validate(), Err(ProvenanceError::ViewportTooLarge));
+        // Canonical IPv6 origin validates.
+        let mut prov = provenance();
+        prov.primary_origin = FrameOrigin::Tuple("https://[::1]:8443".into());
+        prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+        assert_eq!(prov.validate(), Ok(()));
+        // Area arithmetic saturates instead of wrapping
+        // under the policy 50% gate.
+        let mut prov = provenance();
+        prov.redacted_regions = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f32::MAX,
+            height: f32::MAX,
+        }];
+        assert_eq!(prov.redacted_area_px(), u64::MAX);
+    }
+
+    #[test]
+    fn origin_explicit_default_port_rejected() {
+        // Dot #88 loop 2 P3-01: canonical serialization
+        // omits the default port, so the explicit
+        // spelling is refused; non-default ports and the
+        // other scheme's port stay valid.
+        for bad in [
+            "https://bank.example:443",
+            "http://bank.example:80",
+            "https://[::1]:443",
+            "http://[::1]:80",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(bad.into());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(
+                prov.validate(),
+                Err(ProvenanceError::MalformedOrigin),
+                "{bad}"
+            );
+        }
+        for good in [
+            "https://bank.example:8443",
+            "https://bank.example:80",
+            "http://bank.example:443",
+            "https://bank.example",
+        ] {
+            let mut prov = provenance();
+            prov.primary_origin = FrameOrigin::Tuple(good.into());
+            prov.origin_set = OriginSet::canonical(vec![prov.primary_origin.clone()]);
+            assert_eq!(prov.validate(), Ok(()), "{good}");
+        }
+    }
+
+    #[test]
+    fn origin_set_canonical_sorts_and_dedups() {
+        let set = OriginSet::canonical(vec![
+            FrameOrigin::Tuple("https://b.example".into()),
+            FrameOrigin::Opaque,
+            FrameOrigin::Tuple("https://a.example".into()),
+            FrameOrigin::Tuple("https://b.example".into()),
+        ]);
+        assert_eq!(
+            set.origins,
+            vec![
+                FrameOrigin::Tuple("https://a.example".into()),
+                FrameOrigin::Tuple("https://b.example".into()),
+                FrameOrigin::Opaque,
+            ]
+        );
+    }
 }

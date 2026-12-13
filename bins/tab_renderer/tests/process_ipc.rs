@@ -6587,7 +6587,7 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
         spawn_renderer_with_push("capture_png").await;
     let origin = format!("http://127.0.0.1:{http_port}");
     let mut session = SessionPolicy::default();
-    session.allowed_origins.insert(origin);
+    session.allowed_origins.insert(origin.clone());
     let mut policy = PolicyEngine::new(session);
     client
         .navigate(&mut policy, &page_url)
@@ -6599,15 +6599,37 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
         .capture_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
         .await
         .expect("capture png");
-    assert_eq!((first.width, first.height), (800, 600));
-    assert_eq!(first.epoch, snap.epoch);
-    assert!(first.png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG magic");
+    assert_eq!((first.capture.width, first.capture.height), (800, 600));
+    assert_eq!(first.capture.epoch, snap.epoch);
+    // ADR-0072 provenance: epoch pair matches the
+    // snapshot, the display:none secret flags as hidden
+    // (no painted geometry, so no redacted region), and
+    // the origin is the loopback page origin.
+    assert_eq!(first.provenance.dom_epoch, snap.epoch);
+    assert_eq!(first.provenance.layout_paint_epoch, snap.layout_epoch);
+    assert!(
+        first
+            .provenance
+            .taint_flags
+            .contains(ipc_proto::types::TaintFlags::HIDDEN_TEXT_SUPPRESSED),
+        "hidden secret flags: {:?}",
+        first.provenance.taint_flags.names()
+    );
+    assert!(first.provenance.redacted_regions.is_empty());
     assert_eq!(
-        first.sha256,
-        compositor::raster::sha256_hex(&first.png),
+        first.provenance.primary_origin.as_serialized(),
+        Some(origin.as_str())
+    );
+    assert!(
+        first.capture.png.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "PNG magic"
+    );
+    assert_eq!(
+        first.capture.sha256,
+        compositor::raster::sha256_hex(&first.capture.png),
         "sha256 covers the PNG bytes"
     );
-    let chunks = compositor::raster::png_chunk_types(&first.png);
+    let chunks = compositor::raster::png_chunk_types(&first.capture.png);
     for forbidden in ["tIME", "tEXt", "zTXt", "iTXt"] {
         assert!(
             !chunks.iter().any(|c| c == forbidden),
@@ -6619,7 +6641,14 @@ async fn capture_frame_png_deterministic_metadata_free_and_gated() {
         .capture_frame_png(&mut policy, snap.epochs(), 800, 600, 1.0)
         .await
         .expect("capture png again");
-    assert_eq!(first.png, second.png, "capture must be byte-identical");
+    assert_eq!(
+        first.capture.png, second.capture.png,
+        "capture must be byte-identical"
+    );
+    assert_eq!(
+        first.provenance, second.provenance,
+        "provenance must be identical across captures"
+    );
 
     // Stale epoch: denied by policy, never reaches renderer.
     let stale = client

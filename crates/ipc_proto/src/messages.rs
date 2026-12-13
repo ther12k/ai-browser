@@ -1,6 +1,6 @@
 use crate::types::{
-    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId, SemanticDiff,
-    ShmFrameDescriptor, SnapshotEpochs, TabId, TaintedText,
+    AgentNodeId, DomEpoch, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId,
+    SemanticDiff, ShmFrameDescriptor, SnapshotEpochs, TabId, TaintedText,
 };
 use serde::{Deserialize, Serialize};
 
@@ -168,7 +168,7 @@ pub enum RendererToShell {
         /// Maps badge index -> (AgentNodeId, viewport Rect) for multimodal grounding.
         som_boxes: Vec<(AgentNodeId, Rect)>,
     },
-    FramePngCapture(Result<CapturedFramePng, CaptureError>),
+    FramePngCapture(Result<ProvenancedCapture, CaptureError>),
     NetworkIdleReached {
         timed_out: bool,
         in_flight_requests: u32,
@@ -267,6 +267,11 @@ pub enum DiffError {
 }
 
 /// A deterministic PNG capture reply (PR #73).
+/// Shape is pinned by the append-only redteam suite,
+/// which builds it literally; provenance therefore rides
+/// beside it in [`ProvenancedCapture`] (the
+/// `ObservedSnapshot` pattern, ADR-0070/0072) instead of
+/// as a new field here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedFramePng {
     pub png: Vec<u8>,
@@ -276,6 +281,19 @@ pub struct CapturedFramePng {
     pub epoch: DomEpoch,
     /// SHA-256 hex of the PNG bytes.
     pub sha256: String,
+}
+
+/// A capture reply with its frame provenance (ADR-0072):
+/// the renderer computes both from the same layout tree
+/// (tainted regions redacted before rasterization), and
+/// `ai_bridge` policy-checks the provenance before the
+/// frame reaches any agent consumer. This is an IPC
+/// shape change: renderer and shell ship together, no
+/// mixed-version compatibility is promised.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProvenancedCapture {
+    pub capture: CapturedFramePng,
+    pub provenance: FrameProvenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +310,11 @@ pub enum CaptureError {
     },
     /// Viewport/scale outside the raster caps.
     ViewportOutOfBounds { width: u32, height: u32 },
+    /// Provenance would exceed its caps (origins or
+    /// redacted regions, ADR-0072): the capture is
+    /// refused whole, never truncated or partially
+    /// redacted.
+    ProvenanceCapExceeded { origins: usize, regions: usize },
     /// Raster/PNG failure inside the renderer.
     RasterFailed(String),
 }

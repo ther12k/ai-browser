@@ -8,11 +8,12 @@ use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, IpcEnvelope,
-    MouseButton, RendererToShell, ShellToRenderer,
+    MouseButton, ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
-    AgentNodeId, DomEpoch, LayoutPaintEpoch, ObservedSnapshot, Rect, RequestId, SemanticRole,
-    SnapshotEpochs, TabId, TaintedText,
+    AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
+    OriginSet, Rect, RequestId, SemanticRole, SnapshotEpochs, TabId, TaintedText,
+    MAX_FRAME_ORIGINS, MAX_REDACTED_REGIONS,
 };
 use js_runtime::{JsEngine, JsRuntime, SyntheticEvent};
 use layout::actionability::{check_actionability_epochs, Actionability};
@@ -145,6 +146,19 @@ enum HistoryMode {
 /// the renderer fetches).
 fn is_http_url(url: &str) -> bool {
     url::Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")) == Ok(true)
+}
+
+/// Frame provenance origin of a document URL (ADR-0072):
+/// tuple origin for http/https, explicit opaque for
+/// `about:blank` and anything unparseable. Mirrors
+/// `ai_bridge` policy's snapshot-origin computation.
+fn frame_origin_of(url: &str) -> FrameOrigin {
+    match url::Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            FrameOrigin::Tuple(parsed.origin().ascii_serialization())
+        }
+        _ => FrameOrigin::Opaque,
+    }
 }
 
 struct RendererState {
@@ -539,13 +553,20 @@ impl RendererState {
     /// rasterize with the CPU backend, encode metadata-free
     /// PNG. Stale epoch and out-of-cap viewports are
     /// rejected, never silently captured.
+    ///
+    /// ADR-0072: tainted regions are redacted with an
+    /// opaque fill as the last display ops, and the reply
+    /// carries frame provenance (epoch pair, origin set,
+    /// taint flags, redacted regions) computed from the
+    /// same layout tree. Over-cap provenance refuses the
+    /// capture whole.
     fn capture_frame_png(
         &self,
         expected: SnapshotEpochs,
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
-    ) -> Result<CapturedFramePng, CaptureError> {
+    ) -> Result<ProvenancedCapture, CaptureError> {
         if expected.dom != self.epoch {
             return Err(CaptureError::StaleEpoch {
                 expected: expected.dom,
@@ -571,7 +592,38 @@ impl RendererState {
         // The capture must show the same scroll state the
         // snapshot claims (PR5).
         tree.apply_container_scroll(&self.container_scroll);
-        let list = layout::display_list::build_display_list(&tree, viewport, self.scroll_offset);
+        tree.layout_epoch = self.layout_epoch;
+        let (list, taint_regions) = layout::display_list::build_display_list_with_redaction(
+            &tree,
+            viewport,
+            self.scroll_offset,
+        );
+        // Provenance caps fail closed before rasterizing:
+        // never a truncated origin set or a partially
+        // redacted frame. The renderer loads no
+        // subresources, so the origin set is exactly the
+        // document origin today; a future loader extends
+        // the set (and the cross-origin flag) here.
+        let primary_origin = frame_origin_of(&self.doc.url);
+        let origin_set = OriginSet::canonical(vec![primary_origin.clone()]);
+        if origin_set.origins.len() > MAX_FRAME_ORIGINS
+            || taint_regions.regions.len() > MAX_REDACTED_REGIONS
+        {
+            return Err(CaptureError::ProvenanceCapExceeded {
+                origins: origin_set.origins.len(),
+                regions: taint_regions.regions.len(),
+            });
+        }
+        let provenance = FrameProvenance {
+            dom_epoch: self.epoch,
+            layout_paint_epoch: self.layout_epoch,
+            primary_origin,
+            origin_set,
+            taint_flags: taint_regions.flags,
+            redacted_regions: taint_regions.regions,
+            viewport_width,
+            viewport_height,
+        };
         let mut backend = compositor::raster::CpuRasterBackend::new()
             .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
         let frame = compositor::raster::RasterBackend::rasterize(
@@ -594,12 +646,15 @@ impl RendererState {
         })?;
         let png = compositor::raster::encode_png(&frame)
             .map_err(|err| CaptureError::RasterFailed(err.to_string()))?;
-        Ok(CapturedFramePng {
-            sha256: compositor::raster::sha256_hex(&png),
-            png,
-            width: frame.width,
-            height: frame.height,
-            epoch: self.epoch,
+        Ok(ProvenancedCapture {
+            capture: CapturedFramePng {
+                sha256: compositor::raster::sha256_hex(&png),
+                png,
+                width: frame.width,
+                height: frame.height,
+                epoch: self.epoch,
+            },
+            provenance,
         })
     }
 
@@ -2284,6 +2339,81 @@ mod tests {
             .expect("scroll by succeeds");
         assert_eq!(outcome.new_epoch, observed.dom);
         assert_eq!(outcome.new_layout_epoch.0, observed.layout.0 + 1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_capture_provenance_region_follows_container_scroll() {
+        // ADR-0072 integration: capture after scrolling a
+        // container — the redacted region follows the
+        // painted (clipped) position, not document space,
+        // and provenance carries the epoch pair + origin.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "capture_provenance_scroll",
+            "<div style=\"width:300px;height:100px;overflow:auto\">\
+             <div style=\"height:80px\"></div>\
+             <div style=\"width:200px;height:60px;color:#ffffff;\
+             background-color:#ffffff\">Secret camo</div>\
+             <div style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let scroller = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.is_scroll_container())
+            .and_then(|b| b.agent_id)
+            .expect("scroller agent id");
+        state.container_scroll.insert(scroller, (0.0, 100.0));
+        state.commit_layout(false);
+        let captured = state
+            .capture_frame_png(state.epochs(), 800, 600, 1.0)
+            .expect("capture");
+        let provenance = &captured.provenance;
+        assert_eq!(provenance.dom_epoch, state.epoch);
+        assert_eq!(provenance.layout_paint_epoch, state.layout_epoch);
+        assert_eq!(
+            provenance.primary_origin.as_serialized(),
+            Some("https://example.test")
+        );
+        assert!(provenance
+            .taint_flags
+            .contains(ipc_proto::types::TaintFlags::CAMOUFLAGED_TEXT_SUPPRESSED));
+        assert_eq!(provenance.redacted_regions.len(), 1);
+        let region = provenance.redacted_regions[0];
+        assert_eq!((region.y, region.height), (0.0, 64.0), "{region:?}"); // 40px painted, 64px-row mask
+        assert_eq!(provenance.validate(), Ok(()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_capture_region_cap_refuses_whole_capture() {
+        // More separated tainted regions than the cap:
+        // explicit CaptureError, never partial redaction.
+        // Coarse 256x64 masks (loop 2) need 320x128
+        // pitch to stay separated past the region cap.
+        let mut html = String::from("<div style=\"display:flex;flex-wrap:wrap;width:3840px\">");
+        for i in 0..(MAX_REDACTED_REGIONS + 1) {
+            html.push_str(&format!(
+                "<div style=\"width:50px;height:20px;margin:0 270px 108px 0;font-size:8px;\
+                 color:#ffffff;background-color:#ffffff\">Secret {i}</div>"
+            ));
+        }
+        html.push_str("</div>");
+        let (state, _stream, shm_dir) = state_with_html("capture_region_cap", &html).await;
+        let result = state.capture_frame_png(state.epochs(), 4096, 3000, 0.25);
+        match result {
+            Err(CaptureError::ProvenanceCapExceeded { regions, .. }) => {
+                assert!(regions > MAX_REDACTED_REGIONS, "regions={regions}");
+            }
+            Err(other) => panic!("wrong capture error: {other:?}"),
+            Ok(captured) => panic!(
+                "over-cap regions must refuse the capture, got {} regions",
+                captured.provenance.redacted_regions.len()
+            ),
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }
