@@ -7,6 +7,10 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Trust boundaries and process custody locked (ADR-0095, closes #134):
+  keys, cookie jars and per-partition storage stay owner-side outside the
+  renderer, owner-mediated credential attachment is mandatory, and the
+  P0 proof matrix + G-REAL gate govern real-account access.
 - Measurement-only dense accessible-name p95 benchmark and parity test (#133),
   with no CI latency gate. `history.go(±1)` is deferred to a separate task.
 - Demand-gated page `location.assign()` and `location.href`: asynchronous
