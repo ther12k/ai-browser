@@ -19,7 +19,7 @@
     {
       "id": 2,
       "role": "TextInput { is_password: false }",
-      "name": "",
+      "name": "Display name",
       "x": 56.0,
       "y": 76.0,
       "width": 182.0,
@@ -37,7 +37,7 @@
     {
       "id": 4,
       "role": "TextInput { is_password: false }",
-      "name": "",
+      "name": "Locked field",
       "x": 56.0,
       "y": 131.0,
       "width": 182.0,
@@ -55,7 +55,7 @@
     {
       "id": 6,
       "role": "TextArea",
-      "name": "line one line two",
+      "name": "Note",
       "x": 56.0,
       "y": 185.0,
       "width": 182.0,
@@ -89,5 +89,5 @@
       "height": 19.0
     }
   ],
-  "snapshot": "1 Text \"Display name\" 56.0,56.0 460.0x20.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"\" 56.0,76.0 182.0x21.0 actionable=true occluded_by=-\n3 Text \"Locked field\" 56.0,111.0 460.0x20.0 actionable=false occluded_by=-\n4 TextInput { is_password: false } \"\" 56.0,131.0 182.0x20.0 actionable=true occluded_by=-\n5 Text \"Note\" 56.0,165.0 460.0x20.0 actionable=false occluded_by=-\n6 TextArea \"line one line two\" 56.0,185.0 182.0x56.0 actionable=true occluded_by=-\n7 Button \"Send note\" 56.0,255.0 82.0x21.0 actionable=true occluded_by=-\n8 Button \"Unavailable\" 143.0,255.0 92.0x21.0 actionable=false occluded_by=-\n9 Link \"Next page\" 56.0,290.0 77.0x19.0 actionable=true occluded_by=-"
+  "snapshot": "1 Text \"Display name\" 56.0,56.0 460.0x20.0 actionable=false occluded_by=-\n2 TextInput { is_password: false } \"Display name\" 56.0,76.0 182.0x21.0 actionable=true occluded_by=-\n3 Text \"Locked field\" 56.0,111.0 460.0x20.0 actionable=false occluded_by=-\n4 TextInput { is_password: false } \"Locked field\" 56.0,131.0 182.0x20.0 actionable=true occluded_by=-\n5 Text \"Note\" 56.0,165.0 460.0x20.0 actionable=false occluded_by=-\n6 TextArea \"Note\" 56.0,185.0 182.0x56.0 actionable=true occluded_by=-\n7 Button \"Send note\" 56.0,255.0 82.0x21.0 actionable=true occluded_by=-\n8 Button \"Unavailable\" 143.0,255.0 92.0x21.0 actionable=false occluded_by=-\n9 Link \"Next page\" 56.0,290.0 77.0x19.0 actionable=true occluded_by=-"
 }
