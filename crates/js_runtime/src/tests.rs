@@ -5512,6 +5512,33 @@ fn hashchange_handler_hash_set_queues_next_fragment_round() {
 }
 
 #[test]
+fn location_hash_encoded_equivalent_preserves_history_event_budget() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    let current = "http://127.0.0.1/app#hello%20world";
+    let next = "http://127.0.0.1/app#goodbye%20world";
+    js.set_history_snapshot(current, None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "window.onhashchange = function() {\
+           location.hash = 'hello world';\
+           var before = location.href + '|' + history.length;\
+           location.hash = 'goodbye world';\
+           location.hash = '#goodbye world';\
+           document.getElementById('out').setText(\
+             before + '|' + location.href + '|' + history.length);\
+         };",
+    )
+    .expect("register hashchange handler");
+    let report = js.dispatch_hashchange(&mut doc, "http://127.0.0.1/app", current);
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert!(report.requested_history_push[0].fragment);
+    assert_eq!(report.requested_history_push[0].url, next);
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), format!("{current}|2|{next}|3"));
+}
+
+#[test]
 fn history_back_forward_single_slot_no_sync_change() {
     use ipc_proto::messages::HistoryDirection;
     let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");

@@ -8962,7 +8962,7 @@ async fn serve_counting_page(
 /// hashchange, state preserved, zero server hits after
 /// the initial fetch, no modal.
 #[tokio::test]
-async fn hashchange_js_back_forward_same_document_no_fetch() {
+async fn hash_navigation_encoded_equivalent_preserves_entry_and_event_counts() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let origin = format!(
         "http://127.0.0.1:{}",
@@ -8973,6 +8973,7 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
         <h1 id=\"status\">Route one</h1>\
         <button id=\"push\" style=\"display:block;width:220px;height:36px\">Open route two</button>\
         <button id=\"hash\" style=\"display:block;width:220px;height:36px\">Set hash section</button>\
+        <button id=\"samehash\" style=\"display:block;width:220px;height:36px\">Repeat hash section</button>\
         <a href=\"#anchor\" style=\"display:block;width:220px;height:36px\">Hash anchor link</a>\
         <button id=\"jsback\" style=\"display:block;width:220px;height:36px\">JS back button</button>\
         <button id=\"jsforward\" style=\"display:block;width:220px;height:36px\">JS forward button</button>\
@@ -8984,7 +8985,12 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
           status.setText('Route two');\
         });\
         document.getElementById('hash').addEventListener('click', function() {\
-          location.hash = 'sec';\
+          location.hash = 'hello world';\
+        });\
+        document.getElementById('samehash').addEventListener('click', function() {\
+          var before = history.length;\
+          location.hash = 'hello world';\
+          status.setText('same length:' + (history.length === before) + '|' + log);\
         });\
         document.getElementById('jsback').addEventListener('click', function() {\
           history.back();\
@@ -9059,13 +9065,13 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
     let navigation_before = snap.navigation_id;
     let (snap, client, policy) = click(snap, client, policy, "Set hash section").await;
     assert!(
-        snap.url.ends_with("/route-two#sec"),
+        snap.url.ends_with("/route-two#hello%20world"),
         "hash url: {}",
         snap.url
     );
     assert_eq!(snap.navigation_id, navigation_before);
     assert!(
-        status_is(&snap, "hash:#sec:two|"),
+        status_is(&snap, "hash:#hello%20world:two|"),
         "hashchange fired with preserved state: {:?}",
         snap.nodes
     );
@@ -9074,6 +9080,16 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
         vec!["/app".to_string()],
         "hash set must not fetch"
     );
+
+    // The raw spelling serializes to the current URL: no entry or event.
+    let url_before = snap.url.clone();
+    let (snap, client, policy) = click(snap, client, policy, "Repeat hash section").await;
+    assert_eq!(snap.url, url_before);
+    assert_eq!(snap.navigation_id, navigation_before);
+    assert!(status_is(
+        &snap,
+        "same length:true|hash:#hello%20world:two|"
+    ));
 
     // Anchor click to a fragment: intercepted, no fetch.
     let (snap, client, policy) = click(snap, client, policy, "Hash anchor link").await;
@@ -9084,7 +9100,7 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
     );
     assert_eq!(snap.navigation_id, navigation_before);
     assert!(
-        status_is(&snap, "hash:#sec:two|hash:#anchor:two|"),
+        status_is(&snap, "hash:#hello%20world:two|hash:#anchor:two|"),
         "anchor hashchange: {:?}",
         snap.nodes
     );
@@ -9096,7 +9112,7 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
 
     // JS back(): async — the action snapshot still shows
     // #anchor; the owner pump traverses through the gate
-    // to #sec, popstate THEN hashchange, no fetch.
+    // to #hello%20world, popstate THEN hashchange, no fetch.
     let (snap, client, mut policy) = click(snap, client, policy, "JS back button").await;
     assert!(
         snap.url.ends_with("/route-two#anchor"),
@@ -9109,14 +9125,14 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
         .expect("pump page back")
         .expect("page back honoured same-document");
     assert!(
-        snap.url.ends_with("/route-two#sec"),
+        snap.url.ends_with("/route-two#hello%20world"),
         "pumped back: {}",
         snap.url
     );
     assert!(
         status_is(
             &snap,
-            "hash:#sec:two|hash:#anchor:two|pop:two|hash:#sec:two|"
+            "hash:#hello%20world:two|hash:#anchor:two|pop:two|hash:#hello%20world:two|"
         ),
         "popstate then hashchange: {:?}",
         snap.nodes
@@ -9129,7 +9145,7 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
 
     // JS forward() returns to #anchor the same way.
     let (snap, client, mut policy) = click(snap, client, policy, "JS forward button").await;
-    assert!(snap.url.ends_with("/route-two#sec"));
+    assert!(snap.url.ends_with("/route-two#hello%20world"));
     let snap = client
         .pump_page_history_traversals(&mut policy)
         .await
@@ -9149,7 +9165,7 @@ async fn hashchange_js_back_forward_same_document_no_fetch() {
     // Agent traversal over the same entries still works
     // and also fetches nothing.
     let snap = client.go_back(&mut policy).await.expect("agent back");
-    assert!(snap.url.ends_with("/route-two#sec"));
+    assert!(snap.url.ends_with("/route-two#hello%20world"));
     let snap = client.go_forward(&mut policy).await.expect("agent forward");
     assert!(snap.url.ends_with("/route-two#anchor"));
     assert_eq!(hits(&seen), vec!["/app".to_string()]);
