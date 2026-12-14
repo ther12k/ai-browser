@@ -14,7 +14,9 @@ name to the agent and bound approval to another, and
 placeholder-named fields diverged the same way.
 Keyboard support (ADR-0081) had Tab/Shift+Tab/Enter/
 Escape only: no Space activation, the standard key
-for buttons, checkboxes, radios, and native selects.
+for buttons, checkboxes, and radios; on a select,
+Space cycling is this tool's deterministic substitute
+for a native dropdown, not native select parity.
 
 ## Decision
 
