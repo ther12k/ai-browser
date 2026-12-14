@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Renderer OS sandbox S1 (ADR-0096, closes #136): Landlock filesystem
+  and TCP-connect confinement plus seccomp denylist, applied before
+  the Tokio runtime and fail-closed on unsupported configurations.
+  Spawn sites scrub the renderer environment; custody stays
+  owner-side and direct non-credential fetch is a scoped exception
+  pending owner-proxied credential handling in #141.
 - Enforce Rust dependency policy in CI with cargo-deny and RustSec audit,
   including weekly scans, expiring advisory exceptions, and documented
   dependency and lockfile review (#140). Disable unused postcard default
