@@ -109,7 +109,7 @@ pub const MAX_JS_STACK_SIZE: usize = 1024 * 10;
 /// over IPC.
 pub const MAX_HISTORY_STATE_BYTES: usize = 64 * 1024;
 /// Max serialized push/replace URL length (ADR-0088).
-pub const MAX_HISTORY_URL_BYTES: usize = 8192;
+pub use ipc_proto::messages::MAX_HISTORY_URL_BYTES;
 /// Max session-history entries (ADR-0088); the host evicts
 /// the oldest non-current entries past the cap.
 pub const MAX_HISTORY_ENTRIES: usize = 100;
@@ -253,11 +253,33 @@ pub struct EventDispatchReport {
     /// queued during this dispatch (ADR-0091):
     /// direction only, single pending slot. The host
     /// drains the authoritative slot via
-    /// `take_pending_traversal` after the commit and
+    /// `take_pending_page_request` after the commit and
     /// the shell policy-gates the peeked target; this
     /// copy exists so dispatch callers/tests can see
     /// what was asked. Never a synchronous cursor move.
     pub requested_traversal: Option<ipc_proto::messages::HistoryDirection>,
+    /// `location.assign` or `location.href` won the shared pending slot.
+    pub requested_page_navigation: Option<PageNavigationRequest>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PageNavigationRequest {
+    pub kind: ipc_proto::messages::PageNavigationKind,
+    pub url: String,
+}
+
+impl std::fmt::Debug for PageNavigationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageNavigationRequest")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingPageRequest {
+    Traversal(ipc_proto::messages::HistoryDirection),
+    Navigation(PageNavigationRequest),
 }
 
 /// The host-facing JavaScript engine surface.
@@ -299,9 +321,8 @@ pub trait JsEngine {
     /// Drain queued push/replace/fragment requests
     /// (ADR-0088/0091).
     fn take_history_requests(&mut self) -> Vec<HistoryPushRequest>;
-    /// Drain the queued page-initiated traversal
-    /// direction (ADR-0091), if any.
-    fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection>;
+    /// Drain the single queued page request, if any.
+    fn take_pending_page_request(&mut self) -> Option<PendingPageRequest>;
     /// Dispatch `popstate` after a same-document
     /// traversal commit, then `hashchange` when the
     /// fragment changed (ADR-0088/0091).
@@ -360,8 +381,8 @@ impl JsEngine for JsRuntime {
         JsRuntime::take_history_requests(self)
     }
 
-    fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection> {
-        JsRuntime::take_pending_traversal(self)
+    fn take_pending_page_request(&mut self) -> Option<PendingPageRequest> {
+        JsRuntime::take_pending_page_request(self)
     }
 
     fn dispatch_popstate(
@@ -427,7 +448,7 @@ impl JsRuntime {
             window_onpopstate: RefCell::new(None),
             window_onhashchange: RefCell::new(None),
             history_event_budget: Cell::new(None),
-            pending_traversal: Cell::new(None),
+            pending_page_request: RefCell::new(None),
             json_object: RefCell::new(None),
             json_stringify: RefCell::new(None),
             json_parse: RefCell::new(None),
@@ -555,7 +576,7 @@ impl JsRuntime {
         self.bridge.pending_history.borrow_mut().clear();
         // A traversal queued by the leaving document must
         // never fire against the next one (ADR-0091).
-        self.bridge.pending_traversal.set(None);
+        self.bridge.pending_page_request.take();
         *self.bridge.history_url.borrow_mut() = None;
         *self.bridge.history_state.borrow_mut() = None;
         self.bridge.history_event_budget.set(None);
@@ -1137,7 +1158,7 @@ impl JsRuntime {
         let _ = self.drain_microtasks()?;
         report.requested_history_push =
             self.bridge.pending_history.borrow()[pending_before..].to_vec();
-        report.requested_traversal = self.bridge.pending_traversal.get();
+        self.report_pending_page_request(&mut report);
         report.default_prevented = self.bridge.default_prevented.get();
         Ok(report)
     }

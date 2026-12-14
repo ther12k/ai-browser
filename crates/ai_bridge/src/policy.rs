@@ -1,4 +1,7 @@
-use ipc_proto::messages::{AgentAction, KeyboardKey, NavigationGate};
+use ipc_proto::messages::{
+    valid_page_navigation_target, AgentAction, KeyboardKey, NavigationGate, PageNavigationKind,
+    MAX_HISTORY_URL_BYTES,
+};
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, ObservedSnapshot,
     ProvenanceError, SemanticNode, SemanticRole, SemanticSnapshot, SnapshotEpochs, TaintedText,
@@ -109,6 +112,10 @@ pub enum PolicyViolation {
     /// No URL rides the error.
     #[error("history target URL must not carry userinfo")]
     UserinfoInHistoryTarget,
+    #[error("invalid or over-cap page navigation URL")]
+    InvalidPageNavigationUrl,
+    #[error("page navigation target URL must not carry userinfo")]
+    UserinfoInPageNavigationTarget,
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
     /// `TypeText` into a readonly input/textarea
@@ -593,6 +600,83 @@ impl PolicyEngine {
             ),
             reasons,
         )
+    }
+
+    /// Page location requests cannot consume grants or solicit confirmation.
+    /// Dispatch treats a confirmation-required result as a silent denial.
+    pub fn evaluate_page_navigation(
+        &mut self,
+        kind: PageNavigationKind,
+        target: &str,
+        expected: SnapshotEpochs,
+        observed: &ObservedSnapshot,
+    ) -> PolicyDecision {
+        let live = observed.epochs();
+        let deny = PolicyDecision::HardDeny;
+        if expected.dom != live.dom {
+            return deny(PolicyViolation::StaleSnapshotEpoch {
+                action: expected.dom.0,
+                latest: live.dom.0,
+            });
+        }
+        if expected.layout != live.layout {
+            return deny(PolicyViolation::StaleLayoutPaintEpoch {
+                action: expected.layout.0,
+                latest: live.layout.0,
+            });
+        }
+        if !observed.content_valid {
+            return deny(PolicyViolation::SnapshotContentInvalidated {
+                dom: live.dom.0,
+                layout: live.layout.0,
+            });
+        }
+        if self.actions_this_turn >= self.policy.max_actions_per_turn {
+            return deny(PolicyViolation::ActionBudgetExceeded(
+                self.policy.max_actions_per_turn,
+            ));
+        }
+        let Some(base) = Url::parse(&observed.snapshot.url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+        else {
+            return deny(PolicyViolation::InvalidPageNavigationUrl);
+        };
+        if target.len() > MAX_HISTORY_URL_BYTES {
+            return deny(PolicyViolation::InvalidPageNavigationUrl);
+        }
+        let Ok(target) = Url::parse(target) else {
+            return deny(PolicyViolation::InvalidPageNavigationUrl);
+        };
+        if !target.username().is_empty() || target.password().is_some() {
+            return deny(PolicyViolation::UserinfoInPageNavigationTarget);
+        }
+        if !valid_page_navigation_target(&target) {
+            return deny(PolicyViolation::InvalidPageNavigationUrl);
+        }
+        let mut reasons = Vec::new();
+        if let Some(violation) = self.destination_gate(
+            &target,
+            Some(&base.origin().ascii_serialization()),
+            &mut reasons,
+        ) {
+            return deny(violation);
+        }
+        if reasons.is_empty() {
+            self.actions_this_turn += 1;
+            PolicyDecision::AutoAllow
+        } else {
+            PolicyDecision::RequireConfirmation(ApprovalRequest {
+                approval_key: ApprovalKey {
+                    epoch: live.dom,
+                    layout_epoch: live.layout,
+                    target_node: None,
+                    action_kind: kind.action_kind(),
+                },
+                summary: "Page navigation".into(),
+                reasons,
+            })
+        }
     }
 
     /// Legacy DOM-epoch-only evaluation (the append-only

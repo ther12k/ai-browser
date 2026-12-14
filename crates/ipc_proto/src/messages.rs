@@ -184,6 +184,41 @@ pub enum ShellToRenderer {
         /// Enter): hops re-validated per ADR-0084.
         gate: NavigationGate,
     },
+    /// Policy-approved page navigation, bound to the originating commit.
+    PageNavigate {
+        url: String,
+        kind: PageNavigationKind,
+        expected_navigation: NavigationId,
+        expected_epoch: DomEpoch,
+        expected_layout_epoch: LayoutPaintEpoch,
+        gate: NavigationGate,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageNavigationKind {
+    Assign,
+    Href,
+}
+
+impl PageNavigationKind {
+    pub fn action_kind(self) -> &'static str {
+        match self {
+            Self::Assign => "page_location_assign",
+            Self::Href => "page_location_href",
+        }
+    }
+}
+
+/// Shared cap for session-history and page navigation URLs.
+pub const MAX_HISTORY_URL_BYTES: usize = 8192;
+
+/// Structural validation only; this does not authorize a network request.
+pub fn valid_page_navigation_target(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.as_str().len() <= MAX_HISTORY_URL_BYTES
 }
 
 /// Session-history traversal direction (ADR-0082).
@@ -431,6 +466,14 @@ pub enum RendererToShell {
     /// renderer-local cursor move.
     PageHistoryTraversalRequested {
         direction: HistoryDirection,
+        navigation_id: NavigationId,
+        epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
+    },
+    /// Unsolicited page-authored destination; not permission to fetch.
+    PageNavigationRequested {
+        url: String,
+        kind: PageNavigationKind,
         navigation_id: NavigationId,
         epoch: DomEpoch,
         layout_epoch: LayoutPaintEpoch,

@@ -2,7 +2,7 @@
 //! ADR-0088/0091): `pushState` / `replaceState` / `state` /
 //! `length`, async page-initiated `back()` / `forward()`
 //! (direction-only queue; the shell policy-gates the target),
-//! a `location` snapshot whose only writable part is `hash`,
+//! live `location` accessors, async `assign` / `href` (ADR-0094),
 //! `window` popstate/hashchange listeners, and the
 //! pending-request queue the host (`tab_renderer`) drains
 //! and re-validates before committing an entry.
@@ -15,10 +15,9 @@
 //! State is a bounded JSON string (structured-clone subset:
 //! JSON-serializable values only); it is never logged here and
 //! never rides a snapshot or IPC message. There is no
-//! `location.assign` / `replace` / `reload`, no `href`
-//! setter, and no `history.go()` (residuals, ADR-0091):
-//! page JS can only ask for a same-document fragment entry
-//! or queue a traversal direction for the shell to gate.
+//! `location.replace` / `reload`, bare assignment, or `history.go()`.
+//! Assign/href share a first-wins slot with back/forward; only
+//! the shell can authorize the page-authored destination.
 
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyKey};
@@ -26,11 +25,13 @@ use boa_engine::{
     js_string, Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
 };
 
+use ipc_proto::messages::{valid_page_navigation_target, PageNavigationKind};
+
 use crate::bridge::{DocBindingGuard, HostBridge};
 use crate::element::arg_string;
 use crate::{
-    EventDispatchReport, HistoryPushRequest, JsRuntime, MAX_HISTORY_REQUESTS,
-    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_LISTENERS,
+    EventDispatchReport, HistoryPushRequest, JsRuntime, PageNavigationRequest, PendingPageRequest,
+    MAX_HISTORY_REQUESTS, MAX_HISTORY_STATE_BYTES, MAX_HISTORY_URL_BYTES, MAX_LISTENERS,
 };
 
 /// DOMException-like throw: Boa has no `DOMException`, so the
@@ -320,8 +321,7 @@ fn queue_history_request(
     bridge.mutated.set(true);
 }
 
-/// `location.hash = value` (ADR-0091): the one writable
-/// part of `location`. A different fragment queues a
+/// `location.hash = value` (ADR-0091): a different fragment queues a
 /// fragment-only same-document entry (state preserved
 /// host-side) and the host dispatches `hashchange`
 /// after committing it; the same fragment value is a
@@ -404,9 +404,53 @@ fn queue_traversal(
     bridge: &HostBridge,
     direction: ipc_proto::messages::HistoryDirection,
 ) -> JsResult<JsValue> {
-    if bridge.pending_traversal.get().is_none() {
-        bridge.pending_traversal.set(Some(direction));
+    queue_page_request(bridge, PendingPageRequest::Traversal(direction));
+    Ok(JsValue::undefined())
+}
+
+fn queue_page_request(bridge: &HostBridge, request: PendingPageRequest) {
+    let mut pending = bridge.pending_page_request.borrow_mut();
+    if pending.is_none() {
+        *pending = Some(request);
     }
+}
+
+fn queue_location_navigation(
+    bridge: &HostBridge,
+    kind: PageNavigationKind,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    fn http_base(bridge: &HostBridge) -> JsResult<url::Url> {
+        current_url(bridge)
+            .and_then(|url| url::Url::parse(&url).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or_else(|| security_error("location navigation requires an http(s) document"))
+    }
+    if kind == PageNavigationKind::Assign && args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("location.assign requires a URL")
+            .into());
+    }
+    http_base(bridge)?;
+    let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let raw = value.to_string(ctx)?.to_std_string_lossy();
+    // ToString may have moved the URL or won the pending slot itself.
+    let target = http_base(bridge)?
+        .join(&raw)
+        .map_err(|_| JsNativeError::syntax().with_message("invalid location URL"))?;
+    if !valid_page_navigation_target(&target) {
+        return Err(security_error(
+            "location target must be a bounded http(s) URL without userinfo",
+        ));
+    }
+    queue_page_request(
+        bridge,
+        PendingPageRequest::Navigation(PageNavigationRequest {
+            kind,
+            url: target.into(),
+        }),
+    );
     Ok(JsValue::undefined())
 }
 
@@ -500,12 +544,8 @@ pub(crate) fn build_history_object(context: &mut Context, bridge: *const HostBri
     init.build()
 }
 
-/// `window.location` snapshot accessors, live against
-/// the bridge URL. The only writable part is `hash`
-/// (ADR-0091, fragment-only same-document entry +
-/// `hashchange`); there is deliberately no `href`
-/// setter and no `assign`/`replace`/`reload`, so page
-/// JS still cannot navigate by writing `location`.
+/// Live `window.location` accessors. Hash is same-document;
+/// assign/href queue a request for the shell, never navigate inline.
 pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
     fn part(
         context: &mut Context,
@@ -566,9 +606,33 @@ pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBr
     .length(1)
     .constructor(false)
     .build();
+    let set_href = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let bridge = unsafe { &*bridge };
+            queue_location_navigation(bridge, PageNavigationKind::Href, args, ctx)
+        }),
+    )
+    .name(js_string!("set href"))
+    .length(1)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
+    init.accessor(
+        js_string!("href"),
+        Some(href),
+        Some(set_href),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let bridge = unsafe { &*bridge };
+            queue_location_navigation(bridge, PageNavigationKind::Assign, args, ctx)
+        }),
+        js_string!("assign"),
+        1,
+    );
     for (name, get) in [
-        ("href", href),
         ("origin", origin),
         ("protocol", protocol),
         ("host", host),
@@ -799,14 +863,21 @@ impl JsRuntime {
         std::mem::take(&mut *self.bridge.pending_history.borrow_mut())
     }
 
-    /// Drain the queued page-initiated traversal
-    /// direction (`history.back()` / `forward()`,
-    /// ADR-0091), if any. The host emits it to the
-    /// shell after the current commit; the shell
-    /// policy-gates the peeked target before any
-    /// cursor move. Direction only — no URL or state.
-    pub fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection> {
-        self.bridge.pending_traversal.take()
+    /// Drain the shared first-wins page request slot after commit.
+    pub fn take_pending_page_request(&mut self) -> Option<PendingPageRequest> {
+        self.bridge.pending_page_request.take()
+    }
+
+    pub(crate) fn report_pending_page_request(&self, report: &mut EventDispatchReport) {
+        match self.bridge.pending_page_request.borrow().as_ref() {
+            Some(PendingPageRequest::Traversal(direction)) => {
+                report.requested_traversal = Some(*direction)
+            }
+            Some(PendingPageRequest::Navigation(request)) => {
+                report.requested_page_navigation = Some(request.clone())
+            }
+            None => {}
+        }
     }
 
     /// Dispatch `popstate` to window listeners after a
@@ -842,7 +913,7 @@ impl JsRuntime {
         self.bridge.history_event_budget.set(None);
         report.requested_history_push =
             self.bridge.pending_history.borrow()[pending_before..].to_vec();
-        report.requested_traversal = self.bridge.pending_traversal.get();
+        self.report_pending_page_request(&mut report);
         report.default_prevented = self.bridge.default_prevented.get();
         report
     }
@@ -874,7 +945,7 @@ impl JsRuntime {
         self.bridge.history_event_budget.set(None);
         report.requested_history_push =
             self.bridge.pending_history.borrow()[pending_before..].to_vec();
-        report.requested_traversal = self.bridge.pending_traversal.get();
+        self.report_pending_page_request(&mut report);
         report.default_prevented = self.bridge.default_prevented.get();
         report
     }

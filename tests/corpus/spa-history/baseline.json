@@ -1,13 +1,13 @@
 {
   "fixture": "spa-history",
-  "steps_total": 22,
-  "steps_passed": 22,
-  "actions": 11,
+  "steps_total": 28,
+  "steps_passed": 28,
+  "actions": 14,
   "epoch_start": 2,
-  "epoch_end": 14,
-  "initial_frame_sha256": "f97390d6dd5dac5190236f22e7975f36c7964b8445d6720dac7a4a3fd349fc8a",
-  "frame_sha256": "671b8d54bc4fc6efc1201a5dc5981943c0cd732c2fd1a99017b513a5c3114f27",
-  "initial_to_final_png_change_percent": 34.7094,
+  "epoch_end": 19,
+  "initial_frame_sha256": "13459ae9cb1a071f3f6d2885ae54c0c18b3205daaa065077d77f750410c17ea4",
+  "frame_sha256": "042e69398604f4ba500de39693fafa4e4a5d7214708f4bebc1c93134637badf6",
+  "initial_to_final_png_change_percent": 34.8467,
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "taint_flags": [],
@@ -32,7 +32,7 @@
     },
     {
       "role": "text",
-      "name": "Fictional hash #section-anchor",
+      "name": "Fictional route one",
       "x": 62.0,
       "y": 19.0,
       "width": 520.0,
@@ -40,49 +40,65 @@
     },
     {
       "role": "button",
-      "name": "Open fictional route two",
+      "name": "Try fictional partner navigation",
       "x": 62.0,
       "y": 44.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional second page",
+      "x": 62.0,
+      "y": 86.0,
+      "width": 320.0,
+      "height": 36.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional route two",
+      "x": 62.0,
+      "y": 128.0,
+      "width": 320.0,
+      "height": 36.0
     },
     {
       "role": "button",
       "name": "Replace fictional route",
       "x": 62.0,
-      "y": 90.0,
+      "y": 170.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     },
     {
       "role": "button",
       "name": "Try fictional cross origin",
       "x": 62.0,
-      "y": 136.0,
+      "y": 212.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     },
     {
       "role": "button",
       "name": "Try fictional oversized state",
       "x": 62.0,
-      "y": 182.0,
+      "y": 254.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     },
     {
       "role": "button",
       "name": "Set fictional hash",
       "x": 62.0,
-      "y": 228.0,
+      "y": 296.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     },
     {
       "role": "link",
       "name": "Fictional hash anchor",
       "x": 62.0,
-      "y": 274.0,
+      "y": 338.0,
       "width": 320.0,
       "height": 40.0
     },
@@ -90,17 +106,17 @@
       "role": "button",
       "name": "Fictional JS back",
       "x": 62.0,
-      "y": 320.0,
+      "y": 384.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     },
     {
       "role": "button",
       "name": "Fictional JS forward",
       "x": 62.0,
-      "y": 366.0,
+      "y": 426.0,
       "width": 320.0,
-      "height": 40.0
+      "height": 36.0
     }
   ]
 }

@@ -1200,7 +1200,7 @@ async fn run_ipc_bridge(
         let human_client = Arc::clone(&client);
         let human_proxy = proxy.clone();
         tokio::spawn(async move {
-            // GUI human browsing owns policy for page-initiated traversal.
+            // GUI human browsing owns policy for page requests.
             // The pump keeps the same-document PeekHistory binding, denies
             // RequireConfirmation, and caps chains (no fetch or modal).
             let mut policy = PolicyEngine::new(SessionPolicy::default());
@@ -1233,7 +1233,7 @@ async fn run_ipc_bridge(
                     continue;
                 }
                 // Human sends are fire-and-forget. The snapshot reply is
-                // ordered after input processing and the traversal push;
+                // ordered after input processing and the page request push;
                 // without this barrier the pump can see an empty queue.
                 if let Err(err) = human_client.snapshot(false).await {
                     tracing::warn!("human input synchronization failed: {err}");

@@ -1297,9 +1297,9 @@ fn sanitize_text(
         }
         // Dynamic network/navigation APIs: a fixture page
         // is static fictional content plus small state
-        // scripts. Anything that can construct a URL at
-        // runtime refuses here, and the renderer network
-        // guard refuses it again at fetch time.
+        // scripts. ADR-0094 allows location.assign/href: the
+        // external URL scan still applies, and the restricted-origin
+        // policy pump plus renderer redirect gate enforce at runtime.
         for banned in [
             "fetch(",
             "xmlhttprequest",
@@ -1308,9 +1308,8 @@ fn sanitize_text(
             "eval(",
             "new function",
             "location=",
-            "location.href",
-            "location.assign",
             "location.replace",
+            "location.reload",
             "window.open",
             "document.write",
             "import(",
@@ -2889,7 +2888,7 @@ async fn execute_fixture(
     if let Err(reason) = verify_snapshot_viewport(&initial_snapshot, task) {
         return FixtureScorecard::failed(name, steps_total, format!("{name}: {reason}"));
     }
-    // Page-initiated traversal queued by an inline
+    // Page request queued by an inline
     // script during the start navigation (ADR-0091)
     // pumps through policy before the initial frame,
     // like any other owner drain point.
@@ -2897,11 +2896,11 @@ async fn execute_fixture(
         Ok(Some(pumped)) => pumped,
         Ok(None) => initial_snapshot,
         Err(_) => {
-            debug_log("initial page traversal pump failed");
+            debug_log("initial page request pump failed");
             return FixtureScorecard::failed(
                 name,
                 steps_total,
-                format!("{name}: initial page traversal pump failed"),
+                format!("{name}: initial page request pump failed"),
             );
         }
     };
@@ -2944,7 +2943,7 @@ async fn execute_fixture(
             &mut actions,
         )
         .await;
-        // Drain page-initiated traversals the step
+        // Drain page requests the step
         // queued (ADR-0091: JS back/forward) after the
         // action and before the next observe, through
         // the same policy gate. A pump transport failure
@@ -2954,7 +2953,7 @@ async fn execute_fixture(
         let outcome = match outcome {
             Ok(()) => match client.pump_page_history_traversals(policy).await {
                 Ok(_) => Ok(()),
-                Err(_) => Err("page traversal pump failed".to_string()),
+                Err(_) => Err("page request pump failed".to_string()),
             },
             Err(reason) => Err(reason),
         };
@@ -4267,13 +4266,15 @@ mod tests {
             "<p>Fictional</p><script>var u='\\x68ttps://example.com/';</script>",
             "<p>Fictional</p><script>var u='htt'+'ps://example.com/';</script>",
             "<p>Fictional</p><a href=\"http://127.0.0.1@example.com/\">x</a>",
+            "<p>Fictional</p><script>location.assign('https://example.com/');</script>",
         ] {
             let rules = sanitize_one("x/page.html", "html", page);
             assert!(rules.contains(&"external_url"), "{page}: {rules:?}");
         }
         for page in [
             "<p>Fictional</p><script>fetch('/local.html');</script>",
-            "<p>Fictional</p><script>location.href = 'local.html';</script>",
+            "<p>Fictional</p><script>location.replace('local.html');</script>",
+            "<p>Fictional</p><script>location = 'local.html';</script>",
             "<p>Fictional</p><script>window.open('local.html');</script>",
             "<p>Fictional</p><meta http-equiv=\"refresh\" content=\"0;url=local.html\">",
             "<p>Fictional</p><form action=\"http://127.0.0.1:9/submit\"></form>",
@@ -4282,6 +4283,15 @@ mod tests {
             assert!(
                 rules.contains(&"dynamic_network_api") || rules.contains(&"subresource_reference"),
                 "{page}: {rules:?}"
+            );
+        }
+        for page in [
+            "<p>Fictional</p><script>location.assign('local.html');</script>",
+            "<p>Fictional</p><script>location.href = 'local.html';</script>",
+        ] {
+            assert!(
+                sanitize_one("x/page.html", "html", page).is_empty(),
+                "{page}"
             );
         }
         // Loopback spelling validation: userinfo, bad

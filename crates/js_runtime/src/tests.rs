@@ -5084,7 +5084,7 @@ fn history_oversized_and_non_serializable_state_throw() {
 }
 
 #[test]
-fn history_state_is_a_clone_and_location_is_read_only() {
+fn history_state_is_a_clone_and_location_navigation_is_async() {
     let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.set_history_snapshot("https://example.test/start", None, 1, 0);
@@ -5103,7 +5103,7 @@ fn history_state_is_a_clone_and_location_is_read_only() {
     let out = doc.get_element_by_id("out").expect("out node");
     assert_eq!(
         doc.inner_text(out),
-        "a|undefined|undefined|function|function|undefined|/a"
+        "a|function|undefined|function|function|undefined|/a"
     );
 }
 
@@ -5530,11 +5530,17 @@ fn history_back_forward_single_slot_no_sync_change() {
         "/two|3|undefined",
         "no synchronous cursor/URL change; no go()"
     );
-    assert_eq!(js.take_pending_traversal(), Some(HistoryDirection::Back));
-    assert_eq!(js.take_pending_traversal(), None, "single pending slot");
+    assert_eq!(
+        js.take_pending_page_request(),
+        Some(PendingPageRequest::Traversal(HistoryDirection::Back))
+    );
+    assert_eq!(js.take_pending_page_request(), None, "single pending slot");
     js.eval_script(&mut doc, "history.forward();")
         .expect("forward script");
-    assert_eq!(js.take_pending_traversal(), Some(HistoryDirection::Forward));
+    assert_eq!(
+        js.take_pending_page_request(),
+        Some(PendingPageRequest::Traversal(HistoryDirection::Forward))
+    );
     assert!(js.take_history_requests().is_empty());
 }
 
@@ -5551,7 +5557,7 @@ fn reset_for_navigation_clears_traversal_onhashchange_and_budget() {
     )
     .expect("pre-reset script");
     js.reset_for_navigation();
-    assert_eq!(js.take_pending_traversal(), None);
+    assert_eq!(js.take_pending_page_request(), None);
     let report = js.dispatch_hashchange(
         &mut doc,
         "https://example.test/app",
@@ -5565,4 +5571,86 @@ fn reset_for_navigation_clears_traversal_onhashchange_and_budget() {
     .expect("post-reset script");
     let out = doc.get_element_by_id("out").expect("out node");
     assert_eq!(doc.inner_text(out), "undefined|null");
+}
+
+#[test]
+fn location_navigation_resolution_and_single_slot() {
+    use ipc_proto::messages::{HistoryDirection, PageNavigationKind::*};
+    let mut doc = doc_with("<p>Fictional</p>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("http://127.0.0.1:8/start", None, 2, 1);
+    for (script, kind, target) in [
+        ("if (location.assign('next') !== undefined) throw Error(); location.assign('ignored'); history.back(); if (location.pathname !== '/start' || history.length !== 2) throw Error();", Assign, "http://127.0.0.1:8/next"),
+        ("location.href = 'http://127.0.0.1:9/absolute';", Href, "http://127.0.0.1:9/absolute"),
+        ("location.assign(null);", Assign, "http://127.0.0.1:8/null"),
+        ("location.href = undefined;", Href, "http://127.0.0.1:8/undefined"),
+        ("location.assign({toString() { history.pushState(null, '', '/dir/'); return 'land'; }});", Assign, "http://127.0.0.1:8/dir/land"),
+    ] {
+        js.eval_script(&mut doc, script).unwrap();
+        assert_eq!(js.take_pending_page_request(), Some(PendingPageRequest::Navigation(PageNavigationRequest { kind, url: target.into() })));
+        assert_eq!(js.take_pending_page_request(), None);
+    }
+    for script in [
+        "history.back(); location.assign('ignored');",
+        "location.assign({toString() { history.back(); return 'ignored'; }});",
+    ] {
+        js.eval_script(&mut doc, script).unwrap();
+        assert_eq!(
+            js.take_pending_page_request(),
+            Some(PendingPageRequest::Traversal(HistoryDirection::Back))
+        );
+    }
+    js.eval_script(&mut doc, "location.assign('queued'); if (typeof location.replace !== 'undefined' || typeof location.reload !== 'undefined') throw Error();").unwrap();
+    js.reset_for_navigation();
+    assert_eq!(js.take_pending_page_request(), None);
+}
+
+#[test]
+fn location_navigation_event_report_is_distinct_from_default_navigation() {
+    use ipc_proto::messages::PageNavigationKind;
+    let mut doc = doc_with("<button id='go'>Go</button>");
+    let target = doc
+        .get_element_by_id("go")
+        .and_then(|id| doc.get(id).agent_id)
+        .unwrap();
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("http://127.0.0.1:8/start", None, 1, 0);
+    js.eval_script(&mut doc, "document.getElementById('go').addEventListener('click', function() { location.href = '/next'; });").unwrap();
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .unwrap();
+    assert!(report.requested_navigation.is_none());
+    assert!(report.requested_traversal.is_none());
+    let request = PageNavigationRequest {
+        kind: PageNavigationKind::Href,
+        url: "http://127.0.0.1:8/next".into(),
+    };
+    assert_eq!(report.requested_page_navigation, Some(request.clone()));
+    assert_eq!(
+        js.take_pending_page_request(),
+        Some(PendingPageRequest::Navigation(request))
+    );
+}
+
+#[test]
+fn location_navigation_validation_and_opaque_origin_fast_fail() {
+    let mut doc = doc_with("<p>Fictional</p>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("http://127.0.0.1:8/start", None, 1, 0);
+    for script in [
+        "location.assign()",
+        "location.assign('javascript:1')",
+        "location.href = 'data:,x'",
+        "location.assign('file:///x')",
+        "location.assign('about:blank')",
+        "location.assign('http://user@127.0.0.1/')",
+        "location.href = 'http://['",
+        "location.assign('x'.repeat(8192))",
+    ] {
+        assert!(js.eval_script(&mut doc, script).is_err(), "{script}");
+        assert_eq!(js.take_pending_page_request(), None);
+    }
+    js.set_history_snapshot("about:blank", None, 1, 0);
+    js.eval_script(&mut doc, "var called = false; try { location.assign({toString() { called = true; return 'next'; }}); } catch(e) { if (!String(e).includes('SecurityError')) throw e; } if (called) throw Error();").unwrap();
+    assert_eq!(js.take_pending_page_request(), None);
 }
