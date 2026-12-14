@@ -52,6 +52,21 @@ move to a release section when merged via PR.
   fixture (14 fixtures).
 
 ### Fixed
+- Explicit navigation-failure outcome (ADR-0089,
+  closes #122): `ActionOutcome.triggered_navigation:
+  bool` becomes tri-state `navigation:
+  NotTriggered | Committed | Failed`. A click, Enter
+  activation, or form submission whose destination
+  fetch fails (or a redirect hop / gate refuses, or
+  the over-cap POST backstop refuses) now reports
+  `Failed` instead of a silent success snapshot of
+  the old document; document/history unchanged,
+  action side effects committed, no URL/error text
+  in the reply. The shell surfaces `navigation
+  failed: ...` and the agent re-observes before
+  retrying. Corpus gains the `navigation_failed`
+  expected outcome; `redirect-gate` escape click
+  now expects it instead of `ok`.
 - Hit-test p95 audit + CI release p95 budget
   (ADR-0087, closes #115): the ~41ms release-CI
   hit-test p95 was not hit-testing — `write_frame`
