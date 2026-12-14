@@ -22,6 +22,8 @@ pub enum DispatchError {
     UserRejected,
     #[error("shell confirmation UI channel closed")]
     UiUnavailable,
+    #[error("page navigation requires confirmation and cannot prompt")]
+    PageConfirmationRequired,
 }
 
 #[derive(Clone, Copy)]
@@ -398,6 +400,49 @@ pub fn dispatch_page_history(
         // Page-initiated: confirmation required means
         // deny, silently — no modal, no fetch.
         PolicyDecision::RequireConfirmation(_) => Err(DispatchError::UserRejected),
+    }
+}
+
+/// Evaluate and send the same bound page-navigation payload. There is no
+/// modal channel and no approval replay path.
+pub fn dispatch_page_navigation(
+    policy: &mut PolicyEngine,
+    message: ShellToRenderer,
+    latest_snapshot_rx: &watch::Receiver<ObservedSnapshot>,
+    ipc_send: impl FnOnce(ShellToRenderer),
+) -> Result<(), DispatchError> {
+    let ShellToRenderer::PageNavigate {
+        ref url,
+        kind,
+        expected_epoch,
+        expected_layout_epoch,
+        ..
+    } = message
+    else {
+        return Err(PolicyViolation::InvalidPageNavigationUrl.into());
+    };
+    let decision = policy.evaluate_page_navigation(
+        kind,
+        url,
+        SnapshotEpochs {
+            dom: expected_epoch,
+            layout: expected_layout_epoch,
+        },
+        &latest_snapshot_rx.borrow(),
+    );
+    audit_decision(
+        policy,
+        &decision,
+        kind.action_kind(),
+        DecisionStage::NoModal,
+    );
+    match decision {
+        PolicyDecision::AutoAllow => {
+            ipc_send(message);
+            Ok(())
+        }
+        PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
+        PolicyDecision::RequireConfirmation(_) => Err(DispatchError::PageConfirmationRequired),
     }
 }
 
@@ -782,5 +827,90 @@ mod tests {
             "same-origin page traversal allows: {result:?}"
         );
         assert!(sent.load(Ordering::SeqCst), "IPC must be sent on allow");
+    }
+
+    #[test]
+    fn page_navigation_policy_and_dispatch_matrix() {
+        use ipc_proto::messages::PageNavigationKind;
+        use ipc_proto::types::NavigationId;
+        let mut live = observed(5);
+        live.snapshot.url = "http://127.0.0.1:8/".into();
+        let (tx, rx) = watch::channel(live.clone());
+        let other = "http://127.0.0.1:9";
+        let local = "http://127.0.0.1:8/next";
+        for (case, target, allow) in [
+            ("local", local, true),
+            ("cross", other, false),
+            ("allowed", other, true),
+            ("blocked", local, false),
+            ("restricted", other, false),
+            ("invalid", "not a URL", false),
+            ("userinfo", "http://user@127.0.0.1:8/", false),
+            ("budget", local, false),
+            ("content", local, false),
+            ("stale", local, false),
+            ("long query", "http://127.0.0.1:9/?q=fictional", false),
+        ] {
+            let mut session = SessionPolicy::default();
+            let mut snapshot = live.clone();
+            let mut layout = snapshot.layout_epoch;
+            match case {
+                "allowed" => {
+                    session.allowed_origins.insert(other.into());
+                }
+                "blocked" => {
+                    session.blocked_origins.insert("http://127.0.0.1:8".into());
+                }
+                "restricted" => session.restricted_origin = Some("http://127.0.0.1:8".into()),
+                "budget" => session.max_actions_per_turn = 0,
+                "content" => snapshot.content_valid = false,
+                "stale" => layout = LayoutPaintEpoch(4),
+                "long query" => session.max_unconfirmed_query_len = 1,
+                _ => {}
+            }
+            tx.send(snapshot).unwrap();
+            let mut policy = PolicyEngine::new(session);
+            let mut sent = false;
+            let kind = if case == "local" {
+                PageNavigationKind::Assign
+            } else {
+                PageNavigationKind::Href
+            };
+            let payload = ShellToRenderer::PageNavigate {
+                url: target.into(),
+                kind,
+                expected_navigation: NavigationId(1),
+                expected_epoch: live.snapshot.epoch,
+                expected_layout_epoch: layout,
+                gate: policy.navigation_gate(Some(&live.snapshot.url)),
+            };
+            let result = dispatch_page_navigation(&mut policy, payload, &rx, |_| sent = true);
+            assert_eq!(result.is_ok(), allow, "{case}: {result:?}");
+            assert_eq!(sent, allow, "{case}");
+            if matches!(case, "cross" | "long query") {
+                assert!(matches!(
+                    result,
+                    Err(DispatchError::PageConfirmationRequired)
+                ));
+            }
+            assert_eq!(
+                policy.audit_log().records(),
+                [AuditRecord {
+                    seq: 1,
+                    source: if allow {
+                        ApprovalSource::AgentAutoAllow
+                    } else {
+                        ApprovalSource::PolicyHardDeny
+                    },
+                    outcome: if allow {
+                        AuditOutcome::AutoAllowed
+                    } else {
+                        AuditOutcome::Denied
+                    },
+                    action_kind: kind.action_kind(),
+                }],
+                "{case}"
+            );
+        }
     }
 }

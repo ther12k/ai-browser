@@ -362,7 +362,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
 
     let result = async {
         client.navigate(&mut policy, &url).await?;
-        // Page-initiated traversal queued by an inline
+        // Page request queued by an inline
         // script during load (ADR-0091) pumps through
         // policy before the capture; cross-document or
         // confirmation-required requests drop silently

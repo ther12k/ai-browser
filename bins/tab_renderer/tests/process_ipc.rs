@@ -9838,3 +9838,264 @@ async fn audit_orders_human_takeover_before_agent_auto_allowed_click() {
     server.abort();
     std::fs::remove_dir_all(shm_dir).unwrap();
 }
+
+#[tokio::test]
+async fn page_location_click_navigation_fragment_refusal_and_history() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_origin = format!("http://{}", other.local_addr().unwrap());
+    let other_hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let other_server =
+        serve_counting_page(other, "Fictional partner".into(), other_hits.clone()).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let page = format!(
+        r##"<!doctype html><h1 id="status">Fictional status</h1>
+        <button id="local" style="display:block;width:160px;height:40px">Local next</button>
+        <button id="hash" style="display:block;width:160px;height:40px">Local hash</button>
+        <button id="cross" style="display:block;width:160px;height:40px">Partner</button>
+        <script>
+        history.replaceState({{name:'kept'}}, '');
+        document.getElementById('local').addEventListener('click', function() {{ location.assign('/next'); }});
+        document.getElementById('hash').addEventListener('click', function() {{ location.href = '#status'; }});
+        document.getElementById('cross').addEventListener('click', function() {{ location.assign('{other_origin}/partner'); }});
+        window.addEventListener('hashchange', function() {{ document.getElementById('status').setText('hash:' + history.state.name); }});
+        </script>"##
+    );
+    let server = serve_counting_page(listener, page, seen.clone()).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("page_location_click").await;
+    let session = SessionPolicy {
+        task_origin: Some(origin.clone()),
+        ..Default::default()
+    };
+    let mut policy = PolicyEngine::new(session);
+    let mut snap = client
+        .navigate(&mut policy, &format!("{origin}/start"))
+        .await
+        .unwrap();
+    for (name, suffix, hits) in [
+        ("Local hash", "/start#status", 1),
+        ("Local next", "/next", 2),
+    ] {
+        let before = snap.navigation_id;
+        snap = click_page_location_button(&client, &mut policy, &snap, name).await;
+        assert!(!snap.url.ends_with(suffix));
+        snap = client
+            .pump_page_history_traversals(&mut policy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.url, format!("{origin}{suffix}"));
+        assert_eq!(seen.lock().unwrap().len(), hits);
+        if hits == 1 {
+            assert_eq!(snap.navigation_id, before);
+            assert!(snap
+                .nodes
+                .iter()
+                .any(|n| n.name.as_untrusted_str() == "hash:kept"));
+        }
+    }
+    for restricted_origin in [None, Some(origin.clone())] {
+        snap = click_page_location_button(&client, &mut policy, &snap, "Partner").await;
+        let mut gate_policy = PolicyEngine::new(SessionPolicy {
+            restricted_origin,
+            ..Default::default()
+        });
+        assert!(client
+            .pump_page_history_traversals(&mut gate_policy)
+            .await
+            .unwrap()
+            .is_none());
+        let after = client.snapshot(false).await.unwrap();
+        assert_eq!(after.url, snap.url);
+        assert_eq!(after.epochs(), snap.epochs());
+        assert_eq!(after.navigation_id, snap.navigation_id);
+        assert!(other_hits.lock().unwrap().is_empty());
+    }
+    let back = client.go_back(&mut policy).await.unwrap();
+    assert_eq!(back.url, format!("{origin}/start#status"));
+    assert_eq!(*seen.lock().unwrap(), ["/start", "/next", "/start"]);
+    assert!(modal_rx.try_recv().is_err());
+    shutdown_renderer(&client, &mut child).await;
+    other_server.abort();
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}
+
+async fn click_page_location_button(
+    client: &GatedTabClient,
+    policy: &mut PolicyEngine,
+    snap: &ipc_proto::types::ObservationEnvelope,
+    name: &str,
+) -> ipc_proto::types::ObservationEnvelope {
+    let node = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::Button && n.name.as_untrusted_str() == name)
+        .unwrap();
+    client
+        .execute_gated_action(
+            policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: node.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn page_location_inline_chain_cap_and_stale_binding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_counting_page(listener, "<h1>Fictional chain</h1><script>location.assign('/' + (Number(location.pathname.slice(1)) + 1));</script>".into(), seen.clone()).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("page_location_chain").await;
+    let mut policy = PolicyEngine::new(SessionPolicy {
+        task_origin: Some(origin.clone()),
+        ..Default::default()
+    });
+    client
+        .navigate(&mut policy, &format!("{origin}/0"))
+        .await
+        .unwrap();
+    client.resize_viewport(700, 500).await.unwrap();
+    assert!(client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(*seen.lock().unwrap(), ["/0"]);
+    client
+        .navigate(&mut policy, &format!("{origin}/0"))
+        .await
+        .unwrap();
+    let landed = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(landed.url, format!("{origin}/4"));
+    assert!(client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(*seen.lock().unwrap(), ["/0", "/0", "/1", "/2", "/3", "/4"]);
+    assert!(modal_rx.try_recv().is_err());
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}
+
+#[tokio::test]
+async fn page_location_redirect_escape_refuses_before_second_hop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let escape = format!("http://{}/escape", other.local_addr().unwrap());
+    let other_hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let other_server =
+        serve_counting_page(other, "Fictional escape".into(), other_hits.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let page = "<!doctype html><script>location.assign('/redirect');</script>";
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut bytes = [0; 8192];
+                let n = socket.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..n]);
+                let path = request.split_whitespace().nth(1).unwrap();
+                seen.lock().unwrap().push(path.to_owned());
+                let reply = if path == "/redirect" {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {escape}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        })
+    };
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("page_location_redirect").await;
+    let mut policy = PolicyEngine::new(SessionPolicy {
+        task_origin: Some(origin.clone()),
+        ..Default::default()
+    });
+    let before = client
+        .navigate(&mut policy, &format!("{origin}/start"))
+        .await
+        .unwrap();
+    assert!(client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .unwrap()
+        .is_none());
+    let after = client.snapshot(false).await.unwrap();
+    assert_eq!(after.navigation_id, before.navigation_id);
+    assert_eq!(after.epochs(), before.epochs());
+    assert_eq!(after.url, before.url);
+    assert_eq!(*seen.lock().unwrap(), ["/start", "/redirect"]);
+    assert!(other_hits.lock().unwrap().is_empty());
+    assert!(modal_rx.try_recv().is_err());
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    other_server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}
+
+#[tokio::test]
+async fn page_location_assign_in_link_handler_suppresses_default_navigation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let page = "<!doctype html><h1>Fictional start</h1>\
+        <a href=\"/default\" onclick=\"location.assign('/assigned')\">Fictional link</a>"
+        .to_string();
+    let server = serve_counting_page(listener, page, seen.clone()).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("page_location_link_suppress").await;
+    let mut policy = PolicyEngine::new(SessionPolicy {
+        task_origin: Some(origin.clone()),
+        ..Default::default()
+    });
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/start"))
+        .await
+        .unwrap();
+    let link = snap
+        .nodes
+        .iter()
+        .find(|node| node.role == SemanticRole::Link)
+        .unwrap();
+    let after_click = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: link.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_click.url, format!("{origin}/start"));
+    assert_eq!(*seen.lock().unwrap(), ["/start"]);
+    let landed = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(landed.url, format!("{origin}/assigned"));
+    assert_eq!(*seen.lock().unwrap(), ["/start", "/assigned"]);
+    assert!(modal_rx.try_recv().is_err());
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}

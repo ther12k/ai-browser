@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use compositor::shm::ShmFrameStore;
 use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
+use ipc_proto::messages::valid_page_navigation_target;
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
     IpcEnvelope, MouseButton, NavigationGate, NavigationOutcome, ProvenancedCapture,
@@ -17,7 +18,7 @@ use ipc_proto::types::{
     ObservedSnapshot, OriginSet, Rect, RequestId, SemanticRole, SnapshotEpochs, TabId, TaintedText,
     MAX_FRAME_ORIGINS, MAX_REDACTED_REGIONS,
 };
-use js_runtime::{EventDispatchReport, JsEngine, JsRuntime, SyntheticEvent};
+use js_runtime::{EventDispatchReport, JsEngine, JsRuntime, PendingPageRequest, SyntheticEvent};
 use layout::actionability::{check_actionability_epochs, Actionability};
 use layout::diff_ring::SemanticHistory;
 use layout::paint_order::{
@@ -357,6 +358,15 @@ impl NavigationRequest {
     /// nothing — refused before sending, document
     /// and epoch untouched by the refusal itself.
     fn from_report(report: &EventDispatchReport) -> Option<Self> {
+        // An explicit page request queued by a handler
+        // (assign/href/back/forward, ADR-0091/0094) wins
+        // over the same dispatch's default link/form
+        // navigation: honouring both would fetch the
+        // default destination and then pump the queued
+        // request against the landed document.
+        if report.requested_traversal.is_some() || report.requested_page_navigation.is_some() {
+            return None;
+        }
         if let Some(submission) = &report.requested_form_post {
             return submission.body.clone().map(|body| NavigationRequest::Post {
                 action: submission.destination.clone(),
@@ -1382,6 +1392,16 @@ impl RendererState {
         stream: &mut TcpStream,
         request: NavigationRequest,
     ) -> Option<DomEpoch> {
+        self.navigate_request_with_reply(stream, request, None)
+            .await
+    }
+
+    async fn navigate_request_with_reply(
+        &mut self,
+        stream: &mut TcpStream,
+        request: NavigationRequest,
+        response_id: Option<RequestId>,
+    ) -> Option<DomEpoch> {
         let (raw, post_body, is_form) = match request {
             NavigationRequest::Get(href) => (href, None, false),
             NavigationRequest::FormGet(href) => (href, None, true),
@@ -1437,9 +1457,27 @@ impl RendererState {
             let (new_epoch, _) = self.relayout_and_commit();
             self.push_epoch_advanced(stream).await;
             self.push_frame_presented(stream).await;
+            if let Some(response_id) = response_id {
+                let _ = self
+                    .write_reply(
+                        stream,
+                        IpcEnvelope {
+                            tab_id: self.tab_id,
+                            request_id: Some(response_id),
+                            payload: RendererToShell::NavigationCommitted {
+                                url: self.doc.url.clone(),
+                                title: TaintedText::from_untrusted(self.doc.title.clone()),
+                                epoch: new_epoch,
+                                layout_epoch: self.layout_epoch,
+                                navigation_id: self.navigation_id,
+                            },
+                        },
+                    )
+                    .await;
+            }
             return Some(new_epoch);
         }
-        self.navigate_to(stream, &url, post_body, None, HistoryMode::Push)
+        self.navigate_to(stream, &url, post_body, response_id, HistoryMode::Push)
             .await
     }
 
@@ -1565,8 +1603,7 @@ impl RendererState {
     /// that), so a retry traverses the same target.
     /// Bounds, about:blank, and TOCTOU mismatches are
     /// no-ops and keep the committed reply below.
-    /// Emit a queued page-initiated traversal request
-    /// (ADR-0091), if any, bound to the current
+    /// Emit a queued page request (ADR-0091/0094), bound to the current
     /// navigation + epoch pair. Ordering contract
     /// (Dot #129 P2): this push must reach the wire
     /// BEFORE the RPC reply for the message that queued
@@ -1576,28 +1613,41 @@ impl RendererState {
     /// when the owner wakes on the reply and pumps —
     /// reply-first let the pump observe `None` and the
     /// request go stale on the next action.
-    async fn flush_pending_traversal<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) {
-        if let Some(direction) = self.js.take_pending_traversal() {
-            let _ = write_frame(
-                stream,
-                &IpcEnvelope {
-                    tab_id: self.tab_id,
-                    request_id: None,
-                    payload: RendererToShell::PageHistoryTraversalRequested {
-                        direction,
-                        navigation_id: self.navigation_id,
-                        epoch: self.epoch,
-                        layout_epoch: self.layout_epoch,
-                    },
-                },
-            )
-            .await;
-        }
+    async fn flush_pending_page_request<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) {
+        let payload = match self.js.take_pending_page_request() {
+            Some(PendingPageRequest::Traversal(direction)) => {
+                RendererToShell::PageHistoryTraversalRequested {
+                    direction,
+                    navigation_id: self.navigation_id,
+                    epoch: self.epoch,
+                    layout_epoch: self.layout_epoch,
+                }
+            }
+            Some(PendingPageRequest::Navigation(request)) => {
+                RendererToShell::PageNavigationRequested {
+                    url: request.url,
+                    kind: request.kind,
+                    navigation_id: self.navigation_id,
+                    epoch: self.epoch,
+                    layout_epoch: self.layout_epoch,
+                }
+            }
+            None => return,
+        };
+        let _ = write_frame(
+            stream,
+            &IpcEnvelope {
+                tab_id: self.tab_id,
+                request_id: None,
+                payload,
+            },
+        )
+        .await;
     }
 
     /// Write an RPC reply, flushing any queued
-    /// page-initiated traversal push first (see
-    /// `flush_pending_traversal`). Every reply site
+    /// page request push first (see
+    /// `flush_pending_page_request`). Every reply site
     /// goes through here so the ordering contract
     /// cannot be bypassed by a new arm.
     async fn write_reply<W: AsyncWrite + Unpin>(
@@ -1605,7 +1655,7 @@ impl RendererState {
         stream: &mut W,
         envelope: IpcEnvelope<RendererToShell>,
     ) -> Result<(), ipc_proto::framing::FramingError> {
-        self.flush_pending_traversal(stream).await;
+        self.flush_pending_page_request(stream).await;
         write_frame(stream, &envelope).await
     }
 
@@ -1848,6 +1898,12 @@ impl RendererState {
         }
         acc.requested_history_push
             .extend(next.requested_history_push);
+        if acc.requested_traversal.is_none() {
+            acc.requested_traversal = next.requested_traversal;
+        }
+        if acc.requested_page_navigation.is_none() {
+            acc.requested_page_navigation = next.requested_page_navigation;
+        }
         acc.default_prevented = acc.default_prevented || next.default_prevented;
     }
 
@@ -3242,7 +3298,10 @@ impl RendererState {
         // must not navigate under the old approval. The
         // focused toggle's own checked flip is the
         // intended default and is normalised out.
-        if report.requested_navigation.is_some() || report.requested_form_post.is_some() {
+        if report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
+            && (report.requested_navigation.is_some() || report.requested_form_post.is_some())
+        {
             if let Some((observed_id, identity)) = &observed_activation {
                 let unchanged = self
                     .doc
@@ -3291,7 +3350,9 @@ impl RendererState {
         // href (or adding one) refuses before any
         // fetch; the mutation commits, document URL
         // and history stay untouched.
-        if report.requested_form_post.is_none()
+        if report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
+            && report.requested_form_post.is_none()
             && submit_navigation.is_none()
             && !link_destination_matches(&observed_link, report.requested_navigation.as_deref())
         {
@@ -3308,8 +3369,13 @@ impl RendererState {
         // NotTriggered. Document/history are untouched
         // by navigate_request on failure; the action's
         // own mutation commits below.
-        let navigation_requested =
-            report.requested_navigation.is_some() || report.requested_form_post.is_some();
+        // A queued page request suppresses the default
+        // navigation (see NavigationRequest::from_report);
+        // it is async and policy-pumped, so the action
+        // itself reports NotTriggered, never Failed.
+        let navigation_requested = report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
+            && (report.requested_navigation.is_some() || report.requested_form_post.is_some());
         if let Some(request) = NavigationRequest::from_report(&report) {
             if let Some(new_epoch) = self.navigate_request(stream, request).await {
                 return Ok(ActionOutcome {
@@ -3824,6 +3890,8 @@ impl RendererState {
         // before sending; the mutation itself commits
         // so the published epoch never lags the DOM.
         if submit_dispatched
+            && report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
             && (report.requested_navigation.is_some() || report.requested_form_post.is_some())
         {
             let typed = typed_value.as_deref().map(|value| (dom_id.0, value));
@@ -3857,6 +3925,8 @@ impl RendererState {
         // advances and the stale approval cannot be
         // reused for the rewritten destination.
         if is_click
+            && report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
             && report.requested_form_post.is_none()
             && submit_navigation.is_none()
             && !link_destination_matches(&observed_link, report.requested_navigation.as_deref())
@@ -3877,8 +3947,13 @@ impl RendererState {
         // ADR-0089: a requested navigation that does
         // not commit is Failed below, never a silent
         // NotTriggered success on the old document.
-        let navigation_requested =
-            report.requested_navigation.is_some() || report.requested_form_post.is_some();
+        // A queued page request suppresses the default
+        // navigation (see NavigationRequest::from_report);
+        // it is async and policy-pumped, so the action
+        // itself reports NotTriggered, never Failed.
+        let navigation_requested = report.requested_traversal.is_none()
+            && report.requested_page_navigation.is_none()
+            && (report.requested_navigation.is_some() || report.requested_form_post.is_some());
         if let Some(request) = NavigationRequest::from_report(&report) {
             if let Some(new_epoch) = self.navigate_request(stream, request).await {
                 return Ok(ActionOutcome {
@@ -4008,6 +4083,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                     }
+                }
+            }
+            ShellToRenderer::PageNavigate {
+                url,
+                kind: _,
+                expected_navigation,
+                expected_epoch,
+                expected_layout_epoch,
+                gate,
+            } => {
+                let valid = expected_navigation == state.navigation_id
+                    && expected_epoch == state.epoch
+                    && expected_layout_epoch == state.layout_epoch
+                    && url::Url::parse(&state.doc.url)
+                        .is_ok_and(|base| matches!(base.scheme(), "http" | "https"))
+                    && url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
+                    && url::Url::parse(&url)
+                        .is_ok_and(|target| valid_page_navigation_target(&target));
+                if valid {
+                    state.navigation_gate = gate;
+                }
+                if !valid
+                    || state
+                        .navigate_request_with_reply(
+                            &mut stream,
+                            NavigationRequest::Get(url),
+                            req_id,
+                        )
+                        .await
+                        .is_none()
+                {
+                    state
+                        .send_navigation_failed_reply(&mut stream, req_id)
+                        .await;
                 }
             }
             ShellToRenderer::PeekHistory { direction } => {
@@ -4424,7 +4533,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // epoch pair it was queued in. The shell owner
         // pumps it through PeekHistory + policy; the
         // renderer never moves the cursor for page JS.
-        state.flush_pending_traversal(&mut stream).await;
+        state.flush_pending_page_request(&mut stream).await;
     }
 
     Ok(())

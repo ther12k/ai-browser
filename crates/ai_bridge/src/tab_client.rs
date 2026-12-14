@@ -25,7 +25,7 @@ use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, NavigationOutcome,
-    ProvenancedCapture, RendererToShell, ShellToRenderer,
+    PageNavigationKind, ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
     DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
@@ -142,21 +142,25 @@ pub(crate) fn invalidate_observed(
     );
 }
 
-/// One queued page-initiated traversal request
-/// (ADR-0091), intercepted by the reader loop from
-/// `PageHistoryTraversalRequested`. Direction +
-/// binding only — the renderer never sends a URL or
-/// state for a page request; the pump peeks and
-/// policy-gates the actual target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageTraversalRequest {
-    pub direction: HistoryDirection,
-    pub navigation_id: NavigationId,
-    pub epoch: DomEpoch,
-    pub layout_epoch: LayoutPaintEpoch,
+/// One page request in wire order, bound to its originating commit.
+struct PageRequest {
+    action: PageRequestAction,
+    navigation_id: NavigationId,
+    epoch: DomEpoch,
+    layout_epoch: LayoutPaintEpoch,
 }
 
-/// Cap on queued page traversal requests awaiting a
+enum PageRequestAction {
+    Traverse(HistoryDirection),
+    Navigate {
+        url: String,
+        kind: PageNavigationKind,
+    },
+}
+
+type PageRequestQueue = Arc<StdMutex<VecDeque<PageRequest>>>;
+
+/// Cap on queued page requests awaiting a
 /// pump (ADR-0091): the JS side holds a single pending
 /// slot per commit, so a deeper queue means requests
 /// arrived faster than the owner pumps — excess is
@@ -164,7 +168,7 @@ pub struct PageTraversalRequest {
 pub const MAX_PAGE_TRAVERSAL_QUEUE: usize = 4;
 
 /// Chain cap (ADR-0091): at most this many consecutive
-/// page-initiated traversals are honoured without an
+/// page requests are honoured without an
 /// intervening agent/human action, so a popstate
 /// handler calling `history.back()` / `forward()` in a
 /// ping-pong cannot walk the history unboundedly.
@@ -193,15 +197,9 @@ pub struct GatedTabClient {
     /// of registering a waiter that can never be resolved (Task 07 gap:
     /// a dead renderer previously left pending RPCs hanging).
     disconnected: Arc<AtomicBool>,
-    /// Page-initiated traversal requests intercepted by
-    /// the reader loop (ADR-0091), capped at
-    /// `MAX_PAGE_TRAVERSAL_QUEUE`. Drained only by
-    /// `pump_page_history_traversals` — never forwarded
-    /// to `push_tx`, so an owner that does not pump
-    /// (GUI residual, ADR-0091) simply drops them.
-    page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>>,
-    /// Consecutive honoured page traversals since the
-    /// last agent/human action (ADR-0091 chain cap).
+    /// Capped shared queue, never forwarded to `push_tx`.
+    page_traversals: PageRequestQueue,
+    /// Consecutive honoured page requests since the last agent/human action.
     /// Reset by every agent navigate/action/traversal
     /// and every human input send.
     page_traversal_chain: Arc<StdMutex<usize>>,
@@ -279,8 +277,7 @@ impl GatedTabClient {
         let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
-        let page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>> =
-            Arc::new(StdMutex::new(VecDeque::new()));
+        let page_traversals: PageRequestQueue = Arc::new(StdMutex::new(VecDeque::new()));
         let reader_pending = Arc::clone(&pending);
         let reader_snapshot_tx = snapshot_tx.clone();
         let reader_push_tx = push_tx.clone();
@@ -806,31 +803,13 @@ impl GatedTabClient {
         self.gated_traverse(policy, HistoryDirection::Forward).await
     }
 
-    /// Pump queued page-initiated traversal requests
-    /// (ADR-0091: JS `history.back()` / `forward()`)
-    /// through the existing gated traversal. Each
-    /// request is honoured only when ALL of these
-    /// hold, and silently dropped otherwise (no fetch,
-    /// no modal, no error to the page):
-    /// - the chain cap is not reached (max
-    ///   `MAX_PAGE_TRAVERSAL_CHAIN` consecutive page
-    ///   traversals without an intervening agent/human
-    ///   action);
-    /// - its navigation/epoch binding still matches a
-    ///   fresh envelope (stale requests drop);
-    /// - the peeked entry is same-document
-    ///   (cross-document, cross-origin, `about:blank`,
-    ///   and history-bound targets drop);
-    /// - policy auto-allows the exact peeked target
-    ///   under `page_go_back` / `page_go_forward`
-    ///   (`RequireConfirmation` denies for page JS;
-    ///   blocked/restricted hard-deny as usual).
-    ///
-    /// Returns the fresh envelope after the last
-    /// honoured traversal, or `None` when nothing
-    /// moved. Owners call this after each action,
-    /// before observing (corpus step loop, subagent
-    /// action loop, headless navigate).
+    /// Pump history traversal and assign/href requests in wire order.
+    /// Only requests bound to a fresh observation and auto-allowed by
+    /// policy can run. Traversals must also peek a same-document entry.
+    /// Both share a chain cap and neither can prompt for confirmation.
+    /// Returns the latest committed observation, or `None` if none moved.
+    /// Owners pump after initial navigation or action, before observing.
+    /// The public name is retained for existing owners.
     pub async fn pump_page_history_traversals(
         &self,
         policy: &mut PolicyEngine,
@@ -868,51 +847,63 @@ impl GatedTabClient {
             {
                 continue;
             }
-            let (target, same_document, peek_navigation, peek_epochs) =
-                self.peek_history(request.direction).await?;
-            if peek_navigation != envelope.navigation_id
-                || peek_epochs != envelope.epochs()
-                || !same_document
-            {
-                continue;
-            }
-            let (action_kind, payload) = match request.direction {
-                HistoryDirection::Back => (
-                    "page_go_back",
-                    ShellToRenderer::GoBack {
-                        expected_target: target.clone(),
-                        expected_same_document: same_document,
-                        gate: policy.navigation_gate(Some(&envelope.url)),
-                    },
-                ),
-                HistoryDirection::Forward => (
-                    "page_go_forward",
-                    ShellToRenderer::GoForward {
-                        expected_target: target.clone(),
-                        expected_same_document: same_document,
-                        gate: policy.navigation_gate(Some(&envelope.url)),
-                    },
-                ),
-            };
-            let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
-            let pending_msg_for_hook = Arc::clone(&pending_msg);
-            let live_rx = self.snapshot_rx.clone();
             policy.set_audit_context(self.audit.clone(), self.approver);
-            if dispatch::dispatch_page_history(
-                policy,
-                action_kind,
-                target,
-                payload,
-                &live_rx,
-                move |msg| {
-                    *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
-                },
-            )
-            .is_err()
-            {
-                continue;
+            let mut approved = None;
+            match request.action {
+                PageRequestAction::Navigate { url, kind } => {
+                    let payload = ShellToRenderer::PageNavigate {
+                        url,
+                        kind,
+                        expected_navigation: request.navigation_id,
+                        expected_epoch: request.epoch,
+                        expected_layout_epoch: request.layout_epoch,
+                        gate: policy.navigation_gate(Some(&envelope.url)),
+                    };
+                    let _ = dispatch::dispatch_page_navigation(
+                        policy,
+                        payload,
+                        &self.snapshot_rx,
+                        |msg| approved = Some(msg),
+                    );
+                }
+                PageRequestAction::Traverse(direction) => {
+                    let (target, same_document, peek_navigation, peek_epochs) =
+                        self.peek_history(direction).await?;
+                    if peek_navigation != envelope.navigation_id
+                        || peek_epochs != envelope.epochs()
+                        || !same_document
+                    {
+                        continue;
+                    }
+                    let (action_kind, payload) = match direction {
+                        HistoryDirection::Back => (
+                            "page_go_back",
+                            ShellToRenderer::GoBack {
+                                expected_target: target.clone(),
+                                expected_same_document: same_document,
+                                gate: policy.navigation_gate(Some(&envelope.url)),
+                            },
+                        ),
+                        HistoryDirection::Forward => (
+                            "page_go_forward",
+                            ShellToRenderer::GoForward {
+                                expected_target: target.clone(),
+                                expected_same_document: same_document,
+                                gate: policy.navigation_gate(Some(&envelope.url)),
+                            },
+                        ),
+                    };
+                    let _ = dispatch::dispatch_page_history(
+                        policy,
+                        action_kind,
+                        target,
+                        payload,
+                        &self.snapshot_rx,
+                        |msg| approved = Some(msg),
+                    );
+                }
             }
-            let Some(msg) = pending_msg.lock().expect("pending msg lock").take() else {
+            let Some(msg) = approved else {
                 continue;
             };
             match self.send_request(msg).await? {
@@ -923,16 +914,8 @@ impl GatedTabClient {
                         .expect("page traversal chain lock") += 1;
                     latest = Some(self.snapshot(false).await?);
                 }
-                // Same-document traversal never fetches, so
-                // a failure reply means the renderer
-                // refused (TOCTOU guard): drop, do not
-                // count it against the chain.
                 RendererToShell::NavigationFailed => continue,
-                other => {
-                    return Err(format!(
-                        "unexpected IPC response to page history traversal: {other:?}"
-                    ));
-                }
+                _ => return Err("unexpected IPC response to page request".into()),
             }
         }
         Ok(latest)
@@ -1026,7 +1009,7 @@ async fn reader_loop(
     snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
-    page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>>,
+    page_traversals: PageRequestQueue,
 ) {
     loop {
         let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
@@ -1102,34 +1085,41 @@ async fn reader_loop(
             }
         }
 
-        // Page-initiated traversal (ADR-0091): intercept
-        // into the capped internal queue for the owner
-        // to pump through policy — never only `push_tx`,
-        // so corpus/subagent/headless owners that pass
-        // no push channel still honour it, and a GUI
-        // owner that does not pump drops it safely.
-        if let RendererToShell::PageHistoryTraversalRequested {
-            direction,
-            navigation_id,
-            epoch,
-            layout_epoch,
-        } = msg
-        {
-            let mut queue = page_traversals.lock().expect("page traversal queue lock");
-            if queue.len() < MAX_PAGE_TRAVERSAL_QUEUE {
-                queue.push_back(PageTraversalRequest {
-                    direction,
-                    navigation_id,
-                    epoch,
-                    layout_epoch,
-                });
+        // Intercept both page request kinds before the optional push channel.
+        let request = match msg {
+            RendererToShell::PageHistoryTraversalRequested {
+                direction,
+                navigation_id,
+                epoch,
+                layout_epoch,
+            } => PageRequest {
+                action: PageRequestAction::Traverse(direction),
+                navigation_id,
+                epoch,
+                layout_epoch,
+            },
+            RendererToShell::PageNavigationRequested {
+                url,
+                kind,
+                navigation_id,
+                epoch,
+                layout_epoch,
+            } => PageRequest {
+                action: PageRequestAction::Navigate { url, kind },
+                navigation_id,
+                epoch,
+                layout_epoch,
+            },
+            other => {
+                if let Some(tx) = &push_tx {
+                    let _ = tx.try_send(other);
+                }
+                continue;
             }
-            continue;
-        }
-
-        // Unsolicited push event: forward to browser_shell if it subscribed.
-        if let Some(tx) = &push_tx {
-            let _ = tx.try_send(msg);
+        };
+        let mut queue = page_traversals.lock().expect("page request queue lock");
+        if queue.len() < MAX_PAGE_TRAVERSAL_QUEUE {
+            queue.push_back(request);
         }
     }
 }

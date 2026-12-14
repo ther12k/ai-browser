@@ -136,7 +136,7 @@ pub(crate) struct HostBridge {
     /// no-ops. The host drains it after the commit
     /// and the shell policy-gates the actual target;
     /// JS never moves the cursor synchronously.
-    pub(crate) pending_traversal: Cell<Option<ipc_proto::messages::HistoryDirection>>,
+    pub(crate) pending_page_request: RefCell<Option<crate::PendingPageRequest>>,
     /// Intrinsic `JSON` object + `stringify`/`parse`,
     /// captured before page script can overwrite the
     /// global (the `proxy_ctor` pattern).
@@ -214,7 +214,7 @@ mod tests {
             window_onpopstate: RefCell::new(None),
             window_onhashchange: RefCell::new(None),
             history_event_budget: Cell::new(None),
-            pending_traversal: Cell::new(None),
+            pending_page_request: RefCell::new(None),
             json_object: RefCell::new(None),
             json_stringify: RefCell::new(None),
             json_parse: RefCell::new(None),
