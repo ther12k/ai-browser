@@ -63,9 +63,12 @@ move to a release section when merged via PR.
   the old document; document/history unchanged,
   action side effects committed, no URL/error text
   in the reply. The shell surfaces `navigation
-  failed: ...` and the agent re-observes before
-  retrying. Corpus gains the `navigation_failed`
-  expected outcome; `redirect-gate` escape click
+  failed: ...` stating completion is unknown (a
+  submission may already have succeeded server-side)
+  and forbidding automatic retry; the agent verifies
+  the outcome and re-observes before any retry.
+  Corpus gains the `navigation_failed` expected
+  outcome; `redirect-gate` escape click
   now expects it instead of `ok`.
 - Hit-test p95 audit + CI release p95 budget
   (ADR-0087, closes #115): the ~41ms release-CI
