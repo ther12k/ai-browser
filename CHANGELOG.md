@@ -7,6 +7,10 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Demand-gated page `location.assign()` and `location.href`: asynchronous
+  first-wins requests, no page-triggered confirmation, and zero-fetch fragment
+  commits. Cross-origin destinations require policy auto-allow and redirects
+  are gated at each hop (ADR-0094, closes #132).
 - Owner-side approval audit with explicit GUI human, takeover, harness, and
   policy attribution. The bounded in-memory log carries no page content and
   is not exposed to agents or IPC (ADR-0093, closes #131).

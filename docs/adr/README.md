@@ -123,7 +123,8 @@ JS history.back/forward slice,
 [0092](0092-gui-pump-scroll-to-fragment.md) by the GUI history pump +
 instant scroll-to-fragment slice, and
 [0093](0093-human-approver-audit-marking.md) by the human approver audit
-slice. The next free number is 0094.
+slice, and [0094](0094-demand-gated-location-assign-href.md) by demand-gated
+page location navigation. The next free number is 0095.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
