@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Fictional inventory filter</title><style>
+body { margin: 36px; font-family: sans-serif; color: #1c2733; background-color: #f4f6f8; }
+h1 { font-size: 24px; margin: 0 0 12px; }
+.controls { display: flex; gap: 12px; margin-bottom: 12px; }
+#feed { width: 420px; height: 240px; padding: 12px; overflow: auto; background-color: #ffffff; border: 3px solid #3366aa; }
+button { display: block; width: 180px; height: 40px; font-size: 15px; }
+.row { margin-bottom: 12px; }
+.extended { padding-top: 48px; }
+#status { margin-top: 16px; font-size: 15px; color: #14532d; }
+</style></head><body>
+<h1>Fictional inventory</h1>
+<div class="controls">
+<button id="filter" type="button">Filter fictional inventory</button>
+<button id="reset" type="button">Reset fictional inventory</button>
+</div>
+<div id="feed" aria-label="Fictional inventory list">
+<button class="row" id="first" type="button">Open fictional first item</button>
+<button class="row" type="button">Open fictional second item</button>
+<div id="extended" class="extended">
+<button class="row" type="button">Open fictional third item</button>
+<button class="row" type="button">Open fictional fourth item</button>
+<button class="row" type="button">Open fictional fifth item</button>
+<button class="row" type="button">Open fictional sixth item</button>
+<button class="row" type="button">Open fictional seventh item</button>
+<button class="row" type="button">Open fictional eighth item</button>
+<button class="row" type="button">Open fictional last item</button>
+</div>
+</div>
+<div id="status">Fictional status: inventory expanded</div>
+<script>
+var feed = document.getElementById('feed');
+var extended = document.getElementById('extended');
+var isExpanded = true;
+var statusLine = document.getElementById('status');
+document.getElementById('filter').addEventListener('click', function () {
+  if (isExpanded) {
+    extended.remove();
+    isExpanded = false;
+  }
+  statusLine.textContent = 'Fictional status: inventory filtered';
+});
+document.getElementById('reset').addEventListener('click', function () {
+  if (!isExpanded) {
+    feed.appendChild(extended);
+    isExpanded = true;
+  }
+  statusLine.textContent = 'Fictional status: inventory expanded';
+});
+document.getElementById('first').addEventListener('click', function () {
+  statusLine.textContent = 'Fictional status: first item opened';
+});
+</script>
+</body></html>

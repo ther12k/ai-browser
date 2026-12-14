@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Fifteen fictional, offline fixtures lock the observe -> verify -> act ->
+Sixteen fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -34,7 +34,10 @@ POST lands on the fixture server's exact-body echo), and
 approval with the page unchanged, clean link still lands), and
 `spa-history` (pushState route change, replaceState, back/forward
 popstate re-render with no fetch, cross-origin and oversized-state
-pushState refused in page JS). The
+pushState refused in page JS), and `scroll-filter-regrow` (scroll to the
+last item, filter the same container until it fits, restore the items
+without scrolling, then verify the first item is visible and clickable
+while the last is out of view). The
 benchmark session is restricted to the fixture origin in policy and
 in the renderer's network client, so encoded or JS-constructed
 external URLs cannot leave the fixture either.

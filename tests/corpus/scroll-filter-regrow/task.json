@@ -1,0 +1,112 @@
+{
+  "name": "scroll-filter-regrow",
+  "start": "page.html",
+  "viewport": {
+    "height": 600,
+    "width": 800
+  },
+  "steps": [
+    {
+      "kind": "observe",
+      "present": [
+        "Fictional status: inventory expanded"
+      ]
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional first item",
+      "visible": true,
+      "actionable": true
+    },
+    {
+      "kind": "click",
+      "role": "button",
+      "name": "Open fictional last item",
+      "expect": {
+        "outcome": "node_absent"
+      }
+    },
+    {
+      "kind": "scroll_container",
+      "role": "generic",
+      "name": "Fictional inventory list",
+      "delta_y": 10000
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional last item",
+      "visible": true,
+      "actionable": true
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional first item",
+      "present": false
+    },
+    {
+      "kind": "click",
+      "role": "button",
+      "name": "Filter fictional inventory"
+    },
+    {
+      "kind": "observe",
+      "present": [
+        "Fictional status: inventory filtered"
+      ]
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional first item",
+      "visible": true,
+      "actionable": true
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional last item",
+      "present": false
+    },
+    {
+      "kind": "click",
+      "role": "button",
+      "name": "Reset fictional inventory"
+    },
+    {
+      "kind": "observe",
+      "present": [
+        "Fictional status: inventory expanded"
+      ]
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional first item",
+      "visible": true,
+      "actionable": true
+    },
+    {
+      "kind": "expect_node",
+      "role": "button",
+      "name": "Open fictional last item",
+      "present": false
+    },
+    {
+      "kind": "click",
+      "role": "button",
+      "name": "Open fictional first item"
+    },
+    {
+      "kind": "observe",
+      "present": [
+        "Fictional status: first item opened"
+      ]
+    },
+    {
+      "kind": "capture"
+    }
+  ]
+}
