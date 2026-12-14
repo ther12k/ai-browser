@@ -25,7 +25,8 @@ guard) stood between page content and the host.
 configuration_id: linux-x86_64-landlock4-v1
 target_os: Linux
 architecture: x86_64 (aarch64 code path present, not yet proof-covered)
-kernel: ">= 6.7 (Landlock ABI >= 4)"
+kernel: ">= 6.7 required (Landlock ABI >= 4); PASS evidenced only
+  on the exact environments below"
 execution_environment: owner-spawned tab_renderer child process
 sandbox_backend: Landlock (FS + TCP connect ports) + seccomp denylist
   + no_new_privs + capability bounding-set drop + rlimits
@@ -36,7 +37,11 @@ enabled_capabilities: IPC to owner, frame writes to per-tab shm dir,
   non-credential http/https fetch (scoped exception below)
 credential_mode: synthetic-only
 unsupported_configuration_behavior: refuse-launch
-proof_status: PASS for this configuration (tests below)
+proof_status: PASS only for evidenced environments: local VM
+  (kernel 7.0, Landlock ABI 8, renderer as root with verified-zero
+  capabilities) and CI ubuntu-latest x86_64 (non-root). Other
+  kernels/ABIs/architectures are unproven and do not inherit PASS;
+  ABI < 4 and non-Linux refuse launch.
 ```
 
 Any other configuration is unsupported and inherits nothing. In
@@ -52,8 +57,11 @@ and is inherited by later threads; applying it inside
 `#[tokio::main]` would leave pre-spawned workers unconfined) and
 before IPC connect, fetch, or any page content:
 
-- `PR_SET_NO_NEW_PRIVS`, capability bounding-set drop, rlimits
-  (core dumps off, file-size and fd caps).
+- `PR_SET_NO_NEW_PRIVS`, capability drop via capset
+  (effective/permitted/inheritable) plus bounding-set drop, both
+  VERIFIED (capget + PR_CAPBSET_READ) with launch refused on any
+  residual capability — including when the owner runs as root —
+  and rlimits (core dumps off, file-size and fd caps).
 - Landlock filesystem rules: read/write/create/truncate/remove only
   inside the per-tab shm directory (no execute, no symlink/device
   creation); read-only narrow system files for DNS
@@ -63,9 +71,14 @@ before IPC connect, fetch, or any page content:
   `/etc/shadow` would otherwise be readable. Fonts and TLS roots
   are embedded, so nothing else is required.
 - Landlock network rules: TCP connect only to ports 80, 443, the
-  owner IPC port, and unprivileged ports >= 1024 (non-default-port
-  web origins); other privileged service ports are denied. No bind
-  rule, so the renderer cannot listen.
+  owner IPC port, and owner-declared extra ports (corpus fixture
+  origin; Tier3 test fixture range, tests only). Production
+  GUI/headless declare no extras, so non-default-port origins are
+  outside the S1 profile and fetches to them fail closed. No bind
+  rule, so the renderer cannot listen. Seccomp allows only
+  SOCK_STREAM sockets: UDP/DNS datagram egress is denied at socket
+  creation (hostname resolution must use /etc/hosts or TCP DNS;
+  failure is fail-closed).
 - Seccomp denylist (EPERM, TSYNC across threads, architecture
   checked): exec, ptrace, process_vm_*, mount/umount/pivot/chroot,
   setns/unshare and clone namespace flags, io_uring, bpf,
@@ -88,9 +101,10 @@ existing renderer-side fetch of non-credential http/https content
 continues only as this explicitly scoped, reviewed exception:
 TCP connect restricted to 80/443 plus the IPC port, no listening,
 no credential attachment in the renderer, no reusable secrets.
-The in-memory cookie jar in `crates/net` is pre-#141 baseline
-behavior, not an approved custody location; #141 must move
-credential attachment owner-side and prove cross-origin redirect
+Renderer-side cookie storage/attachment is removed in this change
+(Dot #165 P1): `Set-Cookie` is dropped, no `Cookie`/`Authorization`
+is attached, proven by a server-ledger test. #141 must implement
+owner-mediated attachment and prove cross-origin redirect
 stripping against the #139 ledger before any credential-bearing
 use. Retaining direct renderer networking beyond that proof, or
 for credential-bearing traffic, fails supported-configuration
@@ -120,15 +134,12 @@ eligibility.
 
 ### Residual risks (documented, not waived)
 
-- UDP is not covered by Landlock net rules: DNS (and any UDP) can
-  still leave the process. This is a data-exfiltration channel a
-  native exploit could use; page JS has no socket API. Owner-proxied
-  networking (#141 lane) is the closure path.
 - TCP connect is port-scoped, not host-scoped: a native exploit
-  could reach arbitrary endpoints on allowed ports, including
-  loopback services on unprivileged ports. Application policy and
-  the restricted-origin guard remain the host-level controls until
-  owner-proxying lands.
+  could reach arbitrary hosts on ports 80/443 (and owner-declared
+  ports where declared). Application policy and the
+  restricted-origin guard remain the host-level controls until
+  owner-proxying lands (#141 lane). This is a bounded synthetic-only
+  profile, not general web egress proof.
 - `clone3` is allowed (glibc thread creation may require it; its
   flags struct is uninspectable by seccomp). Namespace creation via
   `clone` flags, `unshare`, and `setns` is denied; any namespace
@@ -136,8 +147,8 @@ eligibility.
 - Seccomp is a denylist, not an allowlist; unknown future syscalls
   are permitted. Tightening to an allowlist is follow-up work once
   the syscall surface is measured.
-- aarch64 has a code path but no proof coverage yet; only
-  linux-x86_64 is a supported configuration.
+- aarch64 and Landlock ABI 4-7 have code paths but no proof
+  coverage yet; PASS covers only the evidenced environments above.
 - Resource exhaustion (CPU/memory) is bounded only by existing
   action budgets and fd/file-size rlimits; #137 owns IPC/resource
   limits.
