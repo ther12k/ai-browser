@@ -48,8 +48,12 @@ expected `ok` while staying on the start page.
 4. **Shell surfaces an explicit error.**
    `execute_gated_action` maps `Failed` to
    `navigation failed: ...` instead of returning a
-   success snapshot; the agent must re-observe before
-   retrying (the epoch advanced under it). Corpus
+   success snapshot. The error states completion is
+   unknown — a submission may already have succeeded
+   server-side despite the unchanged document — and
+   forbids automatic retry; the agent must verify the
+   outcome and re-observe before any retry (the epoch
+   advanced under it). Corpus
    gains the matching `navigation_failed` expected
    outcome (including the confirm-approve pairing for
    an approved cross-origin navigation that then
@@ -71,4 +75,5 @@ expected `ok` while staying on the start page.
   response fetch failed reports `Failed` with the
   document unchanged; the submission may have been
   processed server-side, so blind retry can double-
-  submit — the error text says re-observe first.
+  submit — the error text says exactly that and
+  forbids automatic retry.
