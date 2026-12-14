@@ -2509,3 +2509,32 @@ fn effective_submitter_disabled_default_distinct_from_no_default() {
         "explicit disabled control is blocked too"
     );
 }
+
+#[test]
+fn accessible_name_labelledby_label_alt_value_precedence_bounded() {
+    // ADR-0090: one shared name for snapshot + identity.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <span id=\"a\">Fictional</span><span id=\"b\">  Plan </span>\
+         <label for=\"plan\">Ignored label</label>\
+         <select id=\"plan\" aria-labelledby=\"a b missing a\" aria-label=\"Ignored aria\">\
+         <option value=\"x\">X</option></select>\
+         <label>Fictional agree <input id=\"agree\" type=\"checkbox\"></label>\
+         <label for=\"q\">Fictional query</label>\
+         <input id=\"q\" type=\"text\" placeholder=\"Placeholder loses\">\
+         <input id=\"send\" type=\"submit\" value=\"Fictional send\">\
+         <img id=\"pic\" alt=\"Fictional picture\">\
+         <button id=\"empty\" aria-label=\"   \">Fictional content</button>\
+         <input id=\"hint\" type=\"text\" placeholder=\"Fictional hint\">\
+         </body></html>",
+    );
+    let name = |id: &str| doc.accessible_name(doc.get_element_by_id(id).expect(id));
+    assert_eq!(name("plan"), "Fictional Plan Fictional");
+    assert_eq!(name("agree"), "Fictional agree");
+    assert_eq!(name("q"), "Fictional query");
+    assert_eq!(name("send"), "Fictional send");
+    assert_eq!(name("pic"), "Fictional picture");
+    assert_eq!(name("empty"), "Fictional content");
+    assert_eq!(name("hint"), "Fictional hint");
+}

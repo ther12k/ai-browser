@@ -92,11 +92,11 @@ pub fn subagent_browser_tools() -> Vec<CanonicalToolDef> {
         },
         CanonicalToolDef {
             name: "press_key".into(),
-            description: "Press Tab, Shift+Tab, Enter, or Escape on the focused element (deterministic keyboard traversal/activation).".into(),
+            description: "Press Tab, Shift+Tab, Enter, Escape, or Space on the focused element (deterministic keyboard traversal/activation; Space activates button/checkbox/radio and advances a select, never inserts text).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string", "enum": ["tab", "shift_tab", "enter", "escape"] }
+                    "key": { "type": "string", "enum": ["tab", "shift_tab", "enter", "escape", "space"] }
                 },
                 "required": ["key"]
             }),
@@ -263,7 +263,10 @@ pub fn parse_agent_action(tool_name: &str, args: &Value) -> Result<AgentAction, 
                 Some("shift_tab") => KeyboardKey::ShiftTab,
                 Some("enter") => KeyboardKey::Enter,
                 Some("escape") => KeyboardKey::Escape,
-                _ => return Err("press_key key must be tab|shift_tab|enter|escape".to_string()),
+                Some("space") => KeyboardKey::Space,
+                _ => {
+                    return Err("press_key key must be tab|shift_tab|enter|escape|space".to_string())
+                }
             };
             Ok(AgentAction::PressKey { key })
         }

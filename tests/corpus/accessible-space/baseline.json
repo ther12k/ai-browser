@@ -1,0 +1,100 @@
+{
+  "fixture": "accessible-space",
+  "steps_total": 17,
+  "steps_passed": 17,
+  "actions": 8,
+  "epoch_start": 2,
+  "epoch_end": 9,
+  "initial_frame_sha256": "3a16eb6914a019a24fc146216c8c0876542b2b9327eb7c145c52ae1b5708da6c",
+  "frame_sha256": "555ac9d224440d8597ee7e8939325d8941c2041528bb727db1828ab7de702495",
+  "initial_to_final_png_change_percent": 0.4196,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [
+    "hidden_text_suppressed"
+  ],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional accessible space",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 420.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 66.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "plan",
+      "x": 133.0,
+      "y": 104.0,
+      "width": 35.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional agree",
+      "x": 62.0,
+      "y": 124.0,
+      "width": 420.0,
+      "height": 24.0
+    },
+    {
+      "role": "checkbox",
+      "name": "Fictional agree",
+      "x": 62.0,
+      "y": 124.0,
+      "width": 16.0,
+      "height": 16.0
+    },
+    {
+      "role": "select",
+      "name": "Fictional plan",
+      "x": 62.0,
+      "y": 154.0,
+      "width": 360.0,
+      "height": 36.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional query",
+      "x": 62.0,
+      "y": 206.0,
+      "width": 420.0,
+      "height": 24.0
+    },
+    {
+      "role": "text_input",
+      "name": "Fictional query",
+      "x": 62.0,
+      "y": 230.0,
+      "width": 153.0,
+      "height": 21.0
+    },
+    {
+      "role": "button",
+      "name": "Fictional submit",
+      "x": 62.0,
+      "y": 251.0,
+      "width": 240.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: submitted",
+      "x": 62.0,
+      "y": 307.0,
+      "width": 199.0,
+      "height": 18.0
+    }
+  ]
+}

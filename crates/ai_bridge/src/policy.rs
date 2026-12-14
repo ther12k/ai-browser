@@ -706,7 +706,7 @@ impl PolicyEngine {
                 }
             }
             let mut reasons = Vec::new();
-            if *key == KeyboardKey::Enter {
+            if matches!(key, KeyboardKey::Enter | KeyboardKey::Space) {
                 if let Some(node) = focused {
                     // Enter activation takes the click
                     // safeguards: a disabled / occluded /
@@ -724,6 +724,15 @@ impl PolicyEngine {
                         reasons.push(RiskReason::PartiallyOccludedTarget);
                     }
                     match node.role {
+                        SemanticRole::TextInput { .. } if *key == KeyboardKey::Space => {
+                            // ADR-0090: Space never inserts
+                            // text — that would bypass the
+                            // TypeText policy. Explicit deny,
+                            // not a silent no-op.
+                            return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(
+                                node.id.0,
+                            ));
+                        }
                         SemanticRole::TextInput { .. } => {
                             // Live sidecars mirror the
                             // Submit dispatch exactly: no
@@ -821,6 +830,14 @@ impl PolicyEngine {
                                 }
                             }
                         }
+                        SemanticRole::Link if *key == KeyboardKey::Space => {
+                            // Space does not activate links
+                            // (browser parity); deny explicitly
+                            // instead of reporting a fake success.
+                            return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(
+                                node.id.0,
+                            ));
+                        }
                         SemanticRole::Link => {
                             let label_lower = node.name.as_untrusted_str().to_lowercase();
                             if let Some(kw) = self
@@ -841,6 +858,32 @@ impl PolicyEngine {
                                     return PolicyDecision::HardDeny(violation);
                                 }
                             }
+                        }
+                        SemanticRole::Select => {
+                            // Enter/Space advance to the next
+                            // enabled option, like SelectOption:
+                            // no confirmation, but the disabled/
+                            // occlusion safeguards above apply,
+                            // and an ancestor link destination
+                            // is still gated (click dispatch
+                            // parity if a handler navigates).
+                            if let Some(href) = link_destination_for(node.id) {
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    href.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
+                                }
+                            }
+                        }
+                        _ if *key == KeyboardKey::Space => {
+                            // Textarea/generic/other: Space
+                            // would insert text or do nothing;
+                            // neither is an agent action.
+                            return PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(
+                                node.id.0,
+                            ));
                         }
                         _ => {}
                     }
@@ -1988,6 +2031,67 @@ mod tests {
             }
             other => panic!("Enter on button must confirm submission, got {other:?}"),
         }
+    }
+    #[test]
+    fn policy_space_activates_controls_denies_text_and_link() {
+        // ADR-0090: Space = button/checkbox/radio/select
+        // activation with Enter's safeguards; never text
+        // insertion, never link activation, password deny.
+        let decide = |mut n: SemanticNode| {
+            n.focused = true;
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            engine.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Space,
+                },
+                &snapshot(n),
+            )
+        };
+        let mut button = node(true, VisibilityState::Visible);
+        button.role = SemanticRole::Button;
+        button.name = TaintedText::from_untrusted("Go".to_string());
+        match decide(button) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}")
+            }
+            other => panic!("Space on button must confirm submission, got {other:?}"),
+        }
+        for role in [
+            SemanticRole::Checkbox,
+            SemanticRole::Radio,
+            SemanticRole::Select,
+        ] {
+            let mut n = node(true, VisibilityState::Visible);
+            n.role = role;
+            assert_eq!(decide(n), PolicyDecision::AutoAllow, "{role:?}");
+        }
+        for role in [
+            SemanticRole::TextInput { is_password: false },
+            SemanticRole::TextArea,
+            SemanticRole::Link,
+        ] {
+            let mut n = node(true, VisibilityState::Visible);
+            n.role = role;
+            assert_eq!(
+                decide(n),
+                PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1)),
+                "{role:?}"
+            );
+        }
+        let mut pw = node(true, VisibilityState::Visible);
+        pw.role = SemanticRole::TextInput { is_password: true };
+        assert_eq!(
+            decide(pw),
+            PolicyDecision::HardDeny(PolicyViolation::PasswordFieldForbidden(1))
+        );
+        let mut disabled = node(true, VisibilityState::Visible);
+        disabled.role = SemanticRole::Select;
+        disabled.disabled = true;
+        assert_eq!(
+            decide(disabled),
+            PolicyDecision::HardDeny(PolicyViolation::NonActionableTarget(1))
+        );
     }
     #[test]
     fn policy_enter_no_live_form_action_prompts_no_submission() {

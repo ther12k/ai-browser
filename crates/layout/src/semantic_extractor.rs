@@ -1204,12 +1204,10 @@ impl SemanticExtractor {
                     None,
                 ),
                 NodeKind::Element { tag, attrs } => {
-                    let name = attrs
-                        .get("aria-label")
-                        .or_else(|| attrs.get("placeholder"))
-                        .or_else(|| attrs.get("alt"))
-                        .cloned()
-                        .unwrap_or_else(|| doc.inner_text(node.id));
+                    // ADR-0090: one shared accessible
+                    // name (snapshot == activation
+                    // identity), not a local formula.
+                    let name = doc.accessible_name(node.id);
                     let href = attrs.get("href").cloned();
                     let is_interactive = matches!(
                         node.role,
