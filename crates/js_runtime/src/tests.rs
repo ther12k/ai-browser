@@ -1783,7 +1783,9 @@ fn removed_then_reregistered_callback_skips_current_dispatch_but_runs_later() {
 fn click_listener_updating_href_navigates_to_new_href() {
     // Review 1/3 P2 (PR #6): the default action must resolve
     // the anchor's CURRENT href at apply time, not the href
-    // captured before dispatch.
+    // captured before dispatch. The report is only a report:
+    // the host refuses a rewritten destination for agent
+    // actions (ADR-0086) and honours it for human takeover.
     let mut doc = doc_with("<html><body><a id=\"lnk\" href=\"/old\">Go</a></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(

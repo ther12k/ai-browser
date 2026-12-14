@@ -5,6 +5,26 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Security
+- Link href handler-rewrite recheck (ADR-0086,
+  closes #116): the `link_destinations` sidecar
+  names the link-activation destination (nearest
+  ancestor-or-self `<a href>`) for every node, so
+  policy gates descendant-in-link click/Enter
+  destinations (PressKey Enter now gates it for
+  button/checkbox/radio too); the renderer captures
+  the exact policy-evaluated destination before any
+  handler stage and refuses agent Click/Enter
+  navigation when the final link destination differs
+  at all — same-origin, cross-origin, blocked,
+  `javascript:`/`data:`, or a handler-added href —
+  with zero network to the rewritten href, document
+  and history preserved, mutation committed; form
+  submissions keep the ADR-0085 recheck by
+  provenance; human takeover (the approver) still
+  honours rewritten hrefs; corpus `link-href-recheck`
+  fixture (14 fixtures).
+
 ### Added
 - Controlled form POST + submit-handler recheck
   (ADR-0085, closes #113): `method=POST` submits a

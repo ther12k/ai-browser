@@ -778,6 +778,38 @@ impl PolicyEngine {
                                     return PolicyDecision::HardDeny(violation);
                                 }
                             }
+                            // ADR-0086: Enter dispatches a
+                            // click, and a button inside an
+                            // `<a href>` navigates to the
+                            // ancestor link when no form
+                            // submission takes over — gate
+                            // that destination too (the
+                            // sidecar names the activation
+                            // href for descendant nodes).
+                            if let Some(href) = link_destination_for(node.id) {
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    href.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
+                                }
+                            }
+                        }
+                        SemanticRole::Checkbox | SemanticRole::Radio => {
+                            // ADR-0086: Enter toggles via a
+                            // click dispatch, which also
+                            // activates an ancestor link —
+                            // gate its destination.
+                            if let Some(href) = link_destination_for(node.id) {
+                                if let Some(violation) = self.page_destination_gate(
+                                    &snapshot.url,
+                                    href.as_untrusted_str(),
+                                    &mut reasons,
+                                ) {
+                                    return PolicyDecision::HardDeny(violation);
+                                }
+                            }
                         }
                         SemanticRole::Link => {
                             let label_lower = node.name.as_untrusted_str().to_lowercase();
@@ -2614,5 +2646,63 @@ mod tests {
         // Opaque from-url approves nothing extra.
         let gate = engine.navigation_gate(Some("about:blank"));
         assert_eq!(gate.from_origin, None);
+    }
+    #[test]
+    fn enter_descendant_inside_link_gates_activation_destination() {
+        // ADR-0086: Enter on a button/checkbox inside
+        // an `<a href>` dispatches a click that
+        // activates the ancestor link, so policy gates
+        // the sidecar activation destination for those
+        // roles too — blocked hard-denies, cross-origin
+        // confirms, never auto-allows as a plain toggle.
+        for role in [
+            SemanticRole::Button,
+            SemanticRole::Checkbox,
+            SemanticRole::Radio,
+        ] {
+            let mut descendant = node(true, VisibilityState::Visible);
+            descendant.role = role;
+            descendant.focused = true;
+            let mut observed = observed_snapshot("https://example.test/");
+            observed.snapshot.nodes = vec![descendant];
+            observed.link_destinations = vec![(
+                AgentNodeId(1),
+                TaintedText::from_untrusted("https://other.test/go".to_string()),
+            )];
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            match engine.evaluate_action_epochs(
+                epochs(),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Enter,
+                },
+                &observed,
+            ) {
+                PolicyDecision::RequireConfirmation(req) => assert!(
+                    req.reasons
+                        .iter()
+                        .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                    "{role:?} Enter inside cross-origin link must confirm: {req:?}"
+                ),
+                other => panic!("{role:?} Enter inside link must confirm, got {other:?}"),
+            }
+            let mut session = SessionPolicy::default();
+            session
+                .blocked_origins
+                .insert("https://other.test".to_string());
+            let mut engine = PolicyEngine::new(session);
+            assert_eq!(
+                engine.evaluate_action_epochs(
+                    epochs(),
+                    &AgentAction::PressKey {
+                        key: KeyboardKey::Enter,
+                    },
+                    &observed,
+                ),
+                PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                    "https://other.test".to_string()
+                )),
+                "{role:?} Enter inside blocked link must hard-deny"
+            );
+        }
     }
 }

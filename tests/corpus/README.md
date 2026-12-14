@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Thirteen fictional, offline fixtures lock the observe -> verify -> act ->
+Fourteen fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -29,7 +29,9 @@ without focus change), `redirect-gate` (restricted navigate denied,
 escape redirect hop refused with the page unchanged, same-origin hop
 lands), and `form-post` (submit-handler field tamper refused after
 approval, unsupported multipart encoding does not submit, approved
-POST lands on the fixture server's exact-body echo). The
+POST lands on the fixture server's exact-body echo), and
+`link-href-recheck` (click-handler href rewrite refused after
+approval with the page unchanged, clean link still lands). The
 benchmark session is restricted to the fixture origin in policy and
 in the renderer's network client, so encoded or JS-constructed
 external URLs cannot leave the fixture either.

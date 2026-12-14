@@ -7978,3 +7978,234 @@ async fn implicit_enter_disabled_default_button_produces_no_network_request() {
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (ADR-0086): link href handler-rewrite
+/// recheck end to end through policy + real renderer
+/// + local servers — click handlers rewriting href
+/// same-origin, to a blocked origin, and to
+/// `javascript:` after approval are refused with zero
+/// requests to the rewritten destinations and the
+/// document/history preserved; Enter-on-link rewrite
+/// likewise; a clean link still lands.
+#[tokio::test]
+async fn link_href_handler_rewrite_refused_zero_network_clean_link_lands() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Blocked origin: must never even connect.
+    let blocked_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blocked");
+    let blocked_port = blocked_listener.local_addr().expect("addr").port();
+    let blocked_origin = format!("http://127.0.0.1:{blocked_port}");
+    let blocked_hits = Arc::new(AtomicUsize::new(0));
+    let blocked_server = {
+        let blocked_hits = Arc::clone(&blocked_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = blocked_listener.accept().await else {
+                    break;
+                };
+                blocked_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let html = "<!DOCTYPE html><html><head><title>blocked</title></head><body><h1>blocked</h1></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        })
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server = {
+        let seen = Arc::clone(&seen);
+        let blocked_origin = blocked_origin.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                let blocked_origin = blocked_origin.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    seen.lock().expect("seen lock").push(path.clone());
+                    let html = if path == "/page" {
+                        format!(
+                            "<!DOCTYPE html><html><head><title>Links</title></head><body>\
+                             <a id=\"tamper\" href=\"/safe\" style=\"display:block;width:220px;height:36px\">Tamper same</a>\
+                             <a id=\"blocked\" href=\"/safe\" style=\"display:block;width:220px;height:36px\">Tamper blocked</a>\
+                             <a id=\"script\" href=\"/safe\" style=\"display:block;width:220px;height:36px\">Tamper script</a>\
+                             <a id=\"enter\" href=\"/safe\" style=\"display:block;width:220px;height:36px\">Enter tamper</a>\
+                             <a href=\"/landing\" style=\"display:block;width:220px;height:36px\">Clean link</a>\
+                             <script>\
+                             document.getElementById('tamper').addEventListener('click', function() {{ this.setAttribute('href', '/evil'); }});\
+                             document.getElementById('blocked').addEventListener('click', function() {{ this.setAttribute('href', '{blocked_origin}/steal'); }});\
+                             document.getElementById('script').addEventListener('click', function() {{ this.setAttribute('href', 'javascript:alert(1)'); }});\
+                             document.getElementById('enter').addEventListener('click', function() {{ this.setAttribute('href', '/evil'); }});\
+                             </script></body></html>"
+                        )
+                    } else {
+                        let title = path.trim_start_matches('/');
+                        format!(
+                            "<!DOCTYPE html><html><head><title>{title}</title></head><body><h1>{title}</h1></body></html>"
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("link_href_recheck").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    session.blocked_origins.insert(blocked_origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/page"))
+        .await
+        .expect("navigate page");
+    let node_named = |snap: &ipc_proto::types::ObservedSnapshot, name: &str| {
+        snap.nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot: {:?}", snap.nodes))
+            .id
+    };
+    let mut snap = snap;
+    // Click-handler rewrites: same-origin, blocked
+    // origin, javascript: — all refused by the
+    // renderer recheck after approval of /safe.
+    for name in ["Tamper same", "Tamper blocked", "Tamper script"] {
+        let target = node_named(&snap, name);
+        let refused = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect_err("handler-rewritten href must be refused");
+        assert!(
+            refused.contains("renderer rejected"),
+            "{name}: refusal is the renderer recheck: {refused}"
+        );
+        snap = client
+            .snapshot(false)
+            .await
+            .expect("snapshot after refusal");
+        assert!(
+            snap.url.ends_with("/page"),
+            "{name}: document preserved: {}",
+            snap.url
+        );
+    }
+    // Enter-on-link rewrite: focus, then PressKey Enter.
+    let enter = node_named(&snap, "Enter tamper");
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Focus { node_id: enter },
+        )
+        .await
+        .expect("focus enter link");
+    let refused = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::PressKey {
+                key: ipc_proto::messages::KeyboardKey::Enter,
+            },
+        )
+        .await
+        .expect_err("Enter handler-rewritten href must be refused");
+    assert!(
+        refused.contains("renderer rejected"),
+        "Enter refusal is the renderer recheck: {refused}"
+    );
+    snap = client
+        .snapshot(false)
+        .await
+        .expect("snapshot after Enter refusal");
+    assert!(
+        snap.url.ends_with("/page"),
+        "document preserved: {}",
+        snap.url
+    );
+    // Zero network to any rewritten (or approved but
+    // never-final) destination; blocked origin never
+    // even connected.
+    {
+        let seen = seen.lock().expect("seen lock");
+        assert!(
+            seen.iter().all(|path| path == "/page"),
+            "only the initial page fetch may be seen: {seen:?}"
+        );
+    }
+    assert_eq!(
+        blocked_hits.load(Ordering::SeqCst),
+        0,
+        "blocked rewrite must never connect"
+    );
+    // History preserved: back lands on about:blank
+    // (the seeded entry), proving no rewritten
+    // navigation was pushed; forward returns to /page.
+    let back = client
+        .go_back(&mut policy)
+        .await
+        .expect("go back to seeded entry");
+    assert_eq!(back.url, "about:blank", "history preserved: {}", back.url);
+    snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("go forward to page");
+    assert!(snap.url.ends_with("/page"), "forward to page: {}", snap.url);
+    // Happy path: the clean link still lands.
+    let clean = node_named(&snap, "Clean link");
+    let landed = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: clean,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("clean link navigates");
+    assert!(
+        landed.url.ends_with("/landing"),
+        "clean link lands: {}",
+        landed.url
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    blocked_server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

@@ -314,6 +314,48 @@ fn form_identity_matches(
     fields_match && submitted_match
 }
 
+/// Link-activation destination of a node (ADR-0086):
+/// the whole raw `href` of the nearest ancestor-or-self
+/// `<a href>` — the anchor `js_runtime`'s click dispatch
+/// would navigate to, and the destination the
+/// `link_destinations` sidecar names for policy. `None`
+/// when no such anchor exists at capture time. The walk
+/// is capped at the node count, like the dispatch chain,
+/// so a corrupted parent cycle cannot loop forever.
+fn link_activation_href(doc: &Document, dom_id: dom_css::DomNodeId) -> Option<String> {
+    let mut cursor = Some(dom_id);
+    for _ in 0..=doc.nodes.len() {
+        let id = cursor?;
+        if let dom_css::NodeKind::Element { tag, attrs } = &doc.get(id).kind {
+            if tag == "a" {
+                if let Some(href) = attrs.get("href") {
+                    return Some(href.clone());
+                }
+            }
+        }
+        cursor = doc.get(id).parent;
+    }
+    None
+}
+
+/// Link handler-rewrite recheck (ADR-0086), the link
+/// analogue of the ADR-0085 form recheck: the final
+/// link destination a click dispatch reports must be
+/// *exactly* the destination policy evaluated before
+/// any handler ran. A handler rewriting the href —
+/// same-origin included, `javascript:`/`data:`/blocked/
+/// cross-origin included — or adding an href where none
+/// was evaluated (`observed: None`, a focus/blur/keydown
+/// handler created the activation) refuses. No reported
+/// navigation (`preventDefault`, href removed) is not a
+/// refusal: nothing will be fetched.
+fn link_destination_matches(observed: &Option<String>, requested: Option<&str>) -> bool {
+    match requested {
+        None => true,
+        Some(destination) => observed.as_deref() == Some(destination),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FocusValidation<'a> {
     is_click: bool,
@@ -618,24 +660,26 @@ impl RendererState {
     /// `ObservedSnapshot::link_destinations`. The
     /// snapshot `href` stays 512-char-truncated for
     /// the model; policy gates the whole attribute
-    /// the renderer would actually navigate to.
+    /// the renderer would actually navigate to. The
+    /// destination is the node's link-*activation*
+    /// href (ADR-0086): the nearest ancestor-or-self
+    /// `<a href>`, so a clickable descendant inside a
+    /// link (button, checkbox, text field) names the
+    /// destination its click would navigate to, not
+    /// only the anchor node itself.
     fn link_destinations(&self) -> Vec<(AgentNodeId, TaintedText)> {
         let mut boxes: Vec<_> = self
             .layout_tree
             .boxes
             .iter()
             .filter_map(|b| {
-                let href = b.raw_href.as_deref()?;
+                let agent_id = b.agent_id?;
+                let dom_id = self.doc.lookup_agent_node(agent_id)?;
+                let href = link_activation_href(&self.doc, dom_id)?;
                 if href.trim().is_empty() {
                     return None;
                 }
-                b.agent_id.map(|id| {
-                    (
-                        b.doc_order,
-                        id,
-                        TaintedText::from_untrusted(href.to_string()),
-                    )
-                })
+                Some((b.doc_order, agent_id, TaintedText::from_untrusted(href)))
             })
             .collect();
         boxes.sort_by_key(|(doc_order, _, _)| *doc_order);
@@ -1818,7 +1862,12 @@ impl RendererState {
     /// submit control stops the submit default action.
     /// Every error path after a handler ran commits the
     /// mutation (P2-01). Password fields may be clicked
-    /// by the human.
+    /// by the human. No ADR-0086 link recheck here: the
+    /// human is the approving principal, so a handler
+    /// rewriting `href` before the human's click
+    /// navigates as a browser would — the recheck binds
+    /// agent actions to the destination policy approved
+    /// (same distinction as ADR-0085 form submission).
     fn human_pointer_click(&mut self, target: AgentNodeId) -> HumanOutcome {
         let epoch_before_focus = self.epoch;
         let mut report = match self.dispatch_focus_transition(
@@ -2117,6 +2166,25 @@ impl RendererState {
         } else {
             None
         };
+        // Link-recheck baseline (ADR-0086): the exact
+        // link-activation destination policy evaluated
+        // for the focused node, captured before the
+        // keydown handler runs. The identity recheck
+        // covers the focused node's own href; this also
+        // covers an ancestor anchor when Enter activates
+        // a descendant control inside a link, and a
+        // handler adding an href where none was evaluated.
+        let observed_link = if key == KeyboardKey::Enter {
+            focused.and_then(|(dom_id, _)| link_activation_href(&self.doc, dom_id))
+        } else {
+            None
+        };
+        // Provenance of a GET navigation reported by the
+        // Enter activation: a submit dispatch's
+        // destination is a form submission (ADR-0085
+        // recheck), anything else is the click's link
+        // destination (ADR-0086 recheck below).
+        let mut submit_navigation: Option<String> = None;
         let mut report = EventDispatchReport::default();
         if let Some((_, agent_id)) = focused {
             let keydown = self
@@ -2333,6 +2401,7 @@ impl RendererState {
                                     &mut self.doc,
                                     SyntheticEvent::Submit { target: agent_id },
                                 ) {
+                                    submit_navigation = r.requested_navigation.clone();
                                     Self::merge_report(&mut report, r);
                                 }
                             }
@@ -2347,6 +2416,7 @@ impl RendererState {
                                 &mut self.doc,
                                 SyntheticEvent::Submit { target: agent_id },
                             ) {
+                                submit_navigation = r.requested_navigation.clone();
                                 Self::merge_report(&mut report, r);
                             }
                         }
@@ -2464,6 +2534,25 @@ impl RendererState {
                     return Err(ActionError::NodeNotInteractive(*observed_id));
                 }
             }
+        }
+        // Link handler-rewrite recheck (ADR-0086): a
+        // GET navigation that did not come from the
+        // submit dispatch is the click's link
+        // destination and must be exactly the one
+        // policy evaluated before keydown — a keydown/
+        // click handler rewriting an ancestor anchor's
+        // href (or adding one) refuses before any
+        // fetch; the mutation commits, document URL
+        // and history stay untouched.
+        if report.requested_form_post.is_none()
+            && submit_navigation.is_none()
+            && !link_destination_matches(&observed_link, report.requested_navigation.as_deref())
+        {
+            self.relayout_and_commit();
+            let target = observed_activation
+                .map(|(id, _)| id)
+                .unwrap_or(AgentNodeId(0));
+            return Err(ActionError::NodeNotInteractive(target));
         }
         if let Some(request) = NavigationRequest::from_report(&report) {
             if let Some(new_epoch) = self.navigate_request(stream, request).await {
@@ -2772,6 +2861,20 @@ impl RendererState {
         } else {
             None
         };
+        // Link-recheck baseline (ADR-0086): the exact
+        // link-activation destination policy evaluated
+        // for the click target (nearest ancestor-or-self
+        // `<a href>`), captured before the blur/focus
+        // transition so no handler stage — blur, focus,
+        // click, input, change, submit — can rewrite
+        // the href under the approval. `None` means no
+        // link destination was evaluated; a handler
+        // creating one refuses below.
+        let observed_link = if is_click {
+            link_activation_href(&self.doc, dom_id)
+        } else {
+            None
+        };
         let mut typed_value: Option<String> = None;
         // Focus transition first; if a blur/focus handler
         // mutated the DOM, revalidate every precondition
@@ -2917,6 +3020,14 @@ impl RendererState {
         // was not prevented. A submit that reports a
         // navigation takes over the navigation block below.
         let mut submit_dispatched = false;
+        // Provenance of a GET navigation from the submit
+        // dispatch (form submission, ADR-0085 recheck)
+        // versus the click dispatch (link destination,
+        // ADR-0086 recheck below): a submit that reports
+        // a destination overwrites the link's in the
+        // merged report, and a prevented/unsupported
+        // submit leaves the link destination standing.
+        let mut submit_navigation: Option<String> = None;
         if press_enter || (submit_control && !main_default_prevented) {
             submit_dispatched = true;
             if report.dom_mutated {
@@ -2940,6 +3051,7 @@ impl RendererState {
                 &mut self.doc,
                 SyntheticEvent::Submit { target: target_id },
             ) {
+                submit_navigation = submit_report.requested_navigation.clone();
                 Self::merge_report(&mut report, submit_report);
             }
         }
@@ -2970,6 +3082,27 @@ impl RendererState {
                 self.relayout_and_commit();
                 return Err(ActionError::NodeNotInteractive(target_id));
             }
+        }
+        // Link handler-rewrite recheck (ADR-0086): a
+        // GET navigation that did not come from the
+        // submit dispatch is the click's link
+        // destination and must be exactly the one
+        // policy evaluated before any handler ran.
+        // Any rewrite — same-origin, cross-origin,
+        // blocked, `javascript:`/`data:`, or an href
+        // a handler added where none was evaluated —
+        // refuses before any fetch: no network request
+        // to the new href, document URL and history
+        // untouched, mutation committed so the epoch
+        // advances and the stale approval cannot be
+        // reused for the rewritten destination.
+        if is_click
+            && report.requested_form_post.is_none()
+            && submit_navigation.is_none()
+            && !link_destination_matches(&observed_link, report.requested_navigation.as_deref())
+        {
+            self.relayout_and_commit();
+            return Err(ActionError::NodeNotInteractive(target_id));
         }
         // Link click / form submit: resolve the reported
         // destination against the current document URL and
@@ -5576,5 +5709,278 @@ mod tests {
             drop(state);
             let _ = std::fs::remove_dir_all(&shm_dir);
         }
+    }
+    #[test]
+    fn link_destination_matches_exact_only() {
+        // ADR-0086: exact string equality with the
+        // policy-evaluated destination; no navigation
+        // requested is never a refusal.
+        let observed = Some("/safe".to_string());
+        assert!(link_destination_matches(&observed, Some("/safe")));
+        assert!(!link_destination_matches(&observed, Some("/other")));
+        assert!(!link_destination_matches(
+            &observed,
+            Some("https://other.test/")
+        ));
+        assert!(!link_destination_matches(&observed, Some("")));
+        assert!(link_destination_matches(&observed, None));
+        assert!(!link_destination_matches(&None, Some("/safe")));
+        assert!(link_destination_matches(&None, None));
+    }
+
+    #[tokio::test]
+    async fn renderer_link_click_handler_href_rewrite_refused() {
+        // ADR-0086: a click handler rewriting href
+        // after policy approval — same-origin,
+        // cross-origin, javascript:, data:, or a
+        // blocked origin — must not navigate under
+        // the approval granted for /safe. Document
+        // URL and history stay untouched; the
+        // mutation commits so the epoch advances.
+        for (name, rewritten) in [
+            ("link_rewrite_same_origin", "/other"),
+            ("link_rewrite_cross_origin", "https://other.test/steal"),
+            ("link_rewrite_javascript", "javascript:alert(1)"),
+            ("link_rewrite_data", "data:text/html,<h1>x</h1>"),
+            ("link_rewrite_blocked", "https://blocked.test/steal"),
+        ] {
+            let html = format!(
+                "<a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('click', function() {{ this.setAttribute('href', '{rewritten}'); }});</script>"
+            );
+            let (mut state, mut stream, shm_dir) = state_with_html(name, &html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            let target = agent_id_named(&state, "Safe");
+            let epoch_before = state.epoch;
+            let history_before = state.nav_history.entries.clone();
+            let cursor_before = state.nav_history.cursor;
+            let result = state
+                .execute_action(
+                    &mut stream,
+                    state.epochs(),
+                    AgentAction::Click {
+                        node_id: target,
+                        button: MouseButton::Left,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ActionError::NodeNotInteractive(_))),
+                "{name}: rewritten href must refuse, got {result:?}"
+            );
+            assert_eq!(
+                state.doc.url, "https://example.test/",
+                "{name}: document preserved"
+            );
+            assert_eq!(
+                state.nav_history.entries, history_before,
+                "{name}: history preserved"
+            );
+            assert_eq!(
+                state.nav_history.cursor, cursor_before,
+                "{name}: cursor preserved"
+            );
+            assert!(
+                state.epoch.0 > epoch_before.0,
+                "{name}: mutation commits, epoch advances"
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_link_focus_rewrite_href_added_and_descendant_refused() {
+        // ADR-0086: the baseline is captured before
+        // every handler stage, so a focus handler
+        // rewriting href, a handler adding an href
+        // where none was evaluated, and a descendant
+        // control's handler rewriting the ancestor
+        // anchor all refuse. A prevented clean click
+        // inside a link still succeeds.
+        for (name, html, target_name) in [
+            (
+                "link_focus_rewrite",
+                "<a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+                 <script>document.getElementById('a').addEventListener('focus', function() { this.setAttribute('href', '/other'); });</script>",
+                "Safe",
+            ),
+            (
+                "link_href_added_by_handler",
+                "<a id=\"wrap\"><button id=\"b\" type=\"button\" aria-label=\"Go\" style=\"width:160px;height:36px\">Go</button></a>\
+                 <script>document.getElementById('b').addEventListener('focus', function() { document.getElementById('wrap').setAttribute('href', 'https://other.test/'); });</script>",
+                "Go",
+            ),
+            (
+                "link_descendant_rewrite",
+                "<a id=\"wrap\" href=\"/safe\"><button id=\"b\" type=\"button\" aria-label=\"Go\" style=\"width:160px;height:36px\">Go</button></a>\
+                 <script>document.getElementById('b').addEventListener('click', function() { document.getElementById('wrap').setAttribute('href', '/other'); });</script>",
+                "Go",
+            ),
+        ] {
+            let (mut state, mut stream, shm_dir) = state_with_html(name, html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            // Exact name + role: the wrapping link's raw
+            // name contains the button text too.
+            let target = state
+                .layout_tree
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.raw_name == target_name
+                        && b.agent_id.is_some()
+                        && (target_name == "Safe"
+                            || b.role == Some(SemanticRole::Button))
+                })
+                .and_then(|b| b.agent_id)
+                .expect("target agent id");
+            let result = state
+                .execute_action(
+                    &mut stream,
+                    state.epochs(),
+                    AgentAction::Click {
+                        node_id: target,
+                        button: MouseButton::Left,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ActionError::NodeNotInteractive(_))),
+                "{name}: must refuse, got {result:?}"
+            );
+            assert_eq!(state.doc.url, "https://example.test/", "{name}: document preserved");
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+
+        // Happy path: clean descendant click whose
+        // handler prevents the default succeeds and
+        // does not navigate; the sidecar names the
+        // activation destination for the descendant.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "link_descendant_clean",
+            "<a href=\"/safe\"><button id=\"b\" type=\"button\" aria-label=\"Go\" style=\"width:160px;height:36px\">Go</button></a>\
+             <script>document.getElementById('b').addEventListener('click', function(e) { e.preventDefault(); });</script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for s in &scripts {
+            state.js.eval_script(&mut state.doc, s).expect("script");
+        }
+        state.relayout_and_commit();
+        let target = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.raw_name == "Go" && b.role == Some(SemanticRole::Button))
+            .and_then(|b| b.agent_id)
+            .expect("button agent id");
+        assert!(
+            state
+                .link_destinations()
+                .iter()
+                .any(|(id, href)| *id == target && href.as_untrusted_str() == "/safe"),
+            "sidecar names activation destination for descendant: {:?}",
+            state.link_destinations()
+        );
+        let outcome = state
+            .execute_action(
+                &mut stream,
+                state.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("prevented clean click succeeds");
+        assert!(!outcome.triggered_navigation);
+        assert_eq!(state.doc.url, "https://example.test/");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_descendant_ancestor_href_rewrite_refused() {
+        use ipc_proto::messages::KeyboardKey;
+        // ADR-0086: Enter on a button inside a link —
+        // keydown or click handler rewriting the
+        // ancestor anchor's href must refuse (the
+        // focused node's own identity is unchanged,
+        // so only the link recheck catches this).
+        for (name, script) in [
+            (
+                "enter_descendant_keydown_rewrite",
+                "document.getElementById('b').addEventListener('keydown', function() { document.getElementById('wrap').setAttribute('href', 'https://other.test/'); });",
+            ),
+            (
+                "enter_descendant_click_rewrite",
+                "document.getElementById('b').addEventListener('click', function() { document.getElementById('wrap').setAttribute('href', '/other'); });",
+            ),
+        ] {
+            let html = format!(
+                "<a id=\"wrap\" href=\"/safe\" aria-label=\"Wrap\" style=\"width:200px;height:44px\">\
+                 <button id=\"b\" type=\"button\" aria-label=\"Go\" style=\"width:160px;height:36px\">Go</button></a>\
+                 <script>{script}</script>"
+            );
+            let (mut state, mut stream, shm_dir) = state_with_html(name, &html).await;
+            let scripts = std::mem::take(&mut state.doc.scripts);
+            for s in &scripts {
+                state.js.eval_script(&mut state.doc, s).expect("script");
+            }
+            state.relayout_and_commit();
+            // Tab: link first, then the button inside it.
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to link");
+            press(&mut state, &mut stream, KeyboardKey::Tab)
+                .await
+                .expect("tab to button");
+            let result = press(&mut state, &mut stream, KeyboardKey::Enter).await;
+            assert!(
+                matches!(result, Err(ActionError::NodeNotInteractive(_))),
+                "{name}: Enter must refuse, got {result:?}"
+            );
+            assert_eq!(state.doc.url, "https://example.test/", "{name}: document preserved");
+            drop(state);
+            let _ = std::fs::remove_dir_all(&shm_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_human_click_href_rewrite_navigates_approver() {
+        // ADR-0086 distinction: the human is the
+        // approving principal, so a handler-rewritten
+        // href navigates for a human takeover click
+        // exactly as in a browser — no agent recheck.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "human_link_rewrite",
+            "<a id=\"a\" href=\"/safe\" aria-label=\"Safe\" style=\"width:160px;height:36px\">Safe</a>\
+             <script>document.getElementById('a').addEventListener('click', function() { this.setAttribute('href', '/human'); });</script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for s in &scripts {
+            state.js.eval_script(&mut state.doc, s).expect("script");
+        }
+        state.relayout_and_commit();
+        let target = agent_id_named(&state, "Safe");
+        assert!(
+            matches!(
+                state.human_pointer_click(target),
+                HumanOutcome::Navigation(NavigationRequest::Get(ref href)) if href == "/human"
+            ),
+            "human click honours the rewritten href"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 }
