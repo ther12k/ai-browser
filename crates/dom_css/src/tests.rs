@@ -2538,3 +2538,29 @@ fn accessible_name_labelledby_label_alt_value_precedence_bounded() {
     assert_eq!(name("empty"), "Fictional content");
     assert_eq!(name("hint"), "Fictional hint");
 }
+
+#[test]
+fn accessible_name_mixed_explicit_implicit_labels_tree_order() {
+    // Dot #126 P2: explicit + implicit labels coexist,
+    // a wrapper pointing elsewhere is not this field's
+    // label, and wrap+for on one label counts once.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <label for=\"q\">Fictional first</label>\
+         <label>Fictional second <input id=\"q\" type=\"text\"></label>\
+         <label for=\"other\">Fictional other <input id=\"wrapped\" type=\"text\"></label>\
+         <input id=\"other\" type=\"text\">\
+         <label for=\"both\">Fictional both <input id=\"both\" type=\"text\"></label>\
+         </body></html>",
+    );
+    let name = |id: &str| doc.accessible_name(doc.get_element_by_id(id).expect(id));
+    assert_eq!(name("q"), "Fictional first Fictional second");
+    assert_eq!(
+        name("wrapped"),
+        "",
+        "wrapper labels #other, not the wrapped field"
+    );
+    assert_eq!(name("other"), "Fictional other");
+    assert_eq!(name("both"), "Fictional both");
+}

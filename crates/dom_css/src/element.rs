@@ -387,32 +387,82 @@ impl Document {
         let labelable = matches!(tag.as_str(), "button" | "select" | "textarea")
             || (tag == "input" && input_type != "hidden");
         if labelable {
+            // Dot #126 P2: resolve EVERY label to its
+            // labeled control first, then collect all
+            // labels for this control in tree order —
+            // explicit `for` and implicit wrapping can
+            // coexist, a wrapping label with `for`
+            // pointing elsewhere labels that other
+            // control only, and a label that both wraps
+            // and points here counts once.
+            let is_labelable = |doc: &Self, cand: DomNodeId| -> bool {
+                match &doc.nodes[cand.0].kind {
+                    NodeKind::Element { tag: t, attrs: a } => {
+                        matches!(t.as_str(), "button" | "select" | "textarea")
+                            || (t == "input"
+                                && !a
+                                    .get("type")
+                                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden")))
+                    }
+                    _ => false,
+                }
+            };
             let mut label_ids: Vec<DomNodeId> = Vec::new();
-            if let Some(for_id) = attrs.get("id").filter(|v| !v.is_empty()) {
-                for cand in &self.nodes {
-                    if let NodeKind::Element { tag: t, attrs: a } = &cand.kind {
-                        if t == "label"
-                            && a.get("for").is_some_and(|v| v == for_id)
-                            && self.is_connected(cand.id)
+            // Preorder tree walk = document order.
+            let mut stack = vec![self.root];
+            let mut seen = vec![false; self.nodes.len()];
+            while let Some(cur) = stack.pop() {
+                if cur.0 >= self.nodes.len() || seen[cur.0] {
+                    continue;
+                }
+                seen[cur.0] = true;
+                let cur_node = &self.nodes[cur.0];
+                for child in cur_node.children.iter().rev() {
+                    stack.push(*child);
+                }
+                let NodeKind::Element { tag: t, attrs: a } = &cur_node.kind else {
+                    continue;
+                };
+                if t != "label" {
+                    continue;
+                }
+                let labeled = if let Some(for_id) = a.get("for") {
+                    // Explicit association wins for this
+                    // label; no implicit fallback.
+                    if for_id.is_empty() {
+                        None
+                    } else {
+                        self.get_element_by_id(for_id)
+                            .filter(|target| is_labelable(self, *target))
+                    }
+                } else {
+                    // Implicit: first labelable descendant
+                    // not inside a nested label.
+                    let mut inner: Vec<DomNodeId> =
+                        cur_node.children.iter().rev().copied().collect();
+                    let mut found = None;
+                    let mut steps = 0usize;
+                    while let Some(desc) = inner.pop() {
+                        steps += 1;
+                        if steps > self.nodes.len() || desc.0 >= self.nodes.len() {
+                            break;
+                        }
+                        if is_labelable(self, desc) {
+                            found = Some(desc);
+                            break;
+                        }
+                        if matches!(&self.nodes[desc.0].kind, NodeKind::Element { tag: lt, .. } if lt == "label")
                         {
-                            label_ids.push(cand.id);
+                            continue;
+                        }
+                        for child in self.nodes[desc.0].children.iter().rev() {
+                            inner.push(*child);
                         }
                     }
-                }
-            }
-            if label_ids.is_empty() {
-                let mut cursor = node.parent;
-                for _ in 0..=self.nodes.len() {
-                    let Some(ancestor) = cursor else { break };
-                    let Some(ancestor_node) = self.nodes.get(ancestor.0) else {
-                        break;
-                    };
-                    if matches!(&ancestor_node.kind, NodeKind::Element { tag: t, .. } if t == "label")
-                    {
-                        label_ids.push(ancestor);
-                        break;
-                    }
-                    cursor = ancestor_node.parent;
+                    found
+                };
+                if labeled == Some(id) {
+                    label_ids.push(cur);
                 }
             }
             let mut parts: Vec<String> = Vec::new();
