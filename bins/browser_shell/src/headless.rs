@@ -109,6 +109,10 @@ pub struct BenchmarkArgs {
     pub promote_baseline: bool,
     pub only_fixture: Option<String>,
     pub latency_samples: usize,
+    /// Optional per-fixture p95 budgets in milliseconds
+    /// (ADR-0087); unset means latency is reported only.
+    pub capture_p95_budget_ms: Option<f64>,
+    pub hit_test_p95_budget_ms: Option<f64>,
 }
 
 /// Which headless command the CLI asked for.
@@ -136,6 +140,8 @@ pub fn parse_benchmark_args(args: &[String]) -> Result<Option<BenchmarkArgs>, St
     let mut promote_baseline = false;
     let mut only_fixture = None;
     let mut latency_samples = ai_bridge::corpus::DEFAULT_LATENCY_SAMPLES;
+    let mut capture_p95_budget_ms = None;
+    let mut hit_test_p95_budget_ms = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -162,6 +168,26 @@ pub fn parse_benchmark_args(args: &[String]) -> Result<Option<BenchmarkArgs>, St
                     ));
                 }
             }
+            "--capture-p95-budget-ms" | "--hit-test-p95-budget-ms" => {
+                let flag = args[i].clone();
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| format!("{flag} needs a value"))?;
+                let budget: f64 = raw.parse().map_err(|_| format!("bad {flag} {raw}"))?;
+                if !budget.is_finite()
+                    || budget <= 0.0
+                    || budget > ai_bridge::corpus::MAX_P95_BUDGET_MS
+                {
+                    return Err(format!(
+                        "{flag} {raw} must be finite and within (0, {}]",
+                        ai_bridge::corpus::MAX_P95_BUDGET_MS
+                    ));
+                }
+                if flag == "--capture-p95-budget-ms" {
+                    capture_p95_budget_ms = Some(budget);
+                } else {
+                    hit_test_p95_budget_ms = Some(budget);
+                }
+            }
             other => return Err(format!("unknown benchmark argument: {other}")),
         }
         i += 1;
@@ -171,6 +197,8 @@ pub fn parse_benchmark_args(args: &[String]) -> Result<Option<BenchmarkArgs>, St
         promote_baseline,
         only_fixture,
         latency_samples,
+        capture_p95_budget_ms,
+        hit_test_p95_budget_ms,
     }))
 }
 
@@ -202,6 +230,8 @@ pub async fn run_benchmark(args: BenchmarkArgs) -> Result<String, String> {
     options.promote_baseline = args.promote_baseline;
     options.only_fixture = args.only_fixture;
     options.latency_samples = args.latency_samples;
+    options.capture_p95_budget_ms = args.capture_p95_budget_ms;
+    options.hit_test_p95_budget_ms = args.hit_test_p95_budget_ms;
     let report = ai_bridge::corpus::run_corpus_benchmark(&args.corpus_dir, &options).await?;
     for fixture in &report.fixtures {
         println!(
@@ -430,6 +460,35 @@ mod tests {
         assert_eq!(parsed.corpus_dir, PathBuf::from("tests/corpus"));
         assert_eq!(parsed.only_fixture.as_deref(), Some("login-form"));
         assert!(!parsed.promote_baseline);
+        assert_eq!(parsed.capture_p95_budget_ms, None);
+        assert_eq!(parsed.hit_test_p95_budget_ms, None);
+
+        let budgeted = parse_benchmark_args(&args(&[
+            "--headless",
+            "--benchmark",
+            "--corpus",
+            "tests/corpus",
+            "--capture-p95-budget-ms",
+            "400",
+            "--hit-test-p95-budget-ms",
+            "25",
+        ]))
+        .expect("parse")
+        .expect("benchmark");
+        assert_eq!(budgeted.capture_p95_budget_ms, Some(400.0));
+        assert_eq!(budgeted.hit_test_p95_budget_ms, Some(25.0));
+        for bad in ["0", "-1", "NaN", "inf", "60001", "soon"] {
+            let err = parse_benchmark_args(&args(&[
+                "--headless",
+                "--benchmark",
+                "--corpus",
+                "tests/corpus",
+                "--hit-test-p95-budget-ms",
+                bad,
+            ]))
+            .expect_err("invalid p95 budget rejected");
+            assert!(err.contains("--hit-test-p95-budget-ms"), "{err}");
+        }
 
         let err = parse_benchmark_args(&args(&["--benchmark", "--corpus", "tests/corpus"]))
             .expect_err("benchmark without headless rejected");

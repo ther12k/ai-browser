@@ -106,12 +106,26 @@ jobs:
       # Release-profile corpus benchmark (ADR-0083): the
       # same baseline gate as the debug run above, with
       # capture/hit-test p95 reported under
-      # build_profile=release. Latency is reported, never
-      # threshold-gated: CI machines vary.
-      - name: Corpus benchmark release (gate, p95 reported)
+      # build_profile=release, plus the ADR-0087 p95
+      # regression budgets. Derivation (observed release
+      # CI, PR #110 era): capture p95 131.6-147.4ms,
+      # hit-test p95 40.6-41.2ms where the hit-test figure
+      # was a Nagle/delayed-ACK transport stall, since
+      # fixed by single-write IPC frames. Budgets are
+      # loose tripwires, not targets: capture 400ms is
+      # ~2.7x the worst observed CI p95 (and far below a
+      # debug-profile ~900ms capture, so a profile mix-up
+      # also fails); hit-test 25ms is >2.5x the worst
+      # pre-stall debug p95 (9.42ms) yet below the 40.6ms
+      # stall floor, so reintroducing the stall fails.
+      # 20 samples (vs the default 10) make nearest-rank
+      # p95 tolerate one outlier sample per fixture
+      # instead of gating on the max. The debug run above
+      # stays ungated: debug capture alone is ~0.9s.
+      - name: Corpus benchmark release (gate, p95 budgeted)
         run: |
           cargo build --release --quiet -p browser_shell -p tab_renderer --locked
-          ./target/release/browser_shell --headless --benchmark --corpus tests/corpus
+          ./target/release/browser_shell --headless --benchmark --corpus tests/corpus --latency-samples 20 --capture-p95-budget-ms 400 --hit-test-p95-budget-ms 25
 
       - name: Build workspace
         run: cargo build --workspace --locked

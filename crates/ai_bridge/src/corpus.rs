@@ -27,7 +27,11 @@
 //! until the baseline is promoted with the explicit
 //! `--promote-baseline` flag and reviewed. Capture and
 //! hit-test (snapshot actionability extraction) latency
-//! p95 are reported but never gated: CI machines vary.
+//! p95 are reported on every run and gated only when the
+//! operator passes an explicit p95 budget (ADR-0087):
+//! release CI does, with loose anti-flake budgets derived
+//! from observed CI numbers; debug/local runs do not,
+//! because CI machines vary and debug capture is ~0.9s.
 //!
 //! Bounds are hard caps, not hints: fixture/file/step/
 //! text/viewport/sample counts and a per-fixture timeout
@@ -81,6 +85,11 @@ pub const MAX_LATENCY_SAMPLES: usize = 50;
 /// giving a nearest-rank p95; `--latency-samples` raises
 /// it up to the cap for a finer distribution.
 pub const DEFAULT_LATENCY_SAMPLES: usize = 10;
+/// Cap on an operator-supplied p95 budget (ADR-0087):
+/// a budget above a minute gates nothing and is almost
+/// certainly a units mistake, so it refuses up front
+/// instead of silently never firing.
+pub const MAX_P95_BUDGET_MS: f64 = 60_000.0;
 
 /// Build profile of this benchmark binary (ADR-0083):
 /// `debug` or `release`, from `cfg!(debug_assertions)`.
@@ -1787,7 +1796,8 @@ pub struct ExpectedBox {
 /// The deterministic scorecard fields committed as
 /// `baseline.json`, plus the expected layout boxes the
 /// accuracy metric is computed against. Latency is
-/// deliberately absent: it is reported, never gated.
+/// deliberately absent: budgets gate the run (ADR-0087),
+/// never the committed baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorpusBaseline {
     pub fixture: String,
@@ -1925,6 +1935,12 @@ pub struct BenchmarkSummary {
     /// Configured latency samples per fixture; each
     /// scorecard reports the count actually taken.
     pub latency_sample_count: usize,
+    /// p95 budgets this run gated on, when the operator
+    /// set them (ADR-0087); `null` means reported only.
+    /// Carried in the summary so a CI log shows which
+    /// budget a green run actually satisfied.
+    pub capture_p95_budget_ms: Option<f64>,
+    pub hit_test_p95_budget_ms: Option<f64>,
     pub fixtures: usize,
     pub passed: usize,
     pub steps_total: usize,
@@ -1959,6 +1975,39 @@ pub fn p95_ms(samples: &[f64]) -> f64 {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let rank = ((sorted.len() as f64) * 0.95).ceil() as usize;
     round4(sorted[rank.saturating_sub(1).min(sorted.len() - 1)])
+}
+
+/// Per-fixture p95 budget failures (ADR-0087). Only a
+/// budget the operator explicitly set gates; an unset
+/// budget reports without failing, and the baseline
+/// comparison never sees latency either way, so budgets
+/// cannot be promoted into `baseline.json`. A fixture
+/// that took no latency samples (p95 0.0) already fails
+/// on its sampling failure; it does not also claim a
+/// budget breach.
+pub fn latency_budget_failures(
+    fixture: &str,
+    capture_p95_ms: f64,
+    hit_test_p95_ms: f64,
+    capture_budget_ms: Option<f64>,
+    hit_test_budget_ms: Option<f64>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if let Some(budget) = capture_budget_ms {
+        if capture_p95_ms > budget {
+            failures.push(format!(
+                "{fixture}: capture p95 {capture_p95_ms:.2}ms exceeds the {budget:.2}ms budget (ADR-0087)"
+            ));
+        }
+    }
+    if let Some(budget) = hit_test_budget_ms {
+        if hit_test_p95_ms > budget {
+            failures.push(format!(
+                "{fixture}: hit-test p95 {hit_test_p95_ms:.2}ms exceeds the {budget:.2}ms budget (ADR-0087)"
+            ));
+        }
+    }
+    failures
 }
 
 /// Layout-box accuracy of actual boxes against expected:
@@ -2190,6 +2239,18 @@ pub struct BenchmarkOptions {
     pub only_fixture: Option<String>,
     pub latency_samples: usize,
     pub fixture_timeout: Duration,
+    /// Optional per-fixture capture p95 budget in
+    /// milliseconds (ADR-0087). `None` (the default)
+    /// reports latency without gating it; `Some(budget)`
+    /// fails any fixture whose capture p95 exceeds it.
+    /// Release CI passes a loose budget; debug/local runs
+    /// leave it unset.
+    pub capture_p95_budget_ms: Option<f64>,
+    /// Optional per-fixture hit-test (snapshot
+    /// actionability extraction) p95 budget in
+    /// milliseconds; same contract as
+    /// `capture_p95_budget_ms`.
+    pub hit_test_p95_budget_ms: Option<f64>,
 }
 
 impl BenchmarkOptions {
@@ -2200,6 +2261,8 @@ impl BenchmarkOptions {
             only_fixture: None,
             latency_samples: DEFAULT_LATENCY_SAMPLES,
             fixture_timeout: Duration::from_secs(30),
+            capture_p95_budget_ms: None,
+            hit_test_p95_budget_ms: None,
         }
     }
 }
@@ -2283,6 +2346,18 @@ pub async fn run_corpus_benchmark(
     if options.fixture_timeout.is_zero() {
         return Err("fixture_timeout must not be zero".to_string());
     }
+    for (name, budget) in [
+        ("capture_p95_budget_ms", options.capture_p95_budget_ms),
+        ("hit_test_p95_budget_ms", options.hit_test_p95_budget_ms),
+    ] {
+        if let Some(budget) = budget {
+            if !budget.is_finite() || budget <= 0.0 || budget > MAX_P95_BUDGET_MS {
+                return Err(format!(
+                    "{name} {budget} must be finite and within (0, {MAX_P95_BUDGET_MS}]"
+                ));
+            }
+        }
+    }
     if !options.renderer_exe.exists() {
         return Err(format!(
             "tab_renderer binary not found at {}",
@@ -2309,6 +2384,8 @@ pub async fn run_corpus_benchmark(
     let summary = BenchmarkSummary {
         build_profile: build_profile().to_string(),
         latency_sample_count: options.latency_samples,
+        capture_p95_budget_ms: options.capture_p95_budget_ms,
+        hit_test_p95_budget_ms: options.hit_test_p95_budget_ms,
         fixtures: scorecards.len(),
         passed: scorecards.iter().filter(|s| s.verdict == "pass").count(),
         steps_total: scorecards.iter().map(|s| s.steps_total).sum(),
@@ -3008,6 +3085,17 @@ async fn execute_fixture(
         final_frame_verified,
         failures,
     );
+
+    // p95 budget gate (ADR-0087), before baseline
+    // compare/promote: a breached budget is a fixture
+    // failure, so it also blocks baseline promotion.
+    scorecard.failures.extend(latency_budget_failures(
+        name,
+        scorecard.capture_latency_p95_ms,
+        scorecard.hit_test_latency_p95_ms,
+        options.capture_p95_budget_ms,
+        options.hit_test_p95_budget_ms,
+    ));
 
     // Baseline: compare, or promote only on the explicit
     // operator flag and only for a fully passing fixture.
@@ -4091,6 +4179,27 @@ mod tests {
         assert_eq!(p95_ms(&samples), 19.0);
         let samples: Vec<f64> = (1..=100).map(f64::from).collect();
         assert_eq!(p95_ms(&samples), 95.0);
+    }
+
+    #[test]
+    fn latency_budget_gates_only_when_set() {
+        // ADR-0087: unset budgets never fail (debug/local
+        // reporting), a set budget fails only its own
+        // metric and names fixture, actual, and budget,
+        // and exactly-at-budget passes (the gate is a
+        // regression tripwire, not a target).
+        assert!(latency_budget_failures("sample", 999.0, 999.0, None, None).is_empty());
+        assert!(latency_budget_failures("sample", 400.0, 25.0, Some(400.0), Some(25.0)).is_empty());
+        let capture = latency_budget_failures("sample", 400.01, 1.0, Some(400.0), Some(25.0));
+        assert_eq!(capture.len(), 1, "{capture:?}");
+        assert!(capture[0].contains("capture p95 400.01ms"), "{capture:?}");
+        assert!(capture[0].contains("400.00ms budget"), "{capture:?}");
+        let hit = latency_budget_failures("sample", 1.0, 41.2, Some(400.0), Some(25.0));
+        assert_eq!(hit.len(), 1, "{hit:?}");
+        assert!(hit[0].contains("hit-test p95 41.20ms"), "{hit:?}");
+        // No samples taken (0.0) is a sampling failure
+        // elsewhere, never a budget breach.
+        assert!(latency_budget_failures("sample", 0.0, 0.0, Some(400.0), Some(25.0)).is_empty());
     }
 
     #[test]

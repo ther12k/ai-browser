@@ -52,8 +52,11 @@ capture / hit-test latency p95 with its sample count, the binary's
 present, epoch pair and viewport matching the final snapshot, sampled
 recaptures reproducing the final hash). Deterministic fields must match each
 fixture's committed `baseline.json` in both directions — a regression
-and an unexpected improvement both fail. Latency is reported, never
-gated. Promote a baseline only explicitly, after reviewing the diff:
+and an unexpected improvement both fail. Latency p95 is reported on
+every run and gated only when `--capture-p95-budget-ms` /
+`--hit-test-p95-budget-ms` are passed (release CI passes loose
+ADR-0087 budgets; local/debug runs report only). Promote a baseline
+only explicitly, after reviewing the diff:
 
 ```sh
 ./target/debug/browser_shell --headless --benchmark --corpus tests/corpus --promote-baseline
