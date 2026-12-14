@@ -3,6 +3,7 @@ name = "dom_css"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 ipc_proto.workspace = true

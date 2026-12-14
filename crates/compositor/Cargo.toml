@@ -3,6 +3,7 @@ name = "compositor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [features]
 # GPU/SHM/SOM surface. `ai_bridge` depends on compositor

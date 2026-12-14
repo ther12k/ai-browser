@@ -1,0 +1,46 @@
+name: Supply chain
+
+on:
+  pull_request:
+  push:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-policy:
+    name: Dependency policy
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout v4, pinned to reviewed commit SHA
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Validate RustSec exception dates and parity
+        run: python3 .github/scripts/check-supply-chain-exceptions.py
+      # taiki-e/install-action v2, pinned to reviewed commit SHA;
+      # tool version matches the documented local baseline (0.22.3),
+      # unlike cargo-deny-action v2 which bundles 0.22.2.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo deny --locked --workspace --all-features check all
+
+  rustsec-audit:
+    name: RustSec audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit Cargo.lock
+        run: cargo audit --deny warnings

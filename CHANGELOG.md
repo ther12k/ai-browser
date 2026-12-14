@@ -7,6 +7,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Enforce Rust dependency policy in CI with cargo-deny and RustSec audit,
+  including weekly scans, expiring advisory exceptions, and documented
+  dependency and lockfile review (#140). Disable unused postcard default
+  features to remove `heapless` and `atomic-polyfill` without changing the
+  IPC wire format.
 - Trust boundaries and process custody locked (ADR-0095, closes #134):
   keys, cookie jars and per-partition storage stay owner-side outside the
   renderer, owner-mediated credential attachment is mandatory, and the
