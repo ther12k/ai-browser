@@ -418,8 +418,37 @@ pub struct ActionOutcome {
     /// Layout/paint epoch after the action's relayout.
     /// Scroll actions advance only this half of the pair.
     pub new_layout_epoch: LayoutPaintEpoch,
-    pub triggered_navigation: bool,
+    pub navigation: NavigationOutcome,
     pub focused_node: Option<AgentNodeId>,
+}
+
+/// What an action's page-requested navigation did
+/// (ADR-0089). Tri-state, never a bool pair: a click
+/// whose destination fetch failed must not read as a
+/// plain non-navigating click (silent no-op), and a
+/// committed navigation must not read as either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationOutcome {
+    /// The action requested no navigation (ordinary
+    /// click/type/scroll, or a handler prevented the
+    /// default).
+    NotTriggered,
+    /// A navigation was requested and committed; the
+    /// outcome epochs belong to the destination
+    /// document.
+    Committed,
+    /// A navigation was requested but did not commit
+    /// (destination fetch failed, a redirect hop or
+    /// the navigation gate refused, or the over-cap
+    /// POST backstop refused before sending). The
+    /// action itself ran and its side effects are
+    /// committed at the outcome epochs; the document
+    /// and history are unchanged. Carries no URL or
+    /// error text — page-derived strings never ride
+    /// this reply. The shell must surface this as an
+    /// explicit navigation-failed error, never as a
+    /// success snapshot of the old document.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -209,6 +209,12 @@ pub enum ExpectedOutcome {
     /// Policy allowed, the renderer refused at dispatch
     /// (defense in depth).
     RendererRejected,
+    /// The action executed but its page-requested
+    /// navigation did not commit (ADR-0089): fetch
+    /// failure or redirect/gate refusal, document
+    /// unchanged. Distinct from a dispatch refusal —
+    /// the click/submit itself ran.
+    NavigationFailed,
     /// The target is absent from the verified snapshot
     /// (hidden/clipped/fully occluded): there is no node
     /// an agent could act on.
@@ -569,6 +575,10 @@ fn check_expect_confirm(
         // loophole: verify_action_result still checks
         // the prompt count and the refusal class.
         (ExpectedOutcome::RendererRejected, Some(ConfirmMode::Approve)) => Ok(()),
+        // ADR-0089: same pairing for an approved
+        // cross-origin navigation whose fetch then
+        // fails — modal approved, destination dead.
+        (ExpectedOutcome::NavigationFailed, Some(ConfirmMode::Approve)) => Ok(()),
         (_, Some(ConfirmMode::Approve)) => Err(format!(
             "step {index} sets confirm=approve but does not expect ok"
         )),
@@ -2514,6 +2524,8 @@ fn classify_error(message: &str) -> Option<ExpectedOutcome> {
         Some(ExpectedOutcome::ConfirmationRejected)
     } else if message.starts_with("renderer rejected action:") {
         Some(ExpectedOutcome::RendererRejected)
+    } else if message.starts_with("navigation failed:") {
+        Some(ExpectedOutcome::NavigationFailed)
     } else {
         None
     }
@@ -2525,6 +2537,7 @@ fn outcome_name(outcome: ExpectedOutcome) -> &'static str {
         ExpectedOutcome::PolicyDenied => "policy_denied",
         ExpectedOutcome::ConfirmationRejected => "confirmation_rejected",
         ExpectedOutcome::RendererRejected => "renderer_rejected",
+        ExpectedOutcome::NavigationFailed => "navigation_failed",
         ExpectedOutcome::NodeAbsent => "node_absent",
     }
 }

@@ -24,8 +24,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
-    AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, ProvenancedCapture,
-    RendererToShell, ShellToRenderer,
+    AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, NavigationOutcome,
+    ProvenancedCapture, RendererToShell, ShellToRenderer,
 };
 use ipc_proto::types::{
     DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
@@ -1103,6 +1103,24 @@ impl SubagentTabHandle for GatedTabClient {
             .ok_or_else(|| "dispatch approved action but produced no IPC message".to_string())?;
         match self.send_request(msg).await? {
             RendererToShell::ActionResult(result) => match result {
+                // ADR-0089: the action ran but its
+                // navigation did not commit. Surface an
+                // explicit failure — never a success
+                // snapshot of the old document, which
+                // reads as a silent no-op click. Completion
+                // is unknown: a submission may already have
+                // been processed server-side even though the
+                // document is unchanged, so automatic retry
+                // could double-submit. No URL or
+                // page-derived text in the message.
+                Ok(outcome) if outcome.navigation == NavigationOutcome::Failed => Err(
+                    "navigation failed: the action executed but its destination \
+                     could not be fetched; completion is unknown and a submission \
+                     may already have succeeded on the server even though the \
+                     document is unchanged; do not retry automatically — verify \
+                     the outcome and re-observe before any retry"
+                        .to_string(),
+                ),
                 Ok(_outcome) => self.snapshot(true).await,
                 Err(action_err) => Err(format!("renderer rejected action: {action_err:?}")),
             },

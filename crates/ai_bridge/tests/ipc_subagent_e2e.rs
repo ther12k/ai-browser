@@ -186,7 +186,7 @@ async fn mock_renderer(
                             Ok(ipc_proto::messages::ActionOutcome {
                                 new_epoch,
                                 new_layout_epoch: LayoutPaintEpoch(new_epoch.0),
-                                triggered_navigation: false,
+                                navigation: ipc_proto::messages::NavigationOutcome::NotTriggered,
                                 focused_node: None,
                             })
                         } else {
@@ -195,7 +195,7 @@ async fn mock_renderer(
                             Ok(ipc_proto::messages::ActionOutcome {
                                 new_epoch: epoch,
                                 new_layout_epoch: LayoutPaintEpoch(epoch.0),
-                                triggered_navigation: false,
+                                navigation: ipc_proto::messages::NavigationOutcome::NotTriggered,
                                 focused_node: None,
                             })
                         }

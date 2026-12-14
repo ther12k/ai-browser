@@ -8,8 +8,8 @@ use dom_css::{CssDiagnostics, Document};
 use ipc_proto::framing::{read_frame, write_frame};
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
-    IpcEnvelope, MouseButton, NavigationGate, ProvenancedCapture, RendererToShell, ScrollAlignment,
-    ShellToRenderer,
+    IpcEnvelope, MouseButton, NavigationGate, NavigationOutcome, ProvenancedCapture,
+    RendererToShell, ScrollAlignment, ShellToRenderer,
 };
 use ipc_proto::types::{
     AgentNodeId, DomEpoch, FrameOrigin, FrameProvenance, LayoutPaintEpoch, NavigationId,
@@ -2665,7 +2665,7 @@ impl RendererState {
                 return Ok(ActionOutcome {
                     new_epoch,
                     new_layout_epoch: self.layout_epoch,
-                    triggered_navigation: false,
+                    navigation: NavigationOutcome::NotTriggered,
                     focused_node: focused.map(|(_, id)| id),
                 });
             }
@@ -3011,12 +3011,21 @@ impl RendererState {
                 .unwrap_or(AgentNodeId(0));
             return Err(ActionError::NodeNotInteractive(target));
         }
+        // ADR-0089: a requested navigation that does
+        // not commit (fetch failure, redirect/gate
+        // refusal, over-cap POST backstop with no
+        // request to send) is Failed, never a silent
+        // NotTriggered. Document/history are untouched
+        // by navigate_request on failure; the action's
+        // own mutation commits below.
+        let navigation_requested =
+            report.requested_navigation.is_some() || report.requested_form_post.is_some();
         if let Some(request) = NavigationRequest::from_report(&report) {
             if let Some(new_epoch) = self.navigate_request(stream, request).await {
                 return Ok(ActionOutcome {
                     new_epoch,
                     new_layout_epoch: self.layout_epoch,
-                    triggered_navigation: true,
+                    navigation: NavigationOutcome::Committed,
                     focused_node: None,
                 });
             }
@@ -3031,7 +3040,11 @@ impl RendererState {
         Ok(ActionOutcome {
             new_epoch,
             new_layout_epoch: self.layout_epoch,
-            triggered_navigation: false,
+            navigation: if navigation_requested {
+                NavigationOutcome::Failed
+            } else {
+                NavigationOutcome::NotTriggered
+            },
             focused_node,
         })
     }
@@ -3070,7 +3083,7 @@ impl RendererState {
             return Ok(ActionOutcome {
                 new_epoch,
                 new_layout_epoch: self.layout_epoch,
-                triggered_navigation: false,
+                navigation: NavigationOutcome::NotTriggered,
                 focused_node: None,
             });
         }
@@ -3151,7 +3164,7 @@ impl RendererState {
             return Ok(ActionOutcome {
                 new_epoch,
                 new_layout_epoch: self.layout_epoch,
-                triggered_navigation: false,
+                navigation: NavigationOutcome::NotTriggered,
                 focused_node: None,
             });
         }
@@ -3237,7 +3250,7 @@ impl RendererState {
                 return Ok(ActionOutcome {
                     new_epoch,
                     new_layout_epoch: self.layout_epoch,
-                    triggered_navigation: false,
+                    navigation: NavigationOutcome::NotTriggered,
                     focused_node: None,
                 });
             }
@@ -3249,7 +3262,7 @@ impl RendererState {
             return Ok(ActionOutcome {
                 new_epoch,
                 new_layout_epoch: self.layout_epoch,
-                triggered_navigation: false,
+                navigation: NavigationOutcome::NotTriggered,
                 focused_node: None,
             });
         }
@@ -3571,12 +3584,17 @@ impl RendererState {
         // prevented click never reaches here. The focused
         // node of the old document is meaningless after
         // navigation: report `None`, never the stale id.
+        // ADR-0089: a requested navigation that does
+        // not commit is Failed below, never a silent
+        // NotTriggered success on the old document.
+        let navigation_requested =
+            report.requested_navigation.is_some() || report.requested_form_post.is_some();
         if let Some(request) = NavigationRequest::from_report(&report) {
             if let Some(new_epoch) = self.navigate_request(stream, request).await {
                 return Ok(ActionOutcome {
                     new_epoch,
                     new_layout_epoch: self.layout_epoch,
-                    triggered_navigation: true,
+                    navigation: NavigationOutcome::Committed,
                     focused_node: None,
                 });
             }
@@ -3612,7 +3630,11 @@ impl RendererState {
         Ok(ActionOutcome {
             new_epoch,
             new_layout_epoch: self.layout_epoch,
-            triggered_navigation: false,
+            navigation: if navigation_requested {
+                NavigationOutcome::Failed
+            } else {
+                NavigationOutcome::NotTriggered
+            },
             focused_node,
         })
     }
@@ -3892,10 +3914,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         action,
                     )
                     .await;
-                let outcome = result
-                    .as_ref()
-                    .ok()
-                    .map(|o| (o.new_epoch, o.triggered_navigation));
+                let outcome = result.as_ref().ok().map(|o| (o.new_epoch, o.navigation));
                 write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -3905,7 +3924,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
-                if let Some((new_epoch, triggered_navigation)) = outcome {
+                if let Some((new_epoch, navigation)) = outcome {
                     // Scroll actions advance only the layout
                     // epoch; everything else also mutated
                     // (or may have mutated) the DOM.
@@ -3919,7 +3938,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // the desktop kept stale pixels (#58). Navigation
                     // already presented its frame inside navigate_to;
                     // presenting again would duplicate it.
-                    if !triggered_navigation {
+                    if navigation != NavigationOutcome::Committed {
                         state.push_frame_presented(&mut stream).await;
                     }
                 }
@@ -5165,7 +5184,11 @@ mod tests {
             .await
             .expect("click submit");
         assert_eq!(outcome.new_epoch.0, epoch.0 + 3);
-        assert!(!outcome.triggered_navigation, "submit prevented by handler");
+        assert_eq!(
+            outcome.navigation,
+            NavigationOutcome::NotTriggered,
+            "submit prevented by handler"
+        );
         assert_eq!(outcome.focused_node, Some(submit));
 
         let log = state.doc.get_element_by_id("log").expect("log");
@@ -5227,7 +5250,7 @@ mod tests {
             )
             .await
             .expect("click prevented submit");
-        assert!(!outcome.triggered_navigation);
+        assert_eq!(outcome.navigation, NavigationOutcome::NotTriggered);
         let status = state.doc.get_element_by_id("status").expect("status");
         assert_eq!(
             state.doc.inner_text(status),
@@ -5247,8 +5270,9 @@ mod tests {
             )
             .await
             .expect("click prevented link");
-        assert!(
-            !outcome.triggered_navigation,
+        assert_eq!(
+            outcome.navigation,
+            NavigationOutcome::NotTriggered,
             "preventDefault cancels navigation"
         );
         assert_eq!(outcome.focused_node, Some(link));
@@ -6275,7 +6299,7 @@ mod tests {
             )
             .await
             .expect("prevented clean click succeeds");
-        assert!(!outcome.triggered_navigation);
+        assert_eq!(outcome.navigation, NavigationOutcome::NotTriggered);
         assert_eq!(state.doc.url, "https://example.test/");
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
