@@ -1,0 +1,90 @@
+{
+  "fixture": "scroll-filter-regrow",
+  "steps_total": 17,
+  "steps_passed": 17,
+  "actions": 4,
+  "epoch_start": 2,
+  "epoch_end": 5,
+  "initial_frame_sha256": "2ae9773b661e9c265883c958fb12840517ac2c82bd6aeb21b2ef62a972662795",
+  "frame_sha256": "483829a21d973d7ffb9276adc1f26a8a84aca60767d5c938a7fda9535ff32468",
+  "initial_to_final_png_change_percent": 0.4404,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional inventory",
+      "x": 36.0,
+      "y": 36.0,
+      "width": 728.0,
+      "height": 30.0
+    },
+    {
+      "role": "button",
+      "name": "Filter fictional inventory",
+      "x": 36.0,
+      "y": 78.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Reset fictional inventory",
+      "x": 228.0,
+      "y": 78.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "generic",
+      "name": "Fictional inventory list",
+      "x": 36.0,
+      "y": 130.0,
+      "width": 450.0,
+      "height": 270.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional first item",
+      "x": 51.0,
+      "y": 145.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional second item",
+      "x": 51.0,
+      "y": 197.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional third item",
+      "x": 51.0,
+      "y": 297.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional fourth item",
+      "x": 51.0,
+      "y": 349.0,
+      "width": 180.0,
+      "height": 40.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional status: first item opened",
+      "x": 36.0,
+      "y": 416.0,
+      "width": 252.0,
+      "height": 19.0
+    }
+  ]
+}
