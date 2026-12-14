@@ -469,15 +469,18 @@ fn window_listener_function(bridge: *const HostBridge, add: bool) -> NativeFunct
             return Ok(JsValue::undefined());
         };
         if add {
-            if bridge.listener_count.get() >= MAX_LISTENERS {
+            let mut listeners = bridge.window_listeners.borrow_mut();
+            // This window bridge uses default capture only. As with removal,
+            // match the callback by object identity, not its function name.
+            if listeners.iter().any(|(_, kind, registered)| {
+                kind == &event_type && JsObject::equals(registered, &callback)
+            }) || bridge.listener_count.get() >= MAX_LISTENERS
+            {
                 return Ok(JsValue::undefined());
             }
             let registration_id = bridge.next_listener_id.get();
             bridge.next_listener_id.set(registration_id + 1);
-            bridge
-                .window_listeners
-                .borrow_mut()
-                .push((registration_id, event_type, callback));
+            listeners.push((registration_id, event_type, callback));
             bridge.listener_count.set(bridge.listener_count.get() + 1);
         } else {
             let mut listeners = bridge.window_listeners.borrow_mut();
