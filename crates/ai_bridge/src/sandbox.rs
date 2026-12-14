@@ -18,6 +18,7 @@ pub fn renderer_env(
     tab_id: u64,
     shm_dir: &Path,
     allowed_origin: Option<&str>,
+    extra_connect_ports: Option<&str>,
 ) -> Vec<(&'static str, OsString)> {
     let mut env = vec![
         ("AI_BROWSER_IPC_ADDR", OsString::from(ipc_addr)),
@@ -27,6 +28,9 @@ pub fn renderer_env(
     ];
     if let Some(origin) = allowed_origin {
         env.push(("AI_BROWSER_ALLOWED_ORIGIN", OsString::from(origin)));
+    }
+    if let Some(ports) = extra_connect_ports {
+        env.push(("AI_BROWSER_CONNECT_PORTS", OsString::from(ports)));
     }
     env
 }
@@ -39,9 +43,16 @@ pub fn configure_renderer_command(
     tab_id: u64,
     shm_dir: &Path,
     allowed_origin: Option<&str>,
+    extra_connect_ports: Option<&str>,
 ) {
     command.env_clear();
-    for (key, value) in renderer_env(ipc_addr, tab_id, shm_dir, allowed_origin) {
+    for (key, value) in renderer_env(
+        ipc_addr,
+        tab_id,
+        shm_dir,
+        allowed_origin,
+        extra_connect_ports,
+    ) {
         command.env(key, value);
     }
 }
@@ -52,7 +63,7 @@ mod tests {
 
     #[test]
     fn renderer_env_contains_only_sandbox_contract() {
-        let env = renderer_env("127.0.0.1:1234", 7, Path::new("/tmp/shm"), None);
+        let env = renderer_env("127.0.0.1:1234", 7, Path::new("/tmp/shm"), None, None);
         let keys: Vec<&str> = env.iter().map(|(key, _)| *key).collect();
         assert_eq!(
             keys,
@@ -78,6 +89,7 @@ mod tests {
             1,
             Path::new("/tmp/shm"),
             Some("http://127.0.0.1:9999"),
+            None,
         );
         assert_eq!(env.len(), 5);
         assert_eq!(env[4].0, "AI_BROWSER_ALLOWED_ORIGIN");

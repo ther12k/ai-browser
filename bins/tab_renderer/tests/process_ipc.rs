@@ -55,6 +55,9 @@ async fn process_ipc_spawns_real_tab_renderer() {
         1,
         &shm_dir,
         None,
+        // Tier3 fixture servers bind ephemeral loopback ports;
+        // owner-declared for tests only, never production.
+        Some("32768-60999"),
     );
     let mut child = command
         .kill_on_drop(true)
@@ -199,6 +202,9 @@ async fn full_stack_subagent_navigates_and_clicks_real_js_page() {
         1,
         &shm_dir,
         None,
+        // Tier3 fixture servers bind ephemeral loopback ports;
+        // owner-declared for tests only, never production.
+        Some("32768-60999"),
     );
     let mut child = command
         .kill_on_drop(true)
@@ -353,6 +359,9 @@ async fn renderer_crash_fails_subsequent_rpcs_fast() {
         1,
         &shm_dir,
         None,
+        // Tier3 fixture servers bind ephemeral loopback ports;
+        // owner-declared for tests only, never production.
+        Some("32768-60999"),
     );
     let mut child = command
         .kill_on_drop(true)

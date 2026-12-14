@@ -1,22 +1,25 @@
 //! Launch contract (issue #136, ADR-0096): the real renderer binary
 //! refuses to start without the required OS sandbox (fail-closed,
 //! no IPC connection), and connects when the owner requires it
-//! (positive control).
+//! (positive control). Monotonic deadlines + guaranteed child
+//! cleanup (Dot #165 P3): sandbox startup cost varies by host.
 
 use std::io::Read;
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-fn wait_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
-    // Bounded poll: refusal is immediate; a hang is a failure.
-    for _ in 0..100_000 {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            return status;
-        }
-        std::thread::yield_now();
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let _ = child.kill();
-    panic!("renderer did not exit");
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(30)
 }
 
 #[test]
@@ -26,19 +29,29 @@ fn renderer_without_sandbox_requirement_refuses_launch() {
     let addr = listener.local_addr().expect("addr");
     let shm_dir =
         std::env::temp_dir().join(format!("ai_browser_sandbox_refusal_{}", std::process::id()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
-        .env_clear()
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn renderer");
-    let status = wait_exit(&mut child);
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
+            .env_clear()
+            .env("AI_BROWSER_IPC_ADDR", addr.to_string())
+            .env("AI_BROWSER_TAB_ID", "1")
+            .env("AI_BROWSER_SHM_DIR", &shm_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn renderer"),
+    );
+    let limit = deadline();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(Instant::now() < limit, "renderer did not exit in 30s");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert!(!status.success(), "unsandboxed launch must fail");
     let mut stderr = String::new();
     child
+        .0
         .stderr
         .take()
         .expect("stderr")
@@ -60,36 +73,31 @@ fn renderer_with_sandbox_requirement_connects_to_owner() {
     let addr = listener.local_addr().expect("addr");
     let shm_dir =
         std::env::temp_dir().join(format!("ai_browser_sandbox_connect_{}", std::process::id()));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tab_renderer"));
-    // Same scrubbed contract the owner spawn sites use, via std
-    // Command mirroring ai_bridge::sandbox::renderer_env.
-    command
-        .env_clear()
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
-        .env("AI_BROWSER_SANDBOX", "required")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn renderer");
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
+            .env_clear()
+            .env("AI_BROWSER_IPC_ADDR", addr.to_string())
+            .env("AI_BROWSER_TAB_ID", "1")
+            .env("AI_BROWSER_SHM_DIR", &shm_dir)
+            .env("AI_BROWSER_SANDBOX", "required")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn renderer"),
+    );
     listener.set_nonblocking(true).expect("nonblocking");
-    let mut accepted = None;
-    for _ in 0..10_000 {
+    let limit = deadline();
+    loop {
         match listener.accept() {
-            Ok(pair) => {
-                accepted = Some(pair);
-                break;
-            }
+            Ok(_) => break,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if let Some(status) = child.try_wait().expect("try_wait") {
+                if let Some(status) = child.0.try_wait().expect("try_wait") {
                     panic!("sandboxed renderer exited before connect: {status}");
                 }
-                std::thread::yield_now();
+                assert!(Instant::now() < limit, "renderer did not connect in 30s");
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => panic!("accept: {err}"),
         }
     }
-    assert!(accepted.is_some(), "sandboxed renderer did not connect");
-    child.kill().expect("kill renderer");
-    let _ = child.wait();
 }

@@ -250,6 +250,9 @@ pub async fn spawn_renderer_with_push(
         1,
         &shm_dir,
         None,
+        // Tier3 fixture servers bind ephemeral loopback ports;
+        // owner-declared for tests only, never production.
+        Some("32768-60999"),
     );
     let child = command
         .kill_on_drop(true)

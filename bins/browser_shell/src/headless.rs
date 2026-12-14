@@ -331,6 +331,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
         1,
         &shm_dir,
         None,
+        None,
     );
     let mut child = command
         .kill_on_drop(true)

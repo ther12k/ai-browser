@@ -1115,6 +1115,7 @@ async fn run_ipc_bridge(
         1,
         &shm_dir,
         None,
+        None,
     );
     let mut child = match command.kill_on_drop(true).spawn() {
         Ok(c) => c,

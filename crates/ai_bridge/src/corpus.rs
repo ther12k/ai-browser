@@ -2688,6 +2688,7 @@ async fn run_fixture_steps(
         1,
         &shm_dir,
         Some(&server.origin),
+        None,
     );
     let mut child = match command.kill_on_drop(true).spawn() {
         Ok(child) => child,

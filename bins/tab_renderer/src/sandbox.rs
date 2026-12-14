@@ -22,6 +22,10 @@ use std::path::Path;
 /// Environment contract between spawn sites (owner) and renderer.
 /// Spawn sites set exactly these variables after `env_clear()`.
 pub const ENV_SANDBOX: &str = "AI_BROWSER_SANDBOX";
+/// Owner-declared extra TCP connect ports (comma list / `a-b`
+/// ranges), e.g. corpus fixture origin or Tier3 fixture servers.
+/// Production GUI/headless declare none: connect is 80/443/IPC only.
+pub const ENV_CONNECT_PORTS: &str = "AI_BROWSER_CONNECT_PORTS";
 pub const SANDBOX_REQUIRED: &str = "required";
 
 /// What confinement was established, for startup logging/evidence.
@@ -30,6 +34,7 @@ pub struct SandboxReport {
     pub landlock_abi: i32,
     /// Human-readable TCP connect allowlist for startup logging.
     pub connect_ports: String,
+    pub capabilities_zero: bool,
 }
 
 /// Refuse launch unless the owner explicitly required the sandbox,
@@ -44,6 +49,45 @@ pub fn require_and_apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport
     }
 }
 
+/// Parse owner-declared extra connect ports. Bounded and fail-closed:
+/// malformed or oversized declarations refuse launch.
+fn extra_connect_ports() -> Result<Vec<u16>, String> {
+    let mut ports = Vec::new();
+    if let Ok(origin) = std::env::var("AI_BROWSER_ALLOWED_ORIGIN") {
+        if let Some(port) = origin
+            .rsplit(':')
+            .next()
+            .and_then(|value| value.trim_end_matches('/').parse::<u16>().ok())
+        {
+            ports.push(port);
+        }
+    }
+    if let Ok(spec) = std::env::var(ENV_CONNECT_PORTS) {
+        for part in spec.split(',').filter(|part| !part.is_empty()) {
+            if let Some((start, end)) = part.split_once('-') {
+                let start: u16 = start
+                    .parse()
+                    .map_err(|_| format!("bad port range {part}"))?;
+                let end: u16 = end.parse().map_err(|_| format!("bad port range {part}"))?;
+                if start == 0 || start > end {
+                    return Err(format!("bad port range {part}"));
+                }
+                ports.extend(start..=end);
+            } else {
+                let port: u16 = part.parse().map_err(|_| format!("bad port {part}"))?;
+                if port == 0 {
+                    return Err(format!("bad port {part}"));
+                }
+                ports.push(port);
+            }
+            if ports.len() > 70_000 {
+                return Err("too many declared connect ports".to_string());
+            }
+        }
+    }
+    Ok(ports)
+}
+
 pub fn apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
     let ipc_port = ipc_addr
         .rsplit(':')
@@ -55,7 +99,7 @@ pub fn apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
     // rule can bind to the real directory inode.
     std::fs::create_dir_all(shm_dir)
         .map_err(|err| format!("create shm dir {}: {err}", shm_dir.display()))?;
-    imp::apply(shm_dir, ipc_port)
+    imp::apply(shm_dir, ipc_port, &extra_connect_ports()?)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -63,7 +107,11 @@ mod imp {
     use super::SandboxReport;
     use std::path::Path;
 
-    pub fn apply(_shm_dir: &Path, _ipc_port: u16) -> Result<SandboxReport, String> {
+    pub fn apply(
+        _shm_dir: &Path,
+        _ipc_port: u16,
+        _extra_ports: &[u16],
+    ) -> Result<SandboxReport, String> {
         Err("renderer OS sandbox is only supported on Linux; refusing launch".to_string())
     }
 }
@@ -129,9 +177,13 @@ mod imp {
         format!("{context}: {}", std::io::Error::last_os_error())
     }
 
-    pub fn apply(shm_dir: &Path, ipc_port: u16) -> Result<SandboxReport, String> {
+    pub fn apply(
+        shm_dir: &Path,
+        ipc_port: u16,
+        extra_ports: &[u16],
+    ) -> Result<SandboxReport, String> {
         no_new_privs()?;
-        drop_capability_bounding_set();
+        drop_capabilities()?;
         set_rlimits()?;
         let abi = landlock_abi()?;
         if abi < MIN_LANDLOCK_ABI {
@@ -139,11 +191,12 @@ mod imp {
                 "Landlock ABI {abi} < {MIN_LANDLOCK_ABI}; refusing launch"
             ));
         }
-        let ports = landlock_restrict(shm_dir, ipc_port, abi)?;
+        let ports = landlock_restrict(shm_dir, ipc_port, extra_ports, abi)?;
         seccomp_restrict()?;
         Ok(SandboxReport {
             landlock_abi: abi,
             connect_ports: ports,
+            capabilities_zero: true,
         })
     }
 
@@ -156,16 +209,75 @@ mod imp {
         Ok(())
     }
 
-    fn drop_capability_bounding_set() {
-        // Best effort per capability: unknown ids return EINVAL.
-        // Landlock/seccomp below are the enforcement; this only
-        // removes privilege a native exploit could otherwise keep
-        // when the owner itself runs as root (VM) — no_new_privs
-        // already blocks gaining caps via exec, and exec is denied.
+    /// Drop effective/permitted/inheritable capabilities via capset
+    /// and the bounding set via prctl, then VERIFY with capget and
+    /// PR_CAPBSET_READ. Best-effort dropping is not proof (Dot #165
+    /// P2): any residual capability refuses launch, including when
+    /// the owner runs the renderer as root.
+    fn drop_capabilities() -> Result<(), String> {
+        #[repr(C)]
+        struct CapHeader {
+            version: u32,
+            pid: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct CapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        let header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        // Bounding set first: PR_CAPBSET_DROP requires CAP_SETPCAP
+        // in the effective set, which capset below removes.
         for cap in 0..=63 {
             // SAFETY: prctl with scalar args only.
             unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
         }
+        let zeroed = [CapData::default(); 2];
+        // SAFETY: capset reads header/data we own; pid 0 = self.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_capset,
+                &header as *const CapHeader,
+                zeroed.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(last_error("capset(drop all)"));
+        }
+        let mut data = [CapData::default(); 2];
+        // SAFETY: capget writes data we own.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &header as *const CapHeader,
+                data.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(last_error("capget(verify)"));
+        }
+        if data
+            .iter()
+            .any(|word| word.effective != 0 || word.permitted != 0 || word.inheritable != 0)
+        {
+            return Err("capabilities remain after drop; refusing launch".to_string());
+        }
+        for cap in 0..=40 {
+            // SAFETY: prctl with scalar args only.
+            let rc = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
+            if rc == 1 {
+                return Err(format!(
+                    "capability {cap} remains in bounding set; refusing launch"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn set_rlimits() -> Result<(), String> {
@@ -271,7 +383,12 @@ mod imp {
         Ok(())
     }
 
-    fn landlock_restrict(shm_dir: &Path, ipc_port: u16, abi: i32) -> Result<String, String> {
+    fn landlock_restrict(
+        shm_dir: &Path,
+        ipc_port: u16,
+        extra_ports: &[u16],
+        abi: i32,
+    ) -> Result<String, String> {
         let attr = RulesetAttr {
             handled_access_fs: handled_fs(abi),
             handled_access_net: ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP,
@@ -289,7 +406,7 @@ mod imp {
             return Err(last_error("landlock_create_ruleset"));
         }
         let ruleset_fd = ruleset_fd as i32;
-        let result = landlock_rules(ruleset_fd, shm_dir, ipc_port, abi);
+        let result = landlock_rules(ruleset_fd, shm_dir, ipc_port, extra_ports, abi);
         // SAFETY: ruleset_fd is ours; restrict_self already copied it.
         unsafe { libc::close(ruleset_fd) };
         result
@@ -299,6 +416,7 @@ mod imp {
         ruleset_fd: i32,
         shm_dir: &Path,
         ipc_port: u16,
+        extra_ports: &[u16],
         abi: i32,
     ) -> Result<String, String> {
         // Frame store: read/write/create/truncate/remove inside the
@@ -342,16 +460,15 @@ mod imp {
             }
         }
 
-        // Scoped direct-network exception (ADR-0096): TCP connect
-        // to http/https, the owner IPC port, and unprivileged ports
-        // >= 1024 (non-default-port web origins and loopback fixture
-        // servers). Privileged service ports other than 80/443 are
-        // denied. No bind rule at all, so the renderer cannot
-        // listen. UDP (DNS) is not covered by Landlock net rules —
-        // documented residual. Landlock has no port ranges, so the
-        // unprivileged range is one rule per port (~0.3s measured).
+        // Bounded synthetic-only egress (ADR-0096, Dot #165 P1):
+        // TCP connect to http/https, the owner IPC port, and only
+        // owner-declared extra ports (corpus fixture origin, Tier3
+        // fixture servers). Production GUI/headless declare none.
+        // No bind rule, so the renderer cannot listen; seccomp
+        // allows only SOCK_STREAM, so UDP/DNS datagram egress is
+        // denied at socket creation.
         let mut ports = vec![80u16, 443, ipc_port];
-        ports.extend(1024..=u16::MAX);
+        ports.extend_from_slice(extra_ports);
         ports.sort_unstable();
         ports.dedup();
         for port in &ports {
@@ -379,7 +496,10 @@ mod imp {
         if rc != 0 {
             return Err(last_error("landlock_restrict_self"));
         }
-        Ok(format!("80,443,{ipc_port},1024-65535"))
+        Ok(format!(
+            "80,443,{ipc_port},owner-declared:{}",
+            extra_ports.len()
+        ))
     }
 
     // Seccomp denylist: Landlock governs filesystem/network reach;
@@ -479,7 +599,7 @@ mod imp {
         }
         // socket(domain, ...): deny netlink/packet/alg/vsock families;
         // AF_INET/INET6 (fetch+DNS) and AF_UNIX remain.
-        prog.push(insn(BPF_JMP_JEQ_K, 0, 9, libc::SYS_socket as u32));
+        prog.push(insn(BPF_JMP_JEQ_K, 0, 14, libc::SYS_socket as u32));
         prog.push(insn(BPF_LD_W_ABS, 0, 0, 16));
         for family in [
             libc::AF_NETLINK,
@@ -490,6 +610,12 @@ mod imp {
             prog.push(insn(BPF_JMP_JEQ_K, 0, 1, family as u32));
             prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
         }
+        // socket(domain, type, ...): only SOCK_STREAM (1) — UDP
+        // datagram egress (incl. DNS) and raw sockets are denied.
+        prog.push(insn(BPF_LD_W_ABS, 0, 0, 24));
+        prog.push(insn(BPF_ALU_AND_K, 0, 0, 0xf));
+        prog.push(insn(BPF_JMP_JEQ_K, 1, 0, libc::SOCK_STREAM as u32));
+        prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
         prog.push(insn(BPF_LD_W_ABS, 0, 0, 0));
         // clone(flags, ...): thread creation allowed, namespace
         // creation denied.
@@ -612,6 +738,19 @@ mod proof_tests {
         let report = super::apply(&shm_dir, &format!("127.0.0.1:{allowed_port}"))
             .expect("sandbox applies in probe child");
         println!("PROBE landlock_abi={}", report.landlock_abi);
+        println!(
+            "PROBE capabilities_zero={}",
+            if report.capabilities_zero {
+                "yes"
+            } else {
+                "NO"
+            }
+        );
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0");
+        println!(
+            "PROBE udp_socket={}",
+            if udp.is_err() { "denied" } else { "ALLOWED" }
+        );
 
         let read_secret = std::fs::read_to_string(&secret);
         println!(
@@ -724,6 +863,7 @@ mod proof_tests {
             .env("PROBE_SECRET", &secret)
             .env("PROBE_OUTSIDE", &outside)
             .env("PROBE_ALLOWED_PORT", allowed_port.to_string())
+            .env(super::ENV_CONNECT_PORTS, allowed_port.to_string())
             .env("PROBE_DENIED_PORT", denied_port.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -751,6 +891,8 @@ mod proof_tests {
             "ptrace=denied",
             "unshare=denied",
             "execve=denied",
+            "capabilities_zero=yes",
+            "udp_socket=denied",
         ] {
             assert!(
                 stdout.contains(&format!("PROBE {expected}")),
