@@ -5140,3 +5140,61 @@ fn popstate_dispatch_state_clone_and_single_mutation_budget() {
     );
     assert!(report.dom_mutated);
 }
+
+#[test]
+fn history_mutate_rechecks_budget_and_queue_after_callbacks() {
+    // Dot #120 loop1 P2: state getters run during
+    // serialize_state and can re-enter pushState. Inside
+    // a popstate dispatch the inner call consumes the
+    // single budget; the outer call must throw (checked
+    // subtraction), never panic or queue a second entry.
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/two", None, 3, 2);
+    js.eval_script(
+        &mut doc,
+        "window.addEventListener('popstate', function(e) {\
+           var out = document.getElementById('out');\
+           var evil = {};\
+           Object.defineProperty(evil, 'x', {enumerable: true, get: function() {\
+             history.pushState({inner: 1}, '', '/inner');\
+             return 1;\
+           }});\
+           try { history.pushState(evil, '', '/outer'); out.setText('outer allowed'); }\
+           catch (err) { out.setText('outer threw|' + location.pathname); }\
+         });",
+    )
+    .expect("popstate registration");
+    let report = js.dispatch_popstate(&mut doc, None);
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "outer threw|/inner");
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/inner"
+    );
+
+    // Outside popstate: a getter that fills the pending
+    // queue to the cap makes the outer call throw
+    // instead of queueing past MAX_HISTORY_REQUESTS.
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out');\
+         var evil = {};\
+         Object.defineProperty(evil, 'x', {enumerable: true, get: function() {\
+           for (var i = 0; i < 40; i++) {\
+             try { history.pushState(null, '', '/fill' + i); } catch (e) {}\
+           }\
+           return 1;\
+         }});\
+         try { history.pushState(evil, '', '/outer'); out.setText('outer allowed'); }\
+         catch (err) { out.setText('outer threw'); }",
+    )
+    .expect("queue fill script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "outer threw");
+    assert_eq!(js.take_history_requests().len(), MAX_HISTORY_REQUESTS);
+}

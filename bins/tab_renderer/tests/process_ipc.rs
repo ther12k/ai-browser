@@ -8541,3 +8541,168 @@ async fn spa_history_pushstate_popstate_no_fetch_cross_origin_refused() {
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (Dot #120 loop1 P1): history.state owner-origin
+/// isolation. State minted on origin A must read null on
+/// origin B when a reload or a cross-document traversal
+/// fetch redirects A -> B, and must not resurface after.
+#[tokio::test]
+async fn spa_history_state_null_after_cross_origin_redirect_reload_and_traversal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn serve(
+        listener: TcpListener,
+        handler: impl Fn(&str) -> (u16, String, Option<String>) + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, body, location) = handler(&path);
+                    let mut response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    if let Some(location) = location {
+                        response.push_str(&format!("Location: {location}\r\n"));
+                    }
+                    response.push_str(&format!("\r\n{body}"));
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    }
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let origin_b = format!(
+        "http://127.0.0.1:{}",
+        listener_b.local_addr().unwrap().port()
+    );
+    let echo = "<!DOCTYPE html><html><head><title>Echo</title></head><body>\
+                <h1 id=\"status\">pending</h1><script>\
+                document.getElementById('status').setText(\
+                  'state:' + (history.state ? history.state.secret : 'null'));\
+                </script></body></html>"
+        .to_string();
+    let server_b = serve(listener_b, move |_path| (200, echo.clone(), None)).await;
+    let redirect = Arc::new(AtomicBool::new(false));
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let origin_a = format!(
+        "http://127.0.0.1:{}",
+        listener_a.local_addr().unwrap().port()
+    );
+    let spa = "<!DOCTYPE html><html><head><title>SPA</title></head><body>\
+               <h1 id=\"status\">Route one</h1>\
+               <button id=\"two\" style=\"display:block;width:220px;height:36px\">Open route two</button>\
+               <script>\
+               document.getElementById('two').addEventListener('click', function() {\
+                 history.pushState({secret: 'A-SECRET'}, '', '/route');\
+                 document.getElementById('status').setText('Route two');\
+               });\
+               </script></body></html>"
+        .to_string();
+    let server_a = {
+        let redirect = Arc::clone(&redirect);
+        let origin_b = origin_b.clone();
+        serve(listener_a, move |path| {
+            if path == "/route" && redirect.load(Ordering::SeqCst) {
+                (302, String::new(), Some(format!("{origin_b}/echo")))
+            } else {
+                (200, spa.clone(), None)
+            }
+        })
+        .await
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("spa_state_owner").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin_a.clone());
+    session.allowed_origins.insert(origin_b.clone());
+    let mut policy = PolicyEngine::new(session);
+    let status_is = |snap: &ipc_proto::types::ObservationEnvelope, text: &str| {
+        snap.nodes.iter().any(|n| n.name.as_untrusted_str() == text)
+    };
+    let push_route = |snap: ipc_proto::types::ObservationEnvelope,
+                      client: GatedTabClient,
+                      mut policy: PolicyEngine| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == "Open route two")
+            .expect("route button")
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click route two");
+        (snap, client, policy)
+    };
+
+    // Reload: push state on A, reload fetches A/route,
+    // which now redirects to B — B must read null.
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_a}/app"))
+        .await
+        .expect("navigate A");
+    let (snap, client, mut policy) = push_route(snap, client, policy).await;
+    assert!(snap.url.ends_with("/route"), "pushed: {}", snap.url);
+    redirect.store(true, Ordering::SeqCst);
+    let snap = client.reload(&mut policy, false).await.expect("reload");
+    assert!(snap.url.starts_with(&origin_b), "landed B: {}", snap.url);
+    assert!(
+        status_is(&snap, "state:null"),
+        "reload redirect cross-origin must read null: {:?}",
+        snap.nodes
+    );
+
+    // Traversal: fresh push on A, leave to B, go back —
+    // the A entry fetch redirects to B, still null.
+    redirect.store(false, Ordering::SeqCst);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_a}/app"))
+        .await
+        .expect("navigate A again");
+    let (snap, client, mut policy) = push_route(snap, client, policy).await;
+    assert!(snap.url.ends_with("/route"));
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_b}/home"))
+        .await
+        .expect("navigate B");
+    assert!(status_is(&snap, "state:null"), "fresh B entry null");
+    redirect.store(true, Ordering::SeqCst);
+    let snap = client.go_back(&mut policy).await.expect("go back");
+    assert!(snap.url.starts_with(&origin_b), "landed B: {}", snap.url);
+    assert!(
+        status_is(&snap, "state:null"),
+        "traversal redirect cross-origin must read null: {:?}",
+        snap.nodes
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server_a.abort();
+    server_b.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}

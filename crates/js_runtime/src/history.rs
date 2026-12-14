@@ -250,9 +250,29 @@ fn history_mutate(
     };
     let url = validate_history_url(&current, raw.as_deref())?;
     let state = serialize_state(bridge, args.first(), ctx)?;
-    if let Some(budget) = bridge.popstate_budget.get() {
-        bridge.popstate_budget.set(Some(budget - 1));
+    // Recheck after callbacks (Dot #120 loop1 P2): the
+    // URL ToString and state getters above can re-enter
+    // pushState/replaceState, consuming the popstate
+    // budget and filling the pending queue. The outer
+    // call must then throw — never underflow the budget
+    // (checked_sub) or queue past the cap.
+    if bridge.pending_history.borrow().len() >= MAX_HISTORY_REQUESTS {
+        return Err(security_error(
+            "too many history mutations before the host commits",
+        ));
     }
+    if let Some(budget) = bridge.popstate_budget.get() {
+        let remaining = budget.checked_sub(1).ok_or_else(|| {
+            security_error("history mutation budget for this popstate dispatch is exhausted")
+        })?;
+        bridge.popstate_budget.set(Some(remaining));
+    }
+    // A re-entrant mutation may also have moved the
+    // current URL; the target must still be same-origin
+    // with where the document now sits.
+    let now = current_url(bridge)
+        .ok_or_else(|| security_error("no active document for history mutation"))?;
+    validate_history_url(&now, Some(&url))?;
     if replace {
         // Length/cursor unchanged; the current entry's
         // url/state swap in place.

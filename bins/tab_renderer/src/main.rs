@@ -39,6 +39,13 @@ use tokio::net::TcpStream;
 struct NavEntry {
     url: String,
     state: Option<String>,
+    /// Origin that minted `state` (Dot #120 loop1 P1):
+    /// state is only ever exposed to a document of this
+    /// exact origin. A traversal/reload fetch that
+    /// redirects cross-origin lands with `history.state`
+    /// null and the stored state is cleared, so one
+    /// origin's state can never be read by another.
+    state_origin: Option<String>,
     same_document: bool,
     document_group: u64,
     scroll: (f32, f32),
@@ -51,10 +58,34 @@ impl std::fmt::Debug for NavEntry {
         f.debug_struct("NavEntry")
             .field("url", &self.url)
             .field("state_bytes", &self.state.as_ref().map(|s| s.len()))
+            .field("state_origin", &self.state_origin)
             .field("same_document", &self.same_document)
             .field("document_group", &self.document_group)
             .field("scroll", &self.scroll)
             .finish()
+    }
+}
+
+impl NavEntry {
+    /// The state a document at `doc_url` may read: only
+    /// the minting origin sees it (Dot #120 loop1 P1).
+    fn state_for(&self, doc_url: &str) -> Option<String> {
+        match (&self.state, &self.state_origin) {
+            (Some(state), Some(owner)) if origin_of(doc_url).as_deref() == Some(owner) => {
+                Some(state.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop state whose owner origin is not `doc_url`'s
+    /// (cross-origin redirect landing): cleared, not
+    /// merely hidden, so no later sync can resurrect it.
+    fn clear_state_unless_owner(&mut self, doc_url: &str) {
+        if self.state_for(doc_url).is_none() {
+            self.state = None;
+            self.state_origin = None;
+        }
     }
 }
 
@@ -77,6 +108,7 @@ impl NavHistory {
             entries: vec![NavEntry {
                 url: "about:blank".to_string(),
                 state: None,
+                state_origin: None,
                 same_document: false,
                 document_group: 0,
                 scroll: (0.0, 0.0),
@@ -129,6 +161,7 @@ impl NavHistory {
         self.entries.push(NavEntry {
             url,
             state: None,
+            state_origin: None,
             same_document: false,
             document_group: group,
             scroll: (0.0, 0.0),
@@ -145,6 +178,7 @@ impl NavHistory {
         &mut self,
         url: String,
         state: Option<String>,
+        state_origin: Option<String>,
         scroll: (f32, f32),
     ) -> u64 {
         self.entries.truncate(self.cursor + 1);
@@ -152,6 +186,7 @@ impl NavHistory {
         self.entries.push(NavEntry {
             url,
             state,
+            state_origin,
             same_document: true,
             document_group: group,
             scroll,
@@ -164,10 +199,16 @@ impl NavHistory {
     /// `history.replaceState`: swap the current entry's
     /// url/state in place; length, cursor, group, and
     /// scroll are unchanged.
-    fn replace_current(&mut self, url: String, state: Option<String>) {
+    fn replace_current(
+        &mut self,
+        url: String,
+        state: Option<String>,
+        state_origin: Option<String>,
+    ) {
         let entry = &mut self.entries[self.cursor];
         entry.url = url;
         entry.state = state;
+        entry.state_origin = state_origin;
         self.refresh_chain_marks();
     }
 
@@ -255,6 +296,10 @@ enum HistoryMode {
     Traverse {
         restore_scroll: (f32, f32),
         state: Option<String>,
+        /// Minting origin of `state`; honoured only when
+        /// the fetch lands on that origin (redirects
+        /// cross-origin land null, Dot #120 loop1 P1).
+        state_origin: Option<String>,
         target_cursor: usize,
     },
 }
@@ -305,6 +350,14 @@ impl NavigationRequest {
 /// the renderer fetches).
 fn is_http_url(url: &str) -> bool {
     url::Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")) == Ok(true)
+}
+
+/// Serialized origin of an http/https URL, `None` for
+/// opaque/other schemes. The owner key for history
+/// state isolation (Dot #120 loop1 P1).
+fn origin_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
 /// Renderer backstop for the push/replace origin gate
@@ -823,7 +876,7 @@ impl RendererState {
     /// Sync the JS history/location mirror from the
     /// authoritative entry + live document URL (ADR-0088).
     fn sync_js_history(&mut self) {
-        let state = self.nav_history.current_entry().state.clone();
+        let state = self.nav_history.current_entry().state_for(&self.doc.url);
         let length = self.nav_history.len();
         let cursor = self.nav_history.cursor();
         let url = self.doc.url.clone();
@@ -862,12 +915,16 @@ impl RendererState {
             }
             self.nav_history.save_current_scroll(self.scroll_offset);
             if request.replace {
-                self.nav_history
-                    .replace_current(request.url.clone(), request.state);
+                self.nav_history.replace_current(
+                    request.url.clone(),
+                    request.state,
+                    origin_of(&self.doc.url),
+                );
             } else {
                 self.nav_history.push_same_document(
                     request.url.clone(),
                     request.state,
+                    origin_of(&self.doc.url),
                     self.scroll_offset,
                 );
             }
@@ -1085,6 +1142,7 @@ impl RendererState {
             HistoryMode::Traverse {
                 restore_scroll,
                 state,
+                state_origin,
                 target_cursor,
             } => {
                 self.scroll_offset = restore_scroll;
@@ -1097,7 +1155,24 @@ impl RendererState {
                 // of the landed entry (ADR-0088).
                 self.nav_history.cursor =
                     target_cursor.min(self.nav_history.len().saturating_sub(1));
-                state
+                // Owner-origin isolation (Dot #120 loop1
+                // P1): a redirect landing cross-origin
+                // reads null and the entry's stored state
+                // is cleared, never handed to the new
+                // origin's scripts.
+                let landed = match (&state, &state_origin) {
+                    (Some(state), Some(owner))
+                        if origin_of(&resp.final_url).as_deref() == Some(owner) =>
+                    {
+                        Some(state.clone())
+                    }
+                    _ => None,
+                };
+                if landed.is_none() {
+                    let cursor = self.nav_history.cursor;
+                    self.nav_history.entries[cursor].clear_state_unless_owner(&resp.final_url);
+                }
+                landed
             }
         };
         self.live_document_group = self.nav_history.current_entry().document_group;
@@ -2168,7 +2243,7 @@ impl RendererState {
             // re-validated like any other push.
             let _report = self
                 .js
-                .dispatch_popstate(&mut self.doc, entry.state.as_deref());
+                .dispatch_popstate(&mut self.doc, entry.state_for(&entry.url).as_deref());
             let (new_epoch, _) = self.relayout_and_commit();
             if let Some(req_id) = response_id {
                 let _ = write_frame(
@@ -2222,6 +2297,7 @@ impl RendererState {
                 HistoryMode::Traverse {
                     restore_scroll: entry.scroll,
                     state: entry.state.clone(),
+                    state_origin: entry.state_origin.clone(),
                     target_cursor,
                 },
             )
@@ -3997,6 +4073,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             HistoryMode::Traverse {
                                 restore_scroll: state.scroll_offset,
                                 state: state.nav_history.current_entry().state.clone(),
+                                state_origin: state
+                                    .nav_history
+                                    .current_entry()
+                                    .state_origin
+                                    .clone(),
                                 target_cursor: state.nav_history.cursor(),
                             },
                         )
@@ -6285,6 +6366,7 @@ mod tests {
         history.push_same_document(
             "https://example.test/b".to_string(),
             Some("{\"route\":\"b\"}".to_string()),
+            Some("https://example.test".to_string()),
             (0.0, 120.0),
         );
         assert_eq!(history.len(), 3);
@@ -6296,6 +6378,7 @@ mod tests {
         history.replace_current(
             "https://example.test/b2".to_string(),
             Some("{\"route\":\"b2\"}".to_string()),
+            Some("https://example.test".to_string()),
         );
         assert_eq!(history.len(), 3);
         assert_eq!(history.cursor(), 2);
@@ -6304,7 +6387,7 @@ mod tests {
         // the forward branch.
         assert_eq!(history.go_back(), Some("https://example.test/a"));
         assert!(history.current_entry().same_document);
-        history.push_same_document("https://example.test/c".to_string(), None, (0.0, 0.0));
+        history.push_same_document("https://example.test/c".to_string(), None, None, (0.0, 0.0));
         assert_eq!(history.len(), 3);
         assert_eq!(history.go_forward(), None);
         assert_eq!(history.current(), "https://example.test/c");
@@ -6327,6 +6410,39 @@ mod tests {
         // The seed and early entries evicted; the oldest
         // survivor is bounded, never the current entry.
         assert_eq!(history.entries[0].url, "https://example.test/50");
+    }
+
+    #[test]
+    fn nav_entry_state_is_owner_origin_isolated() {
+        // Dot #120 loop1 P1: state minted on one origin
+        // is invisible to every other origin (redirect
+        // traversal/reload landing), and clearing on a
+        // cross-origin landing removes it for good.
+        let mut history = NavHistory::new();
+        history.push("https://a.test/app".to_string());
+        history.push_same_document(
+            "https://a.test/route".to_string(),
+            Some("{\"secret\":1}".to_string()),
+            Some("https://a.test".to_string()),
+            (0.0, 0.0),
+        );
+        let entry = history.current_entry();
+        assert_eq!(
+            entry.state_for("https://a.test/other").as_deref(),
+            Some("{\"secret\":1}"),
+            "owner origin reads its state"
+        );
+        assert_eq!(entry.state_for("https://b.test/landing"), None);
+        assert_eq!(entry.state_for("https://a.test:8443/landing"), None);
+        assert_eq!(entry.state_for("about:blank"), None);
+        let cursor = history.cursor();
+        history.entries[cursor].clear_state_unless_owner("https://b.test/landing");
+        assert_eq!(history.current_entry().state, None);
+        assert_eq!(history.current_entry().state_origin, None);
+        assert_eq!(
+            history.current_entry().state_for("https://a.test/route"),
+            None
+        );
     }
 
     #[tokio::test]
