@@ -1,6 +1,8 @@
 //! Element-level accessors: class list, attributes, dataset,
 //! tag name, focus, and form-control value/checked state.
 
+use std::collections::HashMap;
+
 use crate::arena::{Document, DomNodeId, NodeKind};
 
 /// `dataset[prop]` write with an invalid property name
@@ -127,6 +129,14 @@ impl EffectiveSubmitter {
             Self::NoDefaultButton | Self::DisabledSubmitter(_) => None,
         }
     }
+}
+
+/// Per-snapshot accessible-name index (Dot #126 r2):
+/// id lookup + resolved label associations, built in
+/// one tree walk and never retained across mutations.
+struct AccessibleNameIndex {
+    by_id: HashMap<String, DomNodeId>,
+    labels_for: HashMap<DomNodeId, Vec<DomNodeId>>,
 }
 
 impl Document {
@@ -344,6 +354,112 @@ impl Document {
     /// Whitespace is collapsed. Empty when nothing names
     /// the element; never a panic.
     pub fn accessible_name(&self, id: DomNodeId) -> String {
+        // Single-node path (renderer identity): build
+        // the index once for this call; never cached
+        // across DOM mutations.
+        let index = self.accessible_name_index();
+        self.accessible_name_indexed(id, &index)
+    }
+
+    /// All accessible names by arena index, computed
+    /// with ONE id/label index for the whole snapshot
+    /// (Dot #126 r2 P2: per-node root walks made this
+    /// controls x labels x nodes). The index is built
+    /// fresh per call and dropped with it, so it can
+    /// never go stale across a DOM mutation.
+    pub fn accessible_names(&self) -> Vec<String> {
+        let index = self.accessible_name_index();
+        (0..self.nodes.len())
+            .map(|i| self.accessible_name_indexed(DomNodeId(i), &index))
+            .collect()
+    }
+
+    fn accessible_name_index(&self) -> AccessibleNameIndex {
+        fn is_labelable(doc: &Document, cand: DomNodeId) -> bool {
+            match &doc.nodes[cand.0].kind {
+                NodeKind::Element { tag: t, attrs: a } => {
+                    matches!(t.as_str(), "button" | "select" | "textarea")
+                        || (t == "input"
+                            && !a
+                                .get("type")
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden")))
+                }
+                _ => false,
+            }
+        }
+        let mut by_id: HashMap<String, DomNodeId> = HashMap::new();
+        let mut labels: Vec<DomNodeId> = Vec::new();
+        let mut implicit: HashMap<DomNodeId, DomNodeId> = HashMap::new();
+        // One preorder walk with exit markers: id index
+        // (first in tree order wins), label list in tree
+        // order, and each implicit label's first
+        // labelable descendant (innermost open label
+        // only, so nested-label controls never leak to
+        // an outer label).
+        let mut open_labels: Vec<DomNodeId> = Vec::new();
+        let mut stack: Vec<(DomNodeId, bool)> = vec![(self.root, false)];
+        let mut seen = vec![false; self.nodes.len()];
+        while let Some((cur, exiting)) = stack.pop() {
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if exiting {
+                if open_labels.last() == Some(&cur) {
+                    open_labels.pop();
+                }
+                continue;
+            }
+            if seen[cur.0] {
+                continue;
+            }
+            seen[cur.0] = true;
+            let cur_node = &self.nodes[cur.0];
+            stack.push((cur, true));
+            for child in cur_node.children.iter().rev() {
+                stack.push((*child, false));
+            }
+            let NodeKind::Element { tag: t, attrs: a } = &cur_node.kind else {
+                continue;
+            };
+            if let Some(id_attr) = a.get("id").filter(|v| !v.is_empty()) {
+                by_id.entry(id_attr.clone()).or_insert(cur);
+            }
+            if t == "label" {
+                labels.push(cur);
+                if !a.contains_key("for") {
+                    open_labels.push(cur);
+                }
+            } else if is_labelable(self, cur) {
+                if let Some(label) = open_labels.last() {
+                    implicit.entry(*label).or_insert(cur);
+                }
+            }
+        }
+        let mut labels_for: HashMap<DomNodeId, Vec<DomNodeId>> = HashMap::new();
+        for label in labels {
+            let NodeKind::Element { attrs: a, .. } = &self.nodes[label.0].kind else {
+                continue;
+            };
+            let labeled = if let Some(for_id) = a.get("for") {
+                if for_id.is_empty() {
+                    None
+                } else {
+                    by_id
+                        .get(for_id)
+                        .copied()
+                        .filter(|target| is_labelable(self, *target))
+                }
+            } else {
+                implicit.get(&label).copied()
+            };
+            if let Some(target) = labeled {
+                labels_for.entry(target).or_default().push(label);
+            }
+        }
+        AccessibleNameIndex { by_id, labels_for }
+    }
+
+    fn accessible_name_indexed(&self, id: DomNodeId, index: &AccessibleNameIndex) -> String {
         fn norm(raw: &str) -> String {
             raw.split_whitespace().collect::<Vec<_>>().join(" ")
         }
@@ -356,7 +472,7 @@ impl Document {
         if let Some(refs) = attrs.get("aria-labelledby") {
             let mut parts: Vec<String> = Vec::new();
             for ref_id in refs.split_whitespace().take(16) {
-                if let Some(target) = self.get_element_by_id(ref_id) {
+                if let Some(target) = index.by_id.get(ref_id).copied() {
                     if target == id {
                         continue;
                     }
@@ -387,86 +503,12 @@ impl Document {
         let labelable = matches!(tag.as_str(), "button" | "select" | "textarea")
             || (tag == "input" && input_type != "hidden");
         if labelable {
-            // Dot #126 P2: resolve EVERY label to its
-            // labeled control first, then collect all
-            // labels for this control in tree order —
-            // explicit `for` and implicit wrapping can
-            // coexist, a wrapping label with `for`
-            // pointing elsewhere labels that other
-            // control only, and a label that both wraps
-            // and points here counts once.
-            let is_labelable = |doc: &Self, cand: DomNodeId| -> bool {
-                match &doc.nodes[cand.0].kind {
-                    NodeKind::Element { tag: t, attrs: a } => {
-                        matches!(t.as_str(), "button" | "select" | "textarea")
-                            || (t == "input"
-                                && !a
-                                    .get("type")
-                                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden")))
-                    }
-                    _ => false,
-                }
-            };
-            let mut label_ids: Vec<DomNodeId> = Vec::new();
-            // Preorder tree walk = document order.
-            let mut stack = vec![self.root];
-            let mut seen = vec![false; self.nodes.len()];
-            while let Some(cur) = stack.pop() {
-                if cur.0 >= self.nodes.len() || seen[cur.0] {
-                    continue;
-                }
-                seen[cur.0] = true;
-                let cur_node = &self.nodes[cur.0];
-                for child in cur_node.children.iter().rev() {
-                    stack.push(*child);
-                }
-                let NodeKind::Element { tag: t, attrs: a } = &cur_node.kind else {
-                    continue;
-                };
-                if t != "label" {
-                    continue;
-                }
-                let labeled = if let Some(for_id) = a.get("for") {
-                    // Explicit association wins for this
-                    // label; no implicit fallback.
-                    if for_id.is_empty() {
-                        None
-                    } else {
-                        self.get_element_by_id(for_id)
-                            .filter(|target| is_labelable(self, *target))
-                    }
-                } else {
-                    // Implicit: first labelable descendant
-                    // not inside a nested label.
-                    let mut inner: Vec<DomNodeId> =
-                        cur_node.children.iter().rev().copied().collect();
-                    let mut found = None;
-                    let mut steps = 0usize;
-                    while let Some(desc) = inner.pop() {
-                        steps += 1;
-                        if steps > self.nodes.len() || desc.0 >= self.nodes.len() {
-                            break;
-                        }
-                        if is_labelable(self, desc) {
-                            found = Some(desc);
-                            break;
-                        }
-                        if matches!(&self.nodes[desc.0].kind, NodeKind::Element { tag: lt, .. } if lt == "label")
-                        {
-                            continue;
-                        }
-                        for child in self.nodes[desc.0].children.iter().rev() {
-                            inner.push(*child);
-                        }
-                    }
-                    found
-                };
-                if labeled == Some(id) {
-                    label_ids.push(cur);
-                }
-            }
+            // Labels resolved once in the index (tree
+            // order, explicit+implicit, wrap+for once).
+            let label_ids: &[DomNodeId] =
+                index.labels_for.get(&id).map(Vec::as_slice).unwrap_or(&[]);
             let mut parts: Vec<String> = Vec::new();
-            for label_id in label_ids {
+            for label_id in label_ids.iter().copied() {
                 // Label text excluding nested control
                 // subtrees (options/value are not name).
                 let mut text = String::new();

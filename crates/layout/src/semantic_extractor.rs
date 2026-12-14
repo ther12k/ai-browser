@@ -1155,6 +1155,9 @@ impl SemanticExtractor {
                 next_doc_order += 1;
             }
         }
+        // One accessible-name index for the whole
+        // snapshot (Dot #126 r2), not a walk per node.
+        let accessible_names = doc.accessible_names();
         let mut boxes: Vec<LayoutBox> = Vec::with_capacity(doc.nodes.len());
         for node in &doc.nodes {
             let layout_id = LayoutBoxId(boxes.len());
@@ -1207,7 +1210,7 @@ impl SemanticExtractor {
                     // ADR-0090: one shared accessible
                     // name (snapshot == activation
                     // identity), not a local formula.
-                    let name = doc.accessible_name(node.id);
+                    let name = accessible_names[node.id.0].clone();
                     let href = attrs.get("href").cloned();
                     let is_interactive = matches!(
                         node.role,

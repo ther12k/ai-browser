@@ -2564,3 +2564,24 @@ fn accessible_name_mixed_explicit_implicit_labels_tree_order() {
     assert_eq!(name("other"), "Fictional other");
     assert_eq!(name("both"), "Fictional both");
 }
+
+#[test]
+fn accessible_names_batch_large_form_matches_single() {
+    // Dot #126 r2 P2: batch index path must agree with
+    // the single-node identity path on a large form.
+    let mut html = String::from("<html><body><form>");
+    for i in 0..200 {
+        html.push_str(&format!(
+            "<label for=\"f{i}\">Fictional field {i}</label><input id=\"f{i}\" type=\"text\">"
+        ));
+    }
+    html.push_str("</form></body></html>");
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    let batch = doc.accessible_names();
+    assert_eq!(batch.len(), doc.nodes.len());
+    for i in [0, 1, 99, 199] {
+        let id = doc.get_element_by_id(&format!("f{i}")).expect("field");
+        assert_eq!(batch[id.0], format!("Fictional field {i}"));
+        assert_eq!(batch[id.0], doc.accessible_name(id));
+    }
+}
