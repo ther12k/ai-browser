@@ -2581,6 +2581,36 @@ fn accessible_name_mixed_explicit_implicit_labels_tree_order() {
     assert_eq!(name("both"), "Fictional both");
 }
 
+#[path = "../tests/support/dense_accessible_name.rs"]
+mod dense_accessible_name_fixture;
+
+#[test]
+fn accessible_names_dense_form_parity_and_fresh_index() {
+    use dense_accessible_name_fixture::{html, CONTROL_COUNT};
+
+    let mut doc = Document::parse_simple_html("https://example.test/", &html());
+    let batch = doc.accessible_names();
+    assert_eq!(batch.len(), doc.nodes.len());
+    for i in 0..CONTROL_COUNT {
+        let control_id = format!("c{i}");
+        let id = doc.get_element_by_id(&control_id).expect(&control_id);
+        // Exact, non-empty names for every control, including both ends of each group.
+        assert_eq!(batch[id.0], format!("Field {i}"), "{control_id}");
+        assert_eq!(batch[id.0], doc.accessible_name(id), "{control_id}");
+    }
+
+    // Change an indexed label association and a direct name after both paths ran.
+    let field = doc.get_element_by_id("c0").unwrap();
+    let button = doc.get_element_by_id("c800").unwrap();
+    doc.set_attribute(field, "aria-labelledby".into(), "l600".into());
+    doc.set_attribute(button, "aria-label".into(), "Updated button".into());
+    let updated = doc.accessible_names();
+    for (id, expected) in [(field, "Field 600"), (button, "Updated button")] {
+        assert_eq!(updated[id.0], expected);
+        assert_eq!(doc.accessible_name(id), expected);
+    }
+}
+
 #[test]
 fn accessible_names_batch_large_form_matches_single() {
     // Dot #126 r2 P2: batch index path must agree with
