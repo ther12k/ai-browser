@@ -25,6 +25,7 @@ use layout::paint_order::{
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 
 /// One session-history entry (ADR-0088). `state` is the
@@ -401,15 +402,23 @@ fn fragment_of(url: &str) -> Option<String> {
 
 /// True when `target` differs from `current` only in
 /// the fragment (ADR-0091): same scheme/authority/
-/// path/query, http/https only. A fragment-only link
-/// click commits a same-document entry and dispatches
-/// `hashchange` instead of fetching the same document
-/// again; anything else is a real navigation.
+/// path/query, http/https only, AND a fragment is
+/// involved (present on either side). A fragment-only
+/// link click commits a same-document entry and
+/// dispatches `hashchange` instead of fetching the
+/// same document again. The identical URL with no
+/// fragment on either side is an ordinary link: it
+/// keeps the normal fetch path (Dot #129 P2) — only
+/// same-hash, hash-change, and clear-hash clicks are
+/// fragment navigations.
 fn fragment_only(current: &str, target: &str) -> bool {
     let (Ok(mut base), Ok(mut joined)) = (url::Url::parse(current), url::Url::parse(target)) else {
         return false;
     };
     if !matches!(base.scheme(), "http" | "https") || !matches!(joined.scheme(), "http" | "https") {
+        return false;
+    }
+    if base.fragment().is_none() && joined.fragment().is_none() {
         return false;
     }
     base.set_fragment(None);
@@ -1283,26 +1292,23 @@ impl RendererState {
             }
         }
         let (new_epoch, _) = self.relayout_and_commit();
-        let _ = write_frame(
-            stream,
-            &IpcEnvelope {
-                tab_id: self.tab_id,
-                request_id: response_id,
-                payload: RendererToShell::NavigationCommitted {
-                    // The live document URL: an inline
-                    // script may have pushState'd during
-                    // load (ADR-0088), and the committed
-                    // identity is where the document
-                    // actually sits.
-                    url: self.doc.url.clone(),
-                    title: TaintedText::from_untrusted(self.doc.title.clone()),
-                    epoch: new_epoch,
-                    layout_epoch: self.layout_epoch,
-                    navigation_id: self.navigation_id,
-                },
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: response_id,
+            payload: RendererToShell::NavigationCommitted {
+                // The live document URL: an inline
+                // script may have pushState'd during
+                // load (ADR-0088), and the committed
+                // identity is where the document
+                // actually sits.
+                url: self.doc.url.clone(),
+                title: TaintedText::from_untrusted(self.doc.title.clone()),
+                epoch: new_epoch,
+                layout_epoch: self.layout_epoch,
+                navigation_id: self.navigation_id,
             },
-        )
-        .await;
+        };
+        let _ = self.write_reply(stream, envelope).await;
         self.push_frame_presented(stream).await;
         Some(new_epoch)
     }
@@ -1413,21 +1419,18 @@ impl RendererState {
             self.nav_history.cursor(),
         );
         let (new_epoch, _) = self.relayout_and_commit();
-        let _ = write_frame(
-            stream,
-            &IpcEnvelope {
-                tab_id: self.tab_id,
-                request_id: response_id,
-                payload: RendererToShell::NavigationCommitted {
-                    url: "about:blank".to_string(),
-                    title: TaintedText::from_untrusted(self.doc.title.clone()),
-                    epoch: new_epoch,
-                    layout_epoch: self.layout_epoch,
-                    navigation_id: self.navigation_id,
-                },
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: response_id,
+            payload: RendererToShell::NavigationCommitted {
+                url: "about:blank".to_string(),
+                title: TaintedText::from_untrusted(self.doc.title.clone()),
+                epoch: new_epoch,
+                layout_epoch: self.layout_epoch,
+                navigation_id: self.navigation_id,
             },
-        )
-        .await;
+        };
+        let _ = self.write_reply(stream, envelope).await;
         self.push_frame_presented(stream).await;
         new_epoch
     }
@@ -1505,45 +1508,87 @@ impl RendererState {
     /// that), so a retry traverses the same target.
     /// Bounds, about:blank, and TOCTOU mismatches are
     /// no-ops and keep the committed reply below.
-    async fn send_navigation_failed_reply(
-        &self,
-        stream: &mut TcpStream,
-        response_id: Option<RequestId>,
-    ) {
-        if let Some(req_id) = response_id {
+    /// Emit a queued page-initiated traversal request
+    /// (ADR-0091), if any, bound to the current
+    /// navigation + epoch pair. Ordering contract
+    /// (Dot #129 P2): this push must reach the wire
+    /// BEFORE the RPC reply for the message that queued
+    /// it. The shell reader enqueues pushes and resolves
+    /// replies in wire order, so push-before-reply
+    /// guarantees the request is in the owner's queue
+    /// when the owner wakes on the reply and pumps —
+    /// reply-first let the pump observe `None` and the
+    /// request go stale on the next action.
+    async fn flush_pending_traversal<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) {
+        if let Some(direction) = self.js.take_pending_traversal() {
             let _ = write_frame(
                 stream,
                 &IpcEnvelope {
                     tab_id: self.tab_id,
-                    request_id: Some(req_id),
-                    payload: RendererToShell::NavigationFailed,
+                    request_id: None,
+                    payload: RendererToShell::PageHistoryTraversalRequested {
+                        direction,
+                        navigation_id: self.navigation_id,
+                        epoch: self.epoch,
+                        layout_epoch: self.layout_epoch,
+                    },
                 },
             )
             .await;
         }
     }
 
-    async fn send_navigation_committed_reply(
-        &self,
+    /// Write an RPC reply, flushing any queued
+    /// page-initiated traversal push first (see
+    /// `flush_pending_traversal`). Every reply site
+    /// goes through here so the ordering contract
+    /// cannot be bypassed by a new arm.
+    async fn write_reply<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        envelope: IpcEnvelope<RendererToShell>,
+    ) -> Result<(), ipc_proto::framing::FramingError> {
+        self.flush_pending_traversal(stream).await;
+        write_frame(stream, &envelope).await
+    }
+
+    async fn send_navigation_failed_reply(
+        &mut self,
         stream: &mut TcpStream,
         response_id: Option<RequestId>,
     ) {
         if let Some(req_id) = response_id {
-            let _ = write_frame(
-                stream,
-                &IpcEnvelope {
-                    tab_id: self.tab_id,
-                    request_id: Some(req_id),
-                    payload: RendererToShell::NavigationCommitted {
-                        url: self.doc.url.clone(),
-                        title: TaintedText::from_untrusted(self.doc.title.clone()),
-                        epoch: self.epoch,
-                        layout_epoch: self.layout_epoch,
-                        navigation_id: self.navigation_id,
+            let _ = self
+                .write_reply(
+                    stream,
+                    IpcEnvelope {
+                        tab_id: self.tab_id,
+                        request_id: Some(req_id),
+                        payload: RendererToShell::NavigationFailed,
                     },
+                )
+                .await;
+        }
+    }
+
+    async fn send_navigation_committed_reply(
+        &mut self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) {
+        if let Some(req_id) = response_id {
+            let envelope = IpcEnvelope {
+                tab_id: self.tab_id,
+                request_id: Some(req_id),
+                payload: RendererToShell::NavigationCommitted {
+                    url: self.doc.url.clone(),
+                    title: TaintedText::from_untrusted(self.doc.title.clone()),
+                    epoch: self.epoch,
+                    layout_epoch: self.layout_epoch,
+                    navigation_id: self.navigation_id,
                 },
-            )
-            .await;
+            };
+            let _ = self.write_reply(stream, envelope).await;
         }
     }
 
@@ -2376,21 +2421,18 @@ impl RendererState {
             );
             let (new_epoch, _) = self.relayout_and_commit();
             if let Some(req_id) = response_id {
-                let _ = write_frame(
-                    stream,
-                    &IpcEnvelope {
-                        tab_id: self.tab_id,
-                        request_id: Some(req_id),
-                        payload: RendererToShell::NavigationCommitted {
-                            url: self.doc.url.clone(),
-                            title: TaintedText::from_untrusted(self.doc.title.clone()),
-                            epoch: new_epoch,
-                            layout_epoch: self.layout_epoch,
-                            navigation_id: self.navigation_id,
-                        },
+                let envelope = IpcEnvelope {
+                    tab_id: self.tab_id,
+                    request_id: Some(req_id),
+                    payload: RendererToShell::NavigationCommitted {
+                        url: self.doc.url.clone(),
+                        title: TaintedText::from_untrusted(self.doc.title.clone()),
+                        epoch: new_epoch,
+                        layout_epoch: self.layout_epoch,
+                        navigation_id: self.navigation_id,
                     },
-                )
-                .await;
+                };
+                let _ = self.write_reply(stream, envelope).await;
             }
             self.push_frame_presented(stream).await;
             return;
@@ -3858,15 +3900,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .is_none()
                 {
                     if let Some(req_id) = req_id {
-                        let _ = write_frame(
-                            &mut stream,
-                            &IpcEnvelope {
-                                tab_id,
-                                request_id: Some(req_id),
-                                payload: RendererToShell::NavigationFailed,
-                            },
-                        )
-                        .await;
+                        let _ = state
+                            .write_reply(
+                                &mut stream,
+                                IpcEnvelope {
+                                    tab_id,
+                                    request_id: Some(req_id),
+                                    payload: RendererToShell::NavigationFailed,
+                                },
+                            )
+                            .await;
                     }
                 }
             }
@@ -3885,22 +3928,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .is_some_and(|e| state.entry_is_same_document(e));
                 let url = entry.map(|e| e.url);
-                let _ = write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::HistoryTarget {
-                            direction,
-                            url,
-                            same_document,
-                            navigation_id: state.navigation_id,
-                            epoch: state.epoch,
-                            layout_epoch: state.layout_epoch,
+                let _ = state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::HistoryTarget {
+                                direction,
+                                url,
+                                same_document,
+                                navigation_id: state.navigation_id,
+                                epoch: state.epoch,
+                                layout_epoch: state.layout_epoch,
+                            },
                         },
-                    },
-                )
-                .await;
+                    )
+                    .await;
             }
             ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -3926,49 +3970,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let form_post_bodies = state.form_post_bodies();
                 let form_post_field_lens = state.form_post_field_lens();
                 let link_destinations = state.link_destinations();
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::SemanticTree {
-                            observed: ObservedSnapshot {
-                                snapshot: snap,
-                                layout_epoch: state.layout_epoch,
-                                content_valid: true,
-                                readonly_nodes,
-                                form_actions,
-                                form_post_bodies,
-                                form_post_field_lens,
-                                link_destinations,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::SemanticTree {
+                                observed: ObservedSnapshot {
+                                    snapshot: snap,
+                                    layout_epoch: state.layout_epoch,
+                                    content_valid: true,
+                                    readonly_nodes,
+                                    form_actions,
+                                    form_post_bodies,
+                                    form_post_field_lens,
+                                    link_destinations,
+                                },
+                                navigation_id: state.navigation_id,
                             },
-                            navigation_id: state.navigation_id,
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::DiffSemanticTree {
                 since,
                 since_navigation,
             } => {
                 let diff = state.history.diff_since_observed(since, since_navigation);
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::SemanticDiff {
-                            diff,
-                            destination: ipc_proto::types::SnapshotEpochs {
-                                dom: state.epoch,
-                                layout: state.layout_epoch,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::SemanticDiff {
+                                diff,
+                                destination: ipc_proto::types::SnapshotEpochs {
+                                    dom: state.epoch,
+                                    layout: state.layout_epoch,
+                                },
+                                destination_navigation: state.navigation_id,
                             },
-                            destination_navigation: state.navigation_id,
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::CaptureViewport { include_som_boxes } => {
                 if let Some(frame) = state.rasterize_to_shm() {
@@ -3987,20 +4033,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Vec::new()
                     };
-                    write_frame(
-                        &mut stream,
-                        &IpcEnvelope {
-                            tab_id,
-                            request_id: req_id,
-                            payload: RendererToShell::ViewportCaptured {
-                                frame,
-                                epoch: state.epoch,
-                                layout_epoch: state.layout_epoch,
-                                som_boxes,
+                    state
+                        .write_reply(
+                            &mut stream,
+                            IpcEnvelope {
+                                tab_id,
+                                request_id: req_id,
+                                payload: RendererToShell::ViewportCaptured {
+                                    frame,
+                                    epoch: state.epoch,
+                                    layout_epoch: state.layout_epoch,
+                                    som_boxes,
+                                },
                             },
-                        },
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
             }
             ShellToRenderer::CaptureFramePng {
@@ -4019,15 +4066,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     viewport_height,
                     scale,
                 );
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::FramePngCapture(result),
-                    },
-                )
-                .await?;
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::FramePngCapture(result),
+                        },
+                    )
+                    .await?;
             }
             ShellToRenderer::WaitForNetworkIdle {
                 quiet_window_ms,
@@ -4035,18 +4083,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 let (timed_out, in_flight_requests) =
                     state.net.wait_for_idle(quiet_window_ms, timeout_ms).await;
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::NetworkIdleReached {
-                            timed_out,
-                            in_flight_requests,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::NetworkIdleReached {
+                                timed_out,
+                                in_flight_requests,
+                            },
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::PerformAction {
                 expected_epoch,
@@ -4066,15 +4115,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .await;
                 let outcome = result.as_ref().ok().map(|o| (o.new_epoch, o.navigation));
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::ActionResult(result),
-                    },
-                )
-                .await?;
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::ActionResult(result),
+                        },
+                    )
+                    .await?;
                 if let Some((new_epoch, navigation)) = outcome {
                     // Scroll actions advance only the layout
                     // epoch; everything else also mutated
@@ -4268,29 +4318,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
-        // Page-initiated traversal (ADR-0091): emit the
-        // queued direction AFTER the message's commit
-        // (action result / navigation / traversal reply
-        // already written), bound to the navigation +
+        // Page-initiated traversal (ADR-0091): reply
+        // sites already flushed the queued direction
+        // BEFORE their reply (Dot #129 P2 ordering);
+        // this drain is the fallback for arms with no
+        // reply (human input), emitting after the
+        // message's commit, bound to the navigation +
         // epoch pair it was queued in. The shell owner
         // pumps it through PeekHistory + policy; the
         // renderer never moves the cursor for page JS.
-        if let Some(direction) = state.js.take_pending_traversal() {
-            let _ = write_frame(
-                &mut stream,
-                &IpcEnvelope {
-                    tab_id,
-                    request_id: None,
-                    payload: RendererToShell::PageHistoryTraversalRequested {
-                        direction,
-                        navigation_id: state.navigation_id,
-                        epoch: state.epoch,
-                        layout_epoch: state.layout_epoch,
-                    },
-                },
-            )
-            .await;
-        }
+        state.flush_pending_traversal(&mut stream).await;
     }
 
     Ok(())
@@ -6823,6 +6860,26 @@ mod tests {
             "https://example.test/app",
             "https://other.test/app#sec"
         ));
+        // Dot #129 P2: identical URL, no fragment on
+        // either side, is an ordinary link (fetch),
+        // never a fragment no-op. Same hash and
+        // clear-hash stay fragment navigations.
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://example.test/app"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app?x=1",
+            "https://example.test/app?x=1"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#sec",
+            "https://example.test/app#sec"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#",
+            "https://example.test/app"
+        ));
         assert!(!fragment_only("about:blank", "about:blank#sec"));
         assert_eq!(
             fragment_of("https://example.test/app#"),
@@ -6882,6 +6939,53 @@ mod tests {
         assert_eq!(state.navigation_id, navigation_before);
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn traversal_push_precedes_reply_on_wire() {
+        // Dot #129 P2 regression: the traversal push
+        // must be on the wire BEFORE the RPC reply for
+        // the message that queued it, deterministically
+        // (duplex stream, no scheduling involved), so
+        // the shell reader enqueues it before resolving
+        // the reply the owner pumps on.
+        let (mut state, _stream, shm_dir) =
+            state_with_html("traversal_order", "<html><body><p>x</p></body></html>").await;
+        state
+            .js
+            .eval_script(&mut state.doc, "history.back()")
+            .expect("queue back");
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        state
+            .write_reply(
+                &mut writer,
+                IpcEnvelope {
+                    tab_id: TabId(1),
+                    request_id: Some(RequestId(7)),
+                    payload: RendererToShell::NavigationFailed,
+                },
+            )
+            .await
+            .expect("write reply");
+        let first: IpcEnvelope<RendererToShell> =
+            read_frame(&mut reader).await.expect("first frame");
+        assert_eq!(first.request_id, None, "push first, no request id");
+        assert!(
+            matches!(
+                first.payload,
+                RendererToShell::PageHistoryTraversalRequested {
+                    direction: HistoryDirection::Back,
+                    ..
+                }
+            ),
+            "first frame is the traversal push: {:?}",
+            first.payload
+        );
+        let second: IpcEnvelope<RendererToShell> =
+            read_frame(&mut reader).await.expect("second frame");
+        assert_eq!(second.request_id, Some(RequestId(7)));
+        assert!(matches!(second.payload, RendererToShell::NavigationFailed));
+        let _ = std::fs::remove_dir_all(shm_dir);
     }
 
     #[tokio::test]
