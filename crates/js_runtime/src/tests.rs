@@ -4953,3 +4953,248 @@ fn submit_query_excludes_disabled_and_fieldset_disabled_fields() {
         "disabled fields excluded, readonly included"
     );
 }
+
+// --- ADR-0088 SPA history (append-only) ---
+
+#[test]
+fn history_push_replace_state_length_and_location() {
+    let mut doc = doc_with(
+        "<html><body><div id=\"out\">start</div>\
+         <button id=\"go\">Go</button></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start?x=1#top", None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out');\
+         out.setText(location.pathname + '|' + location.search + '|' + location.hash + '|' + \
+           location.origin + '|' + history.length + '|' + history.state);\
+         document.getElementById('go').addEventListener('click', function() {\
+           history.pushState({route: 'two', n: 2}, 'ignored', '/two?y=2');\
+           out.setText(location.href + '|' + history.length + '|' + history.state.route);\
+           history.replaceState({route: 'two-b'}, '', 'two-b');\
+           out.setText(out.getText() + '|' + location.pathname + '|' + history.length + \
+             '|' + history.state.route + '|' + window.history.state.n);\
+         });",
+    )
+    .expect("history script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "/start|?x=1|#top|https://example.test|2|null"
+    );
+    let target = doc
+        .get_element_by_id("go")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    assert_eq!(
+        doc.inner_text(out),
+        "https://example.test/two?y=2|3|two|/two-b|3|two-b|undefined"
+    );
+    assert_eq!(report.requested_history_push.len(), 2);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/two?y=2"
+    );
+    assert_eq!(
+        report.requested_history_push[0].state.as_deref(),
+        Some("{\"route\":\"two\",\"n\":2}")
+    );
+    assert!(!report.requested_history_push[0].replace);
+    assert!(report.requested_history_push[1].replace);
+    assert_eq!(report.requested_navigation, None);
+    let drained = js.take_history_requests();
+    assert_eq!(drained.len(), 2);
+    assert!(js.take_history_requests().is_empty());
+}
+
+#[test]
+fn history_cross_origin_userinfo_scheme_and_blank_throw_without_queueing() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start", None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out'); var log = [];\
+         var attempts = [\
+           'https://other.test/x', '//other.test/x', 'https://user@example.test/x',\
+           'https://example.test:8443/x', 'javascript:alert(1)', 'data:text/html,x',\
+           'ftp://example.test/x'];\
+         for (var i = 0; i < attempts.length; i++) {\
+           try { history.pushState(null, '', attempts[i]); log.push('allowed'); }\
+           catch (e) { log.push('threw'); }\
+         }\
+         try { history.replaceState(null, '', 'https://other.test/y'); log.push('allowed'); }\
+         catch (e) { log.push('threw'); }\
+         out.setText(log.join(',') + '|' + location.pathname + '|' + history.length);",
+    )
+    .expect("attempt script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "threw,threw,threw,threw,threw,threw,threw,threw|/start|2"
+    );
+    assert!(
+        js.take_history_requests().is_empty(),
+        "refused pushes queue nothing"
+    );
+    // Opaque origin: pushState from about:blank throws.
+    let mut blank = Document::parse_simple_html("about:blank", "<html><body></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    let err = js
+        .eval_script(&mut blank, "history.pushState(null, '', '/x');")
+        .expect_err("about:blank pushState must throw");
+    assert!(format!("{err}").contains("SecurityError"), "{err}");
+    assert!(js.take_history_requests().is_empty());
+}
+
+#[test]
+fn history_oversized_and_non_serializable_state_throw() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out'); var log = [];\
+         var big = 'x'.repeat(70000);\
+         var circ = {}; circ.self = circ;\
+         var attempts = [\
+           function() { history.pushState({blob: big}, '', '/a'); },\
+           function() { history.pushState({fn: function() {}}, '', '/a'); },\
+           function() { history.pushState(function() {}, '', '/a'); },\
+           function() { history.pushState(circ, '', '/a'); },\
+           function() { history.pushState({node: document.getElementById('out')}, '', '/a'); },\
+           function() { history.pushState({n: 10n}, '', '/a'); },\
+           function() { history.pushState({n: NaN}, '', '/a'); }];\
+         for (var i = 0; i < attempts.length; i++) {\
+           try { attempts[i](); log.push('allowed'); } catch (e) { log.push('threw'); }\
+         }\
+         out.setText(log.join(',') + '|' + location.pathname + '|' + history.length);",
+    )
+    .expect("state attempt script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "threw,threw,threw,threw,threw,threw,threw|/start|1"
+    );
+    assert!(js.take_history_requests().is_empty());
+}
+
+#[test]
+fn history_state_is_a_clone_and_location_is_read_only() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "history.pushState({route: 'a'}, '', '/a');\
+         var first = history.state; first.route = 'mutated';\
+         var out = document.getElementById('out');\
+         out.setText(history.state.route + '|' + typeof location.assign + '|' + \
+           typeof location.reload + '|' + typeof history.back);\
+         try { location.href = 'https://other.test/'; } catch (e) {}\
+         out.setText(out.getText() + '|' + location.pathname);",
+    )
+    .expect("clone script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "a|undefined|undefined|undefined|/a");
+}
+
+#[test]
+fn popstate_dispatch_state_clone_and_single_mutation_budget() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot(
+        "https://example.test/two",
+        Some("{\"route\":\"two\"}"),
+        3,
+        2,
+    );
+    js.eval_script(
+        &mut doc,
+        "window.addEventListener('popstate', function(e) {\
+           var out = document.getElementById('out');\
+           out.setText(e.type + '|' + e.state.route + '|' + location.pathname);\
+           e.state.route = 'mutated';\
+           history.pushState({route: 'three'}, '', '/three');\
+           try { history.pushState({route: 'four'}, '', '/four'); }\
+           catch (err) { out.setText(out.getText() + '|budget-threw'); }\
+         });\
+         window.addEventListener('popstate', function(e) {\
+           var out = document.getElementById('out');\
+           out.setText(out.getText() + '|' + e.state.route);\
+         });",
+    )
+    .expect("popstate registration");
+    // Host lands on the /two entry, then dispatches.
+    let report = js.dispatch_popstate(&mut doc, Some("{\"route\":\"two\"}"));
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "popstate|two|/two|budget-threw|two");
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/three"
+    );
+    assert!(report.dom_mutated);
+}
+
+#[test]
+fn history_mutate_rechecks_budget_and_queue_after_callbacks() {
+    // Dot #120 loop1 P2: state getters run during
+    // serialize_state and can re-enter pushState. Inside
+    // a popstate dispatch the inner call consumes the
+    // single budget; the outer call must throw (checked
+    // subtraction), never panic or queue a second entry.
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/two", None, 3, 2);
+    js.eval_script(
+        &mut doc,
+        "window.addEventListener('popstate', function(e) {\
+           var out = document.getElementById('out');\
+           var evil = {};\
+           Object.defineProperty(evil, 'x', {enumerable: true, get: function() {\
+             history.pushState({inner: 1}, '', '/inner');\
+             return 1;\
+           }});\
+           try { history.pushState(evil, '', '/outer'); out.setText('outer allowed'); }\
+           catch (err) { out.setText('outer threw|' + location.pathname); }\
+         });",
+    )
+    .expect("popstate registration");
+    let report = js.dispatch_popstate(&mut doc, None);
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "outer threw|/inner");
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/inner"
+    );
+
+    // Outside popstate: a getter that fills the pending
+    // queue to the cap makes the outer call throw
+    // instead of queueing past MAX_HISTORY_REQUESTS.
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/start", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out');\
+         var evil = {};\
+         Object.defineProperty(evil, 'x', {enumerable: true, get: function() {\
+           for (var i = 0; i < 40; i++) {\
+             try { history.pushState(null, '', '/fill' + i); } catch (e) {}\
+           }\
+           return 1;\
+         }});\
+         try { history.pushState(evil, '', '/outer'); out.setText('outer allowed'); }\
+         catch (err) { out.setText('outer threw'); }",
+    )
+    .expect("queue fill script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "outer threw");
+    assert_eq!(js.take_history_requests().len(), MAX_HISTORY_REQUESTS);
+}

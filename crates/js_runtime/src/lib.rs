@@ -76,6 +76,7 @@ mod dataset;
 mod document;
 mod element;
 mod events;
+mod history;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +104,44 @@ pub const MAX_LISTENERS: usize = 8192;
 /// Boa VM stack-size limit, pinned to Boa 0.20's own default
 /// (10 * 1024) so it is explicit and cannot drift on upgrade.
 pub const MAX_JS_STACK_SIZE: usize = 1024 * 10;
+/// Max serialized `history.pushState` state (ADR-0088):
+/// 64KiB of JSON, hard-deny above, never logged or sent
+/// over IPC.
+pub const MAX_HISTORY_STATE_BYTES: usize = 64 * 1024;
+/// Max serialized push/replace URL length (ADR-0088).
+pub const MAX_HISTORY_URL_BYTES: usize = 8192;
+/// Max session-history entries (ADR-0088); the host evicts
+/// the oldest non-current entries past the cap.
+pub const MAX_HISTORY_ENTRIES: usize = 100;
+/// Max queued push/replace requests before the host
+/// commits (ADR-0088); excess calls throw instead of
+/// growing renderer memory unboundedly within one action.
+pub const MAX_HISTORY_REQUESTS: usize = 32;
+
+/// One `history.pushState` / `replaceState` call the page
+/// made (ADR-0088): the absolute same-origin URL and the
+/// serialized state JSON (`None` = `null`). A report, like
+/// `requested_navigation`: the host re-validates origin,
+/// scheme, userinfo, and caps against the live document
+/// before committing the entry. `Debug` redacts the state
+/// (length only) so a stray log of a report can never leak
+/// page state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HistoryPushRequest {
+    pub url: String,
+    pub state: Option<String>,
+    pub replace: bool,
+}
+
+impl std::fmt::Debug for HistoryPushRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryPushRequest")
+            .field("url", &self.url)
+            .field("state_bytes", &self.state.as_ref().map(|s| s.len()))
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum JsError {
@@ -184,6 +223,13 @@ pub struct EventDispatchReport {
     /// navigation and checkbox toggling already honour
     /// it inside the click dispatch itself.
     pub default_prevented: bool,
+    /// `history.pushState` / `replaceState` calls made
+    /// during this dispatch, in call order (ADR-0088).
+    /// The host drains the authoritative queue via
+    /// `take_history_requests` and re-validates each
+    /// request before committing; this copy exists so
+    /// dispatch callers/tests can see what was asked.
+    pub requested_history_push: Vec<HistoryPushRequest>,
 }
 
 /// The host-facing JavaScript engine surface.
@@ -213,6 +259,21 @@ pub trait JsEngine {
     fn enqueue_microtask(&mut self, script: String) -> Result<(), JsError>;
     /// Drain queued microtasks; returns how many ran.
     fn drain_microtasks(&mut self) -> Result<usize, JsError>;
+    /// Host sync of the authoritative history snapshot
+    /// (ADR-0088) after navigation/traversal/refusal.
+    fn set_history_snapshot(
+        &mut self,
+        url: &str,
+        state: Option<&str>,
+        length: usize,
+        cursor: usize,
+    );
+    /// Drain queued push/replace requests (ADR-0088).
+    fn take_history_requests(&mut self) -> Vec<HistoryPushRequest>;
+    /// Dispatch `popstate` after a same-document
+    /// traversal commit (ADR-0088).
+    fn dispatch_popstate(&mut self, doc: &mut Document, state: Option<&str>)
+        -> EventDispatchReport;
 }
 
 impl JsEngine for JsRuntime {
@@ -238,6 +299,28 @@ impl JsEngine for JsRuntime {
 
     fn drain_microtasks(&mut self) -> Result<usize, JsError> {
         JsRuntime::drain_microtasks(self)
+    }
+
+    fn set_history_snapshot(
+        &mut self,
+        url: &str,
+        state: Option<&str>,
+        length: usize,
+        cursor: usize,
+    ) {
+        JsRuntime::set_history_snapshot(self, url, state, length, cursor);
+    }
+
+    fn take_history_requests(&mut self) -> Vec<HistoryPushRequest> {
+        JsRuntime::take_history_requests(self)
+    }
+
+    fn dispatch_popstate(
+        &mut self,
+        doc: &mut Document,
+        state: Option<&str>,
+    ) -> EventDispatchReport {
+        JsRuntime::dispatch_popstate(self, doc, state)
     }
 }
 
@@ -276,6 +359,17 @@ impl JsRuntime {
             propagation_stopped: Cell::new(false),
             immediate_propagation_stopped: Cell::new(false),
             proxy_ctor: RefCell::new(None),
+            history_url: RefCell::new(None),
+            history_state: RefCell::new(None),
+            history_length: Cell::new(1),
+            history_cursor: Cell::new(0),
+            pending_history: RefCell::new(Vec::new()),
+            window_listeners: RefCell::new(Vec::new()),
+            window_onpopstate: RefCell::new(None),
+            popstate_budget: Cell::new(None),
+            json_object: RefCell::new(None),
+            json_stringify: RefCell::new(None),
+            json_parse: RefCell::new(None),
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
@@ -310,12 +404,72 @@ impl JsRuntime {
             .get(js_string!("Proxy"), &mut context)
             .ok()
             .and_then(|v| v.as_object().cloned());
+        // Capture intrinsic JSON before page script can
+        // overwrite it (ADR-0088 state serialization).
+        if let Ok(json) = context
+            .global_object()
+            .get(js_string!("JSON"), &mut context)
+        {
+            if let Some(json_obj) = json.as_object().cloned() {
+                *bridge.json_stringify.borrow_mut() = json_obj
+                    .get(js_string!("stringify"), &mut context)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned());
+                *bridge.json_parse.borrow_mut() = json_obj
+                    .get(js_string!("parse"), &mut context)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned());
+                *bridge.json_object.borrow_mut() = Some(json_obj);
+            }
+        }
         let document = build_document_object(&mut context, Rc::as_ptr(bridge));
+        let history = history::build_history_object(&mut context, Rc::as_ptr(bridge));
+        let location = history::build_location_object(&mut context, Rc::as_ptr(bridge));
+        let window = history::build_window_object(
+            &mut context,
+            Rc::as_ptr(bridge),
+            document.clone(),
+            history.clone(),
+            location.clone(),
+        );
         // Registering a property on a freshly built context cannot fail
         // in practice; there is no caller that could recover from it.
         context
             .register_global_property(js_string!("document"), document, Attribute::all())
             .expect("registering the document host object on a fresh context");
+        context
+            .register_global_property(js_string!("history"), history, Attribute::all())
+            .expect("registering the history host object on a fresh context");
+        context
+            .register_global_property(js_string!("location"), location, Attribute::all())
+            .expect("registering the location host object on a fresh context");
+        context
+            .register_global_property(js_string!("window"), window, Attribute::all())
+            .expect("registering the window host object on a fresh context");
+        // Bare `addEventListener('popstate', ...)` is the
+        // common SPA spelling; it registers on window.
+        let add = history::build_window_add_event_listener(Rc::as_ptr(bridge));
+        let add_fn = boa_engine::object::FunctionObjectBuilder::new(context.realm(), add)
+            .name(js_string!("addEventListener"))
+            .length(2)
+            .constructor(false)
+            .build();
+        context
+            .register_global_property(js_string!("addEventListener"), add_fn, Attribute::all())
+            .expect("registering addEventListener on a fresh context");
+        let remove = history::build_window_remove_event_listener(Rc::as_ptr(bridge));
+        let remove_fn = boa_engine::object::FunctionObjectBuilder::new(context.realm(), remove)
+            .name(js_string!("removeEventListener"))
+            .length(2)
+            .constructor(false)
+            .build();
+        context
+            .register_global_property(
+                js_string!("removeEventListener"),
+                remove_fn,
+                Attribute::all(),
+            )
+            .expect("registering removeEventListener on a fresh context");
         context
     }
 
@@ -333,6 +487,12 @@ impl JsRuntime {
         // `JsObject` handles belong to the replaced `Context`, and no
         // callback may leak across navigations or origins.
         self.bridge.listeners.borrow_mut().clear();
+        self.bridge.window_listeners.borrow_mut().clear();
+        *self.bridge.window_onpopstate.borrow_mut() = None;
+        self.bridge.pending_history.borrow_mut().clear();
+        *self.bridge.history_url.borrow_mut() = None;
+        *self.bridge.history_state.borrow_mut() = None;
+        self.bridge.popstate_budget.set(None);
         self.bridge.listener_count.set(0);
         self.context = Self::build_context(self.fuel_limit, &self.bridge);
     }
@@ -493,6 +653,7 @@ impl JsRuntime {
         event: SyntheticEvent,
     ) -> Result<EventDispatchReport, JsError> {
         let mut report = EventDispatchReport::default();
+        let pending_before = self.bridge.pending_history.borrow().len();
         // A fresh dispatch starts with no flags set: a
         // `preventDefault()` / `stopPropagation()` /
         // `stopImmediatePropagation()` from an earlier dispatch must
@@ -907,6 +1068,8 @@ impl JsRuntime {
         }
 
         let _ = self.drain_microtasks()?;
+        report.requested_history_push =
+            self.bridge.pending_history.borrow()[pending_before..].to_vec();
         report.default_prevented = self.bridge.default_prevented.get();
         Ok(report)
     }

@@ -100,6 +100,13 @@ pub enum PolicyViolation {
     /// not. No URL rides the error.
     #[error("form destination URL must not carry userinfo")]
     UserinfoInFormDestination,
+    /// History traversal/reload target carrying userinfo
+    /// (ADR-0088): pushState can never mint one, and a
+    /// navigation entry that somehow carries embedded
+    /// credentials must not be replayed by traversal.
+    /// No URL rides the error.
+    #[error("history target URL must not carry userinfo")]
+    UserinfoInHistoryTarget,
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
     /// `TypeText` into a readonly input/textarea
@@ -517,6 +524,9 @@ impl PolicyEngine {
                         ))
                     }
                 };
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return PolicyDecision::HardDeny(PolicyViolation::UserinfoInHistoryTarget);
+                }
                 let from_origin = Url::parse(&observed.snapshot.url)
                     .ok()
                     .map(|u| u.origin().ascii_serialization())

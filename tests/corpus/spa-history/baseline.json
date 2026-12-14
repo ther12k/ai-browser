@@ -1,0 +1,66 @@
+{
+  "fixture": "spa-history",
+  "steps_total": 14,
+  "steps_passed": 14,
+  "actions": 7,
+  "epoch_start": 2,
+  "epoch_end": 8,
+  "initial_frame_sha256": "3cdbecdd85daa5f24801285d8837071d57848ef4398dbe22d6f5f73bd370221d",
+  "frame_sha256": "1fdffa432d9314af25c0fa389627d811956579850a5356ec0b7598e7181fe4ee",
+  "initial_to_final_png_change_percent": 0.4173,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional SPA history",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional route big denied",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 19.0
+    },
+    {
+      "role": "button",
+      "name": "Open fictional route two",
+      "x": 62.0,
+      "y": 129.0,
+      "width": 320.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Replace fictional route",
+      "x": 62.0,
+      "y": 175.0,
+      "width": 320.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Try fictional cross origin",
+      "x": 62.0,
+      "y": 221.0,
+      "width": 320.0,
+      "height": 40.0
+    },
+    {
+      "role": "button",
+      "name": "Try fictional oversized state",
+      "x": 62.0,
+      "y": 267.0,
+      "width": 320.0,
+      "height": 40.0
+    }
+  ]
+}

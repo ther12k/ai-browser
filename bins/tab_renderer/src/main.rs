@@ -27,60 +27,209 @@ use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
 use tokio::net::TcpStream;
 
-/// Per-tab session history: a stack of visited URLs with a cursor.
-/// Seeded with "about:blank" at index 0, matching the renderer's
-/// initial document. `push` truncates any forward branch (the
-/// standard browser behaviour when navigating after going back).
+/// One session-history entry (ADR-0088). `state` is the
+/// serialized JSON of a push/replace state (`None` = null);
+/// it lives only in the renderer — never in a snapshot,
+/// IPC message, or log. `same_document` marks entries that
+/// share a document with a neighbour (a pushState chain);
+/// `document_group` is the identity behind that relation,
+/// because two separate chains can both be marked. `scroll`
+/// is the offset the entry had when it was left (bug #54).
+#[derive(Clone, PartialEq)]
+struct NavEntry {
+    url: String,
+    state: Option<String>,
+    /// Origin that minted `state` (Dot #120 loop1 P1):
+    /// state is only ever exposed to a document of this
+    /// exact origin. A traversal/reload fetch that
+    /// redirects cross-origin lands with `history.state`
+    /// null and the stored state is cleared, so one
+    /// origin's state can never be read by another.
+    state_origin: Option<String>,
+    same_document: bool,
+    document_group: u64,
+    scroll: (f32, f32),
+}
+
+impl std::fmt::Debug for NavEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // State redacted to its length: entries must never
+        // leak page state through a debug log/assert.
+        f.debug_struct("NavEntry")
+            .field("url", &self.url)
+            .field("state_bytes", &self.state.as_ref().map(|s| s.len()))
+            .field("state_origin", &self.state_origin)
+            .field("same_document", &self.same_document)
+            .field("document_group", &self.document_group)
+            .field("scroll", &self.scroll)
+            .finish()
+    }
+}
+
+impl NavEntry {
+    /// The state a document at `doc_url` may read: only
+    /// the minting origin sees it (Dot #120 loop1 P1).
+    fn state_for(&self, doc_url: &str) -> Option<String> {
+        match (&self.state, &self.state_origin) {
+            (Some(state), Some(owner)) if origin_of(doc_url).as_deref() == Some(owner) => {
+                Some(state.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop state whose owner origin is not `doc_url`'s
+    /// (cross-origin redirect landing): cleared, not
+    /// merely hidden, so no later sync can resurrect it.
+    fn clear_state_unless_owner(&mut self, doc_url: &str) {
+        if self.state_for(doc_url).is_none() {
+            self.state = None;
+            self.state_origin = None;
+        }
+    }
+}
+
+/// Per-tab session history: a stack of entries with a
+/// cursor. Seeded with "about:blank" at index 0, matching
+/// the renderer's initial document. `push` truncates any
+/// forward branch (the standard browser behaviour when
+/// navigating after going back). Capped at
+/// `MAX_HISTORY_ENTRIES`: the oldest non-current entries
+/// evict first.
 struct NavHistory {
-    entries: Vec<String>,
-    /// Saved scroll offset per entry (bug #54): new navigations
-    /// start at (0, 0); history traversal restores the offset
-    /// the entry had when it was left.
-    scrolls: Vec<(f32, f32)>,
+    entries: Vec<NavEntry>,
     cursor: usize,
+    next_group: u64,
 }
 
 impl NavHistory {
     fn new() -> Self {
         Self {
-            entries: vec!["about:blank".to_string()],
-            scrolls: vec![(0.0, 0.0)],
+            entries: vec![NavEntry {
+                url: "about:blank".to_string(),
+                state: None,
+                state_origin: None,
+                same_document: false,
+                document_group: 0,
+                scroll: (0.0, 0.0),
+            }],
             cursor: 0,
+            next_group: 1,
         }
     }
 
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    fn current_entry(&self) -> &NavEntry {
+        &self.entries[self.cursor]
+    }
+
+    /// Recompute the `same_document` chain marks: an entry
+    /// is marked iff a neighbour shares its document group.
+    fn refresh_chain_marks(&mut self) {
+        for i in 0..self.entries.len() {
+            let group = self.entries[i].document_group;
+            self.entries[i].same_document = (i > 0 && self.entries[i - 1].document_group == group)
+                || (i + 1 < self.entries.len() && self.entries[i + 1].document_group == group);
+        }
+    }
+
+    /// Evict oldest entries past the cap. The cursor is at
+    /// the newest entry after a push, so eviction never
+    /// removes the current entry; the cursor shifts with
+    /// the stack.
+    fn enforce_cap(&mut self) {
+        while self.entries.len() > js_runtime::MAX_HISTORY_ENTRIES {
+            self.entries.remove(0);
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        self.refresh_chain_marks();
+    }
+
+    /// Record a fetched document as a new entry in a fresh
+    /// document group, truncating any forward branch.
     fn push(&mut self, url: String) {
         self.entries.truncate(self.cursor + 1);
-        self.scrolls.truncate(self.cursor + 1);
-        self.entries.push(url);
-        self.scrolls.push((0.0, 0.0));
+        let group = self.next_group;
+        self.next_group += 1;
+        self.entries.push(NavEntry {
+            url,
+            state: None,
+            state_origin: None,
+            same_document: false,
+            document_group: group,
+            scroll: (0.0, 0.0),
+        });
         self.cursor = self.entries.len() - 1;
+        self.enforce_cap();
+    }
+
+    /// Record a `history.pushState` entry (ADR-0088): same
+    /// document group as the current entry, forward branch
+    /// truncated, scroll inherited (pushState does not
+    /// scroll). Returns the entry's document group.
+    fn push_same_document(
+        &mut self,
+        url: String,
+        state: Option<String>,
+        state_origin: Option<String>,
+        scroll: (f32, f32),
+    ) -> u64 {
+        self.entries.truncate(self.cursor + 1);
+        let group = self.entries[self.cursor].document_group;
+        self.entries.push(NavEntry {
+            url,
+            state,
+            state_origin,
+            same_document: true,
+            document_group: group,
+            scroll,
+        });
+        self.cursor = self.entries.len() - 1;
+        self.enforce_cap();
+        group
+    }
+
+    /// `history.replaceState`: swap the current entry's
+    /// url/state in place; length, cursor, group, and
+    /// scroll are unchanged.
+    fn replace_current(
+        &mut self,
+        url: String,
+        state: Option<String>,
+        state_origin: Option<String>,
+    ) {
+        let entry = &mut self.entries[self.cursor];
+        entry.url = url;
+        entry.state = state;
+        entry.state_origin = state_origin;
+        self.refresh_chain_marks();
     }
 
     /// Record the live scroll offset on the current entry
     /// before leaving it (bug #54).
     fn save_current_scroll(&mut self, offset: (f32, f32)) {
-        if let Some(slot) = self.scrolls.get_mut(self.cursor) {
-            *slot = offset;
+        if let Some(entry) = self.entries.get_mut(self.cursor) {
+            entry.scroll = offset;
         }
     }
 
-    fn peek_back_scroll(&self) -> (f32, f32) {
+    fn peek_back_entry(&self) -> Option<&NavEntry> {
         if self.cursor == 0 {
-            (0.0, 0.0)
+            None
         } else {
-            self.scrolls
-                .get(self.cursor - 1)
-                .copied()
-                .unwrap_or((0.0, 0.0))
+            Some(&self.entries[self.cursor - 1])
         }
     }
 
-    fn peek_forward_scroll(&self) -> (f32, f32) {
-        self.scrolls
-            .get(self.cursor + 1)
-            .copied()
-            .unwrap_or((0.0, 0.0))
+    fn peek_forward_entry(&self) -> Option<&NavEntry> {
+        self.entries.get(self.cursor + 1)
     }
 
     fn go_back(&mut self) -> Option<&str> {
@@ -88,7 +237,7 @@ impl NavHistory {
             None
         } else {
             self.cursor -= 1;
-            Some(&self.entries[self.cursor])
+            Some(&self.entries[self.cursor].url)
         }
     }
 
@@ -97,7 +246,7 @@ impl NavHistory {
             None
         } else {
             self.cursor += 1;
-            Some(&self.entries[self.cursor])
+            Some(&self.entries[self.cursor].url)
         }
     }
 
@@ -107,22 +256,16 @@ impl NavHistory {
     /// caller fetch first and commit the move afterwards, so a failed
     /// re-fetch can never leave Reload targeting a URL the displayed
     /// page never reached.
+    #[cfg(test)]
     fn peek_back(&self) -> Option<&str> {
-        if self.cursor == 0 {
-            None
-        } else {
-            Some(&self.entries[self.cursor - 1])
-        }
+        self.peek_back_entry().map(|e| e.url.as_str())
     }
 
-    /// The entry `go_forward` would move to, without moving the
-    /// cursor. Same fetch-first-commit-later contract as `peek_back`.
+    /// The entry `go_forward` would move to, without moving
+    /// the cursor. Same fetch-first-commit-later contract as `peek_back`.
+    #[cfg(test)]
     fn peek_forward(&self) -> Option<&str> {
-        if self.cursor + 1 >= self.entries.len() {
-            None
-        } else {
-            Some(&self.entries[self.cursor + 1])
-        }
+        self.peek_forward_entry().map(|e| e.url.as_str())
     }
 
     /// Test-only since Dot #107 loop1 P1: production
@@ -130,7 +273,7 @@ impl NavHistory {
     /// never the history entry (pre-redirect) URL.
     #[cfg(test)]
     fn current(&self) -> &str {
-        &self.entries[self.cursor]
+        &self.entries[self.cursor].url
     }
 }
 
@@ -138,14 +281,26 @@ impl NavHistory {
 /// for Navigate / link clicks / form submits) or replays an existing
 /// entry (`Traverse`, for GoBack / GoForward / Reload) so traversing
 /// or reloading never corrupts the history stack.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum HistoryMode {
     Push,
     /// Replay an existing entry, restoring its saved scroll
     /// offset (bug #54). Reload passes the live offset, so a
-    /// reload keeps the reader's place.
+    /// reload keeps the reader's place. `state` is the
+    /// landed entry's serialized history state, synced into
+    /// JS before inline scripts run (ADR-0088);
+    /// `target_cursor` is where the cursor lands — applied
+    /// inside `navigate_to` only after the fetch succeeds,
+    /// so an inline-script pushState on the landed document
+    /// truncates the correct forward branch.
     Traverse {
         restore_scroll: (f32, f32),
+        state: Option<String>,
+        /// Minting origin of `state`; honoured only when
+        /// the fetch lands on that origin (redirects
+        /// cross-origin land null, Dot #120 loop1 P1).
+        state_origin: Option<String>,
+        target_cursor: usize,
     },
 }
 
@@ -195,6 +350,28 @@ impl NavigationRequest {
 /// the renderer fetches).
 fn is_http_url(url: &str) -> bool {
     url::Url::parse(url).map(|u| matches!(u.scheme(), "http" | "https")) == Ok(true)
+}
+
+/// Serialized origin of an http/https URL, `None` for
+/// opaque/other schemes. The owner key for history
+/// state isolation (Dot #120 loop1 P1).
+fn origin_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
+/// Renderer backstop for the push/replace origin gate
+/// (ADR-0088): `target` is absolute http/https, carries
+/// no userinfo, and is same-origin with `current`.
+fn same_origin_http_url(current: &str, target: &str) -> bool {
+    let (Ok(base), Ok(joined)) = (url::Url::parse(current), url::Url::parse(target)) else {
+        return false;
+    };
+    matches!(base.scheme(), "http" | "https")
+        && matches!(joined.scheme(), "http" | "https")
+        && joined.username().is_empty()
+        && joined.password().is_none()
+        && joined.origin() == base.origin()
 }
 
 /// Preconditions the focus target must still satisfy
@@ -377,6 +554,13 @@ struct RendererState {
     extractor: SemanticExtractor,
     history: SemanticHistory,
     nav_history: NavHistory,
+    /// Document group of the live document (ADR-0088):
+    /// the group whose entries a same-document traversal
+    /// may land on without fetching. Updated on every
+    /// navigation/traversal commit; a pushState entry
+    /// joins the current entry's group only while it is
+    /// the live group.
+    live_document_group: u64,
     /// Boa behind the `JsEngine` trait: the host owns policy /
     /// taint / epoch / ref tables; the engine only gets a
     /// `&mut Document` and returns a mutation/navigation report.
@@ -532,7 +716,7 @@ impl RendererState {
             Vec::new(),
         );
 
-        Self {
+        let mut state = Self {
             tab_id,
             net,
             navigation_gate: NavigationGate::same_origin_only(),
@@ -541,6 +725,7 @@ impl RendererState {
             extractor,
             history,
             nav_history: NavHistory::new(),
+            live_document_group: 0,
             js: Box::new(JsRuntime::new(100_000)),
             shm: ShmFrameStore::new(shm_dir).expect("failed to init shm frame store"),
             viewport,
@@ -550,7 +735,9 @@ impl RendererState {
             layout_epoch: LayoutPaintEpoch(1),
             navigation_id: NavigationId(1),
             css_diagnostics,
-        }
+        };
+        state.sync_js_history();
+        state
     }
 
     #[cfg(test)]
@@ -686,8 +873,90 @@ impl RendererState {
         boxes.into_iter().map(|(_, id, href)| (id, href)).collect()
     }
 
+    /// Sync the JS history/location mirror from the
+    /// authoritative entry + live document URL (ADR-0088).
+    fn sync_js_history(&mut self) {
+        let state = self.nav_history.current_entry().state_for(&self.doc.url);
+        let length = self.nav_history.len();
+        let cursor = self.nav_history.cursor();
+        let url = self.doc.url.clone();
+        self.js
+            .set_history_snapshot(&url, state.as_deref(), length, cursor);
+    }
+
+    /// Drain and commit queued push/replace requests
+    /// (ADR-0088), re-validating each against the live
+    /// document URL — same-origin, http/https, no
+    /// userinfo, URL/state caps — exactly as the JS layer
+    /// did (defense in depth: a compromised or buggy JS
+    /// layer still cannot mint a cross-origin entry).
+    /// Requests apply in call order; the first refusal
+    /// drops it and everything queued behind it and
+    /// resyncs the JS mirror to the last committed entry,
+    /// so page-visible state never claims an entry the
+    /// host refused. No fetch, no NavigationId change:
+    /// the document is the same, only its URL identity
+    /// moved — the caller's commit advances DomEpoch.
+    fn apply_pending_history(&mut self) {
+        let requests = self.js.take_history_requests();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            let valid = request.url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
+                && request
+                    .state
+                    .as_ref()
+                    .is_none_or(|state| state.len() <= js_runtime::MAX_HISTORY_STATE_BYTES)
+                && self.live_document_group == self.nav_history.current_entry().document_group
+                && same_origin_http_url(&self.doc.url, &request.url);
+            if !valid {
+                break;
+            }
+            self.nav_history.save_current_scroll(self.scroll_offset);
+            if request.replace {
+                self.nav_history.replace_current(
+                    request.url.clone(),
+                    request.state,
+                    origin_of(&self.doc.url),
+                );
+            } else {
+                self.nav_history.push_same_document(
+                    request.url.clone(),
+                    request.state,
+                    origin_of(&self.doc.url),
+                    self.scroll_offset,
+                );
+            }
+            self.doc.url = request.url;
+        }
+        self.sync_js_history();
+    }
+
+    /// Whether traversing to `entry` is same-document
+    /// (ADR-0088): same document group as the current
+    /// entry, that group is the live document, and the
+    /// target URL is same-origin http/https without
+    /// userinfo against the live document URL. The origin
+    /// check is what stops a redirect landing (entry URL
+    /// pre-redirect, document URL cross-origin) from
+    /// turning a sibling entry into an ungated
+    /// cross-origin URL swap. Anything else re-fetches
+    /// through the gated path.
+    fn entry_is_same_document(&self, entry: &NavEntry) -> bool {
+        entry.document_group == self.nav_history.current_entry().document_group
+            && entry.document_group == self.live_document_group
+            && same_origin_http_url(&self.doc.url, &entry.url)
+    }
+
     /// Relayout after a DOM mutation: both epochs advance.
     fn relayout_and_commit(&mut self) -> (DomEpoch, bool) {
+        // Commit any push/replace the handlers queued
+        // before the epoch advances (ADR-0088): the URL
+        // identity change and the DOM mutation land in
+        // the same epoch, and error paths that commit via
+        // here never lose a queued entry.
+        self.apply_pending_history();
         let (epoch, _, interactive) = self.commit_layout(true);
         (epoch, interactive)
     }
@@ -863,22 +1132,62 @@ impl RendererState {
         // same-URL reload: prior diff bases/observations
         // are invalid from this commit on.
         self.navigation_id = NavigationId(self.navigation_id.0 + 1);
-        match mode {
+        let landed_state = match mode {
             HistoryMode::Push => {
                 self.nav_history.push(resp.final_url.clone());
                 self.scroll_offset = (0.0, 0.0);
                 self.container_scroll.clear();
+                None
             }
-            HistoryMode::Traverse { restore_scroll } => {
+            HistoryMode::Traverse {
+                restore_scroll,
+                state,
+                state_origin,
+                target_cursor,
+            } => {
                 self.scroll_offset = restore_scroll;
                 if !same_document {
                     self.container_scroll.clear();
                 }
+                // Fetch succeeded: the cursor lands now,
+                // before inline scripts, so a script
+                // pushState truncates the forward branch
+                // of the landed entry (ADR-0088).
+                self.nav_history.cursor =
+                    target_cursor.min(self.nav_history.len().saturating_sub(1));
+                // Owner-origin isolation (Dot #120 loop1
+                // P1): a redirect landing cross-origin
+                // reads null and the entry's stored state
+                // is cleared, never handed to the new
+                // origin's scripts.
+                let landed = match (&state, &state_origin) {
+                    (Some(state), Some(owner))
+                        if origin_of(&resp.final_url).as_deref() == Some(owner) =>
+                    {
+                        Some(state.clone())
+                    }
+                    _ => None,
+                };
+                if landed.is_none() {
+                    let cursor = self.nav_history.cursor;
+                    self.nav_history.entries[cursor].clear_state_unless_owner(&resp.final_url);
+                }
+                landed
             }
-        }
+        };
+        self.live_document_group = self.nav_history.current_entry().document_group;
         // Fresh document, fresh JS state: no globals from the
         // previous page may leak across this navigation.
         self.js.reset_for_navigation();
+        // Sync location/history before inline scripts: a
+        // landing script reads the landed URL, state, and
+        // length, and may push/replace from there.
+        self.js.set_history_snapshot(
+            &resp.final_url,
+            landed_state.as_deref(),
+            self.nav_history.len(),
+            self.nav_history.cursor(),
+        );
         // Inline <script> execution inside the sandboxed JS
         // runtime. A broken or hostile page script must never
         // crash the renderer: log and ignore its error.
@@ -895,7 +1204,12 @@ impl RendererState {
                 tab_id: self.tab_id,
                 request_id: response_id,
                 payload: RendererToShell::NavigationCommitted {
-                    url: resp.final_url,
+                    // The live document URL: an inline
+                    // script may have pushState'd during
+                    // load (ADR-0088), and the committed
+                    // identity is where the document
+                    // actually sits.
+                    url: self.doc.url.clone(),
                     title: TaintedText::from_untrusted(self.doc.title.clone()),
                     epoch: new_epoch,
                     layout_epoch: self.layout_epoch,
@@ -927,6 +1241,14 @@ impl RendererState {
             NavigationRequest::Get(href) => (href, None),
             NavigationRequest::Post { action, body } => (action, Some(body)),
         };
+        // Resolve against the pre-push document URL
+        // (ADR-0088): a handler pushState must not
+        // retarget a relative destination policy
+        // evaluated against the observed base, even
+        // same-origin. The queued push still lands
+        // before the navigation entry below, so history
+        // order matches the page's actions; only the
+        // destination binding is pinned.
         let url = resolve_href(&self.doc.url, &raw)?;
         if post_body.is_some() {
             let parsed = url::Url::parse(&url).ok()?;
@@ -934,6 +1256,7 @@ impl RendererState {
                 return None;
             }
         }
+        self.apply_pending_history();
         self.navigate_to(stream, &url, post_body, None, HistoryMode::Push)
             .await
     }
@@ -963,6 +1286,13 @@ impl RendererState {
         );
         // Fresh document, fresh JS state, same as navigate_to.
         self.js.reset_for_navigation();
+        self.live_document_group = 0;
+        self.js.set_history_snapshot(
+            "about:blank",
+            None,
+            self.nav_history.len(),
+            self.nav_history.cursor(),
+        );
         let (new_epoch, _) = self.relayout_and_commit();
         let _ = write_frame(
             stream,
@@ -1294,6 +1624,8 @@ impl RendererState {
         if next.requested_form_post.is_some() {
             acc.requested_form_post = next.requested_form_post;
         }
+        acc.requested_history_push
+            .extend(next.requested_history_push);
         acc.default_prevented = acc.default_prevented || next.default_prevented;
     }
 
@@ -1851,6 +2183,131 @@ impl RendererState {
             && (clipped.x - vp.x).abs() < 0.5
             && (clipped.y - vp.y).abs() < 0.5;
         x_visible && y_visible && unclipped
+    }
+
+    /// Policy-gated history traversal (ADR-0082/0088).
+    /// The peeked target URL and its same-document flag
+    /// are bound into the message; any mismatch with the
+    /// live entry refuses to move and answers with the
+    /// current document (fail-closed TOCTOU guard).
+    /// Same-document: no fetch — save scroll, move the
+    /// cursor, restore the entry scroll, sync JS, dispatch
+    /// `popstate` with the entry state, commit one epoch.
+    /// Cross-document: peek, fetch, cursor lands inside
+    /// `navigate_to` only on success; a failed fetch
+    /// answers NavigationFailed with document and cursor
+    /// preserved. `about:blank` restores locally.
+    async fn traverse_history(
+        &mut self,
+        stream: &mut TcpStream,
+        direction: HistoryDirection,
+        expected_target: Option<String>,
+        expected_same_document: bool,
+        response_id: Option<RequestId>,
+    ) {
+        let peeked = match direction {
+            HistoryDirection::Back => self.nav_history.peek_back_entry().cloned(),
+            HistoryDirection::Forward => self.nav_history.peek_forward_entry().cloned(),
+        };
+        let same_document = peeked
+            .as_ref()
+            .is_some_and(|entry| self.entry_is_same_document(entry));
+        if peeked.as_ref().map(|e| e.url.clone()) != expected_target
+            || same_document != expected_same_document
+        {
+            self.send_navigation_committed_reply(stream, response_id)
+                .await;
+            return;
+        }
+        let Some(entry) = peeked else {
+            self.send_navigation_committed_reply(stream, response_id)
+                .await;
+            return;
+        };
+        if same_document {
+            self.nav_history.save_current_scroll(self.scroll_offset);
+            match direction {
+                HistoryDirection::Back => {
+                    self.nav_history.go_back();
+                }
+                HistoryDirection::Forward => {
+                    self.nav_history.go_forward();
+                }
+            }
+            self.doc.url = entry.url.clone();
+            self.scroll_offset = entry.scroll;
+            self.sync_js_history();
+            // Popstate handlers render the landed route and
+            // may push/replace once (JS budget); queued
+            // requests commit inside the relayout below,
+            // re-validated like any other push.
+            let _report = self
+                .js
+                .dispatch_popstate(&mut self.doc, entry.state_for(&entry.url).as_deref());
+            let (new_epoch, _) = self.relayout_and_commit();
+            if let Some(req_id) = response_id {
+                let _ = write_frame(
+                    stream,
+                    &IpcEnvelope {
+                        tab_id: self.tab_id,
+                        request_id: Some(req_id),
+                        payload: RendererToShell::NavigationCommitted {
+                            url: self.doc.url.clone(),
+                            title: TaintedText::from_untrusted(self.doc.title.clone()),
+                            epoch: new_epoch,
+                            layout_epoch: self.layout_epoch,
+                            navigation_id: self.navigation_id,
+                        },
+                    },
+                )
+                .await;
+            }
+            self.push_frame_presented(stream).await;
+            return;
+        }
+        if entry.url == "about:blank" {
+            self.restore_about_blank(stream, response_id, entry.scroll)
+                .await;
+            match direction {
+                HistoryDirection::Back => {
+                    self.nav_history.go_back();
+                }
+                HistoryDirection::Forward => {
+                    self.nav_history.go_forward();
+                }
+            }
+            self.sync_js_history();
+            return;
+        }
+        if !is_http_url(&entry.url) {
+            self.send_navigation_committed_reply(stream, response_id)
+                .await;
+            return;
+        }
+        let target_cursor = match direction {
+            HistoryDirection::Back => self.nav_history.cursor() - 1,
+            HistoryDirection::Forward => self.nav_history.cursor() + 1,
+        };
+        if self
+            .navigate_to(
+                stream,
+                &entry.url,
+                None,
+                response_id,
+                HistoryMode::Traverse {
+                    restore_scroll: entry.scroll,
+                    state: entry.state.clone(),
+                    state_origin: entry.state_origin.clone(),
+                    target_cursor,
+                },
+            )
+            .await
+            .is_none()
+        {
+            self.send_navigation_failed_reply(stream, response_id).await;
+        } else {
+            self.sync_js_history();
+        }
     }
 
     /// Human takeover click on `target` (already
@@ -3241,16 +3698,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             ShellToRenderer::PeekHistory { direction } => {
-                // ADR-0082: reveal the exact traversal
-                // target without moving, bound to the
+                // ADR-0082/0088: reveal the exact traversal
+                // target and whether it shares the live
+                // document, without moving, bound to the
                 // current navigation/epoch pair, so the
-                // shell can policy-gate it before any
-                // GoBack/GoForward is sent.
-                let url = match direction {
-                    HistoryDirection::Back => state.nav_history.peek_back(),
-                    HistoryDirection::Forward => state.nav_history.peek_forward(),
-                }
-                .map(str::to_string);
+                // shell can policy-gate it (identically
+                // either way) before any GoBack/GoForward.
+                let entry = match direction {
+                    HistoryDirection::Back => state.nav_history.peek_back_entry().cloned(),
+                    HistoryDirection::Forward => state.nav_history.peek_forward_entry().cloned(),
+                };
+                let same_document = entry
+                    .as_ref()
+                    .is_some_and(|e| state.entry_is_same_document(e));
+                let url = entry.map(|e| e.url);
                 let _ = write_frame(
                     &mut stream,
                     &IpcEnvelope {
@@ -3259,6 +3720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         payload: RendererToShell::HistoryTarget {
                             direction,
                             url,
+                            same_document,
                             navigation_id: state.navigation_id,
                             epoch: state.epoch,
                             layout_epoch: state.layout_epoch,
@@ -3547,131 +4009,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ShellToRenderer::GoBack {
                 expected_target,
+                expected_same_document,
                 gate,
             } => {
                 state.navigation_gate = gate;
-                // ADR-0082 TOCTOU guard: policy approved
-                // the peeked target; if history changed
-                // since the peek, refuse to move and
-                // answer with the current document.
-                if state.nav_history.peek_back().map(str::to_string) != expected_target {
-                    state
-                        .send_navigation_committed_reply(&mut stream, req_id)
-                        .await;
-                    continue;
-                }
-                // Replay the previous history entry without pushing a
-                // new one (Traverse). Peek first, fetch second, move
-                // the cursor only after the navigation succeeds
-                // (Review 1/3 on PR #4): moving it before the fetch
-                // left Reload targeting a URL the displayed page never
-                // reached whenever the re-fetch failed. The seeded
-                // about:blank cannot be fetched at all, so it is
-                // restored locally instead. At index 0 there is
-                // nowhere to go — either way the RPC caller is
-                // answered with the current document so it never hangs.
-                match state.nav_history.peek_back() {
-                    Some(target) if is_http_url(target) => {
-                        let target = target.to_string();
-                        let restore_scroll = state.nav_history.peek_back_scroll();
-                        if state
-                            .navigate_to(
-                                &mut stream,
-                                &target,
-                                None,
-                                req_id,
-                                HistoryMode::Traverse { restore_scroll },
-                            )
-                            .await
-                            .is_some()
-                        {
-                            // Navigation succeeded: only now move the
-                            // cursor onto the document actually shown.
-                            // Nothing else can have moved it in between
-                            // (single-threaded handler), so this must
-                            // land on the same target.
-                            let moved = state.nav_history.go_back();
-                            debug_assert_eq!(moved, Some(target.as_str()));
-                        } else {
-                            // Fetch failed: NavigationFailed,
-                            // document + cursor preserved.
-                            state
-                                .send_navigation_failed_reply(&mut stream, req_id)
-                                .await;
-                        }
-                    }
-                    Some("about:blank") => {
-                        let restore_scroll = state.nav_history.peek_back_scroll();
-                        state
-                            .restore_about_blank(&mut stream, req_id, restore_scroll)
-                            .await;
-                        let moved = state.nav_history.go_back();
-                        debug_assert_eq!(moved, Some("about:blank"));
-                    }
-                    _ => {
-                        state
-                            .send_navigation_committed_reply(&mut stream, req_id)
-                            .await;
-                    }
-                }
+                state
+                    .traverse_history(
+                        &mut stream,
+                        HistoryDirection::Back,
+                        expected_target,
+                        expected_same_document,
+                        req_id,
+                    )
+                    .await;
             }
             ShellToRenderer::GoForward {
                 expected_target,
+                expected_same_document,
                 gate,
             } => {
                 state.navigation_gate = gate;
-                // ADR-0082 TOCTOU guard, mirror of GoBack.
-                if state.nav_history.peek_forward().map(str::to_string) != expected_target {
-                    state
-                        .send_navigation_committed_reply(&mut stream, req_id)
-                        .await;
-                    continue;
-                }
-                // Mirror of GoBack: peek, fetch, move the cursor only
-                // on success; restore about:blank locally (it can
-                // only be a forward target if the stack was built
-                // around it, but the arm is explicit either way).
-                // Answer immediately at the end of history so the RPC
-                // caller never hangs.
-                match state.nav_history.peek_forward() {
-                    Some(target) if is_http_url(target) => {
-                        let target = target.to_string();
-                        let restore_scroll = state.nav_history.peek_forward_scroll();
-                        if state
-                            .navigate_to(
-                                &mut stream,
-                                &target,
-                                None,
-                                req_id,
-                                HistoryMode::Traverse { restore_scroll },
-                            )
-                            .await
-                            .is_some()
-                        {
-                            let moved = state.nav_history.go_forward();
-                            debug_assert_eq!(moved, Some(target.as_str()));
-                        } else {
-                            // Fetch failed: NavigationFailed,
-                            // document + cursor preserved.
-                            state
-                                .send_navigation_failed_reply(&mut stream, req_id)
-                                .await;
-                        }
-                    }
-                    Some("about:blank") => {
-                        let restore_scroll = state.nav_history.peek_forward_scroll();
-                        state
-                            .restore_about_blank(&mut stream, req_id, restore_scroll)
-                            .await;
-                        let moved = state.nav_history.go_forward();
-                        debug_assert_eq!(moved, Some("about:blank"));
-                    }
-                    _ => {
-                        state
-                            .send_navigation_committed_reply(&mut stream, req_id)
-                            .await;
-                    }
-                }
+                state
+                    .traverse_history(
+                        &mut stream,
+                        HistoryDirection::Forward,
+                        expected_target,
+                        expected_same_document,
+                        req_id,
+                    )
+                    .await;
             }
             ShellToRenderer::Reload {
                 bypass_cache: _,
@@ -3706,6 +4072,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             req_id,
                             HistoryMode::Traverse {
                                 restore_scroll: state.scroll_offset,
+                                state: state.nav_history.current_entry().state.clone(),
+                                state_origin: state
+                                    .nav_history
+                                    .current_entry()
+                                    .state_origin
+                                    .clone(),
+                                target_cursor: state.nav_history.cursor(),
                             },
                         )
                         .await
@@ -5980,6 +6353,158 @@ mod tests {
             ),
             "human click honours the rewritten href"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    // --- ADR-0088 SPA history (append-only) ---
+
+    #[test]
+    fn nav_history_same_document_push_replace_and_truncate() {
+        let mut history = NavHistory::new();
+        history.push("https://example.test/a".to_string());
+        history.push_same_document(
+            "https://example.test/b".to_string(),
+            Some("{\"route\":\"b\"}".to_string()),
+            Some("https://example.test".to_string()),
+            (0.0, 120.0),
+        );
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.current(), "https://example.test/b");
+        assert!(history.current_entry().same_document);
+        assert_eq!(history.current_entry().scroll, (0.0, 120.0));
+        // Replace swaps in place: length/cursor/group hold.
+        let group = history.current_entry().document_group;
+        history.replace_current(
+            "https://example.test/b2".to_string(),
+            Some("{\"route\":\"b2\"}".to_string()),
+            Some("https://example.test".to_string()),
+        );
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.cursor(), 2);
+        assert_eq!(history.current_entry().document_group, group);
+        // Back to the chain base, then a new push truncates
+        // the forward branch.
+        assert_eq!(history.go_back(), Some("https://example.test/a"));
+        assert!(history.current_entry().same_document);
+        history.push_same_document("https://example.test/c".to_string(), None, None, (0.0, 0.0));
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.go_forward(), None);
+        assert_eq!(history.current(), "https://example.test/c");
+        // A fetched navigation starts a fresh group and is
+        // not marked same-document with its neighbour.
+        history.push("https://example.test/d".to_string());
+        assert!(!history.current_entry().same_document);
+        assert_ne!(history.current_entry().document_group, group);
+    }
+
+    #[test]
+    fn nav_history_cap_evicts_oldest_non_current() {
+        let mut history = NavHistory::new();
+        for i in 0..150 {
+            history.push(format!("https://example.test/{i}"));
+        }
+        assert_eq!(history.len(), js_runtime::MAX_HISTORY_ENTRIES);
+        assert_eq!(history.current(), "https://example.test/149");
+        assert_eq!(history.cursor(), history.len() - 1);
+        // The seed and early entries evicted; the oldest
+        // survivor is bounded, never the current entry.
+        assert_eq!(history.entries[0].url, "https://example.test/50");
+    }
+
+    #[test]
+    fn nav_entry_state_is_owner_origin_isolated() {
+        // Dot #120 loop1 P1: state minted on one origin
+        // is invisible to every other origin (redirect
+        // traversal/reload landing), and clearing on a
+        // cross-origin landing removes it for good.
+        let mut history = NavHistory::new();
+        history.push("https://a.test/app".to_string());
+        history.push_same_document(
+            "https://a.test/route".to_string(),
+            Some("{\"secret\":1}".to_string()),
+            Some("https://a.test".to_string()),
+            (0.0, 0.0),
+        );
+        let entry = history.current_entry();
+        assert_eq!(
+            entry.state_for("https://a.test/other").as_deref(),
+            Some("{\"secret\":1}"),
+            "owner origin reads its state"
+        );
+        assert_eq!(entry.state_for("https://b.test/landing"), None);
+        assert_eq!(entry.state_for("https://a.test:8443/landing"), None);
+        assert_eq!(entry.state_for("about:blank"), None);
+        let cursor = history.cursor();
+        history.entries[cursor].clear_state_unless_owner("https://b.test/landing");
+        assert_eq!(history.current_entry().state, None);
+        assert_eq!(history.current_entry().state_origin, None);
+        assert_eq!(
+            history.current_entry().state_for("https://a.test/route"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn renderer_apply_pending_history_revalidates_origin() {
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "spa_apply_revalidate",
+            "<h1>SPA</h1><button id=\"go\" style=\"width:160px;height:36px\">Go</button>",
+        )
+        .await;
+        // Simulate the landed document entry the fixture
+        // helper bypassed, then sync JS to it.
+        state.nav_history.push("https://example.test/".to_string());
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "history.pushState({route: 'two'}, '', '/two');",
+            )
+            .expect("pushState script");
+        let epoch_before = state.epoch;
+        let navigation_before = state.navigation_id;
+        state.relayout_and_commit();
+        assert_eq!(state.doc.url, "https://example.test/two");
+        assert_eq!(state.nav_history.current(), "https://example.test/two");
+        assert_eq!(
+            state.nav_history.current_entry().state.as_deref(),
+            Some("{\"route\":\"two\"}")
+        );
+        assert!(
+            state.epoch.0 > epoch_before.0,
+            "pushState commit advances DomEpoch (URL identity)"
+        );
+        assert_eq!(
+            state.navigation_id, navigation_before,
+            "same-document push keeps NavigationId"
+        );
+        // Renderer backstop: even if a request reaches the
+        // queue naming a cross-origin URL (JS layer
+        // bypassed), apply refuses it and resyncs.
+        state
+            .js
+            .eval_script(&mut state.doc, "history.pushState(null, '', '/three');")
+            .expect("second pushState");
+        // Tamper with the queued request through a fresh
+        // queue is not possible from here; instead verify
+        // the origin predicate the apply path uses.
+        assert!(!same_origin_http_url(
+            &state.doc.url,
+            "https://other.test/three"
+        ));
+        assert!(!same_origin_http_url(
+            &state.doc.url,
+            "https://user@example.test/three"
+        ));
+        assert!(same_origin_http_url(
+            &state.doc.url,
+            "https://example.test/three"
+        ));
+        state.apply_pending_history();
+        assert_eq!(state.doc.url, "https://example.test/three");
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

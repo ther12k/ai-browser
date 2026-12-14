@@ -1459,3 +1459,87 @@ fn redteam_descendant_inside_link_destination_gated_click_and_enter() {
         }
     }
 }
+
+// --- ADR-0088 SPA history traversal gate (append-only) ---
+
+#[test]
+fn redteam_history_traversal_gate_identical_for_same_document_targets() {
+    // A same-document entry is still a history target the
+    // shell gates before GoBack/GoForward (ADR-0088):
+    // pushState can only mint same-origin entries, but
+    // the gate must not trust that — blocked origins
+    // hard-deny, cross-origin long queries confirm as
+    // suspected exfiltration, userinfo hard-denies, and
+    // only a plain same-origin target auto-allows.
+    let observed = ipc_proto::types::ObservedSnapshot {
+        snapshot: make_snapshot(
+            1,
+            "https://bank.example/account",
+            vec![make_node(1, SemanticRole::Button, "Go")],
+        ),
+        layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+        content_valid: true,
+        readonly_nodes: Vec::new(),
+        form_actions: Vec::new(),
+        form_post_bodies: Vec::new(),
+        form_post_field_lens: Vec::new(),
+        link_destinations: Vec::new(),
+    };
+    // Same-origin SPA route: auto-allow within budget.
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    assert_eq!(
+        engine.evaluate_history_traversal(
+            "go_back",
+            Some("https://bank.example/account/route-two"),
+            &observed,
+        ),
+        PolicyDecision::AutoAllow
+    );
+    // Blocked origin entry: hard deny, no confirmation
+    // path around it.
+    let mut session = SessionPolicy::default();
+    session
+        .blocked_origins
+        .insert("https://evil.example".to_string());
+    let mut engine = PolicyEngine::new(session);
+    assert_eq!(
+        engine.evaluate_history_traversal(
+            "go_forward",
+            Some("https://evil.example/steal"),
+            &observed,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+            "https://evil.example".to_string()
+        ))
+    );
+    // Cross-origin entry with a long query: confirmation
+    // carrying the exfiltration reason.
+    let long_query = "x".repeat(300);
+    let target = format!("https://evil.example/collect?q={long_query}");
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    match engine.evaluate_history_traversal("go_back", Some(&target), &observed) {
+        PolicyDecision::RequireConfirmation(req) => assert!(
+            req.reasons
+                .iter()
+                .any(|r| matches!(r, RiskReason::SuspectedUrlExfiltration { .. })),
+            "{req:?}"
+        ),
+        other => panic!("cross-origin long-query history target must confirm, got {other:?}"),
+    }
+    // Userinfo target hard-denies even same-origin.
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    assert_eq!(
+        engine.evaluate_history_traversal(
+            "go_back",
+            Some("https://user@bank.example/account"),
+            &observed,
+        ),
+        PolicyDecision::HardDeny(PolicyViolation::UserinfoInHistoryTarget)
+    );
+    // Non-http(s) target hard-denies.
+    let mut engine = PolicyEngine::new(SessionPolicy::default());
+    assert!(matches!(
+        engine.evaluate_history_traversal("go_forward", Some("javascript:alert(1)"), &observed),
+        PolicyDecision::HardDeny(PolicyViolation::ForbiddenScheme(_))
+    ));
+}

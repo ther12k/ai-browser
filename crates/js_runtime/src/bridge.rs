@@ -94,6 +94,39 @@ pub(crate) struct HostBridge {
     /// context, like the listener callbacks); `None` only
     /// before the first context is built.
     pub(crate) proxy_ctor: RefCell<Option<JsObject>>,
+    /// SPA history snapshot (ADR-0088): the URL `location`
+    /// names, the current entry's serialized state JSON
+    /// (`None` = `null`), the entry count, and the cursor.
+    /// Updated synchronously by push/replace so page script
+    /// reads its own mutation, and wholesale by the host
+    /// (`set_history_snapshot`) after navigation/traversal
+    /// or a refused commit. The host's NavHistory is the
+    /// authority; this is only the page-visible mirror.
+    pub(crate) history_url: RefCell<Option<String>>,
+    pub(crate) history_state: RefCell<Option<String>>,
+    pub(crate) history_length: Cell<usize>,
+    pub(crate) history_cursor: Cell<usize>,
+    /// Queued push/replace requests awaiting host
+    /// re-validation + commit, in call order. Capped;
+    /// drained by the host after every dispatch/eval
+    /// commit point.
+    pub(crate) pending_history: RefCell<Vec<crate::HistoryPushRequest>>,
+    /// `window.addEventListener` registrations
+    /// (registration id, event type, callback); only
+    /// `popstate` is dispatched. Counted in
+    /// `listener_count` under the same cap.
+    pub(crate) window_listeners: RefCell<Vec<(u64, String, JsObject)>>,
+    /// `window.onpopstate` handler slot.
+    pub(crate) window_onpopstate: RefCell<Option<JsObject>>,
+    /// Remaining history mutations honoured inside the
+    /// current popstate dispatch (`None` outside one).
+    pub(crate) popstate_budget: Cell<Option<usize>>,
+    /// Intrinsic `JSON` object + `stringify`/`parse`,
+    /// captured before page script can overwrite the
+    /// global (the `proxy_ctor` pattern).
+    pub(crate) json_object: RefCell<Option<JsObject>>,
+    pub(crate) json_stringify: RefCell<Option<JsObject>>,
+    pub(crate) json_parse: RefCell<Option<JsObject>>,
 }
 
 impl HostBridge {
@@ -156,6 +189,17 @@ mod tests {
             propagation_stopped: Cell::new(false),
             immediate_propagation_stopped: Cell::new(false),
             proxy_ctor: RefCell::new(None),
+            history_url: RefCell::new(None),
+            history_state: RefCell::new(None),
+            history_length: Cell::new(1),
+            history_cursor: Cell::new(0),
+            pending_history: RefCell::new(Vec::new()),
+            window_listeners: RefCell::new(Vec::new()),
+            window_onpopstate: RefCell::new(None),
+            popstate_budget: Cell::new(None),
+            json_object: RefCell::new(None),
+            json_stringify: RefCell::new(None),
+            json_parse: RefCell::new(None),
         }
     }
 

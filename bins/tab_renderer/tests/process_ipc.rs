@@ -8209,3 +8209,500 @@ async fn link_href_handler_rewrite_refused_zero_network_clean_link_lands() {
     blocked_server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 (ADR-0088): SPA pushState/replaceState through
+/// the real renderer + gated client. Same-document
+/// back/forward dispatch popstate with no server fetch,
+/// scroll restores per entry, a cross-origin pushState
+/// throws and mints no traversable entry, state never
+/// appears in the snapshot, and leaving to another
+/// document then returning re-fetches (cross-document
+/// traversal) before same-document traversal resumes.
+#[tokio::test]
+async fn spa_history_pushstate_popstate_no_fetch_cross_origin_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server = {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    seen.lock().expect("seen lock").push(path.clone());
+                    let html = if path == "/other" {
+                        "<!DOCTYPE html><html><head><title>Other</title></head><body>\
+                         <h1>Other document</h1></body></html>"
+                            .to_string()
+                    } else {
+                        "<!DOCTYPE html><html><head><title>SPA</title></head><body>\
+                         <h1 id=\"status\">Route one</h1>\
+                         <button id=\"two\" style=\"display:block;width:220px;height:36px\">Open route two</button>\
+                         <button id=\"replace\" style=\"display:block;width:220px;height:36px\">Replace route</button>\
+                         <button id=\"cross\" style=\"display:block;width:220px;height:36px\">Cross origin attempt</button>\
+                         <a href=\"/other\" style=\"display:block;width:220px;height:36px\">Leave SPA</a>\
+                         <div style=\"height:2000px\"></div>\
+                         <script>\
+                         var status = document.getElementById('status');\
+                         function render(route) { status.setText('Route ' + route); }\
+                         if (location.pathname.indexOf('replaced') >= 0) { render('two replaced'); }\
+                         document.getElementById('two').addEventListener('click', function() {\
+                           history.pushState({route: 'two', secret: 'STATE-SECRET-XYZ'}, '', '/route-two');\
+                           render('two');\
+                         });\
+                         document.getElementById('replace').addEventListener('click', function() {\
+                           history.replaceState({route: 'two replaced'}, '', '/route-two-replaced');\
+                           render('two replaced');\
+                         });\
+                         document.getElementById('cross').addEventListener('click', function() {\
+                           try { history.pushState(null, '', 'http://127.0.0.1:9/steal'); render('cross allowed'); }\
+                           catch (e) { render('cross denied'); }\
+                         });\
+                         window.addEventListener('popstate', function(e) {\
+                           render(e.state ? e.state.route : 'one');\
+                         });\
+                         </script></body></html>"
+                            .to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("spa_history").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let mut snap = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .expect("navigate SPA");
+    let node_named = |snap: &ipc_proto::types::ObservedSnapshot, name: &str| {
+        snap.nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot: {:?}", snap.nodes))
+            .id
+    };
+    let status_is = |snap: &ipc_proto::types::ObservedSnapshot, text: &str| {
+        snap.nodes.iter().any(|n| n.name.as_untrusted_str() == text)
+    };
+    let hits = |seen: &Arc<std::sync::Mutex<Vec<String>>>| seen.lock().expect("seen lock").clone();
+    assert!(
+        status_is(&snap, "Route one"),
+        "initial route: {:?}",
+        snap.nodes
+    );
+    assert_eq!(hits(&seen), vec!["/app".to_string()]);
+
+    // pushState via click: URL + DOM move, no fetch,
+    // epoch advances, state stays out of the snapshot.
+    let epoch_before = snap.epoch;
+    let target = node_named(&snap, "Open route two");
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click route two");
+    assert!(snap.url.ends_with("/route-two"), "pushed url: {}", snap.url);
+    assert!(status_is(&snap, "Route two"), "route two rendered");
+    assert!(snap.epoch.0 > epoch_before.0, "pushState advances DomEpoch");
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "pushState must not fetch"
+    );
+    assert!(
+        !format!("{:?}", snap.nodes).contains("STATE-SECRET-XYZ")
+            && !snap.url.contains("STATE-SECRET-XYZ")
+            && !snap.title.as_untrusted_str().contains("STATE-SECRET-XYZ"),
+        "history state must never ride the snapshot"
+    );
+
+    // replaceState swaps the entry in place.
+    let target = node_named(&snap, "Replace route");
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click replace");
+    assert!(
+        snap.url.ends_with("/route-two-replaced"),
+        "replaced url: {}",
+        snap.url
+    );
+    assert!(status_is(&snap, "Route two replaced"));
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "replaceState must not fetch"
+    );
+
+    // Scroll on the replaced entry, then back/forward:
+    // popstate renders, scroll restores per entry, and
+    // the server still sees only the initial fetch.
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::ScrollBy {
+                delta_x: 0.0,
+                delta_y: 300.0,
+            },
+        )
+        .await
+        .expect("scroll route");
+    assert!(
+        snap.scroll_offset.1 > 100.0,
+        "scrolled: {:?}",
+        snap.scroll_offset
+    );
+    snap = client.go_back(&mut policy).await.expect("go back same-doc");
+    assert!(snap.url.ends_with("/app"), "back url: {}", snap.url);
+    assert!(status_is(&snap, "Route one"), "popstate rendered route one");
+    assert!(
+        snap.scroll_offset.1 < 1.0,
+        "back restores entry scroll: {:?}",
+        snap.scroll_offset
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "same-doc back must not fetch"
+    );
+    snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("go forward same-doc");
+    assert!(
+        snap.url.ends_with("/route-two-replaced"),
+        "forward url: {}",
+        snap.url
+    );
+    assert!(
+        status_is(&snap, "Route two replaced"),
+        "popstate rendered replaced route from state"
+    );
+    assert!(
+        snap.scroll_offset.1 > 100.0,
+        "forward restores entry scroll: {:?}",
+        snap.scroll_offset
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "same-doc forward must not fetch"
+    );
+
+    // Cross-origin pushState throws in page JS, mints no
+    // entry: back still lands on /app, forward returns.
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::ScrollBy {
+                delta_x: 0.0,
+                delta_y: -1000.0,
+            },
+        )
+        .await
+        .expect("scroll back up");
+    let target = node_named(&snap, "Cross origin attempt");
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("click cross attempt");
+    assert!(
+        status_is(&snap, "Route cross denied"),
+        "cross-origin pushState threw"
+    );
+    assert!(
+        snap.url.ends_with("/route-two-replaced"),
+        "url unchanged after refused push: {}",
+        snap.url
+    );
+    snap = client
+        .go_back(&mut policy)
+        .await
+        .expect("back after cross attempt");
+    assert!(
+        snap.url.ends_with("/app"),
+        "no cross entry minted: {}",
+        snap.url
+    );
+    snap = client
+        .go_forward(&mut policy)
+        .await
+        .expect("forward after cross attempt");
+    assert!(snap.url.ends_with("/route-two-replaced"));
+
+    // Leave to another document (fetch), then back: the
+    // SPA entry is cross-document now and re-fetches;
+    // the next back is same-document again (no fetch).
+    let target = node_named(&snap, "Leave SPA");
+    snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("leave SPA");
+    assert!(snap.url.ends_with("/other"), "other doc: {}", snap.url);
+    assert_eq!(hits(&seen), vec!["/app".to_string(), "/other".to_string()]);
+    snap = client
+        .go_back(&mut policy)
+        .await
+        .expect("back cross-doc re-fetches");
+    assert!(
+        snap.url.ends_with("/route-two-replaced"),
+        "back to SPA entry: {}",
+        snap.url
+    );
+    assert_eq!(
+        hits(&seen),
+        vec![
+            "/app".to_string(),
+            "/other".to_string(),
+            "/route-two-replaced".to_string()
+        ],
+        "cross-document back re-fetches exactly once"
+    );
+    snap = client
+        .go_back(&mut policy)
+        .await
+        .expect("back same-doc after landing");
+    assert!(
+        snap.url.ends_with("/app"),
+        "back to route one: {}",
+        snap.url
+    );
+    assert!(status_is(&snap, "Route one"), "popstate after landing");
+    assert_eq!(
+        hits(&seen).len(),
+        3,
+        "same-doc back after landing must not fetch"
+    );
+
+    // No push event ever carried the state secret.
+    while let Ok(msg) = push_rx.try_recv() {
+        assert!(
+            !format!("{msg:?}").contains("STATE-SECRET-XYZ"),
+            "history state must never ride IPC pushes"
+        );
+    }
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (Dot #120 loop1 P1): history.state owner-origin
+/// isolation. State minted on origin A must read null on
+/// origin B when a reload or a cross-document traversal
+/// fetch redirects A -> B, and must not resurface after.
+#[tokio::test]
+async fn spa_history_state_null_after_cross_origin_redirect_reload_and_traversal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn serve(
+        listener: TcpListener,
+        handler: impl Fn(&str) -> (u16, String, Option<String>) + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, body, location) = handler(&path);
+                    let mut response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    if let Some(location) = location {
+                        response.push_str(&format!("Location: {location}\r\n"));
+                    }
+                    response.push_str(&format!("\r\n{body}"));
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    }
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let origin_b = format!(
+        "http://127.0.0.1:{}",
+        listener_b.local_addr().unwrap().port()
+    );
+    let echo = "<!DOCTYPE html><html><head><title>Echo</title></head><body>\
+                <h1 id=\"status\">pending</h1><script>\
+                document.getElementById('status').setText(\
+                  'state:' + (history.state ? history.state.secret : 'null'));\
+                </script></body></html>"
+        .to_string();
+    let server_b = serve(listener_b, move |_path| (200, echo.clone(), None)).await;
+    let redirect = Arc::new(AtomicBool::new(false));
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let origin_a = format!(
+        "http://127.0.0.1:{}",
+        listener_a.local_addr().unwrap().port()
+    );
+    let spa = "<!DOCTYPE html><html><head><title>SPA</title></head><body>\
+               <h1 id=\"status\">Route one</h1>\
+               <button id=\"two\" style=\"display:block;width:220px;height:36px\">Open route two</button>\
+               <script>\
+               document.getElementById('two').addEventListener('click', function() {\
+                 history.pushState({secret: 'A-SECRET'}, '', '/route');\
+                 document.getElementById('status').setText('Route two');\
+               });\
+               </script></body></html>"
+        .to_string();
+    let server_a = {
+        let redirect = Arc::clone(&redirect);
+        let origin_b = origin_b.clone();
+        serve(listener_a, move |path| {
+            if path == "/route" && redirect.load(Ordering::SeqCst) {
+                (302, String::new(), Some(format!("{origin_b}/echo")))
+            } else {
+                (200, spa.clone(), None)
+            }
+        })
+        .await
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("spa_state_owner").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin_a.clone());
+    session.allowed_origins.insert(origin_b.clone());
+    let mut policy = PolicyEngine::new(session);
+    let status_is = |snap: &ipc_proto::types::ObservationEnvelope, text: &str| {
+        snap.nodes.iter().any(|n| n.name.as_untrusted_str() == text)
+    };
+    let push_route = |snap: ipc_proto::types::ObservationEnvelope,
+                      client: GatedTabClient,
+                      mut policy: PolicyEngine| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == "Open route two")
+            .expect("route button")
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click route two");
+        (snap, client, policy)
+    };
+
+    // Reload: push state on A, reload fetches A/route,
+    // which now redirects to B — B must read null.
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_a}/app"))
+        .await
+        .expect("navigate A");
+    let (snap, client, mut policy) = push_route(snap, client, policy).await;
+    assert!(snap.url.ends_with("/route"), "pushed: {}", snap.url);
+    redirect.store(true, Ordering::SeqCst);
+    let snap = client.reload(&mut policy, false).await.expect("reload");
+    assert!(snap.url.starts_with(&origin_b), "landed B: {}", snap.url);
+    assert!(
+        status_is(&snap, "state:null"),
+        "reload redirect cross-origin must read null: {:?}",
+        snap.nodes
+    );
+
+    // Traversal: fresh push on A, leave to B, go back —
+    // the A entry fetch redirects to B, still null.
+    redirect.store(false, Ordering::SeqCst);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_a}/app"))
+        .await
+        .expect("navigate A again");
+    let (snap, client, mut policy) = push_route(snap, client, policy).await;
+    assert!(snap.url.ends_with("/route"));
+    let snap = client
+        .navigate(&mut policy, &format!("{origin_b}/home"))
+        .await
+        .expect("navigate B");
+    assert!(status_is(&snap, "state:null"), "fresh B entry null");
+    redirect.store(true, Ordering::SeqCst);
+    let snap = client.go_back(&mut policy).await.expect("go back");
+    assert!(snap.url.starts_with(&origin_b), "landed B: {}", snap.url);
+    assert!(
+        status_is(&snap, "state:null"),
+        "traversal redirect cross-origin must read null: {:?}",
+        snap.nodes
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server_a.abort();
+    server_b.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
