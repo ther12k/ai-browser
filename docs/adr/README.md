@@ -124,7 +124,9 @@ JS history.back/forward slice,
 instant scroll-to-fragment slice, and
 [0093](0093-human-approver-audit-marking.md) by the human approver audit
 slice, and [0094](0094-demand-gated-location-assign-href.md) by demand-gated
-page location navigation. The next free number is 0095.
+page location navigation, and
+[0095](0095-trust-boundaries-process-custody.md) by the trust-boundary /
+owner-side custody / P0 proof-matrix slice. The next free number is 0096.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
