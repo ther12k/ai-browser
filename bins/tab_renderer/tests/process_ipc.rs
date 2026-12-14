@@ -513,7 +513,7 @@ async fn human_click_passthrough_triggers_onclick_and_advances_epoch() {
 
 /// Tier 3: clicking a relative `<a href="/page2">` link via the gated
 /// action path must actually fetch and render the destination page —
-/// not just report `triggered_navigation: true` on the old document.
+/// not just report a committed navigation on the old document.
 #[tokio::test]
 async fn click_on_link_navigates_to_second_page() {
     // 1. Live local HTTP pages: /page1 links to /page2.
@@ -8704,5 +8704,211 @@ async fn spa_history_state_null_after_cross_origin_redirect_reload_and_traversal
     responder.abort();
     server_a.abort();
     server_b.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// ADR-0089 (Gemini #112-120 P2-1): an agent click,
+/// Enter activation, or form POST whose destination
+/// fetch fails must surface an explicit navigation-
+/// failed error — never a success snapshot of the old
+/// document (silent no-op). Document and history are
+/// preserved, so a later live click still navigates
+/// and Back lands on the pre-click page.
+#[tokio::test]
+async fn click_enter_and_post_navigation_failure_error_explicitly_document_preserved() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let dead_hits = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let dead_hits = Arc::clone(&dead_hits);
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let dead_hits = Arc::clone(&dead_hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/dead" || path == "/dead-post" {
+                        dead_hits.fetch_add(1, Ordering::SeqCst);
+                        // Drop unanswered: transport failure.
+                        return;
+                    }
+                    let html = if path == "/live" {
+                        "<!DOCTYPE html><html><head><title>Live</title></head>\
+                         <body><h1>Live destination</h1></body></html>"
+                            .to_string()
+                    } else {
+                        "<!DOCTYPE html><html><head><title>Home</title></head><body>\
+                         <a href=\"/dead\" style=\"display:block;width:160px;height:32px\">Dead link</a>\
+                         <a href=\"/live\" style=\"display:block;width:160px;height:32px\">Live link</a>\
+                         <form action=\"/dead-post\" method=\"post\">\
+                         <input name=\"q\" value=\"x\" style=\"width:160px;height:32px\">\
+                         <button type=\"submit\" style=\"width:160px;height:32px\">Send dead form</button>\
+                         </form></body></html>"
+                            .to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        })
+    };
+
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("nav_fail_outcome").await;
+    let responder = tokio::spawn(async move {
+        while let Some(prompt) = modal_rx.recv().await {
+            let _ = prompt.responder.send(true);
+        }
+    });
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/home"))
+        .await
+        .expect("navigate home");
+    assert!(snap.url.ends_with("/home"), "start home: {}", snap.url);
+    let epoch_before = snap.epoch;
+    let node_named = |snap: &ipc_proto::types::ObservedSnapshot, name: &str| {
+        snap.nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot: {:?}", snap.nodes))
+            .id
+    };
+
+    // Click to a dead destination: explicit error, no
+    // URL/page text in it, document preserved.
+    let dead = node_named(&snap, "Dead link");
+    let err = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: dead,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect_err("dead link click must error, not silently stay");
+    assert!(
+        err.starts_with("navigation failed:"),
+        "explicit navigation failure: {err}"
+    );
+    assert!(
+        !err.contains("/dead") && !err.contains(&origin),
+        "no page-derived URL in failure: {err}"
+    );
+    let snap = client.snapshot(false).await.expect("snapshot after click");
+    assert!(
+        snap.url.ends_with("/home"),
+        "document preserved: {}",
+        snap.url
+    );
+    assert_ne!(
+        snap.epoch, epoch_before,
+        "action commit still advances epoch"
+    );
+
+    // Enter activation on the same dead link.
+    let dead = node_named(&snap, "Dead link");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Focus { node_id: dead },
+        )
+        .await
+        .expect("focus dead link");
+    let err = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::PressKey {
+                key: ipc_proto::messages::KeyboardKey::Enter,
+            },
+        )
+        .await
+        .expect_err("Enter on dead link must error");
+    assert!(
+        err.starts_with("navigation failed:"),
+        "explicit navigation failure: {err}"
+    );
+    let snap = client.snapshot(false).await.expect("snapshot after Enter");
+    assert!(
+        snap.url.ends_with("/home"),
+        "document preserved: {}",
+        snap.url
+    );
+
+    // Form POST to a dead destination.
+    let submit = node_named(&snap, "Send dead form");
+    let err = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: submit,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect_err("dead form POST must error");
+    assert!(
+        err.starts_with("navigation failed:"),
+        "explicit navigation failure: {err}"
+    );
+    let snap = client.snapshot(false).await.expect("snapshot after POST");
+    assert!(
+        snap.url.ends_with("/home"),
+        "document preserved: {}",
+        snap.url
+    );
+    assert_eq!(
+        dead_hits.load(Ordering::SeqCst),
+        3,
+        "each dead destination was actually attempted"
+    );
+
+    // Retry to a live destination succeeds, and Back
+    // lands on /home: failed attempts pushed no entry.
+    let live = node_named(&snap, "Live link");
+    let snap = client
+        .execute_gated_action(
+            &mut policy,
+            snap.epochs(),
+            AgentAction::Click {
+                node_id: live,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .expect("live link click");
+    assert!(snap.url.ends_with("/live"), "landed live: {}", snap.url);
+    let snap = client.go_back(&mut policy).await.expect("go back");
+    assert!(
+        snap.url.ends_with("/home"),
+        "back lands home, no dead entry: {}",
+        snap.url
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
