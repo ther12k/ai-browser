@@ -25,6 +25,28 @@ move to a release section when merged via PR.
   honours rewritten hrefs; corpus `link-href-recheck`
   fixture (14 fixtures).
 
+### Fixed
+- Hit-test p95 audit + CI release p95 budget
+  (ADR-0087, closes #115): the ~41ms release-CI
+  hit-test p95 was not hit-testing — `write_frame`
+  wrote the 4-byte IPC length header and payload as
+  two writes over the TCP loopback channel without
+  `TCP_NODELAY`, so Nagle + delayed ACK stalled every
+  snapshot round trip ~40ms regardless of DOM size
+  (fixtures hold 10-24 tags; split-write ping-pong
+  reproduced at median 101ms vs 0.02ms single-write
+  locally). Frames are now one write, wire format
+  unchanged, pinned by a counting-writer test; no
+  occlusion/focus semantics change. Corpus benchmark
+  gains opt-in `--capture-p95-budget-ms` /
+  `--hit-test-p95-budget-ms` (validated, summary-echoed,
+  breach blocks baseline promotion, never in
+  `baseline.json`); release CI gates at capture 400ms
+  (~2.7x worst observed 147.4ms) and hit-test 25ms
+  (>2.5x worst pre-stall 9.42ms, below the 40.6ms
+  stall floor) with 20 latency samples so p95 is not
+  the max; debug corpus stays report-only.
+
 ### Added
 - Controlled form POST + submit-handler recheck
   (ADR-0085, closes #113): `method=POST` submits a
