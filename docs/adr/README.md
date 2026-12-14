@@ -110,8 +110,10 @@ unified line-wrapping + verified-font oracle slice,
 0081 by the form + keyboard completeness slice,
 0082 by the policy-gated navigation & history slice,
 0083 by the aligned scroll-into-view / release-p95 /
-final-frame-verification slice,
-so the next free number is 0084.
+final-frame-verification slice, 0084 by the
+redirect-hop re-gating slice, 0085 by the controlled
+form POST + submit-handler recheck slice,
+so the next free number is 0086.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 

@@ -6,6 +6,24 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Controlled form POST + submit-handler recheck
+  (ADR-0085, closes #113): `method=POST` submits a
+  real `application/x-www-form-urlencoded` body
+  from the shared `form_data_entries` collector
+  (other enctypes and submitter overrides refused
+  fail-safe); POST destination + exact body length
+  sidecars pass the full destination gate with
+  `FormSubmission` confirmation, cross-origin body
+  exfiltration reason, userinfo and 64 KiB body-cap
+  hard denies; renderer re-verifies the exact
+  policy-evaluated form identity after handlers
+  before sending; redirect semantics explicit
+  (303/301/302 convert to bodyless GET, 307/308
+  preserve through the ADR-0084 gate); corpus
+  `form-post` fixture (13 fixtures) with POST echo
+  server.
+
+### Added
 - Redirect-hop re-gating (ADR-0084, closes #111):
   shell-issued `NavigationGate` on Navigate /
   PerformAction / GoBack / GoForward / Reload IPC;

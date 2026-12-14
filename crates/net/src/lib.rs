@@ -30,6 +30,11 @@ pub enum NetError {
     RedirectRefused,
     #[error("navigation deadline exceeded")]
     DeadlineExceeded,
+    /// Encoded POST body over the hard cap
+    /// (ADR-0085). Refused before any socket opens;
+    /// the body itself never rides the error.
+    #[error("form POST body exceeds the size cap")]
+    FormBodyTooLarge,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +261,39 @@ impl TabNetworkClient {
         raw_url: &str,
         gate: &NavigationGate,
     ) -> Result<FetchResponse, NetError> {
+        self.fetch_gated(raw_url, None, gate).await
+    }
+
+    /// POST an `application/x-www-form-urlencoded`
+    /// body to a document URL (ADR-0085), with the
+    /// same manual redirect following and per-hop
+    /// gate re-validation as a GET fetch. Redirect
+    /// semantics are explicit: 303 converts to GET
+    /// without the body, 301/302 do the same
+    /// (historical browser behaviour for POST), and
+    /// 307/308 preserve method and body — but only
+    /// through the same gate, so the body can never
+    /// be re-sent to a blocked, restricted-escape,
+    /// or unapproved origin. An over-cap body is
+    /// refused before any socket opens.
+    pub async fn post_document_gated(
+        &self,
+        raw_url: &str,
+        body: String,
+        gate: &NavigationGate,
+    ) -> Result<FetchResponse, NetError> {
+        if body.len() > ipc_proto::types::MAX_FORM_POST_BODY_BYTES {
+            return Err(NetError::FormBodyTooLarge);
+        }
+        self.fetch_gated(raw_url, Some(body), gate).await
+    }
+
+    async fn fetch_gated(
+        &self,
+        raw_url: &str,
+        post_body: Option<String>,
+        gate: &NavigationGate,
+    ) -> Result<FetchResponse, NetError> {
         let mut parsed = Url::parse(raw_url)?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(NetError::UnsupportedScheme(parsed.scheme().to_string()));
@@ -272,10 +310,24 @@ impl TabNetworkClient {
 
         let deadline = tokio::time::Instant::now() + self.fetch_deadline;
         let mut hops = 0usize;
+        // Current request body: `Some` only while the
+        // chain is still a POST (ADR-0085 redirect
+        // conversion below clears it).
+        let mut body = post_body;
         loop {
             let host = parsed.host_str().unwrap_or_default().to_string();
             let cookie_header = self.cookies.lock().await.get(&host).cloned();
-            let mut req = self.http.get(parsed.clone());
+            let mut req = match &body {
+                Some(body) => self
+                    .http
+                    .post(parsed.clone())
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(body.clone()),
+                None => self.http.get(parsed.clone()),
+            };
             if let Some(cookie) = cookie_header {
                 req = req.header("Cookie", cookie);
             }
@@ -309,6 +361,15 @@ impl TabNetworkClient {
                         .join(&location)
                         .map_err(|_| NetError::RedirectRefused)?;
                     self.check_redirect_hop(gate, &initial_origin, &hop)?;
+                    // ADR-0085: 303 always converts to
+                    // GET without the body; 301/302 do
+                    // the same for POST (historical
+                    // browser behaviour); 307/308
+                    // preserve method and body through
+                    // the gate checked above.
+                    if matches!(status.as_u16(), 301..=303) {
+                        body = None;
+                    }
                     parsed = hop;
                     continue;
                 }
@@ -677,5 +738,242 @@ mod tests {
             started.elapsed()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn form_post_body_and_redirect_method_semantics_gated() {
+        // ADR-0085: POST sends the exact urlencoded
+        // body with its content type; 303/301 convert
+        // to a bodyless GET; 307 preserves method+body
+        // same-origin and to an approved origin, and
+        // refuses before connecting to an unapproved
+        // or blocked origin; an over-cap body never
+        // connects at all.
+        use std::sync::atomic::AtomicUsize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let other = TcpListener::bind("127.0.0.1:0").await.expect("bind other");
+        let other_port = other.local_addr().expect("addr").port();
+        let other_origin = format!("http://127.0.0.1:{other_port}");
+        let seen = Arc::new(StdMutex::new(Vec::<(String, String, String, String)>::new()));
+        let other_seen = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let other_hits = Arc::new(AtomicUsize::new(0));
+
+        async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..read]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let content_length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        let server = {
+            let seen = Arc::clone(&seen);
+            let other_origin = other_origin.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let request = read_request(&mut socket).await;
+                    let (head, body) = request
+                        .split_once("\r\n\r\n")
+                        .map(|(h, b)| (h.to_string(), b.to_string()))
+                        .unwrap_or((request.clone(), String::new()));
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let content_type = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-type")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    seen.lock().expect("seen lock").push((
+                        method,
+                        path.clone(),
+                        content_type,
+                        body,
+                    ));
+                    let response = match path.as_str() {
+                        "/see-other" => "HTTP/1.1 303 See Other\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/moved" => "HTTP/1.1 301 Moved Permanently\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/preserve" => "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/preserve-cross" => format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {other_origin}/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                        _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_string(),
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            })
+        };
+        let other_server = {
+            let other_seen = Arc::clone(&other_seen);
+            let other_hits = Arc::clone(&other_hits);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = other.accept().await else {
+                        return;
+                    };
+                    other_hits.fetch_add(1, Ordering::SeqCst);
+                    let request = read_request(&mut socket).await;
+                    let (head, body) = request
+                        .split_once("\r\n\r\n")
+                        .map(|(h, b)| (h.to_string(), b.to_string()))
+                        .unwrap_or((request.clone(), String::new()));
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    other_seen
+                        .lock()
+                        .expect("other lock")
+                        .push((method, path, body));
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother")
+                        .await;
+                    let _ = socket.shutdown().await;
+                }
+            })
+        };
+
+        let client = TabNetworkClient::new("AiBrowser-Test/0.1").expect("client");
+        let gate = NavigationGate {
+            from_origin: Some(origin.clone()),
+            approved_origins: vec![origin.clone()],
+            max_unconfirmed_query_len: 256,
+            ..NavigationGate::default()
+        };
+        let body = "q=a+b%26c&empty=".to_string();
+
+        // Direct POST: exact body + content type.
+        let resp = client
+            .post_document_gated(&format!("{origin}/echo"), body.clone(), &gate)
+            .await
+            .expect("direct POST");
+        assert_eq!(resp.body, "hello");
+        // 303 and 301: follow-up is a bodyless GET.
+        for path in ["/see-other", "/moved"] {
+            let resp = client
+                .post_document_gated(&format!("{origin}{path}"), body.clone(), &gate)
+                .await
+                .expect("converting redirect");
+            assert!(
+                resp.final_url.ends_with("/echo"),
+                "{path}: {}",
+                resp.final_url
+            );
+        }
+        // 307 same-origin: method and body preserved.
+        client
+            .post_document_gated(&format!("{origin}/preserve"), body.clone(), &gate)
+            .await
+            .expect("307 same-origin");
+        {
+            let seen = seen.lock().expect("seen lock");
+            assert_eq!(
+                seen[0],
+                (
+                    "POST".to_string(),
+                    "/echo".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                    body.clone()
+                ),
+                "direct POST wire shape"
+            );
+            let get_echoes: Vec<_> = seen
+                .iter()
+                .filter(|(method, path, _, _)| method == "GET" && path == "/echo")
+                .collect();
+            assert_eq!(get_echoes.len(), 2, "303+301 both convert to GET: {seen:?}");
+            assert!(
+                get_echoes.iter().all(|(_, _, _, b)| b.is_empty()),
+                "converted GETs carry no body: {seen:?}"
+            );
+            let post_echoes: Vec<_> = seen
+                .iter()
+                .filter(|(method, path, _, _)| method == "POST" && path == "/echo")
+                .collect();
+            assert_eq!(
+                post_echoes.len(),
+                2,
+                "direct + 307-preserved POST reach /echo: {seen:?}"
+            );
+            assert!(post_echoes.iter().all(|(_, _, _, b)| *b == body));
+        }
+        // 307 cross-origin unapproved: refused, the
+        // other origin is never connected to.
+        let err = client
+            .post_document_gated(&format!("{origin}/preserve-cross"), body.clone(), &gate)
+            .await
+            .expect_err("unapproved 307 hop must refuse");
+        assert!(matches!(err, NetError::RedirectRefused), "{err:?}");
+        assert_eq!(
+            other_hits.load(Ordering::SeqCst),
+            0,
+            "body never sent cross-origin"
+        );
+        // Approved cross-origin 307 preserves the body;
+        // blocked hard-denies even when approved.
+        let mut approved = gate.clone();
+        approved.approved_origins.push(other_origin.clone());
+        let resp = client
+            .post_document_gated(&format!("{origin}/preserve-cross"), body.clone(), &approved)
+            .await
+            .expect("approved 307 hop");
+        assert_eq!(resp.body, "other");
+        assert_eq!(
+            other_seen.lock().expect("other lock").as_slice(),
+            [("POST".to_string(), "/echo".to_string(), body.clone())]
+        );
+        approved.blocked_origins.push(other_origin.clone());
+        let err = client
+            .post_document_gated(&format!("{origin}/preserve-cross"), body.clone(), &approved)
+            .await
+            .expect_err("blocked 307 hop must refuse");
+        assert!(matches!(err, NetError::RedirectRefused), "{err:?}");
+        assert_eq!(
+            other_hits.load(Ordering::SeqCst),
+            1,
+            "blocked hop never connects"
+        );
+        // Over-cap body refuses before connecting.
+        let hits_before = seen.lock().expect("seen lock").len();
+        let err = client
+            .post_document_gated(
+                &format!("{origin}/echo"),
+                "x".repeat(ipc_proto::types::MAX_FORM_POST_BODY_BYTES + 1),
+                &gate,
+            )
+            .await
+            .expect_err("over-cap body must refuse");
+        assert!(matches!(err, NetError::FormBodyTooLarge), "{err:?}");
+        assert_eq!(seen.lock().expect("seen lock").len(), hits_before);
+        server.abort();
+        other_server.abort();
     }
 }

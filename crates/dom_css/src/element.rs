@@ -40,6 +40,95 @@ fn form_urlencode(component: &str) -> String {
     out
 }
 
+/// Encoded length of one component under
+/// [`form_urlencode`], without building the string:
+/// policy and the body cap measure exact sizes of
+/// values they must not copy around.
+fn form_urlencode_len(component: &str) -> usize {
+    component
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' | b' ' => 1,
+            _ => 3,
+        })
+        .sum()
+}
+
+/// How a form submits (ADR-0085). `method=dialog`
+/// and unsupported POST enctypes never reach this
+/// enum: they produce no submission at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormMethod {
+    Get,
+    Post,
+}
+
+/// The exact submission a form would make right
+/// now (ADR-0085): the ONE builder policy
+/// evaluates, layout exposes in the sidecars, and
+/// `js_runtime` reports for the renderer to send,
+/// so the three can never disagree. For GET,
+/// `destination` is the final URL with the encoded
+/// fields in its query and `body` is `None`. For
+/// POST, `destination` is the bare `action`,
+/// `body_len` is the exact encoded body length,
+/// and `body` carries the encoded
+/// `application/x-www-form-urlencoded` payload —
+/// or `None` when it exceeds
+/// `ipc_proto::types::MAX_FORM_POST_BODY_BYTES`,
+/// in which case nothing may be sent (the length
+/// still rides so policy can hard-deny by name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormSubmission {
+    pub destination: String,
+    pub method: FormMethod,
+    pub body: Option<String>,
+    pub body_len: usize,
+}
+
+/// Which submitter a submission carries, resolved
+/// by [`Document::effective_submitter`] (Dot #114
+/// loop2 P2). The three cases must stay distinct:
+/// a form with NO submit control still submits
+/// implicitly with no submitter entry, but a form
+/// whose default button (first submit control) is
+/// disabled must NOT submit on implicit Enter at
+/// all — neither intent-less nor by falling
+/// through to a later enabled button. An explicit
+/// activation of a disabled submit control is
+/// likewise blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveSubmitter {
+    /// The activated submitter: the target control
+    /// itself, or the enabled default button for
+    /// implicit submission. The only submit control
+    /// serialized.
+    Activated(DomNodeId),
+    /// No submit control in the form: implicit
+    /// submission proceeds with no submitter entry.
+    NoDefaultButton,
+    /// The would-be submitter (default button for
+    /// implicit submission, or the explicitly
+    /// targeted control) is disabled: no submission
+    /// may be built, exposed to policy, or sent.
+    DisabledSubmitter(DomNodeId),
+}
+
+impl EffectiveSubmitter {
+    /// The submitter to serialize, if any. `None`
+    /// for both no-default-button (submit without
+    /// one) and disabled (do not submit) — callers
+    /// that build or expose a submission must match
+    /// on the enum, not just this, so the disabled
+    /// case cannot silently submit intent-less.
+    pub fn submitter(self) -> Option<DomNodeId> {
+        match self {
+            Self::Activated(id) => Some(id),
+            Self::NoDefaultButton | Self::DisabledSubmitter(_) => None,
+        }
+    }
+}
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -860,6 +949,91 @@ impl Document {
             .unwrap_or_default()
     }
 
+    /// True for a submit control: `input[type=submit]`,
+    /// or a `button` whose type is absent/invalid/
+    /// `submit` (the HTML default).
+    pub fn is_submit_control(&self, id: DomNodeId) -> bool {
+        if id.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[id.0].kind {
+            NodeKind::Element { tag, attrs } => {
+                let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
+                match tag.as_str() {
+                    "input" => control_type.as_deref() == Some("submit"),
+                    "button" => !matches!(control_type.as_deref(), Some("button") | Some("reset")),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The submitter a submission activated by
+    /// `target` carries (Dot #114 loop1/loop2 P2):
+    /// the target itself when it is a submit
+    /// control, otherwise — implicit submission
+    /// from a text field/textarea — the form's
+    /// default button (first submit control in
+    /// document order), per HTML. A disabled
+    /// would-be submitter resolves to
+    /// [`EffectiveSubmitter::DisabledSubmitter`]:
+    /// implicit Enter then submits nothing (never
+    /// intent-less, never via a later button),
+    /// while a form with no submit control at all
+    /// resolves to
+    /// [`EffectiveSubmitter::NoDefaultButton`] and
+    /// still submits without a submitter entry.
+    /// Disabled means the shared
+    /// [`Document::is_disabled`] (own attribute,
+    /// `aria-disabled`, or `fieldset[disabled]`).
+    /// Policy sidecars, the Submit dispatch, and
+    /// the renderer fingerprint all resolve through
+    /// this ONE function so the approved entry list
+    /// is the dispatched one.
+    pub fn effective_submitter(&self, form_id: DomNodeId, target: DomNodeId) -> EffectiveSubmitter {
+        if self.is_submit_control(target) {
+            return if self.is_disabled(target) {
+                EffectiveSubmitter::DisabledSubmitter(target)
+            } else {
+                EffectiveSubmitter::Activated(target)
+            };
+        }
+        if form_id.0 >= self.nodes.len() {
+            return EffectiveSubmitter::NoDefaultButton;
+        }
+        let mut stack: Vec<DomNodeId> = self.nodes[form_id.0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > self.nodes.len() || id.0 >= self.nodes.len() {
+                continue;
+            }
+            if self.is_submit_control(id) {
+                return if self.is_disabled(id) {
+                    EffectiveSubmitter::DisabledSubmitter(id)
+                } else {
+                    EffectiveSubmitter::Activated(id)
+                };
+            }
+            let children = self.nodes[id.0].children.clone();
+            stack.extend(children.iter().rev().copied());
+        }
+        EffectiveSubmitter::NoDefaultButton
+    }
+
+    /// The form's submitted data set with no
+    /// submitter (see
+    /// [`Document::form_data_entries_with_submitter`]).
+    pub fn form_data_entries(&self, form_id: DomNodeId) -> Vec<FormDataEntry> {
+        self.form_data_entries_with_submitter(form_id, None)
+    }
+
     /// The form's submitted data set, in document
     /// order (Dot #105 loop3 P2 — ONE shared collector
     /// for submission and authorization fingerprinting).
@@ -871,8 +1045,18 @@ impl Document {
     /// NO entry when it has no enabled option (an
     /// enabled empty-value option submits `name=`);
     /// textarea falls back to its text content when no
-    /// live value is stored.
-    pub fn form_data_entries(&self, form_id: DomNodeId) -> Vec<FormDataEntry> {
+    /// live value is stored. Submit controls are
+    /// successful ONLY as the activated `submitter`
+    /// (Dot #114 loop1 P2): a named Save-draft/Publish
+    /// pair sends exactly the chosen one's name=value
+    /// — for `<button>` and `<input type=submit>`
+    /// alike — and button/reset/image inputs never
+    /// contribute.
+    pub fn form_data_entries_with_submitter(
+        &self,
+        form_id: DomNodeId,
+        submitter: Option<DomNodeId>,
+    ) -> Vec<FormDataEntry> {
         let mut entries = Vec::new();
         if form_id.0 >= self.nodes.len() {
             return entries;
@@ -891,7 +1075,7 @@ impl Document {
             }
             let children = self.nodes[id.0].children.clone();
             if let NodeKind::Element { tag, attrs } = &self.nodes[id.0].kind {
-                if matches!(tag.as_str(), "input" | "textarea" | "select") {
+                if matches!(tag.as_str(), "input" | "textarea" | "select" | "button") {
                     let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
                     let is_password = control_type.as_deref() == Some("password");
                     let unchecked_toggle = tag == "input"
@@ -902,9 +1086,22 @@ impl Document {
                             .select_options(id)
                             .iter()
                             .any(|(_, _, disabled, _)| !disabled);
+                    // Only the activated submitter among
+                    // submit controls is successful;
+                    // button/reset/image inputs never are.
+                    let inactive_button = (tag == "button" && submitter != Some(id))
+                        || (tag == "input"
+                            && matches!(
+                                control_type.as_deref(),
+                                Some("button") | Some("reset") | Some("image")
+                            ))
+                        || (tag == "input"
+                            && control_type.as_deref() == Some("submit")
+                            && submitter != Some(id));
                     if !is_password
                         && !unchecked_toggle
                         && !no_enabled_option
+                        && !inactive_button
                         && !self.is_disabled(id)
                     {
                         if let Some(name) = attrs.get("name").filter(|n| !n.is_empty()) {
@@ -933,52 +1130,164 @@ impl Document {
         entries
     }
 
-    /// The exact GET submission destination for a form
-    /// (Dot #107 loop1 P2): `action` plus the encoded
-    /// submitted data set from the ONE shared collector,
-    /// inserted into the query component before any
-    /// fragment. `js_runtime` navigates to this string
-    /// and policy evaluates this same string, so the
-    /// long-query exfiltration check measures the final
-    /// encoded query — fields appended at submit time
-    /// included — never the bare `action`. `None` for
-    /// POST (never submitted as GET: field values would
-    /// leak into the URL/history) and for a form without
-    /// `action` (does not navigate in this codebase).
-    pub fn form_submission_url(&self, form_id: DomNodeId) -> Option<String> {
-        let is_post = self
-            .get_attribute(form_id, "method")
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
-        if is_post {
-            return None;
-        }
-        let action = self.get_attribute(form_id, "action")?;
-        let query = self
-            .form_data_entries(form_id)
+    /// True when a submitter carries any HTML form
+    /// override attribute (`formaction`, `formmethod`,
+    /// `formenctype`, `formtarget`). Overrides are
+    /// unsupported (ADR-0085, Dot #114 loop1 P2):
+    /// every submission path — policy sidecar
+    /// extraction and the Submit dispatch — refuses
+    /// fail-safe through this ONE shared check, so a
+    /// `formenctype="multipart/form-data"` button can
+    /// never silently send the form's urlencoded
+    /// body instead.
+    pub fn has_submitter_overrides(&self, id: DomNodeId) -> bool {
+        ["formaction", "formmethod", "formenctype", "formtarget"]
             .iter()
-            .map(|e| format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value)))
-            .collect::<Vec<_>>()
-            .join("&");
-        if query.is_empty() {
-            return Some(action);
+            .any(|attr| self.has_attribute(id, attr))
+    }
+
+    /// Encoded length of `node_id`'s own submitted
+    /// value within `form_id`'s data set, or `None`
+    /// when the node contributes no entry (unnamed,
+    /// disabled, password, unchecked toggle). Policy
+    /// uses it to size a `TypeText`+Enter POST body
+    /// exactly: the final body replaces (clear-first)
+    /// or extends (append) precisely this many
+    /// encoded bytes (Dot #114 loop1 P2). Length
+    /// only — the value itself never leaves here.
+    pub fn submitted_value_encoded_len(
+        &self,
+        form_id: DomNodeId,
+        node_id: DomNodeId,
+        submitter: Option<DomNodeId>,
+    ) -> Option<usize> {
+        self.form_data_entries_with_submitter(form_id, submitter)
+            .iter()
+            .find(|entry| entry.node == node_id)
+            .map(|entry| form_urlencode_len(&entry.value))
+    }
+
+    /// The exact submission for a form (ADR-0085),
+    /// from the ONE shared collector. `None` — the
+    /// form does not submit at all, fail-safe — for:
+    /// no `action` (does not navigate in this
+    /// codebase), `method=dialog`, and POST with an
+    /// enctype other than absent/empty/
+    /// `application/x-www-form-urlencoded`
+    /// (multipart and text/plain are unsupported and
+    /// must never be sent in the wrong format; an
+    /// unknown enctype spelling is likewise refused
+    /// rather than guessed). Method spellings other
+    /// than post/dialog submit as GET, per HTML.
+    /// An over-cap POST body still returns `Some`
+    /// with `body: None` and the exact `body_len`,
+    /// so policy can hard-deny it by name and the
+    /// renderer can refuse before sending. The
+    /// activated `submitter` (see
+    /// [`Document::effective_submitter`]) is the
+    /// only submit control serialized (Dot #114
+    /// loop1 P2).
+    pub fn form_submission(&self, form_id: DomNodeId) -> Option<FormSubmission> {
+        self.form_submission_with_submitter(form_id, None)
+    }
+
+    /// [`Document::form_submission`] with the
+    /// effective submitter threaded into the shared
+    /// collector, so approval and dispatch serialize
+    /// the same entry list.
+    pub fn form_submission_with_submitter(
+        &self,
+        form_id: DomNodeId,
+        submitter: Option<DomNodeId>,
+    ) -> Option<FormSubmission> {
+        let action = self.get_attribute(form_id, "action")?;
+        let method_attr = self
+            .get_attribute(form_id, "method")
+            .map(|m| m.trim().to_ascii_lowercase());
+        let entries = self.form_data_entries_with_submitter(form_id, submitter);
+        match method_attr.as_deref() {
+            Some("dialog") => None,
+            Some("post") => {
+                let enctype = self
+                    .get_attribute(form_id, "enctype")
+                    .map(|e| e.trim().to_ascii_lowercase());
+                match enctype.as_deref() {
+                    None | Some("") | Some("application/x-www-form-urlencoded") => {}
+                    Some(_) => return None,
+                }
+                let body_len = entries
+                    .iter()
+                    .map(|e| form_urlencode_len(&e.name) + 1 + form_urlencode_len(&e.value))
+                    .sum::<usize>()
+                    + entries.len().saturating_sub(1);
+                let body = (body_len <= ipc_proto::types::MAX_FORM_POST_BODY_BYTES).then(|| {
+                    entries
+                        .iter()
+                        .map(|e| {
+                            format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&")
+                });
+                Some(FormSubmission {
+                    destination: action,
+                    method: FormMethod::Post,
+                    body,
+                    body_len,
+                })
+            }
+            _ => {
+                let query = entries
+                    .iter()
+                    .map(|e| format!("{}={}", form_urlencode(&e.name), form_urlencode(&e.value)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                if query.is_empty() {
+                    return Some(FormSubmission {
+                        destination: action,
+                        method: FormMethod::Get,
+                        body: None,
+                        body_len: 0,
+                    });
+                }
+                // Fields go in the query component, before any
+                // fragment (bug #55).
+                let (base, fragment) = match action.split_once('#') {
+                    Some((base, frag)) => (base.to_string(), format!("#{frag}")),
+                    None => (action, String::new()),
+                };
+                // Separator from the existing query component
+                // (PR #68 reviews): no query -> `?`; empty query
+                // or trailing `&` -> none; otherwise `&`. A
+                // `?`/`&` in the path or inside a query value is
+                // not a separator.
+                let sep = match base.split_once('?') {
+                    None => "?",
+                    Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
+                    Some(_) => "&",
+                };
+                Some(FormSubmission {
+                    destination: format!("{base}{sep}{query}{fragment}"),
+                    method: FormMethod::Get,
+                    body: None,
+                    body_len: 0,
+                })
+            }
         }
-        // Fields go in the query component, before any
-        // fragment (bug #55).
-        let (base, fragment) = match action.split_once('#') {
-            Some((base, frag)) => (base.to_string(), format!("#{frag}")),
-            None => (action, String::new()),
-        };
-        // Separator from the existing query component
-        // (PR #68 reviews): no query -> `?`; empty query
-        // or trailing `&` -> none; otherwise `&`. A
-        // `?`/`&` in the path or inside a query value is
-        // not a separator.
-        let sep = match base.split_once('?') {
-            None => "?",
-            Some((_, q)) if q.is_empty() || q.ends_with('&') => "",
-            Some(_) => "&",
-        };
-        Some(format!("{base}{sep}{query}{fragment}"))
+    }
+
+    /// The exact GET submission destination for a
+    /// form (Dot #107 loop1 P2), or `None` when the
+    /// form does not submit as GET. Kept for the
+    /// GET-only callers/tests; new code uses
+    /// [`Document::form_submission`].
+    pub fn form_submission_url(&self, form_id: DomNodeId) -> Option<String> {
+        match self.form_submission(form_id) {
+            Some(submission) if submission.method == FormMethod::Get => {
+                Some(submission.destination)
+            }
+            _ => None,
+        }
     }
 
     /// Returns the `checked` status of node `id`, or `false` if the

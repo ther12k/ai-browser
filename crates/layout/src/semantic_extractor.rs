@@ -35,26 +35,43 @@ use std::collections::HashMap;
 /// gate through the container's name.
 pub const SYNTHETIC_SCROLL_AGENT_ID_BASE: u32 = 0x8000_0000;
 
-/// GET form destination a node would submit to
-/// (ADR-0082), mirroring `js_runtime`'s Submit
+/// Form submission a node would trigger
+/// (ADR-0082/0085), mirroring `js_runtime`'s Submit
 /// dispatch exactly: only submit controls
 /// (`input[type=submit]`, `button` not
-/// button/reset) and implicit-submission text inputs
-/// inside an enclosing GET form with an `action`
-/// navigate; POST forms never submit, and a form
-/// without `action` does not navigate in this
-/// codebase, so both expose `None`. The value is the
-/// FINAL submission URL from the shared
-/// `Document::form_submission_url` builder — action
-/// plus encoded fields (Dot #107 loop1 P2) — so
-/// policy measures the exact query that would be
-/// sent. Ancestor walk is bounded by the arena size
+/// button/reset) and implicit-submission text
+/// inputs/textareas inside an enclosing form
+/// submit. Returns the destination (GET: FINAL
+/// submission URL, action plus encoded fields,
+/// Dot #107 loop1 P2; POST: bare action) and, for
+/// POST, the exact encoded body length — so policy
+/// gates the destination and sizes the body that
+/// would be sent, never a prefix or a guess.
+/// Unsupported-enctype POST, `method=dialog`, and
+/// action-less forms expose all `None`: they never
+/// submit. A submitter carrying any form override
+/// (`formaction`/`formmethod`/`formenctype`/
+/// `formtarget`, the shared dom_css check) also
+/// exposes nothing: overrides are unsupported and
+/// refused fail-safe in the Submit dispatch, never
+/// silently submitted to the form's own
+/// action/method/enctype. The third value is the
+/// encoded length of this node's own submitted
+/// value for POST forms (Dot #114 loop1 P2), so
+/// policy can size a typed replacement exactly.
+/// Ancestor walk is bounded by the arena size
 /// (cycle-safe).
-fn raw_form_action(doc: &Document, id: DomNodeId) -> Option<String> {
+fn raw_form_submission(
+    doc: &Document,
+    id: DomNodeId,
+) -> (Option<String>, Option<usize>, Option<usize>) {
     let node = doc.get(id);
     let NodeKind::Element { tag, attrs } = &node.kind else {
-        return None;
+        return (None, None, None);
     };
+    if doc.has_submitter_overrides(id) {
+        return (None, None, None);
+    }
     let control_type = attrs.get("type").map(|t| t.trim().to_ascii_lowercase());
     let submits = match tag.as_str() {
         "input" => {
@@ -65,21 +82,55 @@ fn raw_form_action(doc: &Document, id: DomNodeId) -> Option<String> {
                 )
         }
         "button" => !matches!(control_type.as_deref(), Some("button") | Some("reset")),
+        "textarea" => true,
         _ => false,
     };
     if !submits {
-        return None;
+        return (None, None, None);
     }
     let mut cursor = node.parent;
     for _ in 0..=doc.nodes.len() {
-        let form_id = cursor?;
+        let Some(form_id) = cursor else {
+            return (None, None, None);
+        };
         let form = doc.get(form_id);
         if matches!(&form.kind, NodeKind::Element { tag, .. } if tag == "form") {
-            return doc.form_submission_url(form_id);
+            // The effective submitter (this control,
+            // or the default button for implicit
+            // submission) is the only submit control
+            // serialized, and its overrides refuse
+            // the whole submission (Dot #114 loop1).
+            // A disabled default button (or disabled
+            // targeted control) exposes nothing:
+            // implicit Enter submits nothing then, so
+            // policy must not approve a submission
+            // that will never happen — while a form
+            // with no submit control still exposes
+            // its implicit submission (loop2).
+            let submitter = match doc.effective_submitter(form_id, id) {
+                dom_css::EffectiveSubmitter::DisabledSubmitter(_) => {
+                    return (None, None, None);
+                }
+                resolved => resolved.submitter(),
+            };
+            if submitter.is_some_and(|s| doc.has_submitter_overrides(s)) {
+                return (None, None, None);
+            }
+            return match doc.form_submission_with_submitter(form_id, submitter) {
+                Some(submission) => {
+                    let is_post = submission.method == dom_css::FormMethod::Post;
+                    let body_len = is_post.then_some(submission.body_len);
+                    let field_len = is_post
+                        .then(|| doc.submitted_value_encoded_len(form_id, id, submitter))
+                        .flatten();
+                    (Some(submission.destination), body_len, field_len)
+                }
+                None => (None, None, None),
+            };
         }
         cursor = form.parent;
     }
-    None
+    (None, None, None)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1396,6 +1447,8 @@ impl SemanticExtractor {
                     }
                 })
             };
+            let (raw_form_action, raw_form_post_body_len, raw_form_post_field_len) =
+                raw_form_submission(doc, node.id);
             boxes.push(LayoutBox {
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
@@ -1436,7 +1489,9 @@ impl SemanticExtractor {
                     _ => None,
                 },
                 raw_href,
-                raw_form_action: raw_form_action(doc, node.id),
+                raw_form_action,
+                raw_form_post_body_len,
+                raw_form_post_field_len,
                 interactive,
                 disabled,
                 readonly: doc.is_readonly(node.id),
@@ -2328,12 +2383,14 @@ mod tests {
     }
     #[test]
     fn form_action_only_for_submitting_nodes_of_get_forms() {
-        // ADR-0082: the snapshot destination mirrors
-        // js_runtime Submit exactly — submit controls
-        // and implicit-submission text inputs of a GET
-        // form with an action; POST, action-less,
-        // plain-button, password, and textarea nodes
-        // expose nothing.
+        // ADR-0082/0085: the snapshot destination
+        // mirrors js_runtime Submit exactly — submit
+        // controls and implicit-submission text
+        // inputs/textareas of a form with an action;
+        // GET exposes the final URL, POST the bare
+        // action plus body length; action-less,
+        // plain-button, and password nodes expose
+        // nothing.
         let doc = dom_css::Document::parse_simple_html(
             "https://example.test/page",
             "<form action=\"/search\" method=\"get\">\
@@ -2363,12 +2420,107 @@ mod tests {
             vec![
                 Some("/search?q=a+b"),
                 None,
-                None,
+                Some("/search?q=a+b"),
                 Some("/search?q=a+b"),
                 None,
                 Some("/search?q=a+b"),
+                Some("/post"),
                 None,
-                None,
+            ],
+            "interactive boxes in document order"
+        );
+        let body_lens: Vec<Option<usize>> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| b.raw_form_post_body_len)
+            .collect();
+        assert_eq!(
+            body_lens,
+            vec![None, None, None, None, None, None, Some(0), None],
+            "only the POST submitter carries a body length"
+        );
+    }
+
+    #[test]
+    fn formenctype_override_exposes_nothing_and_post_field_len_exact() {
+        // Dot #114 loop1 P2: a submitter carrying
+        // formenctype exposes no destination/body
+        // (policy must never approve the form's own
+        // enctype in its place), and a POST field
+        // exposes the encoded length of its own
+        // submitted value so policy sizes a typed
+        // replacement exactly.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test/page",
+            "<form action=\"/post\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"a b\" aria-label=\"Query\">\
+             <button type=\"submit\">Send</button>\
+             <button type=\"submit\" formenctype=\"multipart/form-data\">Upload</button>\
+             </form>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let exposed: Vec<(Option<&str>, Option<usize>, Option<usize>)> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| {
+                (
+                    b.raw_form_action.as_deref(),
+                    b.raw_form_post_body_len,
+                    b.raw_form_post_field_len,
+                )
+            })
+            .collect();
+        assert_eq!(
+            exposed,
+            vec![
+                // q=a+b: body 5, own value "a+b" is 3.
+                (Some("/post"), Some(5), Some(3)),
+                (Some("/post"), Some(5), None),
+                (None, None, None),
+            ],
+            "interactive boxes in document order"
+        );
+    }
+
+    #[test]
+    fn disabled_default_button_exposes_no_implicit_submission() {
+        // Dot #114 loop2 P2: with a disabled default
+        // button the text field exposes NO form
+        // destination/body (implicit Enter submits
+        // nothing, so policy approves nothing), the
+        // disabled button itself exposes nothing,
+        // and the later enabled button still exposes
+        // its explicit submission. A form with no
+        // submit control still exposes the implicit
+        // submission.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test/page",
+            "<form action=\"/post\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"1\" aria-label=\"Query\">\
+             <button type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+             <button type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+             </form>\
+             <form action=\"/bare\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"1\" aria-label=\"Bare\">\
+             </form>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let exposed: Vec<(Option<&str>, Option<usize>)> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| (b.raw_form_action.as_deref(), b.raw_form_post_body_len))
+            .collect();
+        assert_eq!(
+            exposed,
+            vec![
+                (None, None),
+                (None, None),
+                // q=1&intent=publish
+                (Some("/post"), Some(18)),
+                (Some("/bare"), Some(3)),
             ],
             "interactive boxes in document order"
         );

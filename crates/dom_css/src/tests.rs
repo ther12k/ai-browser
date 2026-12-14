@@ -2313,3 +2313,199 @@ fn form_submission_url_appends_encoded_fields_before_fragment() {
     assert_eq!(url("c"), None, "POST never submits as GET");
     assert_eq!(url("d"), None, "action-less form does not navigate");
 }
+
+#[test]
+fn form_submission_post_urlencoded_body_exact_encoding() {
+    // ADR-0085: POST body from the shared collector,
+    // urlencoded exactly — space to +, reserved and
+    // unicode percent-encoded UTF-8, empty value as
+    // name=, select absent-vs-empty preserved,
+    // password/disabled/unchecked excluded.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body><form id=\"f\" action=\"/collect?src=ad\" method=\"POST\">\
+         <input name=\"q\" value=\"a b&amp;c=d\">\
+         <input name=\"uni\" value=\"é\">\
+         <input name=\"empty\" value=\"\">\
+         <select name=\"none\"><option value=\"x\" disabled>X</option></select>\
+         <select name=\"blank\"><option value=\"\">None</option></select>\
+         <input type=\"password\" name=\"pw\" value=\"secret\">\
+         <input name=\"off\" value=\"1\" disabled>\
+         <input type=\"checkbox\" name=\"unchecked\" value=\"1\">\
+         <input type=\"checkbox\" name=\"checked\" value=\"yes\" checked>\
+         </form></body></html>",
+    );
+    let submission = doc
+        .form_submission(doc.get_element_by_id("f").expect("form"))
+        .expect("POST submission");
+    assert_eq!(submission.method, crate::FormMethod::Post);
+    assert_eq!(submission.destination, "/collect?src=ad");
+    assert_eq!(
+        submission.body.as_deref(),
+        Some("q=a+b%26c%3Dd&uni=%C3%A9&empty=&blank=&checked=yes")
+    );
+    assert_eq!(submission.body_len, submission.body.expect("body").len());
+}
+
+#[test]
+fn form_submission_unsupported_enctype_and_dialog_refused() {
+    // ADR-0085 fail-safe: multipart/text-plain/unknown
+    // enctypes and method=dialog produce no submission
+    // at all; the explicit urlencoded spelling (any
+    // case, padded) submits.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"a\" action=\"/x\" method=\"post\" enctype=\"multipart/form-data\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"b\" action=\"/x\" method=\"post\" enctype=\"text/plain\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"c\" action=\"/x\" method=\"post\" enctype=\"application/json\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"d\" action=\"/x\" method=\"dialog\"><input name=\"q\" value=\"1\"></form>\
+         <form id=\"e\" action=\"/x\" method=\"post\" enctype=\" Application/X-Www-Form-Urlencoded \"><input name=\"q\" value=\"1\"></form>\
+         </body></html>",
+    );
+    let submission = |id: &str| doc.form_submission(doc.get_element_by_id(id).expect("form"));
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(submission(id), None, "form {id} must not submit");
+    }
+    assert_eq!(
+        submission("e").expect("urlencoded submits").body.as_deref(),
+        Some("q=1")
+    );
+}
+
+#[test]
+fn form_submission_oversize_post_body_withheld_with_exact_len() {
+    // ADR-0085 cap: an over-cap body is withheld
+    // (body None, nothing sendable) while the exact
+    // encoded length still rides for policy to deny.
+    let big = "x".repeat(ipc_proto::types::MAX_FORM_POST_BODY_BYTES);
+    let html = format!(
+        "<html><body><form id=\"f\" action=\"/x\" method=\"post\">\
+         <input name=\"q\" value=\"{big}\"></form></body></html>"
+    );
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    let submission = doc
+        .form_submission(doc.get_element_by_id("f").expect("form"))
+        .expect("submission shape");
+    assert_eq!(submission.body, None, "over-cap body must be withheld");
+    assert_eq!(
+        submission.body_len,
+        ipc_proto::types::MAX_FORM_POST_BODY_BYTES + 2,
+        "q= plus the value, exact"
+    );
+}
+
+#[test]
+fn form_post_serializes_only_activated_submitter_both_markup_forms() {
+    // Dot #114 loop1 P2 (GitHub): a named
+    // Save-draft/Publish pair sends exactly the
+    // activated submitter's intent — <button> and
+    // <input type=submit> alike — never neither,
+    // never both. Implicit submission carries the
+    // default (first) button.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"buttons\" action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button id=\"draft\" type=\"submit\" name=\"intent\" value=\"draft\">Save draft</button>\
+         <button id=\"publish\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form>\
+         <form id=\"inputs\" action=\"/save\" method=\"post\">\
+         <input name=\"q\" value=\"1\">\
+         <input id=\"draft2\" type=\"submit\" name=\"intent\" value=\"draft\">\
+         <input id=\"publish2\" type=\"submit\" name=\"intent\" value=\"publish\">\
+         </form></body></html>",
+    );
+    let body = |form: &str, target: &str| {
+        let form_id = doc.get_element_by_id(form).expect("form");
+        let target_id = doc.get_element_by_id(target).expect("target");
+        let submitter = doc.effective_submitter(form_id, target_id).submitter();
+        doc.form_submission_with_submitter(form_id, submitter)
+            .expect("POST submission")
+            .body
+            .expect("body within cap")
+    };
+    assert_eq!(body("buttons", "draft"), "q=1&intent=draft");
+    assert_eq!(body("buttons", "publish"), "q=1&intent=publish");
+    assert_eq!(body("inputs", "draft2"), "q=1&intent=draft");
+    assert_eq!(body("inputs", "publish2"), "q=1&intent=publish");
+    // Implicit submission from the text field
+    // activates the default button (first submit
+    // control), per HTML.
+    assert_eq!(body("buttons", "q"), "q=1&intent=draft");
+    // No submitter: no submit control is successful.
+    let form_id = doc.get_element_by_id("inputs").expect("form");
+    assert_eq!(
+        doc.form_submission(form_id)
+            .expect("POST submission")
+            .body
+            .as_deref(),
+        Some("q=1")
+    );
+}
+
+#[test]
+fn effective_submitter_disabled_default_distinct_from_no_default() {
+    // Dot #114 loop2 P2: implicit submission must
+    // distinguish "no default button" (submit with
+    // no submitter entry) from "disabled default
+    // button" (submit nothing — never intent-less,
+    // never via a later enabled button). Explicit
+    // activation of the later enabled button still
+    // resolves to it; explicit activation of a
+    // disabled control is blocked the same way.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"none\" action=\"/save\" method=\"post\">\
+         <input id=\"q0\" name=\"q\" value=\"1\"></form>\
+         <form id=\"buttons\" action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button id=\"draft\" type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+         <button id=\"publish\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form>\
+         <form id=\"inputs\" action=\"/save\" method=\"post\">\
+         <input id=\"q2\" name=\"q\" value=\"1\">\
+         <input id=\"draft2\" type=\"submit\" name=\"intent\" value=\"draft\" disabled>\
+         <input id=\"publish2\" type=\"submit\" name=\"intent\" value=\"publish\">\
+         </form>\
+         <form id=\"fieldset\" action=\"/save\" method=\"post\">\
+         <input id=\"q3\" name=\"q\" value=\"1\">\
+         <fieldset disabled><button id=\"send\" type=\"submit\" name=\"intent\" value=\"send\">Send</button></fieldset>\
+         </form></body></html>",
+    );
+    let resolve = |form: &str, target: &str| {
+        doc.effective_submitter(
+            doc.get_element_by_id(form).expect("form"),
+            doc.get_element_by_id(target).expect("target"),
+        )
+    };
+    let id = |name: &str| doc.get_element_by_id(name).expect("node");
+    assert_eq!(resolve("none", "q0"), EffectiveSubmitter::NoDefaultButton);
+    assert_eq!(
+        resolve("buttons", "q"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft")),
+        "disabled default button blocks implicit submission"
+    );
+    assert_eq!(
+        resolve("inputs", "q2"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft2")),
+        "input[type=submit] default button likewise"
+    );
+    assert_eq!(
+        resolve("fieldset", "q3"),
+        EffectiveSubmitter::DisabledSubmitter(id("send")),
+        "fieldset[disabled] default button likewise"
+    );
+    assert_eq!(
+        resolve("buttons", "publish"),
+        EffectiveSubmitter::Activated(id("publish")),
+        "explicit later enabled button still activates"
+    );
+    assert_eq!(
+        resolve("buttons", "draft"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft")),
+        "explicit disabled control is blocked too"
+    );
+}

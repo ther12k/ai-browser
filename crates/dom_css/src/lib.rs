@@ -15,7 +15,9 @@ mod traversal;
 
 pub use arena::{Document, DomNode, DomNodeId, NodeKind};
 pub use diagnostics::{CssDiagnostics, Diag, DiagKind};
-pub use element::{FormDataEntry, InvalidDatasetName};
+pub use element::{
+    EffectiveSubmitter, FormDataEntry, FormMethod, FormSubmission, InvalidDatasetName,
+};
 pub use selector::CssSelector;
 pub use style_parser::Rgba;
 
