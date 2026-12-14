@@ -16,12 +16,12 @@ use ai_bridge::adapters::anthropic::AnthropicProvider;
 use ai_bridge::adapters::gemini::GeminiProvider;
 use ai_bridge::adapters::openai_compat::OpenAiCompatProvider;
 use ai_bridge::dispatch::ModalPrompt;
-use ai_bridge::policy::SessionPolicy;
+use ai_bridge::policy::{PolicyEngine, SessionPolicy};
 use ai_bridge::provider::{ModelCapabilities, ModelTier};
 use ai_bridge::router::{ModelEndpoint, ModelRouter};
 use ai_bridge::subagent::{
     BrowserSubagent, BrowserSubagentTask, HandoffState, ProfileIsolation, SubagentArtifact,
-    SubagentProgressEvent,
+    SubagentProgressEvent, SubagentTabHandle,
 };
 use ai_bridge::tab_client::GatedTabClient;
 use compositor::shm::ShmFrameStore;
@@ -1195,8 +1195,14 @@ async fn run_ipc_bridge(
     // message the winit thread approved to the renderer.
     {
         let human_client = Arc::clone(&client);
+        let human_proxy = proxy.clone();
         tokio::spawn(async move {
+            // GUI human browsing owns policy for page-initiated traversal.
+            // The pump keeps the same-document PeekHistory binding, denies
+            // RequireConfirmation, and caps chains (no fetch or modal).
+            let mut policy = PolicyEngine::new(SessionPolicy::default());
             while let Some(msg) = human_input_rx.recv().await {
+                let pump = human_input::pumps_page_history(&msg);
                 let result = match msg {
                     ShellToRenderer::HumanPointerClick { x, y, button } => {
                         human_client.send_human_click(x, y, button).await
@@ -1214,6 +1220,31 @@ async fn run_ipc_bridge(
                 };
                 if let Err(err) = result {
                     tracing::warn!("human input forward failed: {err}");
+                    continue;
+                }
+                if !pump {
+                    continue;
+                }
+                // Human sends are fire-and-forget. The snapshot reply is
+                // ordered after input processing and the traversal push;
+                // without this barrier the pump can see an empty queue.
+                if let Err(err) = human_client.snapshot(false).await {
+                    tracing::warn!("human input synchronization failed: {err}");
+                    continue;
+                }
+                // Each human activation starts its own turn; do not drain
+                // a single action budget across the life of the GUI.
+                policy.reset_turn_budget();
+                match human_client.pump_page_history_traversals(&mut policy).await {
+                    Ok(Some(envelope)) => {
+                        // The renderer already pushed the frame.
+                        let _ = human_proxy.send_event(ShellWakeEvent::DomEpochAdvanced {
+                            tab_id: TabId(1),
+                            new_epoch: envelope.epochs().dom,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::warn!("human input history pump failed: {err}"),
                 }
             }
         });

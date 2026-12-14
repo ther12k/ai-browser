@@ -18,6 +18,16 @@ impl Document {
         })
     }
 
+    /// Finds the first connected `<a>` with an exact `name` match in document order.
+    pub fn get_anchor_by_name(&self, name: &str) -> Option<DomNodeId> {
+        self.find_connected(|n| match &n.kind {
+            NodeKind::Element { tag, attrs, .. } => {
+                tag == "a" && attrs.get("name").map(|v| v.as_str()) == Some(name)
+            }
+            _ => false,
+        })
+    }
+
     /// Depth-first pre-order traversal from `self.root` (document
     /// order), returning the first node matching `pred`. Only nodes
     /// connected to the tree are visited.

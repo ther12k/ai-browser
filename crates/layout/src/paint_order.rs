@@ -60,6 +60,9 @@ pub enum PositionKind {
 
 #[derive(Debug, Clone)]
 pub struct LayoutBox {
+    /// Internal DOM identity, including elements with no agent ID.
+    /// Never exported in snapshots or over IPC.
+    pub dom_node_id: Option<dom_css::DomNodeId>,
     pub id: LayoutBoxId,
     pub parent: Option<LayoutBoxId>,
     pub children: Vec<LayoutBoxId>,

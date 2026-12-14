@@ -9604,3 +9604,146 @@ async fn fragment_link_matrix_ordinary_same_clear_and_form_get() {
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+#[tokio::test]
+async fn fragment_scroll_anchor_and_fresh_navigation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_counting_page(
+        listener,
+        "<!doctype html><h1 id='status' style='position:fixed;top:45px;left:0'>Start</h1>\
+         <a href='#target' style='display:block;height:40px'>Jump to target</a>\
+         <div style='height:1000px'></div><h2 id='target'>Destination</h2>\
+         <div style='height:1000px'></div>\
+         <script>window.onhashchange = function(e) {\
+           document.getElementById('status').setText('Changed to ' + location.hash);\
+         };</script>"
+            .into(),
+        Arc::clone(&seen),
+    )
+    .await;
+    let (mut child, client, _push_rx, _modal_rx, shm_dir) =
+        spawn_renderer_with_push("fragment_scroll").await;
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let start = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .unwrap();
+    let target = start
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str() == "Jump to target")
+        .unwrap()
+        .id;
+    assert_eq!(start.scroll_offset, (0.0, 0.0));
+    let landed = client
+        .execute_gated_action(
+            &mut policy,
+            start.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(landed.url, format!("{origin}/app#target"));
+    assert_eq!(landed.navigation_id, start.navigation_id);
+    assert_eq!(landed.epochs().dom.0, start.epochs().dom.0 + 1);
+    assert_eq!(landed.epochs().layout.0, start.epochs().layout.0 + 1);
+    assert!(landed.scroll_offset.1 > 0.0);
+    assert!(landed
+        .nodes
+        .iter()
+        .any(|n| n.name.as_untrusted_str() == "Changed to #target"));
+    assert_eq!(*seen.lock().unwrap(), ["/app"]);
+
+    let fresh = client
+        .navigate(&mut policy, &format!("{origin}/landing#target"))
+        .await
+        .unwrap();
+    assert_eq!(fresh.url, format!("{origin}/landing#target"));
+    assert_eq!(fresh.navigation_id.0, landed.navigation_id.0 + 1);
+    assert_eq!(fresh.scroll_offset, landed.scroll_offset);
+    assert_eq!(*seen.lock().unwrap(), ["/app", "/landing"]);
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}
+
+/// Tier 3 (ADR-0092): the GUI's snapshot barrier orders a fire-and-forget
+/// human click before the page-history pump on a fresh standing policy.
+#[tokio::test]
+async fn human_click_snapshot_barrier_orders_page_history_pump() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let start_url = format!("{origin}/start");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let page = "<!doctype html><title>History barrier</title>\
+        <button style='display:block;width:160px;height:36px'\
+          onclick=\"history.pushState(null, '', '/pushed')\">Push route</button>\
+        <button style='display:block;width:160px;height:36px'\
+          onclick=\"history.back()\">JS back</button>";
+    let server = serve_counting_page(listener, page.to_string(), Arc::clone(&seen)).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("human_history_barrier").await;
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut agent_policy = PolicyEngine::new(session);
+    let start = client
+        .navigate(&mut agent_policy, &start_url)
+        .await
+        .unwrap();
+    let push = start
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str() == "Push route")
+        .unwrap();
+    let pushed = client
+        .execute_gated_action(
+            &mut agent_policy,
+            start.epochs(),
+            AgentAction::Click {
+                node_id: push.id,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pushed.url, format!("{origin}/pushed"));
+    let back = pushed
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str() == "JS back")
+        .unwrap();
+    let bounds = back.bounds;
+    client
+        .send_human_click(
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+            MouseButton::Left,
+        )
+        .await
+        .unwrap();
+    let barrier = client.snapshot(false).await.unwrap();
+    assert_eq!(barrier.url, pushed.url, "input only queues traversal");
+    let mut gui_policy = PolicyEngine::new(SessionPolicy::default());
+    gui_policy.reset_turn_budget();
+    let landed = client
+        .pump_page_history_traversals(&mut gui_policy)
+        .await
+        .unwrap()
+        .expect("traversal push is available after the snapshot barrier");
+    assert_eq!(landed.url, start_url);
+    assert!(landed.epoch.0 > pushed.epoch.0);
+    assert!(landed.epoch.0 > barrier.epoch.0);
+    assert_eq!(landed.navigation_id, start.navigation_id);
+    assert_eq!(*seen.lock().unwrap(), ["/start"]);
+    assert!(modal_rx.try_recv().is_err());
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}

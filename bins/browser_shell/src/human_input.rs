@@ -16,6 +16,15 @@
 
 use ipc_proto::messages::{MouseButton, ShellToRenderer};
 
+pub(crate) fn pumps_page_history(msg: &ShellToRenderer) -> bool {
+    // Wheel input cannot run JS, and its layout epoch advance would
+    // invalidate the binding of a previously queued traversal anyway.
+    matches!(
+        msg,
+        ShellToRenderer::HumanPointerClick { .. } | ShellToRenderer::HumanKeyInput { .. }
+    )
+}
+
 /// One unconsumed human input event over the shell window, in
 /// window (egui point) coordinates, built from winit
 /// `WindowEvent`s in `window_event`.
@@ -107,6 +116,26 @@ mod tests {
     // Viewport occupying the left 920x760 points of the window,
     // panel to its right — mirroring the shell layout.
     const VIEWPORT: (f32, f32, f32, f32) = (0.0, 40.0, 920.0, 760.0);
+
+    #[test]
+    fn only_click_and_key_pump_page_history() {
+        assert!(pumps_page_history(&ShellToRenderer::HumanPointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: MouseButton::Left,
+        }));
+        assert!(pumps_page_history(&ShellToRenderer::HumanKeyInput {
+            key: "Enter".into(),
+            modifiers: 0,
+        }));
+        assert!(!pumps_page_history(&ShellToRenderer::HumanScroll {
+            x: 0.0,
+            y: 0.0,
+            delta_x: 0.0,
+            delta_y: 1.0,
+        }));
+        assert!(!pumps_page_history(&ShellToRenderer::Shutdown));
+    }
 
     #[test]
     fn takeover_click_inside_viewport_forwards_mapped_coordinates() {

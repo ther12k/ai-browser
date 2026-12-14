@@ -9,6 +9,7 @@ a { display: block; width: 320px; height: 40px; margin: 6px 0; font-size: 15px; 
 </style></head><body>
 <div class="card">
 <h1>Fictional SPA history</h1>
+<p id="section-anchor">Fictional anchor target</p>
 <p id="status">Fictional route one</p>
 <button id="two">Open fictional route two</button>
 <button id="replace">Replace fictional route</button>
@@ -19,6 +20,8 @@ a { display: block; width: 320px; height: 40px; margin: 6px 0; font-size: 15px; 
 <button id="jsback">Fictional JS back</button>
 <button id="jsforward">Fictional JS forward</button>
 </div>
+<!-- Leave enough document below the anchor for start alignment. -->
+<div style="height: 240px" aria-hidden="true"></div>
 <script>
 var status = document.getElementById('status');
 function render(route) { status.setText('Fictional route ' + route); }

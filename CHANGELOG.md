@@ -6,6 +6,10 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- GUI human clicks and keys pump policy-gated page history, and
+  fragment navigation instantly scrolls to its target in the same
+  renderer commit. Same-document Back/Forward restore saved viewport and
+  container scroll instead of re-aligning to the fragment (ADR-0092, closes #130).
 - Minimal `hashchange` + JS `history.back()` /
   `forward()` (ADR-0091, closes #128): page JS queues
   a direction only (single pending slot, no `go()`, no

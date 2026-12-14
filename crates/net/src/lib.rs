@@ -357,9 +357,16 @@ impl TabNetworkClient {
                     if hops > Self::MAX_REDIRECT_HOPS {
                         return Err(NetError::RedirectRefused);
                     }
-                    let hop = parsed
+                    let mut hop = parsed
                         .join(&location)
                         .map_err(|_| NetError::RedirectRefused)?;
+                    // Fragment inheritance: a Location
+                    // without a fragment keeps the
+                    // fragment of the URL it redirects
+                    // from (client-side only, never sent).
+                    if hop.fragment().is_none() {
+                        hop.set_fragment(parsed.fragment());
+                    }
                     self.check_redirect_hop(gate, &initial_origin, &hop)?;
                     // ADR-0085: 303 always converts to
                     // GET without the body; 301/302 do
@@ -379,7 +386,12 @@ impl TabNetworkClient {
             // Defense in depth: final URL re-checked
             // before its body is read.
             self.check_allowed(resp.url())?;
-            let final_url = resp.url().to_string();
+            // Fragments are client-side only: reqwest can strip them
+            // from its response URL. Keep the fragment of the final
+            // approved hop for the document identity and anchor reveal.
+            let mut final_url = resp.url().clone();
+            final_url.set_fragment(parsed.fragment());
+            let final_url = final_url.to_string();
             let status = status.as_u16();
             let content_type = resp
                 .headers()
@@ -607,7 +619,9 @@ mod tests {
                 let read = socket.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]).to_string();
                 let path = request.split_whitespace().nth(1).unwrap_or("");
-                let response = if path.starts_with("/same") {
+                let response = if path.starts_with("/samefrag") {
+                    "HTTP/1.1 302 Found\r\nLocation: /landing#hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if path.starts_with("/same") {
                     "HTTP/1.1 302 Found\r\nLocation: /landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 } else if path.starts_with("/cross") {
                     format!("HTTP/1.1 302 Found\r\nLocation: {other_origin}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -655,6 +669,29 @@ mod tests {
             .expect("same-origin hop follows");
         assert_eq!(resp.body, "hello");
         assert!(resp.final_url.ends_with("/landing"));
+
+        // Fragment inheritance (ADR-0092): a Location
+        // without a fragment keeps the original; a
+        // Location fragment replaces it. The fragment
+        // is never sent to the server either way.
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/same#kept"), &gate)
+            .await
+            .expect("same-origin hop follows");
+        assert!(
+            resp.final_url.ends_with("/landing#kept"),
+            "{}",
+            resp.final_url
+        );
+        let resp = client
+            .fetch_document_gated(&format!("{origin}/samefrag#kept"), &gate)
+            .await
+            .expect("same-origin hop follows");
+        assert!(
+            resp.final_url.ends_with("/landing#hop"),
+            "{}",
+            resp.final_url
+        );
 
         for refused in ["/cross", "/userinfo", "/loop"] {
             let err = client
