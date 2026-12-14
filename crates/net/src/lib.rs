@@ -1,11 +1,9 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use ipc_proto::messages::NavigationGate;
 use ipc_proto::types::TaintedText;
-use tokio::sync::Mutex;
 use url::Url;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,10 +45,12 @@ pub struct FetchResponse {
     pub json_api_preview: Option<TaintedText>,
 }
 
-/// Per-tab network client with isolated in-memory cookie jar and idle tracking.
+/// Per-tab network client with idle tracking. Deliberately NO cookie
+/// jar: custody stays owner-side (ADR-0095/0096), so the renderer
+/// neither stores `Set-Cookie` nor attaches `Cookie`/`Authorization`.
+/// Owner-mediated credential attachment arrives with #141.
 pub struct TabNetworkClient {
     http: reqwest::Client,
-    cookies: Arc<Mutex<HashMap<String, String>>>,
     in_flight: Arc<AtomicU32>,
     last_activity: Arc<StdMutex<Instant>>,
     /// Offline-corpus guard (ADR-0074, Dot #90 loop 1
@@ -132,23 +132,37 @@ impl TabNetworkClient {
         Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
     }
 
+    /// Owner-declared single-origin client for GUI/headless synthetic
+    /// synthetic profile: fetches and redirect hops may only reach
+    /// this exact http/https origin. No unrestricted fallback.
+    pub fn new_allowed_origin(user_agent: &str, allowed_origin: &str) -> Result<Self, NetError> {
+        let parsed = Url::parse(allowed_origin)?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(NetError::OriginNotAllowed);
+        }
+        Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
+    }
+
     fn build(user_agent: &str, allowed_origin: Option<String>) -> Result<Self, NetError> {
         // Redirects are followed manually in
         // fetch_document_gated so every hop can be
         // re-validated against the navigation gate
         // (ADR-0084); reqwest must never follow one
         // itself, in restricted or normal sessions.
-        let mut builder = reqwest::Client::builder()
+        // No environment proxy ever: a proxy would route around
+        // the OS egress profile (Dot #165 loop2 P1).
+        let builder = reqwest::Client::builder()
             .user_agent(user_agent)
             .timeout(Self::NAVIGATION_DEADLINE)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
-        if allowed_origin.is_some() {
-            builder = builder.no_proxy();
-        }
         let http = builder.build()?;
         Ok(Self {
             http,
-            cookies: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(AtomicU32::new(0)),
             last_activity: Arc::new(StdMutex::new(Instant::now())),
             allowed_origin,
@@ -315,9 +329,7 @@ impl TabNetworkClient {
         // conversion below clears it).
         let mut body = post_body;
         loop {
-            let host = parsed.host_str().unwrap_or_default().to_string();
-            let cookie_header = self.cookies.lock().await.get(&host).cloned();
-            let mut req = match &body {
+            let req = match &body {
                 Some(body) => self
                     .http
                     .post(parsed.clone())
@@ -328,9 +340,6 @@ impl TabNetworkClient {
                     .body(body.clone()),
                 None => self.http.get(parsed.clone()),
             };
-            if let Some(cookie) = cookie_header {
-                req = req.header("Cookie", cookie);
-            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(NetError::DeadlineExceeded);
@@ -399,15 +408,8 @@ impl TabNetworkClient {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("text/html")
                 .to_string();
-            if let Some(set_cookie) = resp
-                .headers()
-                .get(reqwest::header::SET_COOKIE)
-                .and_then(|v| v.to_str().ok())
-            {
-                if let Some(pair) = set_cookie.split(';').next() {
-                    self.cookies.lock().await.insert(host, pair.to_string());
-                }
-            }
+            // Set-Cookie is dropped on the floor: no renderer-side
+            // credential storage (ADR-0095/0096, Dot #165 P1).
             let body = tokio::time::timeout_at(deadline, resp.text())
                 .await
                 .map_err(|_| NetError::DeadlineExceeded)?
@@ -1012,5 +1014,51 @@ mod tests {
         assert_eq!(seen.lock().expect("seen lock").len(), hits_before);
         server.abort();
         other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_cookie_is_neither_stored_nor_attached() {
+        // Dot #165 P1: renderer fetch must be credential-free. The
+        // server ledger proves the second request carries no Cookie
+        // header after the first response set one.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (seen_tx, seen_rx) = oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..read]).to_lowercase());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                          Set-Cookie: session=secret; Path=/\r\n\
+                          Content-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .expect("write");
+                let _ = socket.shutdown().await;
+            }
+            let _ = seen_tx.send(requests);
+        });
+        let client = TabNetworkClient::new("AiBrowser-Test/0.1").expect("client");
+        for _ in 0..2 {
+            client
+                .fetch_document(&format!("http://127.0.0.1:{port}/page"))
+                .await
+                .expect("fetch ok");
+        }
+        let requests = seen_rx.await.expect("ledger");
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                !request.contains("cookie:"),
+                "renderer attached a cookie: {request}"
+            );
+            assert!(!request.contains("authorization:"));
+        }
+        server.await.expect("server task");
     }
 }

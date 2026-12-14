@@ -2677,17 +2677,20 @@ async fn run_fixture_steps(
         );
     }
     let _shm_guard = ShmDirGuard(shm_dir.clone());
-    let mut child = match tokio::process::Command::new(&options.renderer_exe)
-        .env("AI_BROWSER_IPC_ADDR", ipc_addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
-        // Runtime offline guard (P2-01): the renderer's
-        // network client may only fetch this fixture
-        // origin, whatever URL the page constructs.
-        .env("AI_BROWSER_ALLOWED_ORIGIN", &server.origin)
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut command = tokio::process::Command::new(&options.renderer_exe);
+    // Scrubbed env + required OS sandbox (ADR-0096); the allowed
+    // origin is the runtime offline guard (P2-01): the renderer's
+    // network client may only fetch this fixture origin, whatever
+    // URL the page constructs.
+    crate::sandbox::configure_renderer_command(
+        &mut command,
+        &ipc_addr.to_string(),
+        1,
+        &shm_dir,
+        Some(&server.origin),
+        None,
+    );
+    let mut child = match command.kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(err) => {
             return FixtureScorecard::failed(

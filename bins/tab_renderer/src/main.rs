@@ -1,4 +1,5 @@
 mod raster;
+mod sandbox;
 
 use std::collections::HashMap;
 use std::env;
@@ -768,7 +769,7 @@ impl RendererState {
         shm_dir: PathBuf,
         allowed_origin: &str,
     ) -> Result<Self, net::NetError> {
-        let net = TabNetworkClient::new_restricted(
+        let net = TabNetworkClient::new_allowed_origin(
             "AiBrowser/0.1 (Rust; SandboxedRenderer)",
             allowed_origin,
         )?;
@@ -4005,10 +4006,11 @@ impl RendererState {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-
+/// Synchronous entry: the OS sandbox (ADR-0096) must be applied
+/// before the Tokio runtime spawns worker threads, because Landlock
+/// restricts the calling thread and is inherited only by threads
+/// created afterwards. Fail-closed: no sandbox, no launch.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_addr = env::var("AI_BROWSER_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:41990".into());
     let tab_id = TabId(
         env::var("AI_BROWSER_TAB_ID")
@@ -4020,16 +4022,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir().join("ai_browser_shm"));
 
-    tracing::info!(tab_id = tab_id.0, %ipc_addr, "tab_renderer starting (sandboxed worker)");
+    let report = sandbox::require_and_apply(&shm_dir, &ipc_addr)
+        .map_err(|err| format!("renderer sandbox refused launch: {err}"))?;
+
+    tracing_subscriber::fmt::init();
+    tracing::info!(
+        tab_id = tab_id.0,
+        %ipc_addr,
+        landlock_abi = report.landlock_abi,
+        euid = report.euid,
+        bounding_set_dropped = report.bounding_set_dropped,
+        connect_ports = ?report.connect_ports,
+        "tab_renderer starting (OS-sandboxed worker)"
+    );
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(ipc_addr, tab_id, shm_dir))
+}
+
+async fn run(
+    ipc_addr: String,
+    tab_id: TabId,
+    shm_dir: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = TcpStream::connect(&ipc_addr).await?;
     // Offline-corpus guard: when the operator names an
     // allowed fixture origin, outbound fetches are
     // restricted to it. An invalid value fails startup —
     // never a silent fall back to unrestricted fetching.
+    // No unrestricted network fallback (Dot #165 loop2 P1): the
+    // owner must declare either a single allowed origin
+    // (GUI/headless/corpus) or explicit fixture connect ports
+    // (Tier3 tests). Anything else refuses launch.
     let mut state = match env::var("AI_BROWSER_ALLOWED_ORIGIN") {
         Ok(origin) if !origin.is_empty() => RendererState::new_restricted(tab_id, shm_dir, &origin)
             .map_err(|err| format!("AI_BROWSER_ALLOWED_ORIGIN refused: {err}"))?,
-        _ => RendererState::new(tab_id, shm_dir),
+        _ if env::var(sandbox::ENV_CONNECT_PORTS)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false) =>
+        {
+            RendererState::new(tab_id, shm_dir)
+        }
+        _ => return Err("no owner-declared network profile; refusing unrestricted launch".into()),
     };
 
     loop {

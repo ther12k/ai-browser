@@ -243,10 +243,18 @@ pub async fn spawn_renderer_with_push(
         .expect("bind loopback listener");
     let addr = listener.local_addr().expect("listener addr");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tab_renderer"));
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+        // Tier3 fixture servers bind ephemeral loopback ports;
+        // owner-declared for tests only, never production.
+        Some("32768-60999"),
+    );
+    let child = command
         .kill_on_drop(true)
         .spawn()
         .expect("spawn real tab_renderer");
