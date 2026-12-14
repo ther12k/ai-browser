@@ -124,3 +124,20 @@ ungated.
 - PolicyEngine, NonceFramer, TaintFilter, and DomEpoch
   semantics are unchanged or stricter; `js_runtime`
   remains reachable only from `tab_renderer`.
+
+## Amendment (Dot #120 loop 1)
+
+- **State owner-origin isolation (P1):** each entry
+  records the origin that minted its state
+  (`state_origin`). State is exposed — initial sync,
+  `sync_js_history`, popstate — only to a document of
+  that exact origin. A traversal or reload fetch that
+  redirects cross-origin lands with `history.state`
+  null and the entry's stored state is cleared, so it
+  cannot resurface on a later sync.
+- **Mutation budget recheck (P2):** `history_mutate`
+  rechecks the popstate budget (`checked_sub`) and the
+  pending-request cap after URL ToString / state
+  getters run, because those callbacks can re-enter
+  push/replace and consume both; the outer call then
+  throws instead of underflowing or over-queueing.

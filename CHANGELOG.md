@@ -25,6 +25,11 @@ move to a release section when merged via PR.
   (fail-closed, gate identical, userinfo history
   targets now hard-deny); corpus `spa-history` fixture
   (15 fixtures), baseline explicitly promoted.
+  State is owner-origin isolated (Dot #120 loop1):
+  a traversal/reload redirect landing cross-origin
+  reads `history.state` null and clears the stored
+  state; mutation budget/queue are rechecked after
+  page callbacks.
 
 ### Security
 - Link href handler-rewrite recheck (ADR-0086,
