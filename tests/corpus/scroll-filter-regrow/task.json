@@ -20,10 +20,12 @@
       "actionable": true
     },
     {
-      "kind": "expect_node",
+      "kind": "click",
       "role": "button",
       "name": "Open fictional last item",
-      "present": false
+      "expect": {
+        "outcome": "node_absent"
+      }
     },
     {
       "kind": "scroll_container",
