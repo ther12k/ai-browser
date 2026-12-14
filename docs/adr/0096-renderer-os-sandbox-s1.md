@@ -39,7 +39,9 @@ credential_mode: synthetic-only
 unsupported_configuration_behavior: refuse-launch
 proof_status: PASS only for evidenced environments: local VM
   (kernel 7.0, Landlock ABI 8, renderer as root with verified-zero
-  capabilities) and CI ubuntu-latest x86_64 (non-root). Other
+  capabilities) and CI ubuntu-latest x86_64 non-root, whose exact
+  kernel/identity/Landlock ABI are recorded by the CI
+  "Record sandbox proof identity" step for each run. Other
   kernels/ABIs/architectures are unproven and do not inherit PASS;
   ABI < 4 and non-Linux refuse launch.
 ```
@@ -59,9 +61,13 @@ before IPC connect, fetch, or any page content:
 
 - `PR_SET_NO_NEW_PRIVS`, capability drop via capset
   (effective/permitted/inheritable) plus bounding-set drop, both
-  VERIFIED (capget + PR_CAPBSET_READ) with launch refused on any
-  residual capability — including when the owner runs as root —
-  and rlimits (core dumps off, file-size and fd caps).
+  VERIFIED (capget all-zero; PR_CAPBSET_READ when the launch
+  identity held CAP_SETPCAP) with launch refused on residual
+  effective/permitted/inheritable capability. Non-root identities
+  cannot drop the bounding set; that is safe only because
+  effective/permitted/inheritable are verified zero, exec is
+  seccomp-denied, and no_new_privs blocks file-capability gain.
+  Rlimits: core dumps off, file-size and fd caps.
 - Landlock filesystem rules: read/write/create/truncate/remove only
   inside the per-tab shm directory (no execute, no symlink/device
   creation); read-only narrow system files for DNS
@@ -89,9 +95,15 @@ before IPC connect, fetch, or any page content:
 
 Spawn sites (GUI shell, headless shell, corpus harness, Tier3 test
 harness) scrub the environment (`env_clear`) and pass exactly the
-IPC address, tab id, shm dir, optional allowed origin, and
+IPC address, tab id, shm dir, network profile, and
 `AI_BROWSER_SANDBOX=required`. No owner credential, token, or `HOME`
-reaches the renderer.
+reaches the renderer. There is no unrestricted network fallback:
+GUI requires an operator-declared `AI_BROWSER_ALLOWED_ORIGIN`,
+headless restricts fetch to the operator-named URL origin, corpus
+to its fixture origin, and only the Tier3 harness declares fixture
+connect ports. The renderer refuses launch with no owner-declared
+network profile, and the fetch client never uses environment
+proxies.
 
 ### Network placement (scoped exception, not custody)
 
