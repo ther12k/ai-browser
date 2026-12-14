@@ -1,8 +1,19 @@
+use std::time::Duration;
+
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Hard cap (4 MiB) preventing a compromised renderer from exhausting host shell memory.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Deadline for completing a frame once its first byte has
+/// arrived (ADR-0097). Legitimate peers write one frame in a
+/// single write (ADR-0087) over loopback, so 5s is generous;
+/// a peer that starts a frame and then stalls (slow-loris)
+/// is disconnected instead of holding the reader loop — and
+/// every pending RPC behind it — forever. Idle connections
+/// are unaffected: the first byte may wait indefinitely.
+pub const FRAME_COMPLETION_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum FramingError {
@@ -10,6 +21,12 @@ pub enum FramingError {
     Io(#[from] std::io::Error),
     #[error("IPC frame size {0} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})")]
     FrameTooLarge(usize),
+    #[error("IPC frame payload is empty")]
+    EmptyFrame,
+    #[error("IPC frame payload has {0} trailing bytes after the message")]
+    TrailingBytes(usize),
+    #[error("IPC frame did not complete within {0:?} of its first byte")]
+    FrameDeadlineExceeded(Duration),
     #[error("postcard codec error: {0}")]
     Codec(#[from] postcard::Error),
 }
@@ -39,20 +56,71 @@ where
     Ok(())
 }
 
+/// Decode one frame payload fail-closed: empty payloads and
+/// trailing bytes after the message are refused, so a frame
+/// cannot smuggle a second interpretation past the decoder.
+fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FramingError> {
+    if payload.is_empty() {
+        return Err(FramingError::EmptyFrame);
+    }
+    let (msg, rest) = postcard::take_from_bytes::<T>(payload)?;
+    if !rest.is_empty() {
+        return Err(FramingError::TrailingBytes(rest.len()));
+    }
+    Ok(msg)
+}
+
+async fn read_frame_body<R, T>(reader: &mut R, first: u8) -> Result<T, FramingError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [first, 0, 0, 0];
+    reader.read_exact(&mut len_buf[1..]).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(FramingError::FrameTooLarge(len));
+    }
+    if len == 0 {
+        return Err(FramingError::EmptyFrame);
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    decode_payload(&payload)
+}
+
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, FramingError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(FramingError::FrameTooLarge(len));
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await?;
+    read_frame_body(reader, first[0]).await
+}
+
+/// Like [`read_frame`], but once the first byte of a frame
+/// arrives the rest must complete within `deadline`
+/// (ADR-0097). The wait for the first byte is unbounded, so
+/// an idle peer is never disconnected; a stalled partial
+/// frame fails closed as
+/// [`FramingError::FrameDeadlineExceeded`], which callers
+/// treat exactly like any other framing error (disconnect +
+/// drain pending).
+pub async fn read_frame_with_deadline<R, T>(
+    reader: &mut R,
+    deadline: Duration,
+) -> Result<T, FramingError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await?;
+    match tokio::time::timeout(deadline, read_frame_body(reader, first[0])).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(FramingError::FrameDeadlineExceeded(deadline)),
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(postcard::from_bytes(&payload)?)
 }
 
 #[cfg(test)]
@@ -124,5 +192,53 @@ mod tests {
         let result = write_frame(&mut writer, &msg).await;
         assert!(matches!(result, Err(FramingError::FrameTooLarge(_))));
         assert!(writer.writes.is_empty(), "oversized frame must not write");
+    }
+
+    #[tokio::test]
+    async fn read_frame_rejects_empty_and_trailing_payloads() {
+        // Zero-length payload: typed refusal, not a codec error.
+        let mut cursor = std::io::Cursor::new(0u32.to_le_bytes().to_vec());
+        let result: Result<(String, u32), _> = read_frame(&mut cursor).await;
+        assert!(matches!(result, Err(FramingError::EmptyFrame)));
+
+        // Trailing bytes inside the payload refuse whole: the
+        // frame cannot carry a second interpretation.
+        let msg = ("snapshot".to_string(), 41u32);
+        let mut payload = postcard::to_stdvec(&msg).expect("encode");
+        payload.extend_from_slice(&[0xDE, 0xAD]);
+        let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        let mut cursor = std::io::Cursor::new(frame);
+        let result: Result<(String, u32), _> = read_frame(&mut cursor).await;
+        assert!(matches!(result, Err(FramingError::TrailingBytes(2))));
+    }
+
+    #[tokio::test]
+    async fn read_frame_with_deadline_rejects_stalled_partial_frame() {
+        // One byte arrives, then the peer stalls: the partial
+        // frame must fail closed at the deadline instead of
+        // holding the reader forever (ADR-0097).
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0x10]).await.expect("first byte");
+        let result: Result<(String, u32), _> =
+            read_frame_with_deadline(&mut reader, Duration::from_millis(50)).await;
+        assert!(matches!(
+            result,
+            Err(FramingError::FrameDeadlineExceeded(_))
+        ));
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn read_frame_with_deadline_accepts_complete_frame() {
+        let msg = ("snapshot".to_string(), 41u32);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).await.expect("write frame");
+        let mut cursor = std::io::Cursor::new(buf);
+        let round_tripped: (String, u32) =
+            read_frame_with_deadline(&mut cursor, Duration::from_millis(50))
+                .await
+                .expect("complete frame within deadline");
+        assert_eq!(round_tripped, msg);
     }
 }

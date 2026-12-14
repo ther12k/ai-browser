@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use ipc_proto::framing::{read_frame, write_frame};
+use ipc_proto::framing::{read_frame_with_deadline, write_frame, FRAME_COMPLETION_DEADLINE};
+use ipc_proto::limits::{admit_renderer_envelope, RendererAdmission, MAX_PENDING_RPCS};
 use ipc_proto::messages::{
     AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, NavigationOutcome,
     PageNavigationKind, ProvenancedCapture, RendererToShell, ShellToRenderer,
@@ -31,8 +32,9 @@ use ipc_proto::types::{
     DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
     SemanticDiff, SemanticSnapshot, SnapshotEpochs, TabId, TaintedText,
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::audit::{AuditLog, AuditOutcome, ConfirmationApprover, HumanInputContext};
 use crate::dispatch::{self, ModalPrompt};
@@ -174,14 +176,91 @@ pub const MAX_PAGE_TRAVERSAL_QUEUE: usize = 4;
 /// ping-pong cannot walk the history unboundedly.
 pub const MAX_PAGE_TRAVERSAL_CHAIN: usize = 4;
 
+/// Write one frame wholly or retire the connection (Dot #166
+/// loop2 P2). The write is bounded by `deadline`; on error,
+/// timeout, or cancellation of the writing future, the
+/// retire guard marks the client disconnected so a partially
+/// written frame can never leave a half-usable stream that
+/// later sends keep using. The caller additionally shuts the
+/// write half down on the error/timeout paths it observes.
+async fn write_frame_or_retire<W>(
+    writer: &mut W,
+    envelope: &IpcEnvelope<ShellToRenderer>,
+    disconnected: &AtomicBool,
+    deadline: Duration,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    struct RetireGuard<'a> {
+        disconnected: &'a AtomicBool,
+        armed: bool,
+    }
+    impl Drop for RetireGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.disconnected.store(true, Ordering::Release);
+            }
+        }
+    }
+    let mut guard = RetireGuard {
+        disconnected,
+        armed: true,
+    };
+    let result = match tokio::time::timeout(deadline, write_frame(writer, envelope)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("ipc write failed: {err}")),
+        Err(_elapsed) => Err(format!(
+            "ipc write timed out after {deadline:?} (renderer not draining)"
+        )),
+    };
+    if result.is_ok() {
+        guard.armed = false;
+    }
+    result
+}
+
+/// Cancellation-safe pending-waiter registration (ADR-0097,
+/// Dot #166 loop1 P2): the bookkeeping entry lives exactly as
+/// long as the `send_request` future. Response, timeout, and
+/// write-error paths remove it explicitly or via the reader;
+/// if the caller drops/cancels the future mid-wait, this
+/// guard's `Drop` removes it synchronously (hence the std
+/// mutex), so a cancelled caller cannot leak quota on an
+/// otherwise healthy idle connection. This bounds
+/// bookkeeping only; I/O work is bounded separately by the
+/// frame cap, the completion deadline, and `rpc_timeout`.
+struct PendingGuard {
+    pending: Arc<StdMutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
+    id: RequestId,
+    /// Admission permit acquired before the owner task was
+    /// spawned (Dot #166 loop3 P2); held for the whole RPC
+    /// lifecycle so queued owner tasks count against the
+    /// same bound as registered waiters.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 /// Concrete `SubagentTabHandle` speaking IPC to one sandboxed `tab_renderer`.
 pub struct GatedTabClient {
     audit: AuditLog,
     approver: ConfirmationApprover,
     tab_id: TabId,
-    write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
-    pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
-    next_request_id: AtomicU64,
+    write_half: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    pending: Arc<StdMutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
+    /// Admission bound (`MAX_PENDING_RPCS`) acquired before
+    /// spawning the write-owner task, so RPCs queued behind
+    /// the writer lock are bounded too, not only registered
+    /// waiters (Dot #166 loop3 P2).
+    rpc_admission: Arc<Semaphore>,
+    next_request_id: Arc<AtomicU64>,
     /// Kept so the watch channel stays open for borrowers
     /// even if the reader task exits; the reader is the only
     /// writer (Dot P2-02).
@@ -272,8 +351,8 @@ impl GatedTabClient {
         push_tx: Option<mpsc::Sender<RendererToShell>>,
     ) -> Self {
         let (read_half, write_half) = stream.into_split();
-        let pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<StdMutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
         let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -285,6 +364,7 @@ impl GatedTabClient {
         let reader_page_traversals = Arc::clone(&page_traversals);
         tokio::spawn(async move {
             reader_loop(
+                tab_id,
                 read_half,
                 reader_pending,
                 reader_snapshot_tx,
@@ -297,9 +377,10 @@ impl GatedTabClient {
 
         Self {
             tab_id,
-            write_half: Mutex::new(write_half),
+            write_half: Arc::new(Mutex::new(write_half)),
             pending,
-            next_request_id: AtomicU64::new(1),
+            rpc_admission: Arc::new(Semaphore::new(MAX_PENDING_RPCS)),
+            next_request_id: Arc::new(AtomicU64::new(1)),
             _snapshot_tx: snapshot_tx,
             snapshot_rx,
             modal_tx,
@@ -961,37 +1042,101 @@ impl GatedTabClient {
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
-        let id = RequestId(self.next_request_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        let envelope = IpcEnvelope {
-            tab_id: self.tab_id,
-            request_id: Some(id),
-            payload,
-        };
-        {
-            let mut writer = self.write_half.lock().await;
-            if let Err(err) = write_frame(&mut *writer, &envelope).await {
-                self.pending.lock().await.remove(&id);
-                self.disconnected.store(true, Ordering::Release);
-                return Err(format!("ipc write failed: {err}"));
+        // Admission before spawn/queue (Dot #166 loop3 P2):
+        // the permit bounds owner tasks waiting on the writer
+        // lock as well as registered waiters; past the cap a
+        // caller fails closed immediately instead of queueing
+        // unbounded payload-carrying work.
+        let permit = Arc::clone(&self.rpc_admission)
+            .try_acquire_owned()
+            .map_err(|_| format!("ipc pending rpc limit reached ({MAX_PENDING_RPCS})"))?;
+        // Single write owner (Dot #166 loop2 P2): a spawned
+        // task owns lock acquisition, id allocation, waiter
+        // registration, and the frame write, so cancelling
+        // the caller future can never abandon a half-written
+        // frame or hold the writer lock without a deadline.
+        // The owner either writes the frame wholly (bounded
+        // by FRAME_COMPLETION_DEADLINE) or retires the
+        // connection. The PendingGuard is created at
+        // registration and travels with the handoff (loop3
+        // P2): if the caller cancels before consuming it,
+        // dropping the unconsumed tuple removes the waiter
+        // and releases the admission permit.
+        let (result_tx, result_rx) = oneshot::channel::<
+            Result<(PendingGuard, oneshot::Receiver<RendererToShell>), String>,
+        >();
+        let write_half = Arc::clone(&self.write_half);
+        let pending = Arc::clone(&self.pending);
+        let next_request_id = Arc::clone(&self.next_request_id);
+        let disconnected = Arc::clone(&self.disconnected);
+        let tab_id = self.tab_id;
+        tokio::spawn(async move {
+            let mut writer = write_half.lock().await;
+            // Recheck after acquiring the lock: the connection
+            // may have been retired, or the caller may have
+            // cancelled while queued, before any frame starts.
+            // Work that has not started is abandoned without
+            // touching the wire; a started frame is completed
+            // wholly or the connection is retired below.
+            if disconnected.load(Ordering::Acquire) {
+                let _ = result_tx.send(Err("renderer IPC disconnected".to_string()));
+                return;
             }
-        }
+            if result_tx.is_closed() {
+                return;
+            }
+            // Serialize id allocation with the wire write
+            // (Dot #166 loop1 P2): wire order equals
+            // allocation order, matching the renderer's
+            // replay guard.
+            let id = RequestId(next_request_id.fetch_add(1, Ordering::Relaxed));
+            let (tx, rx) = oneshot::channel();
+            pending.lock().expect("pending lock").insert(id, tx);
+            let guard = PendingGuard {
+                pending: Arc::clone(&pending),
+                id,
+                _permit: permit,
+            };
+            let envelope = IpcEnvelope {
+                tab_id,
+                request_id: Some(id),
+                payload,
+            };
+            match write_frame_or_retire(
+                &mut *writer,
+                &envelope,
+                &disconnected,
+                FRAME_COMPLETION_DEADLINE,
+            )
+            .await
+            {
+                Ok(()) => {
+                    drop(writer);
+                    // On caller cancellation this send fails
+                    // and the returned tuple (guard + rx) is
+                    // dropped here, removing the waiter.
+                    let _ = result_tx.send(Ok((guard, rx)));
+                }
+                Err(err) => {
+                    drop(guard);
+                    disconnected.store(true, Ordering::Release);
+                    let _ = writer.shutdown().await;
+                    let _ = result_tx.send(Err(err));
+                }
+            }
+        });
+        let (_guard, rx) = result_rx
+            .await
+            .map_err(|_| "ipc write owner exited".to_string())??;
         match tokio::time::timeout(self.rpc_timeout, rx).await {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(_closed)) => {
                 Err("ipc response channel closed (renderer disconnected)".to_string())
             }
-            Err(_elapsed) => {
-                // The waiter is gone (or will never resolve): remove it so
-                // a late response cannot leak the entry, and report a
-                // clear timeout instead of hanging the caller.
-                self.pending.lock().await.remove(&id);
-                Err(format!(
-                    "ipc rpc timed out after {:?} (renderer unresponsive)",
-                    self.rpc_timeout
-                ))
-            }
+            Err(_elapsed) => Err(format!(
+                "ipc rpc timed out after {:?} (renderer unresponsive)",
+                self.rpc_timeout
+            )),
         }
     }
 }
@@ -1004,34 +1149,90 @@ impl GatedTabClient {
 /// receiver, so every in-flight caller fails immediately instead of
 /// hanging on a renderer that will never answer.
 async fn reader_loop(
+    tab_id: TabId,
     mut read_half: tokio::net::tcp::OwnedReadHalf,
-    pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
+    pending: Arc<StdMutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
     snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
     page_traversals: PageRequestQueue,
 ) {
     loop {
-        let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
-            Ok(env) => env,
-            Err(_) => {
-                disconnected.store(true, Ordering::Release);
-                // Fail every in-flight RPC now: dropping the senders
-                // closes their receivers, so `send_request` returns the
-                // closed-channel error instead of waiting for a timeout.
-                let mut waiters = pending.lock().await;
-                waiters.clear();
-                break;
-            }
+        let envelope: IpcEnvelope<RendererToShell> =
+            match read_frame_with_deadline(&mut read_half, FRAME_COMPLETION_DEADLINE).await {
+                Ok(env) => env,
+                Err(_) => break,
+            };
+        // Admission before any state change (ADR-0097): tab
+        // binding, structural resource limits, and
+        // response/push classification against the pending
+        // set. A limit violation is a protocol failure,
+        // treated exactly like a framing error: disconnect
+        // and drain pending below. A duplicate, replayed,
+        // unknown-id, or misclassified envelope is dropped
+        // whole — it must not republish a snapshot, reach the
+        // push channel, or enter the page queue.
+        let request_is_pending = match envelope.request_id {
+            Some(id) => pending.lock().expect("pending lock").contains_key(&id),
+            None => false,
+        };
+        let admission = match admit_renderer_envelope(&envelope, tab_id, request_is_pending) {
+            Ok(admission) => admission,
+            Err(_) => break,
         };
         let msg = envelope.payload;
-
-        // Keep the live snapshot current for zero-TOCTOU dispatch, even for
-        // messages that are also RPC responses.
-        match &msg {
-            RendererToShell::SemanticTree { observed, .. } => {
-                publish_observed(&snapshot_tx, observed.clone());
+        if admission == RendererAdmission::Drop {
+            continue;
+        }
+        if admission == RendererAdmission::Response {
+            let Some(id) = envelope.request_id else {
+                continue;
+            };
+            // The waiter may have timed out and removed itself
+            // since the admission check; then the response is
+            // late and dropped like a duplicate.
+            let Some(tx) = pending.lock().expect("pending lock").remove(&id) else {
+                continue;
+            };
+            // Keep the live snapshot current for zero-TOCTOU
+            // dispatch, even for messages that are also RPC
+            // responses.
+            match &msg {
+                RendererToShell::SemanticTree { observed, .. } => {
+                    publish_observed(&snapshot_tx, observed.clone());
+                }
+                RendererToShell::ViewportCaptured {
+                    epoch,
+                    layout_epoch,
+                    ..
+                } => {
+                    // A capture at the live pair changes
+                    // nothing; a capture naming a newer pair
+                    // means a push was missed, so fail safe
+                    // and invalidate.
+                    invalidate_observed(&snapshot_tx, *epoch, *layout_epoch, None);
+                }
+                RendererToShell::NavigationCommitted {
+                    url,
+                    title,
+                    epoch,
+                    layout_epoch,
+                    ..
+                } => {
+                    invalidate_observed(
+                        &snapshot_tx,
+                        *epoch,
+                        *layout_epoch,
+                        Some((url.clone(), title.clone())),
+                    );
+                }
+                _ => {}
             }
+            let _ = tx.send(msg);
+            continue;
+        }
+
+        match &msg {
             RendererToShell::DomEpochAdvanced {
                 new_epoch,
                 layout_epoch,
@@ -1064,25 +1265,7 @@ async fn reader_loop(
                     Some((url.clone(), title.clone())),
                 );
             }
-            RendererToShell::ViewportCaptured {
-                epoch,
-                layout_epoch,
-                ..
-            } => {
-                // A capture at the live pair changes nothing; a
-                // capture naming a newer pair means a push was
-                // missed, so fail safe and invalidate.
-                invalidate_observed(&snapshot_tx, *epoch, *layout_epoch, None);
-            }
             _ => {}
-        }
-
-        // Resolve the waiting RPC, if any.
-        if let Some(id) = envelope.request_id {
-            if let Some(tx) = pending.lock().await.remove(&id) {
-                let _ = tx.send(msg);
-                continue;
-            }
         }
 
         // Intercept both page request kinds before the optional push channel.
@@ -1122,6 +1305,13 @@ async fn reader_loop(
             queue.push_back(request);
         }
     }
+    // EOF / framing / deadline / limit violation: mark
+    // disconnected and fail every in-flight RPC now — dropping
+    // the senders closes their receivers, so `send_request`
+    // returns the closed-channel error instead of waiting for a
+    // timeout on a renderer that will never answer.
+    disconnected.store(true, Ordering::Release);
+    pending.lock().expect("pending lock").clear();
 }
 
 #[async_trait::async_trait]
@@ -1542,5 +1732,313 @@ mod tests {
             verify_capture_binding(&reply(800, 600, 1600, 1200, 9), expected, 800, 600, 2.0)
                 .is_err()
         );
+    }
+
+    /// Mock renderer: records request ids in wire order and
+    /// answers each RPC with `NavigationFailed`.
+    async fn mock_renderer(mut stream: TcpStream, seen: Arc<StdMutex<Vec<u64>>>, reply: bool) {
+        use ipc_proto::framing::read_frame;
+        loop {
+            let env: IpcEnvelope<ShellToRenderer> = match read_frame(&mut stream).await {
+                Ok(env) => env,
+                Err(_) => break,
+            };
+            if let Some(id) = env.request_id {
+                seen.lock().expect("seen lock").push(id.0);
+                if reply {
+                    let response = IpcEnvelope {
+                        tab_id: env.tab_id,
+                        request_id: Some(id),
+                        payload: RendererToShell::NavigationFailed,
+                    };
+                    if write_frame(&mut stream, &response).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn connected_client(reply: bool) -> (Arc<GatedTabClient>, Arc<StdMutex<Vec<u64>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_mock = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            mock_renderer(stream, seen_mock, reply).await;
+        });
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let (modal_tx, _modal_rx) = mpsc::channel::<ModalPrompt>(1);
+        // Leak the modal receiver for the test's lifetime is
+        // unnecessary: the client only sends on it for gated
+        // actions, which these tests never issue.
+        let client = GatedTabClient::new(stream, TabId(3), modal_tx, None);
+        (Arc::new(client), seen)
+    }
+
+    #[tokio::test]
+    async fn parallel_rpc_ids_arrive_in_allocation_order() {
+        // Dot #166 loop1 P2: id allocation is serialized with
+        // the wire write, so parallel callers can never put a
+        // later id on the wire before an earlier one (which
+        // the renderer's replay guard would drop).
+        let (client, seen) = connected_client(true).await;
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let client = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                client
+                    .send_request(ShellToRenderer::PeekHistory {
+                        direction: HistoryDirection::Back,
+                    })
+                    .await
+            }));
+        }
+        for task in tasks {
+            let result = task.await.expect("task");
+            assert!(matches!(result, Ok(RendererToShell::NavigationFailed)));
+        }
+        let seen = seen.lock().expect("seen lock").clone();
+        assert_eq!(seen.len(), 32);
+        assert!(
+            seen.windows(2).all(|pair| pair[0] < pair[1]),
+            "wire ids must be strictly increasing: {seen:?}"
+        );
+        assert!(client.pending.lock().expect("pending lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_releases_pending_waiter() {
+        // Dot #166 loop1 P2: dropping the send_request future
+        // mid-wait (caller cancellation) must remove the
+        // waiter, not leak pending quota on a healthy idle
+        // connection. The mock never replies.
+        let (client, _seen) = connected_client(false).await;
+        let client_task = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            client_task
+                .send_request(ShellToRenderer::PeekHistory {
+                    direction: HistoryDirection::Back,
+                })
+                .await
+        });
+        // Wait until the waiter is registered, then cancel.
+        for _ in 0..100 {
+            if !client.pending.lock().expect("pending lock").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(client.pending.lock().expect("pending lock").len(), 1);
+        task.abort();
+        let _ = task.await;
+        assert!(
+            client.pending.lock().expect("pending lock").is_empty(),
+            "cancelled RPC must release its pending waiter"
+        );
+        assert!(!client.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn admission_bounds_queued_and_registered_rpcs() {
+        // Dot #166 loop3 P2: admission is taken before the
+        // owner task spawns/queues, so work past
+        // MAX_PENDING_RPCS fails closed instead of queueing
+        // unbounded payload-carrying tasks behind the writer.
+        let (client, _seen) = connected_client(false).await;
+        let mut tasks = Vec::new();
+        for _ in 0..MAX_PENDING_RPCS {
+            let client = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                client
+                    .send_request(ShellToRenderer::PeekHistory {
+                        direction: HistoryDirection::Back,
+                    })
+                    .await
+            }));
+        }
+        for _ in 0..200 {
+            if client.pending.lock().expect("pending lock").len() == MAX_PENDING_RPCS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            client.pending.lock().expect("pending lock").len(),
+            MAX_PENDING_RPCS
+        );
+        let overflow = client
+            .send_request(ShellToRenderer::PeekHistory {
+                direction: HistoryDirection::Back,
+            })
+            .await;
+        assert!(
+            matches!(&overflow, Err(e) if e.contains("limit reached")),
+            "rpc past admission cap must fail closed: {overflow:?}"
+        );
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        assert!(client.pending.lock().expect("pending lock").is_empty());
+        assert_eq!(client.rpc_admission.available_permits(), MAX_PENDING_RPCS);
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_rpc_never_reaches_wire() {
+        // Dot #166 loop3 P2: a caller cancelled while its
+        // owner task is still queued behind the writer lock
+        // must be abandoned before the frame starts.
+        let (client, seen) = connected_client(true).await;
+        let writer = client.write_half.lock().await;
+        let client_task = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            client_task
+                .send_request(ShellToRenderer::PeekHistory {
+                    direction: HistoryDirection::Back,
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        drop(writer);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            seen.lock().expect("seen lock").is_empty(),
+            "cancelled queued rpc must not write a frame"
+        );
+        assert!(client.pending.lock().expect("pending lock").is_empty());
+        assert_eq!(client.rpc_admission.available_permits(), MAX_PENDING_RPCS);
+        assert!(!client.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn unconsumed_handoff_guard_releases_waiter() {
+        // Dot #166 loop3 P2: the guard travels with the
+        // result_tx handoff from registration, so dropping
+        // an unconsumed (guard, rx) tuple removes the waiter
+        // and releases the admission permit.
+        let (client, _seen) = connected_client(false).await;
+        let permit = Arc::clone(&client.rpc_admission)
+            .try_acquire_owned()
+            .expect("permit");
+        let id = RequestId(999);
+        let (tx, rx) = oneshot::channel::<RendererToShell>();
+        client.pending.lock().expect("pending lock").insert(id, tx);
+        let handoff = (
+            PendingGuard {
+                pending: Arc::clone(&client.pending),
+                id,
+                _permit: permit,
+            },
+            rx,
+        );
+        drop(handoff);
+        assert!(client.pending.lock().expect("pending lock").is_empty());
+        assert_eq!(client.rpc_admission.available_permits(), MAX_PENDING_RPCS);
+    }
+
+    /// Writer stub that never accepts bytes: a renderer that
+    /// stopped draining its socket.
+    struct PendingWriter;
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn peek_envelope() -> IpcEnvelope<ShellToRenderer> {
+        IpcEnvelope {
+            tab_id: TabId(3),
+            request_id: Some(RequestId(1)),
+            payload: ShellToRenderer::PeekHistory {
+                direction: HistoryDirection::Back,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_retires_connection() {
+        // Dot #166 loop2 P2: cancelling during the write
+        // phase must not leave a half-usable stream — the
+        // retire guard marks the client disconnected.
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&disconnected);
+        let task = tokio::spawn(async move {
+            let mut writer = PendingWriter;
+            write_frame_or_retire(
+                &mut writer,
+                &peek_envelope(),
+                &flag,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "cancelled write must retire the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_timeout_retires_connection() {
+        // The writer lock/write has a deadline even when the
+        // peer never drains: timeout retires the connection
+        // instead of holding the lock forever.
+        let disconnected = AtomicBool::new(false);
+        let mut writer = PendingWriter;
+        let result = write_frame_or_retire(
+            &mut writer,
+            &peek_envelope(),
+            &disconnected,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn successful_write_does_not_retire_connection() {
+        let disconnected = AtomicBool::new(false);
+        let mut buf: Vec<u8> = Vec::new();
+        let result = write_frame_or_retire(
+            &mut buf,
+            &peek_envelope(),
+            &disconnected,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(!disconnected.load(Ordering::Acquire));
+        assert!(!buf.is_empty());
     }
 }

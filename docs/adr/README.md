@@ -128,7 +128,9 @@ page location navigation, and
 [0095](0095-trust-boundaries-process-custody.md) by the trust-boundary /
 owner-side custody / P0 proof-matrix slice, and
 [0096](0096-renderer-os-sandbox-s1.md) — partial renderer OS hardening
-and synthetic network placement (#136 remains open). The next free number is 0097.
+and synthetic network placement (#136 remains open), and
+[0097](0097-ipc-fuzzing-resource-limits.md) — IPC fuzzing, admission,
+and resource limits (#137). The next free number is 0098.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 

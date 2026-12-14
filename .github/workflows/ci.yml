@@ -81,6 +81,16 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # IPC fuzz corpus + tamper gate (ADR-0097, #137): the
+      # deterministic seeded mutation harness, the committed
+      # regression corpus, and the tamper suite, named
+      # explicitly so the gate is visible in the run log even
+      # though the workspace test step above also runs them.
+      - name: IPC fuzz corpus + tamper (gate)
+        run: |
+          cargo test --locked -p ipc_proto --test fuzz_corpus
+          cargo test --locked -p ai_bridge --test ipc_tamper --test redteam_security
+
       # The structural layout-box oracle vs Chromium
       # (ADR-0071) is a required gate in CI (locally it
       # stays an explicit SKIPPED without the env var): a
