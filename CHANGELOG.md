@@ -7,6 +7,17 @@ move to a release section when merged via PR.
 
 ### Added
 
+- IPC fuzzing, admission, and resource limits (ADR-0097, #137):
+  structural per-message caps in `ipc_proto::limits` enforced
+  fail-closed on both receive paths (whole-message refusal,
+  never truncation), tab binding, duplicate/replay/unknown-id
+  response dropping before any state change, a partial-frame
+  completion deadline, a bounded pending-RPC queue, plain-
+  identifier `shm_key` validation, empty/trailing payload
+  refusal, a deterministic seeded fuzz harness with a
+  committed regression corpus gated explicitly in CI, and
+  append-only redteam cases. Wire format unchanged; #136 and
+  G-REAL remain open/blocked.
 - Partial renderer OS hardening (ADR-0096; #136 remains open):
   required sandbox at launch, owner-side credential custody, and a
   restricted synthetic fetch profile. Landlock filesystem and
