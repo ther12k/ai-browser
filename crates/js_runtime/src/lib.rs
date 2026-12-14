@@ -530,9 +530,12 @@ impl JsRuntime {
                 // Previously only the directly clicked node's
                 // href was used, so a click on the span
                 // navigated nowhere. Only the TARGET is fixed here;
-                // its href is resolved after dispatch below, so a
-                // listener that updates the href during dispatch is
-                // honoured (Review 1/3 P2, PR #6).
+                // its href is resolved after dispatch below, so the
+                // report carries the href as a listener left it
+                // (Review 1/3 P2, PR #6) — the host re-checks it
+                // against the policy-evaluated destination before
+                // fetching for agent actions (ADR-0086); human
+                // takeover honours the current value.
                 let mut activation_anchor: Option<DomNodeId> = None;
                 for node in &chain {
                     if let dom_css::NodeKind::Element { tag, attrs, .. } = &doc.get(*node).kind {

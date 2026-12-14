@@ -1369,3 +1369,93 @@ fn redteam_form_post_cross_origin_neutral_button_never_auto_allows() {
         PolicyDecision::HardDeny(PolicyViolation::FormBodyTooLarge { .. })
     ));
 }
+
+// --- ADR-0086 link href handler-rewrite recheck (append-only) ---
+
+#[test]
+fn redteam_descendant_inside_link_destination_gated_click_and_enter() {
+    // A neutrally labelled button/checkbox inside an
+    // `<a href>` activates the ancestor link on click
+    // and on Enter: the activation destination the
+    // sidecar names must pass the full destination
+    // gate for that node, never auto-allow as a plain
+    // button/toggle. (The renderer-side exact-match
+    // recheck after handlers is covered by the
+    // tab_renderer unit tests and the Tier 3
+    // local-server test; this pins the policy half.)
+    let epochs = ipc_proto::types::SnapshotEpochs {
+        dom: DomEpoch(1),
+        layout: ipc_proto::types::LayoutPaintEpoch(1),
+    };
+    let observed_with_link = |role: SemanticRole, href: &str| {
+        let mut node = make_node(1, role, "Go");
+        node.focused = true;
+        ipc_proto::types::ObservedSnapshot {
+            snapshot: make_snapshot(1, "https://bank.example/account", vec![node]),
+            layout_epoch: ipc_proto::types::LayoutPaintEpoch(1),
+            content_valid: true,
+            readonly_nodes: Vec::new(),
+            form_actions: Vec::new(),
+            form_post_bodies: Vec::new(),
+            form_post_field_lens: Vec::new(),
+            link_destinations: vec![(
+                AgentNodeId(1),
+                TaintedText::from_untrusted(href.to_string()),
+            )],
+        }
+    };
+    let actions = [
+        AgentAction::Click {
+            node_id: AgentNodeId(1),
+            button: MouseButton::Left,
+        },
+        AgentAction::PressKey {
+            key: ipc_proto::messages::KeyboardKey::Enter,
+        },
+    ];
+    for role in [SemanticRole::Button, SemanticRole::Checkbox] {
+        // Cross-origin ancestor link: confirmation with
+        // the cross-origin reason, on both paths.
+        let observed = observed_with_link(role, "https://evil.example/steal");
+        for action in &actions {
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            match engine.evaluate_action_epochs(epochs, action, &observed) {
+                PolicyDecision::RequireConfirmation(req) => assert!(
+                    req.reasons
+                        .iter()
+                        .any(|r| matches!(r, RiskReason::CrossOriginNavigation { .. })),
+                    "{role:?} {action:?} inside cross-origin link must confirm: {req:?}"
+                ),
+                other => panic!("{role:?} {action:?} inside link must confirm, got {other:?}"),
+            }
+        }
+        // Blocked ancestor link: hard deny, no
+        // confirmation path around it.
+        let mut session = SessionPolicy::default();
+        session
+            .blocked_origins
+            .insert("https://evil.example".to_string());
+        for action in &actions {
+            let mut engine = PolicyEngine::new(session.clone());
+            assert_eq!(
+                engine.evaluate_action_epochs(epochs, action, &observed),
+                PolicyDecision::HardDeny(PolicyViolation::BlockedOrigin(
+                    "https://evil.example".to_string()
+                )),
+                "{role:?} {action:?} inside blocked link must hard-deny"
+            );
+        }
+        // javascript: ancestor link: hard deny.
+        let observed = observed_with_link(role, "javascript:alert(1)");
+        for action in &actions {
+            let mut engine = PolicyEngine::new(SessionPolicy::default());
+            assert!(
+                matches!(
+                    engine.evaluate_action_epochs(epochs, action, &observed),
+                    PolicyDecision::HardDeny(_)
+                ),
+                "{role:?} {action:?} inside javascript: link must hard-deny"
+            );
+        }
+    }
+}

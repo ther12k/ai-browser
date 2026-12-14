@@ -1,0 +1,34 @@
+{
+  "fixture": "link-href-recheck",
+  "steps_total": 5,
+  "steps_passed": 5,
+  "actions": 2,
+  "epoch_start": 2,
+  "epoch_end": 4,
+  "initial_frame_sha256": "ca876b03feef16c9f85ff555bba23092f8e0a180a1a5b14aa68cc015b5ff09d4",
+  "frame_sha256": "378967474af36304c922bc96bb15ce470b97a84eda43721e8b82e887cab8e088",
+  "initial_to_final_png_change_percent": 10.3056,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional local page",
+      "x": 62.0,
+      "y": 62.0,
+      "width": 520.0,
+      "height": 30.0
+    },
+    {
+      "role": "text",
+      "name": "The fictional clean link landed here.",
+      "x": 62.0,
+      "y": 104.0,
+      "width": 520.0,
+      "height": 19.0
+    }
+  ]
+}
