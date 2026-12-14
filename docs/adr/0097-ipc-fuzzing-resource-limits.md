@@ -124,11 +124,13 @@ republication, `shm_key` traversal, and over-cap refusal.
 
 ## Consequences
 
-- A compromised renderer can no longer use IPC message shape
-  to exhaust shell memory/CPU beyond one bounded frame,
-  republish stale state, or escape the shm directory; a
-  stalled partial frame disconnects within the deadline and
-  pending callers fail immediately.
+- Encoded frame size and the covered message fields are
+  bounded, a compromised renderer can no longer republish
+  stale state or escape the shm directory via IPC message
+  shape, and a stalled partial frame disconnects within the
+  deadline with pending callers failing immediately. Total
+  decode/dispatch cost and any rate quota are not proven by
+  this slice.
 - Legitimate producers are unaffected: caps sit above every
   current producer bound, the wire format is unchanged, and
   ordinary-message compatibility is pinned by the existing
