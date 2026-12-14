@@ -2420,7 +2420,7 @@ fn form_post_serializes_only_activated_submitter_both_markup_forms() {
     let body = |form: &str, target: &str| {
         let form_id = doc.get_element_by_id(form).expect("form");
         let target_id = doc.get_element_by_id(target).expect("target");
-        let submitter = doc.effective_submitter(form_id, target_id);
+        let submitter = doc.effective_submitter(form_id, target_id).submitter();
         doc.form_submission_with_submitter(form_id, submitter)
             .expect("POST submission")
             .body
@@ -2442,5 +2442,70 @@ fn form_post_serializes_only_activated_submitter_both_markup_forms() {
             .body
             .as_deref(),
         Some("q=1")
+    );
+}
+
+#[test]
+fn effective_submitter_disabled_default_distinct_from_no_default() {
+    // Dot #114 loop2 P2: implicit submission must
+    // distinguish "no default button" (submit with
+    // no submitter entry) from "disabled default
+    // button" (submit nothing — never intent-less,
+    // never via a later enabled button). Explicit
+    // activation of the later enabled button still
+    // resolves to it; explicit activation of a
+    // disabled control is blocked the same way.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <form id=\"none\" action=\"/save\" method=\"post\">\
+         <input id=\"q0\" name=\"q\" value=\"1\"></form>\
+         <form id=\"buttons\" action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button id=\"draft\" type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+         <button id=\"publish\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form>\
+         <form id=\"inputs\" action=\"/save\" method=\"post\">\
+         <input id=\"q2\" name=\"q\" value=\"1\">\
+         <input id=\"draft2\" type=\"submit\" name=\"intent\" value=\"draft\" disabled>\
+         <input id=\"publish2\" type=\"submit\" name=\"intent\" value=\"publish\">\
+         </form>\
+         <form id=\"fieldset\" action=\"/save\" method=\"post\">\
+         <input id=\"q3\" name=\"q\" value=\"1\">\
+         <fieldset disabled><button id=\"send\" type=\"submit\" name=\"intent\" value=\"send\">Send</button></fieldset>\
+         </form></body></html>",
+    );
+    let resolve = |form: &str, target: &str| {
+        doc.effective_submitter(
+            doc.get_element_by_id(form).expect("form"),
+            doc.get_element_by_id(target).expect("target"),
+        )
+    };
+    let id = |name: &str| doc.get_element_by_id(name).expect("node");
+    assert_eq!(resolve("none", "q0"), EffectiveSubmitter::NoDefaultButton);
+    assert_eq!(
+        resolve("buttons", "q"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft")),
+        "disabled default button blocks implicit submission"
+    );
+    assert_eq!(
+        resolve("inputs", "q2"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft2")),
+        "input[type=submit] default button likewise"
+    );
+    assert_eq!(
+        resolve("fieldset", "q3"),
+        EffectiveSubmitter::DisabledSubmitter(id("send")),
+        "fieldset[disabled] default button likewise"
+    );
+    assert_eq!(
+        resolve("buttons", "publish"),
+        EffectiveSubmitter::Activated(id("publish")),
+        "explicit later enabled button still activates"
+    );
+    assert_eq!(
+        resolve("buttons", "draft"),
+        EffectiveSubmitter::DisabledSubmitter(id("draft")),
+        "explicit disabled control is blocked too"
     );
 }

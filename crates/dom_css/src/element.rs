@@ -86,6 +86,49 @@ pub struct FormSubmission {
     pub body_len: usize,
 }
 
+/// Which submitter a submission carries, resolved
+/// by [`Document::effective_submitter`] (Dot #114
+/// loop2 P2). The three cases must stay distinct:
+/// a form with NO submit control still submits
+/// implicitly with no submitter entry, but a form
+/// whose default button (first submit control) is
+/// disabled must NOT submit on implicit Enter at
+/// all — neither intent-less nor by falling
+/// through to a later enabled button. An explicit
+/// activation of a disabled submit control is
+/// likewise blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveSubmitter {
+    /// The activated submitter: the target control
+    /// itself, or the enabled default button for
+    /// implicit submission. The only submit control
+    /// serialized.
+    Activated(DomNodeId),
+    /// No submit control in the form: implicit
+    /// submission proceeds with no submitter entry.
+    NoDefaultButton,
+    /// The would-be submitter (default button for
+    /// implicit submission, or the explicitly
+    /// targeted control) is disabled: no submission
+    /// may be built, exposed to policy, or sent.
+    DisabledSubmitter(DomNodeId),
+}
+
+impl EffectiveSubmitter {
+    /// The submitter to serialize, if any. `None`
+    /// for both no-default-button (submit without
+    /// one) and disabled (do not submit) — callers
+    /// that build or expose a submission must match
+    /// on the enum, not just this, so the disabled
+    /// case cannot silently submit intent-less.
+    pub fn submitter(self) -> Option<DomNodeId> {
+        match self {
+            Self::Activated(id) => Some(id),
+            Self::NoDefaultButton | Self::DisabledSubmitter(_) => None,
+        }
+    }
+}
+
 impl Document {
     /// Adds `class_name` to the element's whitespace-separated `class`
     /// attribute (no-op on non-elements, out-of-range ids, or empty /
@@ -927,22 +970,37 @@ impl Document {
     }
 
     /// The submitter a submission activated by
-    /// `target` carries (Dot #114 loop1 P2): the
-    /// target itself when it is a submit control,
-    /// otherwise — implicit submission from a text
-    /// field/textarea — the form's default button
-    /// (first submit control in document order), per
-    /// HTML. `None` when the form has no submit
-    /// control. Policy sidecars, the Submit
-    /// dispatch, and the renderer fingerprint all
-    /// resolve through this ONE function so the
-    /// approved entry list is the dispatched one.
-    pub fn effective_submitter(&self, form_id: DomNodeId, target: DomNodeId) -> Option<DomNodeId> {
+    /// `target` carries (Dot #114 loop1/loop2 P2):
+    /// the target itself when it is a submit
+    /// control, otherwise — implicit submission
+    /// from a text field/textarea — the form's
+    /// default button (first submit control in
+    /// document order), per HTML. A disabled
+    /// would-be submitter resolves to
+    /// [`EffectiveSubmitter::DisabledSubmitter`]:
+    /// implicit Enter then submits nothing (never
+    /// intent-less, never via a later button),
+    /// while a form with no submit control at all
+    /// resolves to
+    /// [`EffectiveSubmitter::NoDefaultButton`] and
+    /// still submits without a submitter entry.
+    /// Disabled means the shared
+    /// [`Document::is_disabled`] (own attribute,
+    /// `aria-disabled`, or `fieldset[disabled]`).
+    /// Policy sidecars, the Submit dispatch, and
+    /// the renderer fingerprint all resolve through
+    /// this ONE function so the approved entry list
+    /// is the dispatched one.
+    pub fn effective_submitter(&self, form_id: DomNodeId, target: DomNodeId) -> EffectiveSubmitter {
         if self.is_submit_control(target) {
-            return Some(target);
+            return if self.is_disabled(target) {
+                EffectiveSubmitter::DisabledSubmitter(target)
+            } else {
+                EffectiveSubmitter::Activated(target)
+            };
         }
         if form_id.0 >= self.nodes.len() {
-            return None;
+            return EffectiveSubmitter::NoDefaultButton;
         }
         let mut stack: Vec<DomNodeId> = self.nodes[form_id.0]
             .children
@@ -957,12 +1015,16 @@ impl Document {
                 continue;
             }
             if self.is_submit_control(id) {
-                return Some(id);
+                return if self.is_disabled(id) {
+                    EffectiveSubmitter::DisabledSubmitter(id)
+                } else {
+                    EffectiveSubmitter::Activated(id)
+                };
             }
             let children = self.nodes[id.0].children.clone();
             stack.extend(children.iter().rev().copied());
         }
-        None
+        EffectiveSubmitter::NoDefaultButton
     }
 
     /// The form's submitted data set with no

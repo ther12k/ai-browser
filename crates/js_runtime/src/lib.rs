@@ -798,11 +798,22 @@ impl JsRuntime {
                         // control, or the default button
                         // for implicit submission — the
                         // only submit control serialized,
-                        // and its overrides refuse too.
-                        let submitter = doc.effective_submitter(form_id, dom_id);
+                        // and its overrides refuse too. A
+                        // disabled default button blocks
+                        // implicit submission entirely
+                        // (Dot #114 loop2): Enter sends
+                        // nothing, never an intent-less
+                        // body and never via a later
+                        // enabled button; no default
+                        // button at all still submits.
+                        let (submitter, disabled_submitter) =
+                            match doc.effective_submitter(form_id, dom_id) {
+                                dom_css::EffectiveSubmitter::DisabledSubmitter(_) => (None, true),
+                                resolved => (resolved.submitter(), false),
+                            };
                         let submitter_overrides = doc.has_submitter_overrides(dom_id)
                             || submitter.is_some_and(|s| doc.has_submitter_overrides(s));
-                        if !submitter_overrides {
+                        if !disabled_submitter && !submitter_overrides {
                             match doc.form_submission_with_submitter(form_id, submitter) {
                                 Some(submission)
                                     if submission.method == dom_css::FormMethod::Post =>

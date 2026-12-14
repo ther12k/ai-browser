@@ -521,6 +521,92 @@ fn submit_dispatch_serializes_only_activated_submitter() {
 }
 
 #[test]
+fn submit_implicit_disabled_default_button_submits_nothing() {
+    // Dot #114 loop2 P2: Enter (implicit Submit
+    // from the text field) with a disabled default
+    // button submits NOTHING — no intent-less POST,
+    // no fall-through to the later enabled button,
+    // GET likewise. No default button at all still
+    // submits, and explicit activation of the later
+    // enabled button still sends its intent.
+    for html in [
+        "<html><body><form action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+         <button type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form></body></html>",
+        "<html><body><form action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <input type=\"submit\" name=\"intent\" value=\"draft\" disabled>\
+         <input type=\"submit\" name=\"intent\" value=\"publish\">\
+         </form></body></html>",
+        "<html><body><form action=\"/search\" method=\"get\">\
+         <input id=\"q\" name=\"q\" value=\"1\">\
+         <button type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+         <button type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form></body></html>",
+    ] {
+        let mut doc = doc_with(html);
+        let mut js = JsRuntime::new(100_000);
+        let target = doc
+            .get_element_by_id("q")
+            .and_then(|id| doc.get(id).agent_id)
+            .expect("q input has an agent id");
+        let report = js
+            .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+            .expect("submit dispatch must succeed");
+        assert_eq!(report.requested_navigation, None, "{html}");
+        assert_eq!(report.requested_form_post, None, "{html}");
+    }
+    // No submit control: implicit submission still
+    // proceeds with no submitter entry.
+    let mut doc = doc_with(
+        "<html><body><form action=\"/save\" method=\"post\">\
+         <input id=\"q\" name=\"q\" value=\"1\"></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q input has an agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch must succeed");
+    assert_eq!(
+        report
+            .requested_form_post
+            .expect("POST reported")
+            .body
+            .as_deref(),
+        Some("q=1")
+    );
+    // Explicit activation of the later enabled
+    // button still sends exactly its intent.
+    let mut doc = doc_with(
+        "<html><body><form action=\"/save\" method=\"post\">\
+         <input name=\"q\" value=\"1\">\
+         <button type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+         <button id=\"go\" type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+         </form></body></html>",
+    );
+    let target = doc
+        .get_element_by_id("go")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("publish button has an agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch must succeed");
+    assert_eq!(
+        report
+            .requested_form_post
+            .expect("POST reported")
+            .body
+            .as_deref(),
+        Some("q=1&intent=publish")
+    );
+}
+
+#[test]
 fn js_create_element_append_child_and_remove_mutates_dom() {
     let mut doc = doc_with("<html><body><div id=\"container\"></div></body></html>");
     let mut js = JsRuntime::new(100_000);

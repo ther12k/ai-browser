@@ -100,7 +100,19 @@ fn raw_form_submission(
             // submission) is the only submit control
             // serialized, and its overrides refuse
             // the whole submission (Dot #114 loop1).
-            let submitter = doc.effective_submitter(form_id, id);
+            // A disabled default button (or disabled
+            // targeted control) exposes nothing:
+            // implicit Enter submits nothing then, so
+            // policy must not approve a submission
+            // that will never happen — while a form
+            // with no submit control still exposes
+            // its implicit submission (loop2).
+            let submitter = match doc.effective_submitter(form_id, id) {
+                dom_css::EffectiveSubmitter::DisabledSubmitter(_) => {
+                    return (None, None, None);
+                }
+                resolved => resolved.submitter(),
+            };
             if submitter.is_some_and(|s| doc.has_submitter_overrides(s)) {
                 return (None, None, None);
             }
@@ -2467,6 +2479,48 @@ mod tests {
                 (Some("/post"), Some(5), Some(3)),
                 (Some("/post"), Some(5), None),
                 (None, None, None),
+            ],
+            "interactive boxes in document order"
+        );
+    }
+
+    #[test]
+    fn disabled_default_button_exposes_no_implicit_submission() {
+        // Dot #114 loop2 P2: with a disabled default
+        // button the text field exposes NO form
+        // destination/body (implicit Enter submits
+        // nothing, so policy approves nothing), the
+        // disabled button itself exposes nothing,
+        // and the later enabled button still exposes
+        // its explicit submission. A form with no
+        // submit control still exposes the implicit
+        // submission.
+        let doc = dom_css::Document::parse_simple_html(
+            "https://example.test/page",
+            "<form action=\"/post\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"1\" aria-label=\"Query\">\
+             <button type=\"submit\" name=\"intent\" value=\"draft\" disabled>Save draft</button>\
+             <button type=\"submit\" name=\"intent\" value=\"publish\">Publish</button>\
+             </form>\
+             <form action=\"/bare\" method=\"post\">\
+             <input type=\"text\" name=\"q\" value=\"1\" aria-label=\"Bare\">\
+             </form>",
+        );
+        let tree = SemanticExtractor::layout_document(&doc, viewport());
+        let exposed: Vec<(Option<&str>, Option<usize>)> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.interactive)
+            .map(|b| (b.raw_form_action.as_deref(), b.raw_form_post_body_len))
+            .collect();
+        assert_eq!(
+            exposed,
+            vec![
+                (None, None),
+                (None, None),
+                // q=1&intent=publish
+                (Some("/post"), Some(18)),
+                (Some("/bare"), Some(3)),
             ],
             "interactive boxes in document order"
         );

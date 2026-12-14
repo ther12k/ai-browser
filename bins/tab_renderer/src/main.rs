@@ -1551,7 +1551,7 @@ impl RendererState {
                         .doc
                         .form_data_entries_with_submitter(
                             id,
-                            self.doc.effective_submitter(id, dom_id),
+                            self.doc.effective_submitter(id, dom_id).submitter(),
                         )
                         .into_iter()
                         .map(|e| (e.node.0, e.name, e.value))

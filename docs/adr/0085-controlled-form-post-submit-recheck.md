@@ -44,7 +44,13 @@ approval granted for different data.
    Publish pair sends exactly the chosen intent,
    for `<button>` and `<input type=submit>` alike,
    and sidecars/fingerprint/dispatch share that
-   entry list.
+   entry list. The shared resolver distinguishes
+   no default button (implicit submission proceeds
+   with no submitter entry) from a disabled
+   default button (implicit Enter submits nothing
+   — never intent-less, never via a later enabled
+   button; sidecars expose nothing for the field,
+   Dot #114 loop2 P2).
 2. **Policy gate.** The `form_actions` sidecar now
    names POST destinations too, `form_post_bodies`
    carries the exact encoded body length, and

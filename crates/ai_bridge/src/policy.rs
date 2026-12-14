@@ -715,8 +715,25 @@ impl PolicyEngine {
                     }
                     match node.role {
                         SemanticRole::TextInput { .. } => {
-                            reasons.push(RiskReason::FormSubmission);
+                            // Live sidecars mirror the
+                            // Submit dispatch exactly: no
+                            // form action for this field
+                            // means Enter submits nothing
+                            // (no form, action-less form,
+                            // unsupported override, or a
+                            // disabled default button —
+                            // Dot #114 loop2), so no
+                            // confirmation is prompted for
+                            // a submission that cannot
+                            // happen; the renderer's
+                            // activation-identity recheck
+                            // stops a keydown handler from
+                            // creating one under this
+                            // approval. The legacy path
+                            // carries no sidecars and keeps
+                            // confirming fail-safe.
                             if let Some(action) = form_action_for(node.id) {
+                                reasons.push(RiskReason::FormSubmission);
                                 if let Some(violation) = self.form_submission_gate(
                                     &snapshot.url,
                                     action.as_untrusted_str(),
@@ -727,6 +744,8 @@ impl PolicyEngine {
                                 ) {
                                     return PolicyDecision::HardDeny(violation);
                                 }
+                            } else if layout_epoch.is_none() {
+                                reasons.push(RiskReason::FormSubmission);
                             }
                         }
                         SemanticRole::Button => {
@@ -942,8 +961,14 @@ impl PolicyEngine {
                 ..
             } => {
                 if *press_enter {
-                    reasons.push(RiskReason::FormSubmission);
+                    // Same live-sidecar rule as Enter
+                    // above: no form action means the
+                    // Enter half submits nothing (e.g.
+                    // disabled default button, Dot
+                    // #114 loop2); legacy no-sidecar
+                    // evaluation keeps confirming.
                     if let Some(action) = form_action_for(node.id) {
+                        reasons.push(RiskReason::FormSubmission);
                         if let Some(violation) = self.form_submission_gate(
                             &snapshot.url,
                             action.as_untrusted_str(),
@@ -954,6 +979,8 @@ impl PolicyEngine {
                         ) {
                             return PolicyDecision::HardDeny(violation);
                         }
+                    } else if layout_epoch.is_none() {
+                        reasons.push(RiskReason::FormSubmission);
                     }
                 }
                 if looks_like_sensitive_secret(text) {
@@ -1918,6 +1945,65 @@ mod tests {
                 assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
             }
             other => panic!("Enter on button must confirm submission, got {other:?}"),
+        }
+    }
+    #[test]
+    fn policy_enter_no_live_form_action_prompts_no_submission() {
+        // Dot #114 loop2 P2: on the live epochs path
+        // the form-action sidecar mirrors dispatch —
+        // a text field with no sidecar entry (e.g.
+        // disabled default button) submits nothing
+        // on Enter / TypeText+Enter, so neither
+        // prompts a form-submission confirmation.
+        // With a sidecar entry both still confirm.
+        // (Legacy no-sidecar evaluation keeps
+        // confirming, pinned by the PressKey test
+        // above.)
+        let mut text = node(true, VisibilityState::Visible);
+        text.role = SemanticRole::TextInput { is_password: false };
+        text.focused = true;
+        let mut observed = observed_snapshot("https://example.test/");
+        observed.snapshot.nodes = vec![text.clone()];
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs(),
+                &AgentAction::PressKey {
+                    key: KeyboardKey::Enter
+                },
+                &observed,
+            ),
+            PolicyDecision::AutoAllow,
+            "Enter with no live form action submits nothing"
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_action_epochs(
+                epochs(),
+                &AgentAction::TypeText {
+                    node_id: AgentNodeId(1),
+                    text: "hello".to_string(),
+                    clear_first: false,
+                    press_enter: true,
+                },
+                &observed,
+            ),
+            PolicyDecision::AutoAllow,
+            "TypeText+Enter with no live form action submits nothing"
+        );
+        let observed = observed_with_form(text, "https://example.test/save");
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_action_epochs(
+            epochs(),
+            &AgentAction::PressKey {
+                key: KeyboardKey::Enter,
+            },
+            &observed,
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert!(req.reasons.contains(&RiskReason::FormSubmission), "{req:?}");
+            }
+            other => panic!("Enter with a live form action confirms, got {other:?}"),
         }
     }
     fn observed_snapshot(url: &str) -> ObservedSnapshot {
