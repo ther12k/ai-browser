@@ -7,6 +7,8 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Measurement-only dense accessible-name p95 benchmark and parity test (#133),
+  with no CI latency gate. `history.go(±1)` is deferred to a separate task.
 - Demand-gated page `location.assign()` and `location.href`: asynchronous
   first-wins requests, no page-triggered confirmation, and zero-fetch fragment
   commits. Cross-origin destinations require policy auto-allow and redirects
