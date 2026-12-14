@@ -6,6 +6,37 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Minimal `hashchange` + JS `history.back()` /
+  `forward()` (ADR-0091, closes #128): page JS queues
+  a direction only (single pending slot, no `go()`, no
+  synchronous cursor move); the renderer emits
+  `PageHistoryTraversalRequested{direction,
+  navigation_id, epoch, layout_epoch}` after the
+  commit and the shell owner (corpus step loop,
+  subagent action loop, headless navigate) pumps it
+  through the existing PeekHistory gate — honoured
+  only for a same-document peeked entry, cross-
+  document/cross-origin/`about:blank` silently
+  dropped, `RequireConfirmation` denies for page JS
+  (distinct `page_go_back` / `page_go_forward`
+  kinds, no modal), chain cap 4 consecutive page
+  traversals, stale bindings dropped, state stays
+  owner-origin isolated. `hashchange` fires on
+  same-document traversal fragment change (popstate
+  THEN hashchange, shared one-mutation history-event
+  budget) and on fragment-only navigation (new
+  `location.hash` setter, fragment anchor clicks
+  intercepted instead of fetching; form GET still
+  fetches), never on push/replaceState; fragment
+  entries preserve state + state_origin, same-value
+  hash set is a no-op, settle loop caps handler hash
+  sets at 4 rounds; corpus `spa-history` extended
+  to 22 steps, baseline explicitly promoted. GUI
+  shell does not pump page traversals yet (no
+  standing policy owner; residual in ADR-0091), no
+  scroll-to-fragment.
+
+### Added
 - Accessible-name parity + Space activation
   (ADR-0090, closes #125): one shared
   `Document::accessible_name` (aria-labelledby >
