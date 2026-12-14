@@ -2739,6 +2739,59 @@ mod tests {
     }
 
     #[test]
+    fn page_history_traversal_kinds_evaluate_like_agent_kinds() {
+        // ADR-0091: page_go_back / page_go_forward carry
+        // distinct approval attribution; the destination
+        // gate itself is unchanged (same-origin allows,
+        // cross-origin confirms — the page dispatch
+        // layer turns that confirmation into a deny,
+        // restricted hard-denies).
+        let observed = observed_snapshot("https://example.test/page2#two");
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "page_go_back",
+                Some("https://example.test/page2#one"),
+                &observed,
+            ),
+            PolicyDecision::AutoAllow
+        );
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        match engine.evaluate_history_traversal(
+            "page_go_forward",
+            Some("https://other.test/page3"),
+            &observed,
+        ) {
+            PolicyDecision::RequireConfirmation(req) => {
+                assert_eq!(req.approval_key.action_kind, "page_go_forward");
+            }
+            other => panic!("cross-origin page target must confirm, got {other:?}"),
+        }
+        let mut session = SessionPolicy::default();
+        session.restricted_origin = Some("https://example.test".to_string());
+        let mut engine = PolicyEngine::new(session);
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "page_go_back",
+                Some("https://other.test/page1"),
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::RestrictedOrigin)
+        );
+        // Userinfo history targets hard-deny for page
+        // traversal exactly like agent traversal.
+        let mut engine = PolicyEngine::new(SessionPolicy::default());
+        assert_eq!(
+            engine.evaluate_history_traversal(
+                "page_go_back",
+                Some("https://user@example.test/page1"),
+                &observed,
+            ),
+            PolicyDecision::HardDeny(PolicyViolation::UserinfoInHistoryTarget)
+        );
+    }
+
+    #[test]
     fn navigation_gate_issues_blocked_approved_and_restricted() {
         let mut session = SessionPolicy::default();
         session

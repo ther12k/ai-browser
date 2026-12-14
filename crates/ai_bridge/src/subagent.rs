@@ -145,6 +145,17 @@ pub trait SubagentTabHandle: Send + Sync {
         expected: SnapshotEpochs,
         action: AgentAction,
     ) -> Result<ObservationEnvelope, String>;
+    /// Pump queued page-initiated traversals (ADR-0091:
+    /// JS `history.back()` / `forward()`) through the
+    /// policy gate; `Ok(Some(envelope))` when the page
+    /// actually moved same-document. Default: no queue
+    /// (mock handles), page requests drop.
+    async fn pump_page_history_traversals(
+        &self,
+        _policy: &mut PolicyEngine,
+    ) -> Result<Option<ObservationEnvelope>, String> {
+        Ok(None)
+    }
 }
 
 /// A diff may be framed only when it is bound to the exact
@@ -282,6 +293,14 @@ impl BrowserSubagent {
                 }
             },
         };
+
+        // Page-initiated traversal queued by an inline
+        // script during the initial navigation
+        // (ADR-0091) pumps before the first observation,
+        // through the same policy gate as any action.
+        if let Ok(Some(pumped)) = tab.pump_page_history_traversals(&mut self.policy).await {
+            current_snap = pumped;
+        }
 
         for step in 1..=self.task.max_steps {
             if Instant::now() >= deadline {
@@ -555,6 +574,15 @@ impl BrowserSubagent {
                     (format!("Action `{tool_name}` failed: {err}"), true)
                 }
             };
+
+            // Drain page-initiated traversals the action
+            // queued (ADR-0091) before the next
+            // observation: a same-document JS back() the
+            // gate honours is part of this step's outcome,
+            // never a surprise mid-observation.
+            if let Ok(Some(pumped)) = tab.pump_page_history_traversals(&mut self.policy).await {
+                current_snap = pumped;
+            }
 
             history.push(ChatMessage {
                 role: MessageRole::Tool,

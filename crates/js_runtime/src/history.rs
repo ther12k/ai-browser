@@ -1,8 +1,11 @@
 //! SPA session history (`window.history` / `window.location`,
-//! ADR-0088): `pushState` / `replaceState` / `state` / `length`,
-//! a read-only `location` snapshot, `window` popstate listeners,
-//! and the pending-request queue the host (`tab_renderer`)
-//! drains and re-validates before committing an entry.
+//! ADR-0088/0091): `pushState` / `replaceState` / `state` /
+//! `length`, async page-initiated `back()` / `forward()`
+//! (direction-only queue; the shell policy-gates the target),
+//! a `location` snapshot whose only writable part is `hash`,
+//! `window` popstate/hashchange listeners, and the
+//! pending-request queue the host (`tab_renderer`) drains
+//! and re-validates before committing an entry.
 //!
 //! Security core: a push/replace URL must resolve same-origin
 //! with the current document URL, http/https only, no userinfo
@@ -12,8 +15,10 @@
 //! State is a bounded JSON string (structured-clone subset:
 //! JSON-serializable values only); it is never logged here and
 //! never rides a snapshot or IPC message. There is no
-//! `location.assign` / `reload` JS API and no `hashchange`
-//! event in this slice (residuals, ADR-0088).
+//! `location.assign` / `replace` / `reload`, no `href`
+//! setter, and no `history.go()` (residuals, ADR-0091):
+//! page JS can only ask for a same-document fragment entry
+//! or queue a traversal direction for the shell to gate.
 
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyKey};
@@ -224,13 +229,15 @@ fn history_mutate(
     ctx: &mut Context,
     replace: bool,
 ) -> JsResult<JsValue> {
-    // During a popstate dispatch at most one history
-    // mutation is honoured (ADR-0088 loop cap); a second
-    // throws instead of chaining entries unboundedly.
-    if let Some(budget) = bridge.popstate_budget.get() {
+    // During a history-event dispatch at most one
+    // history mutation is honoured across the popstate
+    // and hashchange handlers together (ADR-0088 loop
+    // cap, shared in ADR-0091); a second throws instead
+    // of chaining entries unboundedly.
+    if let Some(budget) = bridge.history_event_budget.get() {
         if budget == 0 {
             return Err(security_error(
-                "history mutation budget for this popstate dispatch is exhausted",
+                "history mutation budget for this history-event dispatch is exhausted",
             ));
         }
     }
@@ -252,20 +259,21 @@ fn history_mutate(
     let state = serialize_state(bridge, args.first(), ctx)?;
     // Recheck after callbacks (Dot #120 loop1 P2): the
     // URL ToString and state getters above can re-enter
-    // pushState/replaceState, consuming the popstate
-    // budget and filling the pending queue. The outer
-    // call must then throw — never underflow the budget
-    // (checked_sub) or queue past the cap.
+    // pushState/replaceState (or the hash setter),
+    // consuming the history-event budget and filling the
+    // pending queue. The outer call must then throw —
+    // never underflow the budget (checked_sub) or queue
+    // past the cap.
     if bridge.pending_history.borrow().len() >= MAX_HISTORY_REQUESTS {
         return Err(security_error(
             "too many history mutations before the host commits",
         ));
     }
-    if let Some(budget) = bridge.popstate_budget.get() {
+    if let Some(budget) = bridge.history_event_budget.get() {
         let remaining = budget.checked_sub(1).ok_or_else(|| {
-            security_error("history mutation budget for this popstate dispatch is exhausted")
+            security_error("history mutation budget for this history-event dispatch is exhausted")
         })?;
-        bridge.popstate_budget.set(Some(remaining));
+        bridge.history_event_budget.set(Some(remaining));
     }
     // A re-entrant mutation may also have moved the
     // current URL; the target must still be same-origin
@@ -273,13 +281,27 @@ fn history_mutate(
     let now = current_url(bridge)
         .ok_or_else(|| security_error("no active document for history mutation"))?;
     validate_history_url(&now, Some(&url))?;
-    if replace {
-        // Length/cursor unchanged; the current entry's
-        // url/state swap in place.
-    } else {
-        // Push truncates any forward branch: the new length
-        // is cursor + 2, capped at the host's entry cap
-        // (oldest entries evict host-side).
+    queue_history_request(bridge, url, state, replace, false);
+    Ok(JsValue::undefined())
+}
+
+/// Update the page-visible mirror and queue one request
+/// for the host to re-validate and commit. Push (and
+/// fragment) truncates any forward branch: the new
+/// length is cursor + 2, capped at the host's entry cap
+/// (oldest entries evict host-side). Replace keeps
+/// length/cursor and swaps the current entry in place.
+/// The document is marked mutated: the URL is observable
+/// identity, so the host's DomEpoch advances on commit
+/// (ADR-0088).
+fn queue_history_request(
+    bridge: &HostBridge,
+    url: String,
+    state: Option<String>,
+    replace: bool,
+    fragment: bool,
+) {
+    if !replace {
         let length = (bridge.history_cursor.get() + 2).min(crate::MAX_HISTORY_ENTRIES);
         bridge.history_length.set(length);
         bridge.history_cursor.set(length - 1);
@@ -293,8 +315,98 @@ fn history_mutate(
             url,
             state,
             replace,
+            fragment,
         });
     bridge.mutated.set(true);
+}
+
+/// `location.hash = value` (ADR-0091): the one writable
+/// part of `location`. A different fragment queues a
+/// fragment-only same-document entry (state preserved
+/// host-side) and the host dispatches `hashchange`
+/// after committing it; the same fragment value is a
+/// no-op (no entry, no event, no budget consumed).
+/// Everything else about the URL is untouchable here —
+/// the target is recomputed from the live current URL
+/// after the value's ToString coercion, because that
+/// coercion can re-enter pushState / the hash setter
+/// and move the document (the `history_mutate`
+/// recheck pattern, Dot #120 loop1 P2). Caps are the
+/// shared history caps; a refused set throws and queues
+/// nothing. `about:blank` (opaque origin) throws, like
+/// pushState.
+fn set_location_hash(
+    bridge: &HostBridge,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    // Fail fast on an opaque-origin document before any
+    // page callback runs.
+    let before = current_url(bridge)
+        .ok_or_else(|| security_error("no active document for location.hash"))?;
+    let parsed_before = url::Url::parse(&before)
+        .map_err(|_| security_error("current document has an opaque origin"))?;
+    if !matches!(parsed_before.scheme(), "http" | "https") {
+        return Err(security_error("location.hash requires an http(s) document"));
+    }
+    // WebIDL USVString coercion; a getter/toString here
+    // may re-enter history mutation.
+    let raw = arg_string(args, 0, ctx)?;
+    let value = raw.strip_prefix('#').unwrap_or(&raw);
+    // Recompute against where the document sits NOW.
+    let current = current_url(bridge)
+        .ok_or_else(|| security_error("no active document for location.hash"))?;
+    let mut target = url::Url::parse(&current)
+        .map_err(|_| security_error("current document has an opaque origin"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err(security_error("location.hash requires an http(s) document"));
+    }
+    // Same fragment value (absent reads as empty, like
+    // the getter): no entry, no event. This check runs
+    // before the caps so a same-value set inside a
+    // hashchange handler stays a no-op even after the
+    // shared budget is spent.
+    if target.fragment().unwrap_or_default() == value {
+        return Ok(JsValue::undefined());
+    }
+    target.set_fragment(Some(value));
+    let url = target.to_string();
+    if url.len() > MAX_HISTORY_URL_BYTES {
+        return Err(security_error("history URL exceeds the length cap"));
+    }
+    if bridge.pending_history.borrow().len() >= MAX_HISTORY_REQUESTS {
+        return Err(security_error(
+            "too many history mutations before the host commits",
+        ));
+    }
+    if let Some(budget) = bridge.history_event_budget.get() {
+        let remaining = budget.checked_sub(1).ok_or_else(|| {
+            security_error("history mutation budget for this history-event dispatch is exhausted")
+        })?;
+        bridge.history_event_budget.set(Some(remaining));
+    }
+    // State rides along unchanged in the mirror; the
+    // host preserves the entry's state + state_origin.
+    let state = bridge.history_state.borrow().clone();
+    queue_history_request(bridge, url, state, false, true);
+    Ok(JsValue::undefined())
+}
+
+/// `history.back()` / `forward()` (ADR-0091): queue a
+/// direction-only traversal request in the single
+/// pending slot. No synchronous cursor, URL, or DOM
+/// change — the host emits the request after the
+/// current commit and the shell policy-gates the
+/// peeked target (same-document only for page JS).
+/// Repeats while one is pending are no-ops, so a page
+/// cannot stack traversals inside one action.
+fn queue_traversal(
+    bridge: &HostBridge,
+    direction: ipc_proto::messages::HistoryDirection,
+) -> JsResult<JsValue> {
+    if bridge.pending_traversal.get().is_none() {
+        bridge.pending_traversal.set(Some(direction));
+    }
     Ok(JsValue::undefined())
 }
 
@@ -319,10 +431,11 @@ fn getter(
     .build()
 }
 
-/// `window.history`: push/replace plus live `state`/`length`
-/// accessors. No `back`/`forward`/`go` JS API in this slice:
-/// traversal stays a policy-gated host action, never a
-/// page-triggered one.
+/// `window.history`: push/replace, async page-initiated
+/// `back`/`forward` (ADR-0091, direction-only queue —
+/// the shell gates the target), plus live
+/// `state`/`length` accessors. No `go()`: a page can
+/// only ask for one step, never name a delta.
 pub(crate) fn build_history_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
     let get_state = getter(
         context,
@@ -356,6 +469,22 @@ pub(crate) fn build_history_object(context: &mut Context, bridge: *const HostBri
         js_string!("replaceState"),
         3,
     );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            let bridge = unsafe { &*bridge };
+            queue_traversal(bridge, ipc_proto::messages::HistoryDirection::Back)
+        }),
+        js_string!("back"),
+        0,
+    );
+    init.function(
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            let bridge = unsafe { &*bridge };
+            queue_traversal(bridge, ipc_proto::messages::HistoryDirection::Forward)
+        }),
+        js_string!("forward"),
+        0,
+    );
     init.accessor(
         js_string!("state"),
         Some(get_state),
@@ -371,10 +500,12 @@ pub(crate) fn build_history_object(context: &mut Context, bridge: *const HostBri
     init.build()
 }
 
-/// Read-only `window.location` snapshot accessors, live
-/// against the bridge URL. There is deliberately no setter
-/// and no `assign`/`replace`/`reload`: page JS cannot
-/// navigate by writing `location` in this slice.
+/// `window.location` snapshot accessors, live against
+/// the bridge URL. The only writable part is `hash`
+/// (ADR-0091, fragment-only same-document entry +
+/// `hashchange`); there is deliberately no `href`
+/// setter and no `assign`/`replace`/`reload`, so page
+/// JS still cannot navigate by writing `location`.
 pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBridge) -> JsObject {
     fn part(
         context: &mut Context,
@@ -418,9 +549,23 @@ pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBr
     let search = part(context, bridge, "search", |u| {
         u.query().map(|q| format!("?{q}")).unwrap_or_default()
     });
-    let hash = part(context, bridge, "hash", |u| {
-        u.fragment().map(|f| format!("#{f}")).unwrap_or_default()
+    let hash = part(context, bridge, "hash", |u| match u.fragment() {
+        // An empty fragment (`.../#`) reads as "" like a
+        // browser, not "#".
+        Some("") | None => String::new(),
+        Some(fragment) => format!("#{fragment}"),
     });
+    let set_hash = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            let bridge = unsafe { &*bridge };
+            set_location_hash(bridge, args, ctx)
+        }),
+    )
+    .name(js_string!("set hash"))
+    .length(1)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     for (name, get) in [
         ("href", href),
@@ -431,7 +576,6 @@ pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBr
         ("port", port),
         ("pathname", pathname),
         ("search", search),
-        ("hash", hash),
     ] {
         init.accessor(
             JsString::from(name),
@@ -440,6 +584,12 @@ pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBr
             Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
         );
     }
+    init.accessor(
+        js_string!("hash"),
+        Some(hash),
+        Some(set_hash),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
     init.function(
         NativeFunction::from_copy_closure(move |_, _, _| {
             let bridge = unsafe { &*bridge };
@@ -456,8 +606,10 @@ pub(crate) fn build_location_object(context: &mut Context, bridge: *const HostBr
 /// `window.addEventListener` / `removeEventListener` closure
 /// factory, shared by the `window` object and the globals.
 /// Registrations count against `MAX_LISTENERS` like element
-/// listeners; only `popstate` is ever dispatched in this
-/// slice, other types register harmlessly and never fire.
+/// listeners; only `popstate` and `hashchange` are ever
+/// dispatched, other types register harmlessly and never
+/// fire. Duplicate (type, callback) registrations are
+/// ignored (PR #127).
 fn window_listener_function(bridge: *const HostBridge, add: bool) -> NativeFunction {
     NativeFunction::from_copy_closure(move |_, args, ctx| {
         let event_type = arg_string(args, 0, ctx)?;
@@ -506,10 +658,11 @@ pub(crate) fn build_window_remove_event_listener(bridge: *const HostBridge) -> N
 }
 
 /// `window`: `document` / `history` / `location` handles,
-/// popstate listener registration, and the `onpopstate`
-/// handler slot. A fresh object per context; the nested
-/// handles are built once here so `window.history ===
-/// history` holds within a document.
+/// popstate/hashchange listener registration, and the
+/// `onpopstate` / `onhashchange` handler slots. A fresh
+/// object per context; the nested handles are built once
+/// here so `window.history === history` holds within a
+/// document.
 pub(crate) fn build_window_object(
     context: &mut Context,
     bridge: *const HostBridge,
@@ -543,6 +696,32 @@ pub(crate) fn build_window_object(
     .length(1)
     .constructor(false)
     .build();
+    let get_onhashchange = getter(
+        context,
+        "onhashchange",
+        |bridge, _| {
+            Ok(bridge
+                .window_onhashchange
+                .borrow()
+                .clone()
+                .map(JsValue::from)
+                .unwrap_or_else(JsValue::null))
+        },
+        bridge,
+    );
+    let set_onhashchange = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            let bridge = unsafe { &*bridge };
+            let callback = args.first().and_then(|v| v.as_callable()).cloned();
+            *bridge.window_onhashchange.borrow_mut() = callback;
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set onhashchange"))
+    .length(1)
+    .constructor(false)
+    .build();
     let mut init = ObjectInitializer::new(context);
     init.property(
         js_string!("document"),
@@ -573,6 +752,12 @@ pub(crate) fn build_window_object(
         js_string!("onpopstate"),
         Some(get_onpopstate),
         Some(set_onpopstate),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("onhashchange"),
+        Some(get_onhashchange),
+        Some(set_onhashchange),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     let window = init.build();
@@ -614,73 +799,175 @@ impl JsRuntime {
         std::mem::take(&mut *self.bridge.pending_history.borrow_mut())
     }
 
+    /// Drain the queued page-initiated traversal
+    /// direction (`history.back()` / `forward()`,
+    /// ADR-0091), if any. The host emits it to the
+    /// shell after the current commit; the shell
+    /// policy-gates the peeked target before any
+    /// cursor move. Direction only — no URL or state.
+    pub fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection> {
+        self.bridge.pending_traversal.take()
+    }
+
     /// Dispatch `popstate` to window listeners after a
-    /// same-document traversal commit: the bridge snapshot
-    /// must already name the landed entry (host syncs
-    /// first), `event.state` is a fresh clone of the entry
-    /// state, and at most one history mutation inside the
-    /// handlers is honoured. Listener errors are swallowed
-    /// like element listeners. The report carries any
-    /// history request the handler queued.
+    /// same-document traversal commit, then `hashchange`
+    /// when the traversal also changed the fragment
+    /// (ADR-0091 ordering: popstate THEN hashchange,
+    /// `hashchange` = `(old_url, new_url)`). The bridge
+    /// snapshot must already name the landed entry (host
+    /// syncs first), `event.state` is a fresh clone of
+    /// the entry state, and at most one history mutation
+    /// across BOTH handlers is honoured (shared budget).
+    /// Listener errors are swallowed like element
+    /// listeners. The report carries any history request
+    /// or traversal direction the handlers queued.
     pub fn dispatch_popstate(
         &mut self,
         doc: &mut dom_css::Document,
         state: Option<&str>,
+        hashchange: Option<(&str, &str)>,
     ) -> EventDispatchReport {
         let pending_before = self.bridge.pending_history.borrow().len();
         let mut report = EventDispatchReport::default();
+        self.bridge.history_event_budget.set(Some(1));
+        report.dom_mutated |=
+            self.dispatch_window_event(doc, "popstate", WindowEvent::Popstate(state));
+        if let Some((old_url, new_url)) = hashchange {
+            report.dom_mutated |= self.dispatch_window_event(
+                doc,
+                "hashchange",
+                WindowEvent::Hashchange(old_url, new_url),
+            );
+        }
+        self.bridge.history_event_budget.set(None);
+        report.requested_history_push =
+            self.bridge.pending_history.borrow()[pending_before..].to_vec();
+        report.requested_traversal = self.bridge.pending_traversal.get();
+        report.default_prevented = self.bridge.default_prevented.get();
+        report
+    }
+
+    /// Dispatch `hashchange` after a fragment-only entry
+    /// commit (ADR-0091: `location.hash` setter or a
+    /// fragment anchor click — never push/replaceState).
+    /// The bridge snapshot must already name the new
+    /// entry (host syncs first); `event.oldURL` /
+    /// `event.newURL` are the exact pair. At most one
+    /// history mutation inside the handlers is honoured
+    /// (the host settle loop bounds chained hash sets).
+    /// Listener errors are swallowed like element
+    /// listeners.
+    pub fn dispatch_hashchange(
+        &mut self,
+        doc: &mut dom_css::Document,
+        old_url: &str,
+        new_url: &str,
+    ) -> EventDispatchReport {
+        let pending_before = self.bridge.pending_history.borrow().len();
+        let mut report = EventDispatchReport::default();
+        self.bridge.history_event_budget.set(Some(1));
+        report.dom_mutated |= self.dispatch_window_event(
+            doc,
+            "hashchange",
+            WindowEvent::Hashchange(old_url, new_url),
+        );
+        self.bridge.history_event_budget.set(None);
+        report.requested_history_push =
+            self.bridge.pending_history.borrow()[pending_before..].to_vec();
+        report.requested_traversal = self.bridge.pending_traversal.get();
+        report.default_prevented = self.bridge.default_prevented.get();
+        report
+    }
+
+    /// Run one window history event: the `on<event>`
+    /// slot first, then `addEventListener` callbacks in
+    /// registration order (deduplicated at registration,
+    /// PR #127). A fresh event object per callback, so
+    /// one handler mutating it cannot poison the next
+    /// handler's view. Propagation flags reset per
+    /// event: `stopImmediatePropagation()` in a popstate
+    /// handler never suppresses the hashchange that
+    /// follows it. Returns whether any handler mutated.
+    fn dispatch_window_event(
+        &mut self,
+        doc: &mut dom_css::Document,
+        kind: &str,
+        event: WindowEvent<'_>,
+    ) -> bool {
         self.bridge.default_prevented.set(false);
         self.bridge.propagation_stopped.set(false);
         self.bridge.immediate_propagation_stopped.set(false);
-        self.bridge.popstate_budget.set(Some(1));
-        let listeners: Vec<(u64, JsObject)> = self
-            .bridge
-            .window_listeners
-            .borrow()
-            .iter()
-            .filter(|(_, kind, _)| kind == "popstate")
-            .map(|(id, _, callback)| (*id, callback.clone()))
-            .collect();
-        let onpopstate = self.bridge.window_onpopstate.borrow().clone();
+        let slot = match kind {
+            "popstate" => self.bridge.window_onpopstate.borrow().clone(),
+            _ => self.bridge.window_onhashchange.borrow().clone(),
+        };
         let mut callbacks: Vec<JsObject> = Vec::new();
-        if let Some(handler) = onpopstate {
+        if let Some(handler) = slot {
             callbacks.push(handler);
         }
-        callbacks.extend(listeners.into_iter().map(|(_, callback)| callback));
+        callbacks.extend(
+            self.bridge
+                .window_listeners
+                .borrow()
+                .iter()
+                .filter(|(_, registered, _)| registered == kind)
+                .map(|(_, _, callback)| callback.clone()),
+        );
+        let mut dom_mutated = false;
         for callback in callbacks {
             let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut dom_css::Document);
             self.bridge.mutated.set(false);
-            // Fresh event + fresh state clone per callback,
-            // so one handler mutating `event.state` cannot
-            // poison the next handler's view.
-            let state_value = parse_state(&self.bridge, state, &mut self.context)
-                .unwrap_or_else(|_| JsValue::null());
+            // Fresh state clone per callback, parsed
+            // before the event object borrows the context.
+            let state_value = match event {
+                WindowEvent::Popstate(state) => parse_state(&self.bridge, state, &mut self.context)
+                    .unwrap_or_else(|_| JsValue::null()),
+                WindowEvent::Hashchange(_, _) => JsValue::null(),
+            };
             let mut init = ObjectInitializer::new(&mut self.context);
             init.property(
                 js_string!("type"),
-                JsValue::from(JsString::from("popstate")),
+                JsValue::from(JsString::from(kind)),
                 Attribute::all(),
             );
-            init.property(js_string!("state"), state_value, Attribute::all());
-            let event = init.build();
+            match event {
+                WindowEvent::Popstate(_) => {
+                    init.property(js_string!("state"), state_value, Attribute::all());
+                }
+                WindowEvent::Hashchange(old_url, new_url) => {
+                    init.property(
+                        js_string!("oldURL"),
+                        JsValue::from(JsString::from(old_url)),
+                        Attribute::all(),
+                    );
+                    init.property(
+                        js_string!("newURL"),
+                        JsValue::from(JsString::from(new_url)),
+                        Attribute::all(),
+                    );
+                }
+            }
+            let event_object = init.build();
             if callback
                 .call(
                     &JsValue::undefined(),
-                    &[JsValue::from(event)],
+                    &[JsValue::from(event_object)],
                     &mut self.context,
                 )
                 .is_ok()
             {
-                report.dom_mutated |= self.bridge.mutated.get();
+                dom_mutated |= self.bridge.mutated.get();
             }
             if self.bridge.immediate_propagation_stopped.get() {
                 break;
             }
         }
-        self.bridge.popstate_budget.set(None);
-        report.requested_history_push =
-            self.bridge.pending_history.borrow()[pending_before..].to_vec();
-        report.default_prevented = self.bridge.default_prevented.get();
-        report
+        dom_mutated
     }
+}
+
+/// One window history event payload (ADR-0091).
+enum WindowEvent<'a> {
+    Popstate(Option<&'a str>),
+    Hashchange(&'a str, &'a str),
 }

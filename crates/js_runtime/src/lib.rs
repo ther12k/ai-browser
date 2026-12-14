@@ -118,19 +118,28 @@ pub const MAX_HISTORY_ENTRIES: usize = 100;
 /// growing renderer memory unboundedly within one action.
 pub const MAX_HISTORY_REQUESTS: usize = 32;
 
-/// One `history.pushState` / `replaceState` call the page
-/// made (ADR-0088): the absolute same-origin URL and the
-/// serialized state JSON (`None` = `null`). A report, like
-/// `requested_navigation`: the host re-validates origin,
-/// scheme, userinfo, and caps against the live document
-/// before committing the entry. `Debug` redacts the state
-/// (length only) so a stray log of a report can never leak
-/// page state.
+/// One history mutation the page asked for: a
+/// `history.pushState` / `replaceState` call (ADR-0088)
+/// or a `location.hash` fragment set (ADR-0091,
+/// `fragment: true`, `replace: false`, state carried
+/// unchanged). The absolute same-origin URL and the
+/// serialized state JSON (`None` = `null`). A report,
+/// like `requested_navigation`: the host re-validates
+/// origin, scheme, userinfo, fragment-only shape, and
+/// caps against the live document before committing the
+/// entry. `Debug` redacts the state (length only) so a
+/// stray log of a report can never leak page state.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HistoryPushRequest {
     pub url: String,
     pub state: Option<String>,
     pub replace: bool,
+    /// Fragment-only entry from `location.hash`
+    /// (ADR-0091): the host preserves the current
+    /// entry's state + state_origin and dispatches
+    /// `hashchange` after committing. Push/replaceState
+    /// never set this and never fire `hashchange`.
+    pub fragment: bool,
 }
 
 impl std::fmt::Debug for HistoryPushRequest {
@@ -139,6 +148,7 @@ impl std::fmt::Debug for HistoryPushRequest {
             .field("url", &self.url)
             .field("state_bytes", &self.state.as_ref().map(|s| s.len()))
             .field("replace", &self.replace)
+            .field("fragment", &self.fragment)
             .finish()
     }
 }
@@ -216,6 +226,14 @@ pub struct EventDispatchReport {
     /// gate before sending. Over-cap bodies report
     /// `body: None` and must never be sent.
     pub requested_form_post: Option<dom_css::FormSubmission>,
+    /// The `requested_navigation` came from a form GET
+    /// submission, not a link (ADR-0091): a form
+    /// submission to the current URL ± fragment still
+    /// fetches (it is a server round-trip), while a
+    /// fragment-only link click commits a same-document
+    /// entry with `hashchange` and no fetch. The host
+    /// must never confuse the two.
+    pub requested_navigation_is_form: bool,
     /// A listener called `preventDefault()` during this
     /// dispatch (ADR-0073). The host reads it to decide
     /// whether the click's remaining default actions
@@ -223,13 +241,23 @@ pub struct EventDispatchReport {
     /// navigation and checkbox toggling already honour
     /// it inside the click dispatch itself.
     pub default_prevented: bool,
-    /// `history.pushState` / `replaceState` calls made
-    /// during this dispatch, in call order (ADR-0088).
-    /// The host drains the authoritative queue via
+    /// `history.pushState` / `replaceState` /
+    /// `location.hash` calls made during this dispatch,
+    /// in call order (ADR-0088/0091). The host drains
+    /// the authoritative queue via
     /// `take_history_requests` and re-validates each
     /// request before committing; this copy exists so
     /// dispatch callers/tests can see what was asked.
     pub requested_history_push: Vec<HistoryPushRequest>,
+    /// A page-initiated `history.back()` / `forward()`
+    /// queued during this dispatch (ADR-0091):
+    /// direction only, single pending slot. The host
+    /// drains the authoritative slot via
+    /// `take_pending_traversal` after the commit and
+    /// the shell policy-gates the peeked target; this
+    /// copy exists so dispatch callers/tests can see
+    /// what was asked. Never a synchronous cursor move.
+    pub requested_traversal: Option<ipc_proto::messages::HistoryDirection>,
 }
 
 /// The host-facing JavaScript engine surface.
@@ -268,12 +296,29 @@ pub trait JsEngine {
         length: usize,
         cursor: usize,
     );
-    /// Drain queued push/replace requests (ADR-0088).
+    /// Drain queued push/replace/fragment requests
+    /// (ADR-0088/0091).
     fn take_history_requests(&mut self) -> Vec<HistoryPushRequest>;
+    /// Drain the queued page-initiated traversal
+    /// direction (ADR-0091), if any.
+    fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection>;
     /// Dispatch `popstate` after a same-document
-    /// traversal commit (ADR-0088).
-    fn dispatch_popstate(&mut self, doc: &mut Document, state: Option<&str>)
-        -> EventDispatchReport;
+    /// traversal commit, then `hashchange` when the
+    /// fragment changed (ADR-0088/0091).
+    fn dispatch_popstate(
+        &mut self,
+        doc: &mut Document,
+        state: Option<&str>,
+        hashchange: Option<(&str, &str)>,
+    ) -> EventDispatchReport;
+    /// Dispatch `hashchange` after a fragment-only
+    /// entry commit (ADR-0091).
+    fn dispatch_hashchange(
+        &mut self,
+        doc: &mut Document,
+        old_url: &str,
+        new_url: &str,
+    ) -> EventDispatchReport;
 }
 
 impl JsEngine for JsRuntime {
@@ -315,12 +360,26 @@ impl JsEngine for JsRuntime {
         JsRuntime::take_history_requests(self)
     }
 
+    fn take_pending_traversal(&mut self) -> Option<ipc_proto::messages::HistoryDirection> {
+        JsRuntime::take_pending_traversal(self)
+    }
+
     fn dispatch_popstate(
         &mut self,
         doc: &mut Document,
         state: Option<&str>,
+        hashchange: Option<(&str, &str)>,
     ) -> EventDispatchReport {
-        JsRuntime::dispatch_popstate(self, doc, state)
+        JsRuntime::dispatch_popstate(self, doc, state, hashchange)
+    }
+
+    fn dispatch_hashchange(
+        &mut self,
+        doc: &mut Document,
+        old_url: &str,
+        new_url: &str,
+    ) -> EventDispatchReport {
+        JsRuntime::dispatch_hashchange(self, doc, old_url, new_url)
     }
 }
 
@@ -366,7 +425,9 @@ impl JsRuntime {
             pending_history: RefCell::new(Vec::new()),
             window_listeners: RefCell::new(Vec::new()),
             window_onpopstate: RefCell::new(None),
-            popstate_budget: Cell::new(None),
+            window_onhashchange: RefCell::new(None),
+            history_event_budget: Cell::new(None),
+            pending_traversal: Cell::new(None),
             json_object: RefCell::new(None),
             json_stringify: RefCell::new(None),
             json_parse: RefCell::new(None),
@@ -447,7 +508,8 @@ impl JsRuntime {
             .register_global_property(js_string!("window"), window, Attribute::all())
             .expect("registering the window host object on a fresh context");
         // Bare `addEventListener('popstate', ...)` is the
-        // common SPA spelling; it registers on window.
+        // common SPA spelling; it registers on window
+        // (hashchange likewise, ADR-0091).
         let add = history::build_window_add_event_listener(Rc::as_ptr(bridge));
         let add_fn = boa_engine::object::FunctionObjectBuilder::new(context.realm(), add)
             .name(js_string!("addEventListener"))
@@ -489,10 +551,14 @@ impl JsRuntime {
         self.bridge.listeners.borrow_mut().clear();
         self.bridge.window_listeners.borrow_mut().clear();
         *self.bridge.window_onpopstate.borrow_mut() = None;
+        *self.bridge.window_onhashchange.borrow_mut() = None;
         self.bridge.pending_history.borrow_mut().clear();
+        // A traversal queued by the leaving document must
+        // never fire against the next one (ADR-0091).
+        self.bridge.pending_traversal.set(None);
         *self.bridge.history_url.borrow_mut() = None;
         *self.bridge.history_state.borrow_mut() = None;
-        self.bridge.popstate_budget.set(None);
+        self.bridge.history_event_budget.set(None);
         self.bridge.listener_count.set(0);
         self.context = Self::build_context(self.fuel_limit, &self.bridge);
     }
@@ -986,6 +1052,7 @@ impl JsRuntime {
                                 }
                                 Some(submission) => {
                                     report.requested_navigation = Some(submission.destination);
+                                    report.requested_navigation_is_form = true;
                                 }
                                 None => {}
                             }
@@ -1070,6 +1137,7 @@ impl JsRuntime {
         let _ = self.drain_microtasks()?;
         report.requested_history_push =
             self.bridge.pending_history.borrow()[pending_before..].to_vec();
+        report.requested_traversal = self.bridge.pending_traversal.get();
         report.default_prevented = self.bridge.default_prevented.get();
         Ok(report)
     }

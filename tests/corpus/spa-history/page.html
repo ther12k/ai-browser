@@ -5,6 +5,7 @@ body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
 h1 { font-size: 24px; margin: 0 0 12px 0; color: #1c2733; }
 p { font-size: 15px; color: #333333; }
 button { display: block; width: 320px; height: 40px; margin: 6px 0; font-size: 15px; }
+a { display: block; width: 320px; height: 40px; margin: 6px 0; font-size: 15px; }
 </style></head><body>
 <div class="card">
 <h1>Fictional SPA history</h1>
@@ -13,6 +14,10 @@ button { display: block; width: 320px; height: 40px; margin: 6px 0; font-size: 1
 <button id="replace">Replace fictional route</button>
 <button id="cross">Try fictional cross origin</button>
 <button id="big">Try fictional oversized state</button>
+<button id="hash">Set fictional hash</button>
+<a href="#section-anchor">Fictional hash anchor</a>
+<button id="jsback">Fictional JS back</button>
+<button id="jsforward">Fictional JS forward</button>
 </div>
 <script>
 var status = document.getElementById('status');
@@ -41,8 +46,20 @@ document.getElementById('big').addEventListener('click', function() {
     render('big denied');
   }
 });
+document.getElementById('hash').addEventListener('click', function() {
+  location.hash = 'section-two';
+});
+document.getElementById('jsback').addEventListener('click', function() {
+  history.back();
+});
+document.getElementById('jsforward').addEventListener('click', function() {
+  history.forward();
+});
 window.addEventListener('popstate', function(e) {
   render(e.state ? e.state.route : 'one');
+});
+window.addEventListener('hashchange', function(e) {
+  status.setText('Fictional hash ' + location.hash);
 });
 </script>
 </body></html>

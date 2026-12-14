@@ -415,6 +415,26 @@ pub enum RendererToShell {
         status: u16,
         body_preview: TaintedText,
     },
+    /// Page JS called `history.back()` / `forward()`
+    /// (ADR-0091). Direction only — no URL, no state:
+    /// the shell owner pumps this through the existing
+    /// gated traversal (`PeekHistory` ->
+    /// `evaluate_history_traversal` -> `GoBack` /
+    /// `GoForward` with `expected_target` +
+    /// `expected_same_document`), honouring it only
+    /// when the peeked entry is same-document.
+    /// `navigation_id` / `epoch` / `layout_epoch` bind
+    /// the request to the commit it was queued in; a
+    /// stale binding is dropped, never retargeted.
+    /// Unsolicited push (`request_id = None`), emitted
+    /// after that commit — never a synchronous
+    /// renderer-local cursor move.
+    PageHistoryTraversalRequested {
+        direction: HistoryDirection,
+        navigation_id: NavigationId,
+        epoch: DomEpoch,
+        layout_epoch: LayoutPaintEpoch,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,7 +460,10 @@ pub enum NavigationOutcome {
     NotTriggered,
     /// A navigation was requested and committed; the
     /// outcome epochs belong to the destination
-    /// document.
+    /// document. A fragment-only link click
+    /// (ADR-0091) also commits here: same document,
+    /// new same-document history entry, `hashchange`
+    /// dispatched, NavigationId unchanged, no fetch.
     Committed,
     /// A navigation was requested but did not commit
     /// (destination fetch failed, a redirect hop or

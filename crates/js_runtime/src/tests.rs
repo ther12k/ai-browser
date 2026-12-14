@@ -5094,13 +5094,17 @@ fn history_state_is_a_clone_and_location_is_read_only() {
          var first = history.state; first.route = 'mutated';\
          var out = document.getElementById('out');\
          out.setText(history.state.route + '|' + typeof location.assign + '|' + \
-           typeof location.reload + '|' + typeof history.back);\
+           typeof location.reload + '|' + typeof history.back + '|' + \
+           typeof history.forward + '|' + typeof history.go);\
          try { location.href = 'https://other.test/'; } catch (e) {}\
          out.setText(out.getText() + '|' + location.pathname);",
     )
     .expect("clone script");
     let out = doc.get_element_by_id("out").expect("out node");
-    assert_eq!(doc.inner_text(out), "a|undefined|undefined|undefined|/a");
+    assert_eq!(
+        doc.inner_text(out),
+        "a|undefined|undefined|function|function|undefined|/a"
+    );
 }
 
 #[test]
@@ -5121,7 +5125,7 @@ fn popstate_duplicate_registration_preserves_order_and_capacity() {
     .expect("register listeners");
     assert_eq!(js.bridge.listener_count.get(), 3);
 
-    js.dispatch_popstate(&mut doc, None);
+    js.dispatch_popstate(&mut doc, None, None);
     js.eval_script(
         &mut doc,
         "document.getElementById('out').setText(calls);\
@@ -5132,7 +5136,7 @@ fn popstate_duplicate_registration_preserves_order_and_capacity() {
     assert_eq!(doc.inner_text(out), "ab");
     assert_eq!(js.bridge.listener_count.get(), 2);
 
-    js.dispatch_popstate(&mut doc, None);
+    js.dispatch_popstate(&mut doc, None, None);
     js.eval_script(&mut doc, "document.getElementById('out').setText(calls);")
         .expect("record calls after removal");
     assert_eq!(doc.inner_text(out), "abb");
@@ -5165,7 +5169,7 @@ fn popstate_dispatch_state_clone_and_single_mutation_budget() {
     )
     .expect("popstate registration");
     // Host lands on the /two entry, then dispatches.
-    let report = js.dispatch_popstate(&mut doc, Some("{\"route\":\"two\"}"));
+    let report = js.dispatch_popstate(&mut doc, Some("{\"route\":\"two\"}"), None);
     let out = doc.get_element_by_id("out").expect("out node");
     assert_eq!(doc.inner_text(out), "popstate|two|/two|budget-threw|two");
     assert_eq!(report.requested_history_push.len(), 1);
@@ -5200,7 +5204,7 @@ fn history_mutate_rechecks_budget_and_queue_after_callbacks() {
          });",
     )
     .expect("popstate registration");
-    let report = js.dispatch_popstate(&mut doc, None);
+    let report = js.dispatch_popstate(&mut doc, None, None);
     let out = doc.get_element_by_id("out").expect("out node");
     assert_eq!(doc.inner_text(out), "outer threw|/inner");
     assert_eq!(report.requested_history_push.len(), 1);
@@ -5232,4 +5236,333 @@ fn history_mutate_rechecks_budget_and_queue_after_callbacks() {
     let out = doc.get_element_by_id("out").expect("out node");
     assert_eq!(doc.inner_text(out), "outer threw");
     assert_eq!(js.take_history_requests().len(), MAX_HISTORY_REQUESTS);
+}
+
+// --- ADR-0091 hashchange + history.back/forward (append-only) ---
+
+#[test]
+fn location_hash_set_diff_same_empty_and_prefix_queues_fragment_only() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot(
+        "https://example.test/app?x=1",
+        Some("{\"route\":\"a\"}"),
+        2,
+        1,
+    );
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out');\
+         location.hash = '#sec';\
+         var first = location.href + '|' + location.hash + '|' + history.length + '|' + \
+           history.state.route;\
+         location.hash = 'sec'; location.hash = '#sec';\
+         out.setText(first + '|' + history.length);",
+    )
+    .expect("hash set script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "https://example.test/app?x=1#sec|#sec|3|a|3",
+        "diff set queues one entry; same-value sets are no-ops"
+    );
+    let drained = js.take_history_requests();
+    assert_eq!(drained.len(), 1);
+    assert!(drained[0].fragment, "hash set is a fragment request");
+    assert!(!drained[0].replace);
+    assert_eq!(drained[0].url, "https://example.test/app?x=1#sec");
+    assert_eq!(
+        drained[0].state.as_deref(),
+        Some("{\"route\":\"a\"}"),
+        "fragment request carries the preserved state"
+    );
+    // Empty / bare-# sets: clearing a set fragment queues
+    // one entry whose hash reads back as ""; repeating
+    // either spelling afterwards is a same-value no-op.
+    js.eval_script(
+        &mut doc,
+        "location.hash = '';\
+         var cleared = location.href + '|' + location.hash + '|' + history.length;\
+         location.hash = '#'; location.hash = '';\
+         document.getElementById('out').setText(cleared + '|' + history.length);",
+    )
+    .expect("hash clear script");
+    assert_eq!(
+        doc.inner_text(out),
+        "https://example.test/app?x=1#||4|4",
+        "empty set queues once; '#' and '' repeats are no-ops"
+    );
+    let drained = js.take_history_requests();
+    assert_eq!(drained.len(), 1);
+    assert!(drained[0].fragment);
+    assert_eq!(drained[0].url, "https://example.test/app?x=1#");
+}
+
+#[test]
+fn location_hash_oversize_and_blank_throw_without_queueing() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out');\
+         try { location.hash = 'x'.repeat(9000); out.setText('allowed'); }\
+         catch (e) { out.setText('threw|' + location.href + '|' + history.length); }",
+    )
+    .expect("oversize hash script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "threw|https://example.test/app|1");
+    assert!(js.take_history_requests().is_empty());
+    // Opaque origin: hash set from about:blank throws.
+    let mut blank = Document::parse_simple_html("about:blank", "<html><body></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    let err = js
+        .eval_script(&mut blank, "location.hash = 'sec';")
+        .expect_err("about:blank hash set must throw");
+    assert!(format!("{err}").contains("SecurityError"), "{err}");
+    assert!(js.take_history_requests().is_empty());
+}
+
+#[test]
+fn location_hash_setter_recomputes_url_after_tostring_reentrancy() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app", None, 1, 0);
+    // The value's toString pushStates to a new path; the
+    // outer hash set must land on the moved document,
+    // never resurrect the pre-coercion URL.
+    js.eval_script(
+        &mut doc,
+        "location.hash = { toString: function() {\
+           history.pushState(null, '', '/moved'); return 'sec'; } };\
+         document.getElementById('out').setText(location.href + '|' + history.length);",
+    )
+    .expect("reentrant hash script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "https://example.test/moved#sec|3");
+    let drained = js.take_history_requests();
+    assert_eq!(drained.len(), 2);
+    assert!(!drained[0].fragment);
+    assert!(drained[1].fragment);
+    assert_eq!(drained[1].url, "https://example.test/moved#sec");
+}
+
+#[test]
+fn location_hash_queue_cap_shared_with_pushstate() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var out = document.getElementById('out'); var log = [];\
+         for (var i = 0; i < 40; i++) {\
+           try { location.hash = 's' + i; } catch (e) { log.push('threw'); }\
+         }\
+         try { history.pushState(null, '', '/x'); log.push('push allowed'); }\
+         catch (e) { log.push('push threw'); }\
+         out.setText(log.join(','));",
+    )
+    .expect("hash cap script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    // 32 queued, the remaining 8 hash sets throw, and a
+    // pushState past the shared cap throws too.
+    assert_eq!(
+        doc.inner_text(out),
+        "threw,threw,threw,threw,threw,threw,threw,threw,push threw"
+    );
+    assert_eq!(js.take_history_requests().len(), MAX_HISTORY_REQUESTS);
+}
+
+#[test]
+fn pushstate_fragment_change_queues_no_fragment_request() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app#one", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "var calls = 0;\
+         window.addEventListener('hashchange', function() { calls += 1; });\
+         history.pushState(null, '', '/app#two');\
+         history.replaceState(null, '', '/app#three');\
+         document.getElementById('out').setText(calls + '|' + location.hash);",
+    )
+    .expect("push fragment script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "0|#three",
+        "push/replace fire no hashchange"
+    );
+    let drained = js.take_history_requests();
+    assert_eq!(drained.len(), 2);
+    assert!(
+        drained.iter().all(|request| !request.fragment),
+        "push/replace requests are never fragment requests"
+    );
+}
+
+#[test]
+fn hashchange_dispatch_old_new_url_slot_and_dedupe() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app#two", None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "var log = [];\
+         window.onhashchange = function(e) {\
+           log.push('slot:' + e.type + ':' + e.oldURL + '>' + e.newURL); };\
+         function listener(e) { log.push('listener:' + e.oldURL + '>' + e.newURL); }\
+         window.addEventListener('hashchange', listener);\
+         addEventListener('hashchange', listener);\
+         window.addEventListener('hashchange', listener);",
+    )
+    .expect("hashchange registration");
+    let report = js.dispatch_hashchange(
+        &mut doc,
+        "https://example.test/app#one",
+        "https://example.test/app#two",
+    );
+    assert!(report.requested_history_push.is_empty());
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('out').setText(log.join('|') + '|' + \
+           (window.onhashchange === null));",
+    )
+    .expect("read log");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "slot:hashchange:https://example.test/app#one>https://example.test/app#two|\
+         listener:https://example.test/app#one>https://example.test/app#two|false",
+        "slot first, listener once despite triple registration (dedupe)"
+    );
+}
+
+#[test]
+fn popstate_then_hashchange_order_and_shared_budget() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app#two", None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "var log = [];\
+         window.addEventListener('popstate', function(e) {\
+           log.push('pop');\
+           history.pushState(null, '', '/pushed');\
+         });\
+         window.addEventListener('hashchange', function(e) {\
+           log.push('hash:' + e.oldURL + '>' + e.newURL);\
+           try { history.pushState(null, '', '/second'); log.push('push allowed'); }\
+           catch (err) { log.push('push threw'); }\
+           try { location.hash = 'third'; log.push('hash allowed'); }\
+           catch (err) { log.push('hash threw'); }\
+         });",
+    )
+    .expect("popstate/hashchange registration");
+    let report = js.dispatch_popstate(
+        &mut doc,
+        None,
+        Some((
+            "https://example.test/app#one",
+            "https://example.test/app#two",
+        )),
+    );
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('out').setText(log.join('|'));",
+    )
+    .expect("read log");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "pop|hash:https://example.test/app#one>https://example.test/app#two|\
+         push threw|hash threw",
+        "popstate THEN hashchange; one mutation total across both handlers"
+    );
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/pushed"
+    );
+}
+
+#[test]
+fn hashchange_handler_hash_set_queues_next_fragment_round() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app#one", None, 1, 0);
+    js.eval_script(
+        &mut doc,
+        "window.addEventListener('hashchange', function(e) {\
+           if (location.hash === '#one') { location.hash = 'next'; }\
+         });",
+    )
+    .expect("hashchange registration");
+    let report = js.dispatch_hashchange(
+        &mut doc,
+        "https://example.test/app",
+        "https://example.test/app#one",
+    );
+    assert_eq!(report.requested_history_push.len(), 1);
+    assert!(report.requested_history_push[0].fragment);
+    assert_eq!(
+        report.requested_history_push[0].url,
+        "https://example.test/app#next"
+    );
+}
+
+#[test]
+fn history_back_forward_single_slot_no_sync_change() {
+    use ipc_proto::messages::HistoryDirection;
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/two", None, 3, 2);
+    js.eval_script(
+        &mut doc,
+        "history.back(); history.back(); history.forward();\
+         document.getElementById('out').setText(\
+           location.pathname + '|' + history.length + '|' + typeof history.go);",
+    )
+    .expect("back/forward script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(
+        doc.inner_text(out),
+        "/two|3|undefined",
+        "no synchronous cursor/URL change; no go()"
+    );
+    assert_eq!(js.take_pending_traversal(), Some(HistoryDirection::Back));
+    assert_eq!(js.take_pending_traversal(), None, "single pending slot");
+    js.eval_script(&mut doc, "history.forward();")
+        .expect("forward script");
+    assert_eq!(js.take_pending_traversal(), Some(HistoryDirection::Forward));
+    assert!(js.take_history_requests().is_empty());
+}
+
+#[test]
+fn reset_for_navigation_clears_traversal_onhashchange_and_budget() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/app", None, 2, 1);
+    js.eval_script(
+        &mut doc,
+        "var log = 'alive';\
+         window.onhashchange = function() { log = 'fired'; };\
+         history.back();",
+    )
+    .expect("pre-reset script");
+    js.reset_for_navigation();
+    assert_eq!(js.take_pending_traversal(), None);
+    let report = js.dispatch_hashchange(
+        &mut doc,
+        "https://example.test/app",
+        "https://example.test/app#sec",
+    );
+    assert!(report.requested_history_push.is_empty());
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('out').setText(typeof log + '|' + window.onhashchange);",
+    )
+    .expect("post-reset script");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "undefined|null");
 }

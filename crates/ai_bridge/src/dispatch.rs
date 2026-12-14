@@ -312,6 +312,43 @@ pub async fn dispatch_gated_history(
     }
 }
 
+/// Evaluates a page-initiated history traversal
+/// (ADR-0091: JS `history.back()` / `forward()`)
+/// with the same destination gate as agent traversal
+/// — distinct `action_kind` (`page_go_back` /
+/// `page_go_forward`) for budget/approval attribution,
+/// evaluation otherwise unchanged — but a
+/// `RequireConfirmation` outcome DENIES: page JS can
+/// never summon a confirmation modal, so there is no
+/// modal channel here at all. The caller has already
+/// peeked the target and refused cross-document
+/// entries; `message` carries the peeked target as
+/// `expected_target` + `expected_same_document`, so
+/// the AutoAllow path cannot be retargeted either.
+pub fn dispatch_page_history(
+    policy: &mut PolicyEngine,
+    action_kind: &'static str,
+    target: Option<String>,
+    message: ShellToRenderer,
+    latest_snapshot_rx: &watch::Receiver<ObservedSnapshot>,
+    ipc_send: impl FnOnce(ShellToRenderer),
+) -> Result<(), DispatchError> {
+    let decision = {
+        let observed = latest_snapshot_rx.borrow();
+        policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
+    };
+    match decision {
+        PolicyDecision::AutoAllow => {
+            ipc_send(message);
+            Ok(())
+        }
+        PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
+        // Page-initiated: confirmation required means
+        // deny, silently — no modal, no fetch.
+        PolicyDecision::RequireConfirmation(_) => Err(DispatchError::UserRejected),
+    }
+}
+
 /// Evaluates a `CaptureFramePng` against the live snapshot
 /// (same zero-TOCTOU pattern as actions): policy must allow
 /// it at dispatch time or the IPC message is never sent.
@@ -448,5 +485,57 @@ mod tests {
             "scroll during modal must deny, got {result:?}"
         );
         assert!(!sent.load(Ordering::SeqCst), "IPC must never be sent");
+    }
+
+    #[test]
+    fn page_history_confirmation_required_denies_without_ipc() {
+        // ADR-0091: page JS can never summon a modal.
+        // dispatch_page_history has no modal channel at
+        // all; a cross-origin target (RequireConfirmation
+        // in policy) denies and sends no IPC, while a
+        // same-origin target auto-allows and sends.
+        use ipc_proto::messages::NavigationGate;
+        let (_snap_tx, snap_rx) = watch::channel(observed(5));
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent);
+        let mut policy = PolicyEngine::new(SessionPolicy::default());
+        let result = dispatch_page_history(
+            &mut policy,
+            "page_go_back",
+            Some("https://other.test/page1".to_string()),
+            ShellToRenderer::GoBack {
+                expected_target: Some("https://other.test/page1".to_string()),
+                expected_same_document: true,
+                gate: NavigationGate::same_origin_only(),
+            },
+            &snap_rx,
+            move |_msg| sent_flag.store(true, Ordering::SeqCst),
+        );
+        assert!(
+            matches!(result, Err(DispatchError::UserRejected)),
+            "confirmation-required page traversal must deny, got {result:?}"
+        );
+        assert!(!sent.load(Ordering::SeqCst), "IPC must never be sent");
+
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent);
+        let mut policy = PolicyEngine::new(SessionPolicy::default());
+        let result = dispatch_page_history(
+            &mut policy,
+            "page_go_back",
+            Some("https://example.test/page1".to_string()),
+            ShellToRenderer::GoBack {
+                expected_target: Some("https://example.test/page1".to_string()),
+                expected_same_document: true,
+                gate: NavigationGate::same_origin_only(),
+            },
+            &snap_rx,
+            move |_msg| sent_flag.store(true, Ordering::SeqCst),
+        );
+        assert!(
+            result.is_ok(),
+            "same-origin page traversal allows: {result:?}"
+        );
+        assert!(sent.load(Ordering::SeqCst), "IPC must be sent on allow");
     }
 }

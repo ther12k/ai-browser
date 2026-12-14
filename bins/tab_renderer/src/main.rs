@@ -321,8 +321,19 @@ enum HumanOutcome {
 /// body is internal only — never logged or sent
 /// over IPC.
 enum NavigationRequest {
+    /// Link-click GET destination. A fragment-only
+    /// destination commits a same-document entry +
+    /// `hashchange` with no fetch (ADR-0091).
     Get(String),
-    Post { action: String, body: String },
+    /// Form GET submission destination (ADR-0091):
+    /// always a fetch, even when it resolves to the
+    /// current URL ± fragment — a submission is a
+    /// server round-trip, never a fragment entry.
+    FormGet(String),
+    Post {
+        action: String,
+        body: String,
+    },
 }
 
 impl NavigationRequest {
@@ -339,10 +350,13 @@ impl NavigationRequest {
                 body,
             });
         }
-        report
-            .requested_navigation
-            .clone()
-            .map(NavigationRequest::Get)
+        report.requested_navigation.clone().map(|href| {
+            if report.requested_navigation_is_form {
+                NavigationRequest::FormGet(href)
+            } else {
+                NavigationRequest::Get(href)
+            }
+        })
     }
 }
 
@@ -372,6 +386,35 @@ fn same_origin_http_url(current: &str, target: &str) -> bool {
         && joined.username().is_empty()
         && joined.password().is_none()
         && joined.origin() == base.origin()
+}
+
+/// The fragment of `url` (`None` when absent or
+/// unparseable). An empty fragment (`.../#`) is
+/// `Some("")`, distinct from absent for entry
+/// identity even though `location.hash` reads both
+/// as "".
+fn fragment_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.fragment().map(str::to_string))
+}
+
+/// True when `target` differs from `current` only in
+/// the fragment (ADR-0091): same scheme/authority/
+/// path/query, http/https only. A fragment-only link
+/// click commits a same-document entry and dispatches
+/// `hashchange` instead of fetching the same document
+/// again; anything else is a real navigation.
+fn fragment_only(current: &str, target: &str) -> bool {
+    let (Ok(mut base), Ok(mut joined)) = (url::Url::parse(current), url::Url::parse(target)) else {
+        return false;
+    };
+    if !matches!(base.scheme(), "http" | "https") || !matches!(joined.scheme(), "http" | "https") {
+        return false;
+    }
+    base.set_fragment(None);
+    joined.set_fragment(None);
+    base == joined
 }
 
 /// Preconditions the focus target must still satisfy
@@ -884,53 +927,95 @@ impl RendererState {
             .set_history_snapshot(&url, state.as_deref(), length, cursor);
     }
 
-    /// Drain and commit queued push/replace requests
-    /// (ADR-0088), re-validating each against the live
-    /// document URL — same-origin, http/https, no
-    /// userinfo, URL/state caps — exactly as the JS layer
-    /// did (defense in depth: a compromised or buggy JS
-    /// layer still cannot mint a cross-origin entry).
-    /// Requests apply in call order; the first refusal
-    /// drops it and everything queued behind it and
-    /// resyncs the JS mirror to the last committed entry,
-    /// so page-visible state never claims an entry the
-    /// host refused. No fetch, no NavigationId change:
-    /// the document is the same, only its URL identity
-    /// moved — the caller's commit advances DomEpoch.
+    /// Drain and commit queued push/replace/fragment
+    /// requests (ADR-0088/0091), re-validating each
+    /// against the live document URL — same-origin,
+    /// http/https, no userinfo, URL/state caps, and for
+    /// fragment requests the fragment-only shape —
+    /// exactly as the JS layer did (defense in depth: a
+    /// compromised or buggy JS layer still cannot mint a
+    /// cross-origin entry). Requests apply in call
+    /// order; the first refusal drops it and everything
+    /// queued behind it and resyncs the JS mirror to the
+    /// last committed entry, so page-visible state never
+    /// claims an entry the host refused. A committed
+    /// fragment entry preserves the current entry's
+    /// state + state_origin and dispatches `hashchange`
+    /// (old/new URL pair) after the batch commits;
+    /// push/replaceState never dispatch it. A handler
+    /// that sets the hash again queues the next round:
+    /// at most 4 settle rounds run, excess requests are
+    /// dropped and the mirror resyncs, so a hashchange
+    /// ping-pong cannot loop the renderer. No fetch, no
+    /// NavigationId change: the document is the same,
+    /// only its URL identity moved — the caller's commit
+    /// advances DomEpoch once for the whole settle.
     fn apply_pending_history(&mut self) {
-        let requests = self.js.take_history_requests();
-        if requests.is_empty() {
-            return;
-        }
-        for request in requests {
-            let valid = request.url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
-                && request
-                    .state
-                    .as_ref()
-                    .is_none_or(|state| state.len() <= js_runtime::MAX_HISTORY_STATE_BYTES)
-                && self.live_document_group == self.nav_history.current_entry().document_group
-                && same_origin_http_url(&self.doc.url, &request.url);
-            if !valid {
+        for _round in 0..4 {
+            let requests = self.js.take_history_requests();
+            if requests.is_empty() {
                 break;
             }
-            self.nav_history.save_current_scroll(self.scroll_offset);
-            if request.replace {
-                self.nav_history.replace_current(
-                    request.url.clone(),
-                    request.state,
-                    origin_of(&self.doc.url),
-                );
-            } else {
-                self.nav_history.push_same_document(
-                    request.url.clone(),
-                    request.state,
-                    origin_of(&self.doc.url),
-                    self.scroll_offset,
-                );
+            let mut hash_events: Vec<(String, String)> = Vec::new();
+            for request in requests {
+                let valid = request.url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
+                    && request
+                        .state
+                        .as_ref()
+                        .is_none_or(|state| state.len() <= js_runtime::MAX_HISTORY_STATE_BYTES)
+                    && self.live_document_group == self.nav_history.current_entry().document_group
+                    && same_origin_http_url(&self.doc.url, &request.url)
+                    && (!request.fragment || fragment_only(&self.doc.url, &request.url));
+                if !valid {
+                    break;
+                }
+                self.nav_history.save_current_scroll(self.scroll_offset);
+                if request.fragment {
+                    // Preserve state + owner origin exactly:
+                    // a fragment entry is the same document
+                    // state at a new fragment (ADR-0091).
+                    let entry = self.nav_history.current_entry();
+                    let state = entry.state.clone();
+                    let state_origin = entry.state_origin.clone();
+                    let old_url = self.doc.url.clone();
+                    self.nav_history.push_same_document(
+                        request.url.clone(),
+                        state,
+                        state_origin,
+                        self.scroll_offset,
+                    );
+                    self.doc.url = request.url.clone();
+                    hash_events.push((old_url, request.url));
+                } else if request.replace {
+                    self.nav_history.replace_current(
+                        request.url.clone(),
+                        request.state,
+                        origin_of(&self.doc.url),
+                    );
+                    self.doc.url = request.url;
+                } else {
+                    self.nav_history.push_same_document(
+                        request.url.clone(),
+                        request.state,
+                        origin_of(&self.doc.url),
+                        self.scroll_offset,
+                    );
+                    self.doc.url = request.url;
+                }
             }
-            self.doc.url = request.url;
+            self.sync_js_history();
+            if hash_events.is_empty() {
+                break;
+            }
+            for (old_url, new_url) in &hash_events {
+                let _report = self.js.dispatch_hashchange(&mut self.doc, old_url, new_url);
+            }
         }
-        self.sync_js_history();
+        // Settle excess (or a refusal's tail): dropped,
+        // mirror resynced to the last committed entry.
+        if !self.js.take_history_requests().is_empty() {
+            self.sync_js_history();
+        }
     }
 
     /// Whether traversing to `entry` is same-document
@@ -1237,9 +1322,10 @@ impl RendererState {
         stream: &mut TcpStream,
         request: NavigationRequest,
     ) -> Option<DomEpoch> {
-        let (raw, post_body) = match request {
-            NavigationRequest::Get(href) => (href, None),
-            NavigationRequest::Post { action, body } => (action, Some(body)),
+        let (raw, post_body, is_form) = match request {
+            NavigationRequest::Get(href) => (href, None, false),
+            NavigationRequest::FormGet(href) => (href, None, true),
+            NavigationRequest::Post { action, body } => (action, Some(body), true),
         };
         // Resolve against the pre-push document URL
         // (ADR-0088): a handler pushState must not
@@ -1257,6 +1343,39 @@ impl RendererState {
             }
         }
         self.apply_pending_history();
+        // Fragment-only link click (ADR-0091): commit a
+        // same-document entry preserving state +
+        // state_origin and dispatch `hashchange` — no
+        // fetch, NavigationId unchanged, one DomEpoch
+        // advance for click + entry + handlers. A form
+        // submission never takes this path. An exact
+        // same-URL anchor is a no-entry commit; an
+        // over-cap fragment URL commits the click only
+        // (no entry, no event, no fetch of a URL the
+        // history caps refuse to record). No
+        // scroll-to-fragment in this slice (residual).
+        if post_body.is_none() && !is_form && fragment_only(&self.doc.url, &url) {
+            if url != self.doc.url && url.len() <= js_runtime::MAX_HISTORY_URL_BYTES {
+                self.nav_history.save_current_scroll(self.scroll_offset);
+                let entry = self.nav_history.current_entry();
+                let state = entry.state.clone();
+                let state_origin = entry.state_origin.clone();
+                let old_url = self.doc.url.clone();
+                self.nav_history.push_same_document(
+                    url.clone(),
+                    state,
+                    state_origin,
+                    self.scroll_offset,
+                );
+                self.doc.url = url.clone();
+                self.sync_js_history();
+                let _report = self.js.dispatch_hashchange(&mut self.doc, &old_url, &url);
+            }
+            let (new_epoch, _) = self.relayout_and_commit();
+            self.push_epoch_advanced(stream).await;
+            self.push_frame_presented(stream).await;
+            return Some(new_epoch);
+        }
         self.navigate_to(stream, &url, post_body, None, HistoryMode::Push)
             .await
     }
@@ -1620,6 +1739,7 @@ impl RendererState {
         acc.dom_mutated = acc.dom_mutated || next.dom_mutated;
         if next.requested_navigation.is_some() {
             acc.requested_navigation = next.requested_navigation;
+            acc.requested_navigation_is_form = next.requested_navigation_is_form;
         }
         if next.requested_form_post.is_some() {
             acc.requested_form_post = next.requested_form_post;
@@ -2225,6 +2345,7 @@ impl RendererState {
             return;
         };
         if same_document {
+            let old_url = self.doc.url.clone();
             self.nav_history.save_current_scroll(self.scroll_offset);
             match direction {
                 HistoryDirection::Back => {
@@ -2237,13 +2358,22 @@ impl RendererState {
             self.doc.url = entry.url.clone();
             self.scroll_offset = entry.scroll;
             self.sync_js_history();
-            // Popstate handlers render the landed route and
-            // may push/replace once (JS budget); queued
-            // requests commit inside the relayout below,
+            // Popstate handlers render the landed route,
+            // then hashchange fires when the fragment
+            // changed (ADR-0091 ordering); one history
+            // mutation across both handlers is honoured
+            // (shared JS budget) and queued requests
+            // commit inside the relayout below,
             // re-validated like any other push.
-            let _report = self
-                .js
-                .dispatch_popstate(&mut self.doc, entry.state_for(&entry.url).as_deref());
+            let hashchange = (fragment_of(&old_url) != fragment_of(&entry.url))
+                .then(|| (old_url, entry.url.clone()));
+            let _report = self.js.dispatch_popstate(
+                &mut self.doc,
+                entry.state_for(&entry.url).as_deref(),
+                hashchange
+                    .as_ref()
+                    .map(|(old, new)| (old.as_str(), new.as_str())),
+            );
             let (new_epoch, _) = self.relayout_and_commit();
             if let Some(req_id) = response_id {
                 let _ = write_frame(
@@ -4137,6 +4267,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             _ => {}
+        }
+        // Page-initiated traversal (ADR-0091): emit the
+        // queued direction AFTER the message's commit
+        // (action result / navigation / traversal reply
+        // already written), bound to the navigation +
+        // epoch pair it was queued in. The shell owner
+        // pumps it through PeekHistory + policy; the
+        // renderer never moves the cursor for page JS.
+        if let Some(direction) = state.js.take_pending_traversal() {
+            let _ = write_frame(
+                &mut stream,
+                &IpcEnvelope {
+                    tab_id,
+                    request_id: None,
+                    payload: RendererToShell::PageHistoryTraversalRequested {
+                        direction,
+                        navigation_id: state.navigation_id,
+                        epoch: state.epoch,
+                        layout_epoch: state.layout_epoch,
+                    },
+                },
+            )
+            .await;
         }
     }
 
@@ -6636,6 +6789,145 @@ mod tests {
         ));
         state.apply_pending_history();
         assert_eq!(state.doc.url, "https://example.test/three");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[test]
+    fn fragment_only_matrix_fragment_variants() {
+        assert!(fragment_only(
+            "https://example.test/app",
+            "https://example.test/app#sec"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#one",
+            "https://example.test/app#two"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#one",
+            "https://example.test/app"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app?x=1#one",
+            "https://example.test/app?x=1#"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://example.test/other#sec"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app?x=1",
+            "https://example.test/app?x=2#sec"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://other.test/app#sec"
+        ));
+        assert!(!fragment_only("about:blank", "about:blank#sec"));
+        assert_eq!(
+            fragment_of("https://example.test/app#"),
+            Some(String::new())
+        );
+        assert_eq!(fragment_of("https://example.test/app"), None);
+    }
+
+    #[tokio::test]
+    async fn renderer_fragment_entry_preserves_state_and_dispatches_hashchange() {
+        let (mut state, _stream, shm_dir) =
+            state_with_html("fragment_apply", "<h1 id=\"status\">start</h1>").await;
+        state
+            .nav_history
+            .push("https://example.test/app".to_string());
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "history.pushState({route: 'kept'}, '', '/route');                 window.addEventListener('hashchange', function(e) {                   document.getElementById('status').setText(                     'hash:' + e.oldURL + '>' + e.newURL + ':' + history.state.route);                 });",
+            )
+            .expect("push + listener script");
+        state.relayout_and_commit();
+        assert_eq!(state.doc.url, "https://example.test/route");
+        let epoch_before = state.epoch;
+        let navigation_before = state.navigation_id;
+        let length_before = state.nav_history.len();
+        state
+            .js
+            .eval_script(&mut state.doc, "location.hash = 'sec';")
+            .expect("hash set script");
+        state.relayout_and_commit();
+        assert_eq!(state.doc.url, "https://example.test/route#sec");
+        assert_eq!(state.nav_history.len(), length_before + 1);
+        assert_eq!(
+            state.nav_history.current_entry().state.as_deref(),
+            Some("{\"route\":\"kept\"}"),
+            "fragment entry preserves state"
+        );
+        assert_eq!(
+            state
+                .nav_history
+                .current_entry()
+                .state_for("https://example.test/route#sec")
+                .as_deref(),
+            Some("{\"route\":\"kept\"}"),
+            "fragment entry preserves state owner origin"
+        );
+        let status = state.doc.get_element_by_id("status").expect("status node");
+        assert_eq!(
+            state.doc.inner_text(status),
+            "hash:https://example.test/route>https://example.test/route#sec:kept"
+        );
+        assert_eq!(state.epoch.0, epoch_before.0 + 1, "one DomEpoch advance");
+        assert_eq!(state.navigation_id, navigation_before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_hashchange_settle_loop_caps_ping_pong() {
+        let (mut state, _stream, shm_dir) =
+            state_with_html("fragment_settle", "<h1 id=\"status\">start</h1>").await;
+        state
+            .nav_history
+            .push("https://example.test/app".to_string());
+        state.doc.url = "https://example.test/app".to_string();
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        // Every hashchange flips the fragment: the settle
+        // loop must stop after 4 rounds, drop the excess,
+        // and resync the mirror to the committed entry.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "var flips = 0;                 window.addEventListener('hashchange', function(e) {                   flips += 1;                   document.getElementById('status').setText('flips:' + flips);                   location.hash = (location.hash === '#a') ? 'b' : 'a';                 });                 location.hash = 'a';",
+            )
+            .expect("ping-pong script");
+        let length_before = state.nav_history.len();
+        state.relayout_and_commit();
+        let status = state.doc.get_element_by_id("status").expect("status node");
+        assert_eq!(
+            state.doc.inner_text(status),
+            "flips:4",
+            "exactly 4 settle rounds dispatch hashchange"
+        );
+        assert_eq!(
+            state.nav_history.len(),
+            length_before + 4,
+            "initial set + 3 handler sets commit; the 4th handler set is excess"
+        );
+        assert_eq!(state.doc.url, "https://example.test/app#b");
+        // Mirror resynced: a fresh hash set reads the
+        // committed fragment, not the dropped excess.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "document.getElementById('status').setText(location.href);",
+            )
+            .expect("mirror read");
+        assert_eq!(state.doc.inner_text(status), "https://example.test/app#b");
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }
