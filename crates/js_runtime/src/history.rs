@@ -361,15 +361,14 @@ fn set_location_hash(
     if !matches!(target.scheme(), "http" | "https") {
         return Err(security_error("location.hash requires an http(s) document"));
     }
-    // Same fragment value (absent reads as empty, like
-    // the getter): no entry, no event. This check runs
-    // before the caps so a same-value set inside a
-    // hashchange handler stays a no-op even after the
-    // shared budget is spent.
-    if target.fragment().unwrap_or_default() == value {
+    let current_fragment = target.fragment().unwrap_or_default().to_owned();
+    target.set_fragment(Some(value));
+    // Compare serialized fragments (absent reads as empty, like the getter).
+    // Do this before the caps so an equivalent set stays a no-op even after
+    // a hashchange handler has spent the shared budget.
+    if target.fragment().unwrap_or_default() == current_fragment {
         return Ok(JsValue::undefined());
     }
-    target.set_fragment(Some(value));
     let url = target.to_string();
     if url.len() > MAX_HISTORY_URL_BYTES {
         return Err(security_error("history URL exceeds the length cap"));

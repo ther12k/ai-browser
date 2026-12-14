@@ -109,6 +109,8 @@ move to a release section when merged via PR.
   fixture (14 fixtures).
 
 ### Fixed
+- Assigning an encoded-equivalent `location.hash` no longer adds a duplicate
+  history entry, fires `hashchange`, or spends the history-event budget (#157).
 - Explicit navigation-failure outcome (ADR-0089,
   closes #122): `ActionOutcome.triggered_navigation:
   bool` becomes tri-state `navigation:
