@@ -49,7 +49,7 @@ ADR follows those recommendations; Dot reviews the PR.
 | `MAX_FRAME_BYTES` = 4 MiB | encoded bytes per frame | `framing::read_frame*` before payload allocation; `write_frame` writes nothing when over |
 | `FRAME_COMPLETION_DEADLINE` = 5 s | seconds from first byte to complete frame | both peers' read loops; idle first-byte wait is unbounded |
 | Structural caps in `ipc_proto::limits` | entries / bytes / px / ms per message field | receiver, before publish/forward/queue/act |
-| `MAX_PENDING_RPCS` = 64 | pending waiters per tab client | shell `send_request`, fail-closed when full |
+| `MAX_PENDING_RPCS` = 64 | admitted RPCs per tab client (queued owner tasks + registered waiters) | shell `send_request` admission permit before spawn/queue, fail-closed when full |
 | Push channel / page-request queue | messages (caller-sized / 4) | shell reader, `try_send` drop / capped queue (unchanged) |
 | Replay guard | request ids per connection | renderer drops ids at/below the highest admitted; shell drops responses with no pending waiter |
 
