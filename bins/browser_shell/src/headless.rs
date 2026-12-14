@@ -324,13 +324,19 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
     let renderer_exe = locate_tab_renderer()?;
     let shm_dir = std::env::temp_dir().join(format!("ai_browser_headless_{}", std::process::id()));
     std::fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir: {err}"))?;
+    // S1 synthetic profile: renderer fetch is restricted to the
+    // operator-named origin; no unrestricted fallback.
+    let operator_origin = ipc_proto::types::FrameOrigin::of_url(&url)
+        .as_serialized()
+        .map(str::to_string)
+        .ok_or_else(|| format!("cannot derive operator origin from {url}"))?;
     let mut command = tokio::process::Command::new(&renderer_exe);
     ai_bridge::sandbox::configure_renderer_command(
         &mut command,
         &addr.to_string(),
         1,
         &shm_dir,
-        None,
+        Some(&operator_origin),
         None,
     );
     let mut child = command

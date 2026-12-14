@@ -1108,13 +1108,26 @@ async fn run_ipc_bridge(
         }
     };
 
+    // S1 synthetic profile (ADR-0096): GUI browsing is restricted
+    // to an operator-declared origin until owner-proxied networking
+    // (#141). No declaration, no renderer launch.
+    let operator_origin = match std::env::var("AI_BROWSER_ALLOWED_ORIGIN") {
+        Ok(origin) if !origin.is_empty() => origin,
+        _ => {
+            tracing::error!(
+                "AI_BROWSER_ALLOWED_ORIGIN must declare the S1 operator origin; refusing renderer launch"
+            );
+            let _ = done_tx.send(());
+            return;
+        }
+    };
     let mut command = tokio::process::Command::new(&renderer_exe);
     ai_bridge::sandbox::configure_renderer_command(
         &mut command,
         &addr.to_string(),
         1,
         &shm_dir,
-        None,
+        Some(&operator_origin),
         None,
     );
     let mut child = match command.kill_on_drop(true).spawn() {

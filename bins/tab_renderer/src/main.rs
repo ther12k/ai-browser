@@ -769,7 +769,7 @@ impl RendererState {
         shm_dir: PathBuf,
         allowed_origin: &str,
     ) -> Result<Self, net::NetError> {
-        let net = TabNetworkClient::new_restricted(
+        let net = TabNetworkClient::new_allowed_origin(
             "AiBrowser/0.1 (Rust; SandboxedRenderer)",
             allowed_origin,
         )?;
@@ -4030,6 +4030,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tab_id = tab_id.0,
         %ipc_addr,
         landlock_abi = report.landlock_abi,
+        euid = report.euid,
+        bounding_set_dropped = report.bounding_set_dropped,
         connect_ports = ?report.connect_ports,
         "tab_renderer starting (OS-sandboxed worker)"
     );
@@ -4050,10 +4052,20 @@ async fn run(
     // allowed fixture origin, outbound fetches are
     // restricted to it. An invalid value fails startup —
     // never a silent fall back to unrestricted fetching.
+    // No unrestricted network fallback (Dot #165 loop2 P1): the
+    // owner must declare either a single allowed origin
+    // (GUI/headless/corpus) or explicit fixture connect ports
+    // (Tier3 tests). Anything else refuses launch.
     let mut state = match env::var("AI_BROWSER_ALLOWED_ORIGIN") {
         Ok(origin) if !origin.is_empty() => RendererState::new_restricted(tab_id, shm_dir, &origin)
             .map_err(|err| format!("AI_BROWSER_ALLOWED_ORIGIN refused: {err}"))?,
-        _ => RendererState::new(tab_id, shm_dir),
+        _ if env::var(sandbox::ENV_CONNECT_PORTS)
+            .map(|value| !value.is_empty())
+            .unwrap_or(false) =>
+        {
+            RendererState::new(tab_id, shm_dir)
+        }
+        _ => return Err("no owner-declared network profile; refusing unrestricted launch".into()),
     };
 
     loop {

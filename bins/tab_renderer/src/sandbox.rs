@@ -35,6 +35,8 @@ pub struct SandboxReport {
     /// Human-readable TCP connect allowlist for startup logging.
     pub connect_ports: String,
     pub capabilities_zero: bool,
+    pub euid: u32,
+    pub bounding_set_dropped: bool,
 }
 
 /// Refuse launch unless the owner explicitly required the sandbox,
@@ -183,7 +185,7 @@ mod imp {
         extra_ports: &[u16],
     ) -> Result<SandboxReport, String> {
         no_new_privs()?;
-        drop_capabilities()?;
+        let bounding_dropped = drop_capabilities()?;
         set_rlimits()?;
         let abi = landlock_abi()?;
         if abi < MIN_LANDLOCK_ABI {
@@ -197,6 +199,8 @@ mod imp {
             landlock_abi: abi,
             connect_ports: ports,
             capabilities_zero: true,
+            euid: unsafe { libc::geteuid() },
+            bounding_set_dropped: bounding_dropped,
         })
     }
 
@@ -214,7 +218,7 @@ mod imp {
     /// PR_CAPBSET_READ. Best-effort dropping is not proof (Dot #165
     /// P2): any residual capability refuses launch, including when
     /// the owner runs the renderer as root.
-    fn drop_capabilities() -> Result<(), String> {
+    fn drop_capabilities() -> Result<bool, String> {
         #[repr(C)]
         struct CapHeader {
             version: u32,
@@ -233,7 +237,27 @@ mod imp {
             pid: 0,
         };
         // Bounding set first: PR_CAPBSET_DROP requires CAP_SETPCAP
-        // in the effective set, which capset below removes.
+        // in the effective set, which capset below removes. A
+        // non-root owner identity has no CAP_SETPCAP and cannot drop
+        // the bounding set; that is safe here because effective/
+        // permitted/inheritable are verified zero below, exec is
+        // seccomp-denied, and no_new_privs blocks file-cap gain.
+        // Bounding verification is mandatory only when we held
+        // CAP_SETPCAP (root/elevated launch identity).
+        let mut pre = [CapData::default(); 2];
+        // SAFETY: capget writes data we own.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &header as *const CapHeader,
+                pre.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(last_error("capget(pre-drop)"));
+        }
+        const CAP_SETPCAP: u32 = 8;
+        let had_setpcap = pre[0].effective & (1 << CAP_SETPCAP) != 0;
         for cap in 0..=63 {
             // SAFETY: prctl with scalar args only.
             unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
@@ -268,16 +292,18 @@ mod imp {
         {
             return Err("capabilities remain after drop; refusing launch".to_string());
         }
-        for cap in 0..=40 {
-            // SAFETY: prctl with scalar args only.
-            let rc = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
-            if rc == 1 {
-                return Err(format!(
-                    "capability {cap} remains in bounding set; refusing launch"
-                ));
+        if had_setpcap {
+            for cap in 0..=40 {
+                // SAFETY: prctl with scalar args only.
+                let rc = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
+                if rc == 1 {
+                    return Err(format!(
+                        "capability {cap} remains in bounding set; refusing launch"
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(had_setpcap)
     }
 
     fn set_rlimits() -> Result<(), String> {
@@ -599,8 +625,11 @@ mod imp {
         }
         // socket(domain, ...): deny netlink/packet/alg/vsock families;
         // AF_INET/INET6 (fetch+DNS) and AF_UNIX remain.
-        prog.push(insn(BPF_JMP_JEQ_K, 0, 14, libc::SYS_socket as u32));
+        prog.push(insn(BPF_JMP_JEQ_K, 0, 15, libc::SYS_socket as u32));
         prog.push(insn(BPF_LD_W_ABS, 0, 0, 16));
+        // AF_UNIX is local IPC (GPU driver channels may use
+        // SOCK_DGRAM); network families are stream-only below.
+        prog.push(insn(BPF_JMP_JEQ_K, 12, 0, libc::AF_UNIX as u32));
         for family in [
             libc::AF_NETLINK,
             libc::AF_PACKET,
@@ -610,8 +639,9 @@ mod imp {
             prog.push(insn(BPF_JMP_JEQ_K, 0, 1, family as u32));
             prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
         }
-        // socket(domain, type, ...): only SOCK_STREAM (1) — UDP
-        // datagram egress (incl. DNS) and raw sockets are denied.
+        // socket(domain, type, ...): network families only
+        // SOCK_STREAM (1) — UDP datagram egress (incl. DNS) and
+        // raw sockets are denied.
         prog.push(insn(BPF_LD_W_ABS, 0, 0, 24));
         prog.push(insn(BPF_ALU_AND_K, 0, 0, 0xf));
         prog.push(insn(BPF_JMP_JEQ_K, 1, 0, libc::SOCK_STREAM as u32));
@@ -738,6 +768,7 @@ mod proof_tests {
         let report = super::apply(&shm_dir, &format!("127.0.0.1:{allowed_port}"))
             .expect("sandbox applies in probe child");
         println!("PROBE landlock_abi={}", report.landlock_abi);
+        println!("PROBE euid={}", report.euid);
         println!(
             "PROBE capabilities_zero={}",
             if report.capabilities_zero {
@@ -878,8 +909,15 @@ mod proof_tests {
             .expect("stdout")
             .read_to_string(&mut stdout)
             .expect("read probe stdout");
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
         let status = child.wait().expect("wait probe");
-        assert!(status.success(), "probe child failed: {stdout}");
+        assert!(
+            status.success(),
+            "probe child failed: stdout={stdout} stderr={stderr}"
+        );
         for expected in [
             "read_secret=denied",
             "write_outside=denied",

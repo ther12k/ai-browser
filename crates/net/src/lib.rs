@@ -132,19 +132,34 @@ impl TabNetworkClient {
         Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
     }
 
+    /// Owner-declared single-origin client for GUI/headless S1
+    /// synthetic profile: fetches and redirect hops may only reach
+    /// this exact http/https origin. No unrestricted fallback.
+    pub fn new_allowed_origin(user_agent: &str, allowed_origin: &str) -> Result<Self, NetError> {
+        let parsed = Url::parse(allowed_origin)?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(NetError::OriginNotAllowed);
+        }
+        Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
+    }
+
     fn build(user_agent: &str, allowed_origin: Option<String>) -> Result<Self, NetError> {
         // Redirects are followed manually in
         // fetch_document_gated so every hop can be
         // re-validated against the navigation gate
         // (ADR-0084); reqwest must never follow one
         // itself, in restricted or normal sessions.
-        let mut builder = reqwest::Client::builder()
+        // No environment proxy ever: a proxy would route around
+        // the OS egress profile (Dot #165 loop2 P1).
+        let builder = reqwest::Client::builder()
             .user_agent(user_agent)
             .timeout(Self::NAVIGATION_DEADLINE)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
-        if allowed_origin.is_some() {
-            builder = builder.no_proxy();
-        }
         let http = builder.build()?;
         Ok(Self {
             http,
