@@ -15,7 +15,7 @@ use std::time::Duration;
 use ai_bridge::adapters::anthropic::AnthropicProvider;
 use ai_bridge::adapters::gemini::GeminiProvider;
 use ai_bridge::adapters::openai_compat::OpenAiCompatProvider;
-use ai_bridge::audit::ConfirmationApprover;
+use ai_bridge::audit::{ConfirmationApprover, HumanInputContext};
 use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::policy::{PolicyEngine, SessionPolicy};
 use ai_bridge::provider::{ModelCapabilities, ModelTier};
@@ -408,7 +408,7 @@ struct BrowserShellApp {
     subagent_req_tx: mpsc::Sender<SubagentRequest>,
     /// Forwarded Take Over viewport input for the Tokio bridge
     /// (issue #56); the bridge sends it via `GatedTabClient`.
-    human_input_tx: mpsc::Sender<ShellToRenderer>,
+    human_input_tx: mpsc::Sender<(ShellToRenderer, HumanInputContext)>,
     /// Last cursor position in egui points.
     cursor_pos: (f32, f32),
     /// Last egui viewport rect (min_x, min_y, width, height).
@@ -426,7 +426,7 @@ impl BrowserShellApp {
     fn new(
         tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
         subagent_req_tx: mpsc::Sender<SubagentRequest>,
-        human_input_tx: mpsc::Sender<ShellToRenderer>,
+        human_input_tx: mpsc::Sender<(ShellToRenderer, HumanInputContext)>,
         exiting: Arc<AtomicBool>,
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
         shm_dir: PathBuf,
@@ -511,7 +511,8 @@ impl BrowserShellApp {
         ) else {
             return;
         };
-        if self.human_input_tx.try_send(msg).is_err() {
+        let context = self.panel_state.human_input_context();
+        if self.human_input_tx.try_send((msg, context)).is_err() {
             tracing::warn!("human input channel closed/full; dropping viewport input");
         }
     }
@@ -1061,7 +1062,7 @@ async fn run_ipc_bridge(
     client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
     router: Arc<ModelRouter>,
     subagent_rx: mpsc::Receiver<SubagentRequest>,
-    mut human_input_rx: mpsc::Receiver<ShellToRenderer>,
+    mut human_input_rx: mpsc::Receiver<(ShellToRenderer, HumanInputContext)>,
     exiting: Arc<AtomicBool>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     done_tx: std::sync::mpsc::Sender<()>,
@@ -1203,14 +1204,18 @@ async fn run_ipc_bridge(
             // The pump keeps the same-document PeekHistory binding, denies
             // RequireConfirmation, and caps chains (no fetch or modal).
             let mut policy = PolicyEngine::new(SessionPolicy::default());
-            while let Some(msg) = human_input_rx.recv().await {
+            while let Some((msg, context)) = human_input_rx.recv().await {
                 let pump = human_input::pumps_page_history(&msg);
                 let result = match msg {
                     ShellToRenderer::HumanPointerClick { x, y, button } => {
-                        human_client.send_human_click(x, y, button).await
+                        human_client
+                            .send_human_click_as(context, x, y, button)
+                            .await
                     }
                     ShellToRenderer::HumanKeyInput { key, modifiers } => {
-                        human_client.send_human_key(key, modifiers).await
+                        human_client
+                            .send_human_key_as(context, key, modifiers)
+                            .await
                     }
                     ShellToRenderer::HumanScroll {
                         x,
@@ -1332,7 +1337,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // anywhere else); the router lives on the Tokio bridge thread.
     let router = router_from_env();
     let (subagent_req_tx, subagent_req_rx) = mpsc::channel::<SubagentRequest>(8);
-    let (human_input_tx, human_input_rx) = mpsc::channel::<ShellToRenderer>(64);
+    let (human_input_tx, human_input_rx) =
+        mpsc::channel::<(ShellToRenderer, HumanInputContext)>(64);
 
     {
         let bridge_proxy = proxy.clone();

@@ -9750,7 +9750,7 @@ async fn human_click_snapshot_barrier_orders_page_history_pump() {
 
 #[tokio::test]
 async fn audit_orders_human_takeover_before_agent_auto_allowed_click() {
-    use ai_bridge::audit::{ApprovalSource, AuditOutcome, AuditRecord};
+    use ai_bridge::audit::{ApprovalSource, AuditOutcome, AuditRecord, HumanInputContext};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -9771,13 +9771,16 @@ async fn audit_orders_human_takeover_before_agent_auto_allowed_click() {
         .find(|node| node.role == SemanticRole::Button)
         .unwrap();
     client
-        .send_human_click(
+        .send_human_click_as(
+            HumanInputContext::Takeover,
             button.bounds.x + button.bounds.width * 0.5,
             button.bounds.y + button.bounds.height * 0.5,
             MouseButton::Left,
         )
         .await
         .unwrap();
+    // Ordinary GUI input (no handoff) audits HumanGuiInput.
+    client.send_human_key("x", 0).await.unwrap();
     // The snapshot RPC is an ordered barrier after fire-and-forget input.
     let live = client.snapshot(false).await.unwrap();
     let button = live
@@ -9818,6 +9821,12 @@ async fn audit_orders_human_takeover_before_agent_auto_allowed_click() {
             },
             AuditRecord {
                 seq: 3,
+                source: ApprovalSource::HumanGuiInput,
+                outcome: AuditOutcome::HumanInput,
+                action_kind: "human_key"
+            },
+            AuditRecord {
+                seq: 4,
                 source: ApprovalSource::AgentAutoAllow,
                 outcome: AuditOutcome::AutoAllowed,
                 action_kind: "click"

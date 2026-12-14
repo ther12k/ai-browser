@@ -10,8 +10,32 @@ pub enum ApprovalSource {
     AgentAutoAllow,
     HumanConfirmation,
     HumanTakeover,
+    /// Ordinary GUI browsing input (Idle/Finished): human, but
+    /// no agent handoff was in effect (Dot #159 loop1 P2-02).
+    HumanGuiInput,
     HarnessConfirmation,
     PolicyHardDeny,
+    /// Modal channel closed/stale-dropped: no approver answered,
+    /// so no human/harness voice may be recorded (P2-01).
+    ChannelUnavailable,
+}
+
+/// Shell phase at human-input receipt, captured by the GUI
+/// owner — never page/agent data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HumanInputContext {
+    #[default]
+    Gui,
+    Takeover,
+}
+
+impl HumanInputContext {
+    pub(crate) fn source(self) -> ApprovalSource {
+        match self {
+            Self::Gui => ApprovalSource::HumanGuiInput,
+            Self::Takeover => ApprovalSource::HumanTakeover,
+        }
+    }
 }
 
 /// Configured by the modal channel owner, never by page or agent data.

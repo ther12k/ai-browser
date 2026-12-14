@@ -75,12 +75,25 @@ async fn confirm(
     } else {
         None
     };
-    let (outcome, result) = match decision {
-        Some(true) => (AuditOutcome::Approved, Ok(())),
-        Some(false) => (AuditOutcome::Rejected, Err(DispatchError::UserRejected)),
-        None => (AuditOutcome::Denied, Err(DispatchError::UiUnavailable)),
+    // No answer (channel closed, incl. GUI dropping a stale
+    // approval) is not a human/harness voice (Dot #159 P2-01).
+    let (source, outcome, result) = match decision {
+        Some(true) => (None, AuditOutcome::Approved, Ok(())),
+        Some(false) => (
+            None,
+            AuditOutcome::Rejected,
+            Err(DispatchError::UserRejected),
+        ),
+        None => (
+            Some(ApprovalSource::ChannelUnavailable),
+            AuditOutcome::Denied,
+            Err(DispatchError::UiUnavailable),
+        ),
     };
-    policy.record_confirmation(outcome, kind);
+    match source {
+        Some(source) => policy.record_audit(source, outcome, kind),
+        None => policy.record_confirmation(outcome, kind),
+    }
     result
 }
 
@@ -642,10 +655,12 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_modal_records_denial_not_approval() {
+        // Even with a Human owner configured, no answer means
+        // no human voice may be recorded (Dot #159 P2-01).
         check_modal_attribution(
             Some(ConfirmationApprover::Human),
             None,
-            ApprovalSource::HumanConfirmation,
+            ApprovalSource::ChannelUnavailable,
             AuditOutcome::Denied,
         )
         .await;
