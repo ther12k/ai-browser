@@ -33,7 +33,13 @@ confirmation modal; the `PeekHistory` +
    {direction, navigation_id, epoch, layout_epoch}`:
    direction + binding only, never a URL or state.
    There is no renderer-local shortcut and no sync
-   reverse-RPC.
+   reverse-RPC. Wire ordering (Dot #129 loop1 P2):
+   the push is flushed BEFORE the RPC reply for the
+   message that queued it (every reply site goes
+   through `write_reply`), so the shell reader has
+   enqueued it before the owner wakes on the reply
+   and pumps; arms with no reply (human input) drain
+   after the commit as a fallback.
 2. **Shell owner pumps through the existing gate.**
    `GatedTabClient::reader_loop` intercepts the
    request into a capped internal queue (4; excess
@@ -83,8 +89,11 @@ confirmation modal; the `PeekHistory` +
    instead of a full fetch. A form GET submission to
    the current URL ± fragment still fetches (the
    dispatch report now names form-sourced
-   navigations); an exact same-URL anchor commits
-   with no entry/event; an over-cap fragment URL
+   navigations); an exact same-URL anchor WITH a
+   fragment commits with no entry/event, while the
+   identical URL with no fragment on either side is
+   an ordinary link and keeps the normal fetch path
+   (Dot #129 loop1 P2); an over-cap fragment URL
    commits the click only. (c) `pushState` /
    `replaceState` fragment changes fire **no**
    `hashchange` (locked by test). A fragment entry
