@@ -113,8 +113,9 @@ unified line-wrapping + verified-font oracle slice,
 final-frame-verification slice, 0084 by the
 redirect-hop re-gating slice, 0085 by the controlled
 form POST + submit-handler recheck slice, 0086 by
-the link href handler-rewrite recheck slice,
-so the next free number is 0087.
+the link href handler-rewrite recheck slice, 0087 by
+the single-write IPC frames + release p95 budget
+slice, so the next free number is 0088.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 

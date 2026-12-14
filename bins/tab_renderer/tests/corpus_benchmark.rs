@@ -16,8 +16,9 @@ fn corpus_dir() -> PathBuf {
 fn options() -> BenchmarkOptions {
     let mut options = BenchmarkOptions::new(PathBuf::from(env!("CARGO_BIN_EXE_tab_renderer")));
     // Fewer latency samples in the test suite; the CLI/CI
-    // run uses the default. Latency is reported, never
-    // gated, so the baseline comparison is unaffected.
+    // run uses the default (release CI: 20, ADR-0087).
+    // No p95 budget here: latency is reported only, so
+    // the baseline comparison is unaffected.
     options.latency_samples = 3;
     options
 }
