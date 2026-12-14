@@ -324,10 +324,15 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
     let renderer_exe = locate_tab_renderer()?;
     let shm_dir = std::env::temp_dir().join(format!("ai_browser_headless_{}", std::process::id()));
     std::fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir: {err}"))?;
-    let mut child = tokio::process::Command::new(&renderer_exe)
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+    let mut command = tokio::process::Command::new(&renderer_exe);
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+    );
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| format!("spawn tab_renderer: {err}"))?;

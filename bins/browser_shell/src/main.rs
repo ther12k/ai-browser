@@ -1108,13 +1108,15 @@ async fn run_ipc_bridge(
         }
     };
 
-    let mut child = match tokio::process::Command::new(&renderer_exe)
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut command = tokio::process::Command::new(&renderer_exe);
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+    );
+    let mut child = match command.kill_on_drop(true).spawn() {
         Ok(c) => c,
         Err(err) => {
             tracing::error!("failed to spawn tab_renderer: {err}");

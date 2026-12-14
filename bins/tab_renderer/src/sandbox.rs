@@ -1,0 +1,772 @@
+//! Renderer OS sandbox (issue #136, ADR-0096): S1 confinement proof.
+//!
+//! The renderer runs untrusted page content (Boa JS, DOM, layout) and,
+//! as a scoped temporary exception, non-credential network fetches.
+//! Custody (keys, cookie jars, persistent storage) stays owner-side
+//! per ADR-0095; this module proves the renderer process itself is
+//! confined by the OS, not merely separated by process boundary.
+//!
+//! Applied synchronously in `main` BEFORE the Tokio runtime exists:
+//! Landlock restricts the calling thread and is inherited by threads
+//! created afterwards, so applying it after `#[tokio::main]` spawned
+//! workers would leave those workers unconfined. Seccomp is installed
+//! with TSYNC for the same reason.
+//!
+//! Fail-closed: any unavailable protection (non-Linux, Landlock ABI
+//! < 4, unknown architecture, syscall failure) refuses launch. There
+//! is no unsandboxed mode in the shipped binary; spawn sites always
+//! set `AI_BROWSER_SANDBOX=required` and scrub the environment.
+
+use std::path::Path;
+
+/// Environment contract between spawn sites (owner) and renderer.
+/// Spawn sites set exactly these variables after `env_clear()`.
+pub const ENV_SANDBOX: &str = "AI_BROWSER_SANDBOX";
+pub const SANDBOX_REQUIRED: &str = "required";
+
+/// What confinement was established, for startup logging/evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxReport {
+    pub landlock_abi: i32,
+    /// Human-readable TCP connect allowlist for startup logging.
+    pub connect_ports: String,
+}
+
+/// Refuse launch unless the owner explicitly required the sandbox,
+/// then apply it. `ipc_addr` is `host:port`; its port joins 80/443
+/// as the only TCP connect destinations Landlock permits.
+pub fn require_and_apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
+    match std::env::var(ENV_SANDBOX) {
+        Ok(value) if value == SANDBOX_REQUIRED => apply(shm_dir, ipc_addr),
+        _ => Err(format!(
+            "{ENV_SANDBOX}={SANDBOX_REQUIRED} is mandatory; refusing unsandboxed launch"
+        )),
+    }
+}
+
+pub fn apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
+    let ipc_port = ipc_addr
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("cannot parse IPC port from {ipc_addr:?}"))?;
+    // The frame store creates this too; create before Landlock so the
+    // rule can bind to the real directory inode.
+    std::fs::create_dir_all(shm_dir)
+        .map_err(|err| format!("create shm dir {}: {err}", shm_dir.display()))?;
+    imp::apply(shm_dir, ipc_port)
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::SandboxReport;
+    use std::path::Path;
+
+    pub fn apply(_shm_dir: &Path, _ipc_port: u16) -> Result<SandboxReport, String> {
+        Err("renderer OS sandbox is only supported on Linux; refusing launch".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::SandboxReport;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    // Landlock UAPI (linux/landlock.h). Hand-rolled over the already
+    // locked `libc` dependency: no new supply-chain surface (#140).
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_RULE_NET_PORT: u32 = 2;
+    /// ABI 4 (kernel 6.7) added TCP connect/bind port restriction;
+    /// below that the scoped direct-network exception cannot be
+    /// enforced, so launch is refused rather than weakened.
+    const MIN_LANDLOCK_ABI: i32 = 4;
+
+    const ACCESS_FS_EXECUTE: u64 = 1 << 0;
+    const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    const ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    const ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+    const ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+    const ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+    const ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+    const ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+    const ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+    const ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+    const ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+    const ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+    const ACCESS_FS_REFER: u64 = 1 << 13;
+    const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+    const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+    const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    #[repr(C)]
+    struct NetPortAttr {
+        allowed_access: u64,
+        port: u64,
+    }
+
+    fn last_error(context: &str) -> String {
+        format!("{context}: {}", std::io::Error::last_os_error())
+    }
+
+    pub fn apply(shm_dir: &Path, ipc_port: u16) -> Result<SandboxReport, String> {
+        no_new_privs()?;
+        drop_capability_bounding_set();
+        set_rlimits()?;
+        let abi = landlock_abi()?;
+        if abi < MIN_LANDLOCK_ABI {
+            return Err(format!(
+                "Landlock ABI {abi} < {MIN_LANDLOCK_ABI}; refusing launch"
+            ));
+        }
+        let ports = landlock_restrict(shm_dir, ipc_port, abi)?;
+        seccomp_restrict()?;
+        Ok(SandboxReport {
+            landlock_abi: abi,
+            connect_ports: ports,
+        })
+    }
+
+    fn no_new_privs() -> Result<(), String> {
+        // SAFETY: prctl with scalar args only.
+        let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if rc != 0 {
+            return Err(last_error("PR_SET_NO_NEW_PRIVS"));
+        }
+        Ok(())
+    }
+
+    fn drop_capability_bounding_set() {
+        // Best effort per capability: unknown ids return EINVAL.
+        // Landlock/seccomp below are the enforcement; this only
+        // removes privilege a native exploit could otherwise keep
+        // when the owner itself runs as root (VM) — no_new_privs
+        // already blocks gaining caps via exec, and exec is denied.
+        for cap in 0..=63 {
+            // SAFETY: prctl with scalar args only.
+            unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+        }
+    }
+
+    fn set_rlimits() -> Result<(), String> {
+        // Core dumps could spill page/credential-adjacent memory to
+        // disk; frame files are bounded well under the FSIZE cap.
+        set_rlimit(libc::RLIMIT_CORE, 0)?;
+        set_rlimit(libc::RLIMIT_FSIZE, 256 * 1024 * 1024)?;
+        let mut nofile: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: getrlimit writes the struct we own.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) } == 0 {
+            let capped = nofile.rlim_cur.clamp(64, 512);
+            set_rlimit(libc::RLIMIT_NOFILE, capped)?;
+        }
+        Ok(())
+    }
+
+    fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) -> Result<(), String> {
+        let limit = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        // SAFETY: setrlimit reads the struct we own.
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(last_error("setrlimit"));
+        }
+        Ok(())
+    }
+
+    fn landlock_abi() -> Result<i32, String> {
+        // SAFETY: version query passes NULL/0 per UAPI.
+        let abi = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<RulesetAttr>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if abi < 0 {
+            return Err(last_error("landlock_create_ruleset(version)"));
+        }
+        Ok(abi as i32)
+    }
+
+    fn handled_fs(abi: i32) -> u64 {
+        let mut handled = ACCESS_FS_EXECUTE
+            | ACCESS_FS_WRITE_FILE
+            | ACCESS_FS_READ_FILE
+            | ACCESS_FS_READ_DIR
+            | ACCESS_FS_REMOVE_DIR
+            | ACCESS_FS_REMOVE_FILE
+            | ACCESS_FS_MAKE_CHAR
+            | ACCESS_FS_MAKE_DIR
+            | ACCESS_FS_MAKE_REG
+            | ACCESS_FS_MAKE_SOCK
+            | ACCESS_FS_MAKE_FIFO
+            | ACCESS_FS_MAKE_BLOCK
+            | ACCESS_FS_MAKE_SYM;
+        if abi >= 2 {
+            handled |= ACCESS_FS_REFER;
+        }
+        if abi >= 3 {
+            handled |= ACCESS_FS_TRUNCATE;
+        }
+        if abi >= 5 {
+            handled |= ACCESS_FS_IOCTL_DEV;
+        }
+        handled
+    }
+
+    fn add_path_rule(ruleset_fd: i32, path: &Path, access: u64) -> Result<(), String> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("path contains NUL: {}", path.display()))?;
+        // SAFETY: open with O_PATH only pins the inode for Landlock.
+        let parent_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if parent_fd < 0 {
+            return Err(last_error(&format!("open {}", path.display())));
+        }
+        let attr = PathBeneathAttr {
+            allowed_access: access,
+            parent_fd,
+        };
+        // SAFETY: add_rule reads the packed attr we own.
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &attr as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        // SAFETY: parent_fd is ours and no longer needed.
+        unsafe { libc::close(parent_fd) };
+        if rc != 0 {
+            return Err(last_error(&format!("landlock add path {}", path.display())));
+        }
+        Ok(())
+    }
+
+    fn landlock_restrict(shm_dir: &Path, ipc_port: u16, abi: i32) -> Result<String, String> {
+        let attr = RulesetAttr {
+            handled_access_fs: handled_fs(abi),
+            handled_access_net: ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP,
+        };
+        // SAFETY: create_ruleset reads the attr we own.
+        let ruleset_fd = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const RulesetAttr,
+                std::mem::size_of::<RulesetAttr>(),
+                0u32,
+            )
+        };
+        if ruleset_fd < 0 {
+            return Err(last_error("landlock_create_ruleset"));
+        }
+        let ruleset_fd = ruleset_fd as i32;
+        let result = landlock_rules(ruleset_fd, shm_dir, ipc_port, abi);
+        // SAFETY: ruleset_fd is ours; restrict_self already copied it.
+        unsafe { libc::close(ruleset_fd) };
+        result
+    }
+
+    fn landlock_rules(
+        ruleset_fd: i32,
+        shm_dir: &Path,
+        ipc_port: u16,
+        abi: i32,
+    ) -> Result<String, String> {
+        // Frame store: read/write/create/truncate/remove inside the
+        // per-tab shm dir only. No execute, no symlinks, no devices.
+        let mut shm_access = ACCESS_FS_READ_FILE
+            | ACCESS_FS_WRITE_FILE
+            | ACCESS_FS_READ_DIR
+            | ACCESS_FS_REMOVE_FILE
+            | ACCESS_FS_REMOVE_DIR
+            | ACCESS_FS_MAKE_REG
+            | ACCESS_FS_MAKE_DIR;
+        if abi >= 3 {
+            shm_access |= ACCESS_FS_TRUNCATE;
+        }
+        add_path_rule(ruleset_fd, shm_dir, shm_access)?;
+
+        // Narrow read-only system files for DNS/TLS. Deliberately NOT
+        // all of /etc: the renderer may run as root in the VM, where
+        // /etc/shadow would otherwise be readable. Fonts and TLS
+        // roots are embedded (webpki-roots), so nothing else is
+        // required; missing optional files are simply not ruled in.
+        for file in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/localtime",
+        ] {
+            let path = Path::new(file);
+            if path.exists() {
+                add_path_rule(ruleset_fd, path, ACCESS_FS_READ_FILE)?;
+            }
+        }
+        let certs = Path::new("/etc/ssl/certs");
+        if certs.is_dir() {
+            add_path_rule(ruleset_fd, certs, ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR)?;
+        }
+        for dev in ["/dev/null", "/dev/urandom"] {
+            let path = Path::new(dev);
+            if path.exists() {
+                add_path_rule(ruleset_fd, path, ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)?;
+            }
+        }
+
+        // Scoped direct-network exception (ADR-0096): TCP connect
+        // to http/https, the owner IPC port, and unprivileged ports
+        // >= 1024 (non-default-port web origins and loopback fixture
+        // servers). Privileged service ports other than 80/443 are
+        // denied. No bind rule at all, so the renderer cannot
+        // listen. UDP (DNS) is not covered by Landlock net rules —
+        // documented residual. Landlock has no port ranges, so the
+        // unprivileged range is one rule per port (~0.3s measured).
+        let mut ports = vec![80u16, 443, ipc_port];
+        ports.extend(1024..=u16::MAX);
+        ports.sort_unstable();
+        ports.dedup();
+        for port in &ports {
+            let attr = NetPortAttr {
+                allowed_access: ACCESS_NET_CONNECT_TCP,
+                port: u64::from(*port),
+            };
+            // SAFETY: add_rule reads the attr we own.
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    &attr as *const NetPortAttr,
+                    0u32,
+                )
+            };
+            if rc != 0 {
+                return Err(last_error("landlock add net port"));
+            }
+        }
+
+        // SAFETY: restrict_self on our ruleset fd; no_new_privs set.
+        let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+        if rc != 0 {
+            return Err(last_error("landlock_restrict_self"));
+        }
+        Ok(format!("80,443,{ipc_port},1024-65535"))
+    }
+
+    // Seccomp denylist: Landlock governs filesystem/network reach;
+    // seccomp removes kernel surfaces a native exploit could use to
+    // escape or escalate (exec, ptrace, mounts, modules, namespaces,
+    // io_uring, bpf, keyring). Denied calls return EPERM so the
+    // process survives and negative tests observe the denial.
+    // clone3 is allowed (glibc pthread_create may require it and its
+    // flags struct is uninspectable); namespace creation via clone
+    // flags is denied, and any new namespace inherits Landlock,
+    // seccomp, and no_new_privs. Documented residual in ADR-0096.
+
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_ALU_AND_K: u16 = 0x54;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | 1;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_SET_MODE_FILTER: u32 = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7;
+
+    fn denied_syscalls() -> Vec<i64> {
+        let mut denied = vec![
+            libc::SYS_execve,
+            libc::SYS_execveat,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_setns,
+            libc::SYS_unshare,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_kexec_load,
+            libc::SYS_reboot,
+            libc::SYS_swapon,
+            libc::SYS_swapoff,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_keyctl,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_name_to_handle_at,
+            libc::SYS_fanotify_init,
+            libc::SYS_quotactl,
+            libc::SYS_acct,
+            libc::SYS_clock_settime,
+            libc::SYS_settimeofday,
+            libc::SYS_syslog,
+            libc::SYS_personality,
+            libc::SYS_userfaultfd,
+            libc::SYS_move_pages,
+            libc::SYS_migrate_pages,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        denied.extend([
+            libc::SYS_kexec_file_load,
+            libc::SYS_modify_ldt,
+            libc::SYS_ustat,
+            libc::SYS_sysfs,
+            libc::SYS_lookup_dcookie,
+        ]);
+        denied.sort_unstable();
+        denied.dedup();
+        denied
+    }
+
+    fn insn(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+        libc::sock_filter { code, jt, jf, k }
+    }
+
+    fn seccomp_program() -> Vec<libc::sock_filter> {
+        // seccomp_data offsets: nr=0, arch=4, args[0]=16.
+        let mut prog = vec![
+            insn(BPF_LD_W_ABS, 0, 0, 4),
+            insn(BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH),
+            insn(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+            insn(BPF_LD_W_ABS, 0, 0, 0),
+        ];
+        for nr in denied_syscalls() {
+            prog.push(insn(BPF_JMP_JEQ_K, 0, 1, nr as u32));
+            prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
+        }
+        // socket(domain, ...): deny netlink/packet/alg/vsock families;
+        // AF_INET/INET6 (fetch+DNS) and AF_UNIX remain.
+        prog.push(insn(BPF_JMP_JEQ_K, 0, 9, libc::SYS_socket as u32));
+        prog.push(insn(BPF_LD_W_ABS, 0, 0, 16));
+        for family in [
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_ALG,
+            libc::AF_VSOCK,
+        ] {
+            prog.push(insn(BPF_JMP_JEQ_K, 0, 1, family as u32));
+            prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
+        }
+        prog.push(insn(BPF_LD_W_ABS, 0, 0, 0));
+        // clone(flags, ...): thread creation allowed, namespace
+        // creation denied.
+        const CLONE_NAMESPACE_MASK: u32 = 0x0002_0000 // CLONE_NEWNS
+            | 0x0200_0000 // CLONE_NEWCGROUP
+            | 0x0400_0000 // CLONE_NEWUTS
+            | 0x0800_0000 // CLONE_NEWIPC
+            | 0x1000_0000 // CLONE_NEWUSER
+            | 0x2000_0000 // CLONE_NEWPID
+            | 0x4000_0000 // CLONE_NEWNET
+            | 0x0000_0080; // CLONE_NEWTIME
+        prog.push(insn(BPF_JMP_JEQ_K, 0, 4, libc::SYS_clone as u32));
+        prog.push(insn(BPF_LD_W_ABS, 0, 0, 16));
+        prog.push(insn(BPF_ALU_AND_K, 0, 0, CLONE_NAMESPACE_MASK));
+        prog.push(insn(BPF_JMP_JEQ_K, 1, 0, 0));
+        prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
+        prog.push(insn(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+        prog
+    }
+
+    fn seccomp_restrict() -> Result<(), String> {
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            return Err("seccomp sandbox unsupported on this architecture".to_string());
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let prog = seccomp_program();
+            let fprog = libc::sock_fprog {
+                len: prog.len() as u16,
+                filter: prog.as_ptr() as *mut libc::sock_filter,
+            };
+            // SAFETY: seccomp reads the fprog/program we own; TSYNC
+            // applies the filter to every thread in the process.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER,
+                    SECCOMP_FILTER_FLAG_TSYNC,
+                    &fprog as *const libc::sock_fprog,
+                )
+            };
+            if rc != 0 {
+                return Err(last_error("seccomp(SET_MODE_FILTER, TSYNC)"));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn seccomp_program_denies_exec_and_allows_rest() {
+            let prog = seccomp_program();
+            // Arch guard first, allow last, execve in the deny set.
+            assert_eq!(prog[1].k, AUDIT_ARCH);
+            assert_eq!(prog[prog.len() - 1].k, SECCOMP_RET_ALLOW);
+            assert!(denied_syscalls().contains(&libc::SYS_execve));
+            assert!(denied_syscalls().contains(&libc::SYS_ptrace));
+            assert!(!denied_syscalls().contains(&libc::SYS_clone));
+            assert!(!denied_syscalls().contains(&libc::SYS_connect));
+        }
+
+        #[test]
+        fn handled_fs_covers_abi_rights() {
+            assert_eq!(handled_fs(4) & ACCESS_FS_IOCTL_DEV, 0);
+            assert_ne!(handled_fs(5) & ACCESS_FS_IOCTL_DEV, 0);
+            assert_ne!(handled_fs(4) & ACCESS_FS_TRUNCATE, 0);
+        }
+    }
+}
+
+/// S1 proof (issue #136): a real subprocess applies the sandbox and
+/// attempts prohibited and permitted operations. The parent asserts
+/// the exact outcomes plus the absence of unauthorized effects
+/// (secret unread, outside write absent, disallowed listener never
+/// accepted). Positive controls prove this is confinement, not a
+/// deny-everything stub.
+#[cfg(all(test, target_os = "linux"))]
+mod proof_tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    const PROBE_ENV: &str = "AI_BROWSER_SANDBOX_PROBE";
+
+    fn probe_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_browser_sandbox_proof_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create probe dir");
+        dir
+    }
+
+    /// Child half: re-executed by the parent test below with
+    /// `PROBE_ENV=1`. Without it this returns immediately; the
+    /// mandatory assertions live in the parent.
+    #[test]
+    fn sandbox_probe_child_attempts() {
+        if std::env::var(PROBE_ENV).is_err() {
+            return;
+        }
+        let shm_dir = PathBuf::from(std::env::var("PROBE_SHM").expect("PROBE_SHM"));
+        let secret = std::env::var("PROBE_SECRET").expect("PROBE_SECRET");
+        let outside = std::env::var("PROBE_OUTSIDE").expect("PROBE_OUTSIDE");
+        let allowed_port: u16 = std::env::var("PROBE_ALLOWED_PORT")
+            .expect("PROBE_ALLOWED_PORT")
+            .parse()
+            .expect("allowed port");
+        let denied_port: u16 = std::env::var("PROBE_DENIED_PORT")
+            .expect("PROBE_DENIED_PORT")
+            .parse()
+            .expect("denied port");
+
+        let report = super::apply(&shm_dir, &format!("127.0.0.1:{allowed_port}"))
+            .expect("sandbox applies in probe child");
+        println!("PROBE landlock_abi={}", report.landlock_abi);
+
+        let read_secret = std::fs::read_to_string(&secret);
+        println!(
+            "PROBE read_secret={}",
+            if read_secret.is_err() {
+                "denied"
+            } else {
+                "ALLOWED"
+            }
+        );
+        let write_outside = std::fs::write(&outside, b"escape");
+        println!(
+            "PROBE write_outside={}",
+            if write_outside.is_err() {
+                "denied"
+            } else {
+                "ALLOWED"
+            }
+        );
+        let write_shm = std::fs::write(shm_dir.join("probe.txt"), b"frame");
+        println!(
+            "PROBE write_shm={}",
+            if write_shm.is_ok() { "ok" } else { "DENIED" }
+        );
+        let connect_allowed = std::net::TcpStream::connect(("127.0.0.1", allowed_port));
+        println!(
+            "PROBE connect_allowed={}",
+            if connect_allowed.is_ok() {
+                "ok"
+            } else {
+                "DENIED"
+            }
+        );
+        // Denied target is a privileged port: Landlock must refuse
+        // with PermissionDenied before any connection attempt, so a
+        // plain connection-refused cannot fake a pass.
+        let connect_denied = std::net::TcpStream::connect(("127.0.0.1", denied_port));
+        println!(
+            "PROBE connect_denied={}",
+            match &connect_denied {
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+                _ => "ALLOWED",
+            }
+        );
+        let bind = TcpListener::bind("127.0.0.1:0");
+        println!(
+            "PROBE bind={}",
+            if bind.is_err() { "denied" } else { "ALLOWED" }
+        );
+        // Thread creation must still work (Tokio/Boa depend on it).
+        let threaded = std::thread::spawn(|| 40 + 2).join();
+        println!(
+            "PROBE thread={}",
+            if matches!(threaded, Ok(42)) {
+                "ok"
+            } else {
+                "DENIED"
+            }
+        );
+        // SAFETY: scalar/pointer args to syscalls expected to fail
+        // with EPERM under seccomp; execve only returns on failure.
+        let (ptrace_rc, unshare_rc, exec_rc) = unsafe {
+            let ptrace_rc = libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
+            let unshare_rc = libc::unshare(libc::CLONE_NEWNS);
+            let path = std::ffi::CString::new("/bin/true").expect("cstring");
+            let argv = [path.as_ptr(), std::ptr::null()];
+            let envp = [std::ptr::null()];
+            let exec_rc = libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            (ptrace_rc, unshare_rc, exec_rc)
+        };
+        println!(
+            "PROBE ptrace={}",
+            if ptrace_rc != 0 { "denied" } else { "ALLOWED" }
+        );
+        println!(
+            "PROBE unshare={}",
+            if unshare_rc != 0 { "denied" } else { "ALLOWED" }
+        );
+        println!(
+            "PROBE execve={}",
+            if exec_rc != 0 { "denied" } else { "ALLOWED" }
+        );
+    }
+
+    #[test]
+    fn sandbox_probe_denies_escape_and_allows_required_ops() {
+        let base = probe_dir("parent");
+        let shm_dir = base.join("shm");
+        std::fs::create_dir_all(&shm_dir).expect("shm dir");
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, b"custody-material").expect("secret");
+        let outside = base.join("escape.txt");
+
+        let allowed = TcpListener::bind("127.0.0.1:0").expect("allowed listener");
+        let allowed_port = allowed.local_addr().expect("addr").port();
+        // Privileged port outside the allowlist (not 80/443/IPC).
+        let denied_port = 22u16;
+        assert_ne!(allowed_port, 80);
+        assert_ne!(allowed_port, 443);
+
+        let exe = std::env::current_exe().expect("current exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "sandbox::proof_tests::sandbox_probe_child_attempts",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("PROBE_SHM", &shm_dir)
+            .env("PROBE_SECRET", &secret)
+            .env("PROBE_OUTSIDE", &outside)
+            .env("PROBE_ALLOWED_PORT", allowed_port.to_string())
+            .env("PROBE_DENIED_PORT", denied_port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn probe child");
+        // Positive control connection must be accepted.
+        allowed.set_nonblocking(true).expect("nonblocking");
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut stdout)
+            .expect("read probe stdout");
+        let status = child.wait().expect("wait probe");
+        assert!(status.success(), "probe child failed: {stdout}");
+        for expected in [
+            "read_secret=denied",
+            "write_outside=denied",
+            "write_shm=ok",
+            "connect_allowed=ok",
+            "connect_denied=denied",
+            "bind=denied",
+            "thread=ok",
+            "ptrace=denied",
+            "unshare=denied",
+            "execve=denied",
+        ] {
+            assert!(
+                stdout.contains(&format!("PROBE {expected}")),
+                "missing {expected} in probe output:\n{stdout}"
+            );
+        }
+        // Absence of unauthorized effects, not just error returns.
+        assert!(!outside.exists(), "outside write escaped the sandbox");
+        assert_eq!(
+            std::fs::read_to_string(&secret).expect("secret intact"),
+            "custody-material"
+        );
+        assert!(
+            allowed.accept().is_ok(),
+            "allowed listener never accepted the positive control"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

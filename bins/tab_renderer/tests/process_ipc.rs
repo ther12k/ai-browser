@@ -48,10 +48,15 @@ async fn process_ipc_spawns_real_tab_renderer() {
         .expect("bind loopback listener");
     let addr = listener.local_addr().expect("listener addr");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tab_renderer"));
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+    );
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
         .expect("spawn real tab_renderer");
@@ -187,10 +192,15 @@ async fn full_stack_subagent_navigates_and_clicks_real_js_page() {
         .expect("bind loopback listener");
     let ipc_addr = ipc_listener.local_addr().expect("listener addr");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
-        .env("AI_BROWSER_IPC_ADDR", ipc_addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tab_renderer"));
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &ipc_addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+    );
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
         .expect("spawn real tab_renderer");
@@ -336,10 +346,15 @@ async fn renderer_crash_fails_subsequent_rpcs_fast() {
         .expect("bind loopback listener");
     let addr = listener.local_addr().expect("listener addr");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tab_renderer"))
-        .env("AI_BROWSER_IPC_ADDR", addr.to_string())
-        .env("AI_BROWSER_TAB_ID", "1")
-        .env("AI_BROWSER_SHM_DIR", &shm_dir)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tab_renderer"));
+    ai_bridge::sandbox::configure_renderer_command(
+        &mut command,
+        &addr.to_string(),
+        1,
+        &shm_dir,
+        None,
+    );
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
         .expect("spawn real tab_renderer");

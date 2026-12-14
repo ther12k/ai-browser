@@ -3497,6 +3497,7 @@ dependencies = [
  "ipc_proto",
  "js_runtime",
  "layout",
+ "libc",
  "net",
  "serde_json",
  "tokio",

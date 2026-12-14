@@ -1,4 +1,5 @@
 mod raster;
+mod sandbox;
 
 use std::collections::HashMap;
 use std::env;
@@ -4005,10 +4006,11 @@ impl RendererState {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-
+/// Synchronous entry: the OS sandbox (ADR-0096) must be applied
+/// before the Tokio runtime spawns worker threads, because Landlock
+/// restricts the calling thread and is inherited only by threads
+/// created afterwards. Fail-closed: no sandbox, no launch.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_addr = env::var("AI_BROWSER_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:41990".into());
     let tab_id = TabId(
         env::var("AI_BROWSER_TAB_ID")
@@ -4020,7 +4022,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir().join("ai_browser_shm"));
 
-    tracing::info!(tab_id = tab_id.0, %ipc_addr, "tab_renderer starting (sandboxed worker)");
+    let report = sandbox::require_and_apply(&shm_dir, &ipc_addr)
+        .map_err(|err| format!("renderer sandbox refused launch: {err}"))?;
+
+    tracing_subscriber::fmt::init();
+    tracing::info!(
+        tab_id = tab_id.0,
+        %ipc_addr,
+        landlock_abi = report.landlock_abi,
+        connect_ports = ?report.connect_ports,
+        "tab_renderer starting (OS-sandboxed worker)"
+    );
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(ipc_addr, tab_id, shm_dir))
+}
+
+async fn run(
+    ipc_addr: String,
+    tab_id: TabId,
+    shm_dir: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = TcpStream::connect(&ipc_addr).await?;
     // Offline-corpus guard: when the operator names an
     // allowed fixture origin, outbound fetches are
