@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use compositor::shm::ShmFrameStore;
 use dom_css::{CssDiagnostics, Document};
-use ipc_proto::framing::{read_frame, write_frame};
+use ipc_proto::framing::{read_frame_with_deadline, write_frame, FRAME_COMPLETION_DEADLINE};
+use ipc_proto::limits::validate_shell_envelope;
 use ipc_proto::messages::valid_page_navigation_target;
 use ipc_proto::messages::{
     ActionError, ActionOutcome, AgentAction, CaptureError, CapturedFramePng, HistoryDirection,
@@ -4068,14 +4069,39 @@ async fn run(
         _ => return Err("no owner-declared network profile; refusing unrestricted launch".into()),
     };
 
+    // Replay guard (ADR-0097): shell request ids are issued
+    // monotonically on this connection (AtomicU64 fetch_add in
+    // the tab client). A request naming an id at or below the
+    // highest already admitted is a duplicate/replay and is
+    // dropped without acting — epoch checks remain the second
+    // line for actions that carry an expected epoch.
+    let mut highest_request_id: u64 = 0;
     loop {
-        let env: IpcEnvelope<ShellToRenderer> = match read_frame(&mut stream).await {
-            Ok(msg) => msg,
-            Err(err) => {
-                tracing::info!("IPC channel closed: {err}");
-                break;
+        let env: IpcEnvelope<ShellToRenderer> =
+            match read_frame_with_deadline(&mut stream, FRAME_COMPLETION_DEADLINE).await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    tracing::info!("IPC channel closed: {err}");
+                    break;
+                }
+            };
+
+        // Admission before acting (ADR-0097): tab binding +
+        // structural resource limits, fail-closed. A limit
+        // violation means the peer is not speaking the
+        // contract; the channel closes rather than guessing
+        // which later frames might be safe.
+        if let Err(err) = validate_shell_envelope(&env, tab_id) {
+            tracing::info!("IPC envelope refused: {err}");
+            break;
+        }
+        if let Some(id) = env.request_id {
+            if id.0 <= highest_request_id {
+                tracing::info!("IPC replayed request id {} dropped", id.0);
+                continue;
             }
-        };
+            highest_request_id = id.0;
+        }
 
         let req_id = env.request_id;
         match env.payload {
@@ -4578,6 +4604,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ipc_proto::framing::read_frame;
 
     #[test]
     fn nav_history_push_back_forward_truncates_forward_branch() {

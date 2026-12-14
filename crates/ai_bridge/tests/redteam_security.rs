@@ -1672,3 +1672,112 @@ fn redteam_page_location_claim_cannot_authorize_cross_origin_navigation() {
         }
     }
 }
+
+// --- ADR-0097 (#137): IPC resource limits + admission ---
+// Append-only additions. A compromised renderer must not be
+// able to republish a stale snapshot with a duplicate or
+// unsolicited response, name an shm_key that escapes the shm
+// directory, or exceed structural caps that are refused
+// whole rather than truncated.
+
+#[test]
+fn redteam_duplicate_or_unsolicited_response_cannot_republish_snapshot() {
+    use ipc_proto::limits::{admit_renderer_envelope, RendererAdmission};
+    use ipc_proto::messages::{IpcEnvelope, RendererToShell};
+    use ipc_proto::types::{LayoutPaintEpoch, NavigationId, ObservedSnapshot, RequestId, TabId};
+
+    let observed = ObservedSnapshot {
+        snapshot: make_snapshot(7, "https://bank.example/", vec![make_node(1, SemanticRole::Button, "Pay")]),
+        layout_epoch: LayoutPaintEpoch(9),
+        content_valid: true,
+        readonly_nodes: vec![],
+        form_actions: vec![],
+        form_post_bodies: vec![],
+        form_post_field_lens: vec![],
+        link_destinations: vec![],
+    };
+    let envelope = |request_id: Option<RequestId>| IpcEnvelope {
+        tab_id: TabId(3),
+        request_id,
+        payload: RendererToShell::SemanticTree {
+            observed: observed.clone(),
+            navigation_id: NavigationId(1),
+        },
+    };
+    // Unsolicited (no waiter ever issued): dropped whole.
+    assert_eq!(
+        admit_renderer_envelope(&envelope(None), TabId(3), false),
+        Ok(RendererAdmission::Drop)
+    );
+    // Duplicate/replay after the waiter resolved: dropped.
+    assert_eq!(
+        admit_renderer_envelope(&envelope(Some(RequestId(5))), TabId(3), false),
+        Ok(RendererAdmission::Drop)
+    );
+    // The one legitimate admission: pending waiter matches.
+    assert_eq!(
+        admit_renderer_envelope(&envelope(Some(RequestId(5))), TabId(3), true),
+        Ok(RendererAdmission::Response)
+    );
+    // Wrong tab refuses outright, waiter or not.
+    assert!(admit_renderer_envelope(&envelope(Some(RequestId(5))), TabId(4), true).is_err());
+}
+
+#[test]
+fn redteam_shm_key_traversal_and_forged_descriptor_refused() {
+    use ipc_proto::limits::validate_renderer_message;
+    use ipc_proto::messages::RendererToShell;
+    use ipc_proto::types::{DomEpoch, LayoutPaintEpoch, ShmFrameDescriptor};
+
+    let frame = |key: &str, byte_len: usize| RendererToShell::FramePresented {
+        frame: ShmFrameDescriptor {
+            shm_key: key.to_string(),
+            width: 100,
+            height: 100,
+            byte_len,
+            stride: 400,
+        },
+        epoch: DomEpoch(1),
+        layout_epoch: LayoutPaintEpoch(1),
+    };
+    assert!(validate_renderer_message(&frame("frame-1", 40_000)).is_ok());
+    for key in ["../../etc/passwd", "../secret", "a/b", "..", "a.b"] {
+        assert!(
+            validate_renderer_message(&frame(key, 40_000)).is_err(),
+            "shm_key {key} must be refused"
+        );
+    }
+    // Size fields that disagree are refused, never trusted
+    // for a file read or allocation.
+    assert!(validate_renderer_message(&frame("frame-1", 39_999)).is_err());
+    assert!(validate_renderer_message(&frame("frame-1", usize::MAX)).is_err());
+}
+
+#[test]
+fn redteam_over_cap_gate_and_work_request_refused_whole() {
+    use ipc_proto::limits::{validate_shell_message, MAX_GATE_ORIGINS};
+    use ipc_proto::messages::{NavigationGate, ShellToRenderer};
+
+    // A gate naming more origins than the cap is refused, not
+    // truncated into a gate that might omit a blocked origin.
+    let gate = NavigationGate {
+        blocked_origins: vec!["https://blocked.example".to_string(); MAX_GATE_ORIGINS + 1],
+        ..NavigationGate::same_origin_only()
+    };
+    assert!(validate_shell_message(&ShellToRenderer::Navigate {
+        url: "https://example.test/".to_string(),
+        gate,
+    })
+    .is_err());
+    // Work amplification against the renderer is refused.
+    assert!(validate_shell_message(&ShellToRenderer::GetSemanticTree {
+        viewport_only: false,
+        max_nodes: u32::MAX,
+    })
+    .is_err());
+    assert!(validate_shell_message(&ShellToRenderer::WaitForNetworkIdle {
+        quiet_window_ms: u32::MAX,
+        timeout_ms: u32::MAX,
+    })
+    .is_err());
+}

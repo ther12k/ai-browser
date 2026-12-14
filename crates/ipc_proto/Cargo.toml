@@ -11,3 +11,6 @@ postcard.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use ipc_proto::framing::{read_frame, write_frame};
+use ipc_proto::framing::{read_frame_with_deadline, write_frame, FRAME_COMPLETION_DEADLINE};
+use ipc_proto::limits::{admit_renderer_envelope, RendererAdmission, MAX_PENDING_RPCS};
 use ipc_proto::messages::{
     AgentAction, DiffError, HistoryDirection, IpcEnvelope, MouseButton, NavigationOutcome,
     PageNavigationKind, ProvenancedCapture, RendererToShell, ShellToRenderer,
@@ -285,6 +286,7 @@ impl GatedTabClient {
         let reader_page_traversals = Arc::clone(&page_traversals);
         tokio::spawn(async move {
             reader_loop(
+                tab_id,
                 read_half,
                 reader_pending,
                 reader_snapshot_tx,
@@ -963,7 +965,18 @@ impl GatedTabClient {
         }
         let id = RequestId(self.next_request_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            // Queue limit (ADR-0097): pending RPC bookkeeping is
+            // bounded; a caller past the cap fails closed
+            // immediately instead of accumulating waiters.
+            let mut pending = self.pending.lock().await;
+            if pending.len() >= MAX_PENDING_RPCS {
+                return Err(format!(
+                    "ipc pending rpc limit reached ({MAX_PENDING_RPCS})"
+                ));
+            }
+            pending.insert(id, tx);
+        }
         let envelope = IpcEnvelope {
             tab_id: self.tab_id,
             request_id: Some(id),
@@ -1004,6 +1017,7 @@ impl GatedTabClient {
 /// receiver, so every in-flight caller fails immediately instead of
 /// hanging on a renderer that will never answer.
 async fn reader_loop(
+    tab_id: TabId,
     mut read_half: tokio::net::tcp::OwnedReadHalf,
     pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
     snapshot_tx: watch::Sender<ObservedSnapshot>,
@@ -1012,26 +1026,81 @@ async fn reader_loop(
     page_traversals: PageRequestQueue,
 ) {
     loop {
-        let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
-            Ok(env) => env,
-            Err(_) => {
-                disconnected.store(true, Ordering::Release);
-                // Fail every in-flight RPC now: dropping the senders
-                // closes their receivers, so `send_request` returns the
-                // closed-channel error instead of waiting for a timeout.
-                let mut waiters = pending.lock().await;
-                waiters.clear();
-                break;
-            }
+        let envelope: IpcEnvelope<RendererToShell> =
+            match read_frame_with_deadline(&mut read_half, FRAME_COMPLETION_DEADLINE).await {
+                Ok(env) => env,
+                Err(_) => break,
+            };
+        // Admission before any state change (ADR-0097): tab
+        // binding, structural resource limits, and
+        // response/push classification against the pending
+        // set. A limit violation is a protocol failure,
+        // treated exactly like a framing error: disconnect
+        // and drain pending below. A duplicate, replayed,
+        // unknown-id, or misclassified envelope is dropped
+        // whole — it must not republish a snapshot, reach the
+        // push channel, or enter the page queue.
+        let request_is_pending = match envelope.request_id {
+            Some(id) => pending.lock().await.contains_key(&id),
+            None => false,
+        };
+        let admission = match admit_renderer_envelope(&envelope, tab_id, request_is_pending) {
+            Ok(admission) => admission,
+            Err(_) => break,
         };
         let msg = envelope.payload;
-
-        // Keep the live snapshot current for zero-TOCTOU dispatch, even for
-        // messages that are also RPC responses.
-        match &msg {
-            RendererToShell::SemanticTree { observed, .. } => {
-                publish_observed(&snapshot_tx, observed.clone());
+        if admission == RendererAdmission::Drop {
+            continue;
+        }
+        if admission == RendererAdmission::Response {
+            let Some(id) = envelope.request_id else {
+                continue;
+            };
+            // The waiter may have timed out and removed itself
+            // since the admission check; then the response is
+            // late and dropped like a duplicate.
+            let Some(tx) = pending.lock().await.remove(&id) else {
+                continue;
+            };
+            // Keep the live snapshot current for zero-TOCTOU
+            // dispatch, even for messages that are also RPC
+            // responses.
+            match &msg {
+                RendererToShell::SemanticTree { observed, .. } => {
+                    publish_observed(&snapshot_tx, observed.clone());
+                }
+                RendererToShell::ViewportCaptured {
+                    epoch,
+                    layout_epoch,
+                    ..
+                } => {
+                    // A capture at the live pair changes
+                    // nothing; a capture naming a newer pair
+                    // means a push was missed, so fail safe
+                    // and invalidate.
+                    invalidate_observed(&snapshot_tx, *epoch, *layout_epoch, None);
+                }
+                RendererToShell::NavigationCommitted {
+                    url,
+                    title,
+                    epoch,
+                    layout_epoch,
+                    ..
+                } => {
+                    invalidate_observed(
+                        &snapshot_tx,
+                        *epoch,
+                        *layout_epoch,
+                        Some((url.clone(), title.clone())),
+                    );
+                }
+                _ => {}
             }
+            let _ = tx.send(msg);
+            continue;
+        }
+
+        match &msg {
             RendererToShell::DomEpochAdvanced {
                 new_epoch,
                 layout_epoch,
@@ -1064,25 +1133,7 @@ async fn reader_loop(
                     Some((url.clone(), title.clone())),
                 );
             }
-            RendererToShell::ViewportCaptured {
-                epoch,
-                layout_epoch,
-                ..
-            } => {
-                // A capture at the live pair changes nothing; a
-                // capture naming a newer pair means a push was
-                // missed, so fail safe and invalidate.
-                invalidate_observed(&snapshot_tx, *epoch, *layout_epoch, None);
-            }
             _ => {}
-        }
-
-        // Resolve the waiting RPC, if any.
-        if let Some(id) = envelope.request_id {
-            if let Some(tx) = pending.lock().await.remove(&id) {
-                let _ = tx.send(msg);
-                continue;
-            }
         }
 
         // Intercept both page request kinds before the optional push channel.
@@ -1122,6 +1173,13 @@ async fn reader_loop(
             queue.push_back(request);
         }
     }
+    // EOF / framing / deadline / limit violation: mark
+    // disconnected and fail every in-flight RPC now — dropping
+    // the senders closes their receivers, so `send_request`
+    // returns the closed-channel error instead of waiting for a
+    // timeout on a renderer that will never answer.
+    disconnected.store(true, Ordering::Release);
+    pending.lock().await.clear();
 }
 
 #[async_trait::async_trait]
