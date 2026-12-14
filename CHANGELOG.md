@@ -6,6 +6,20 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+- Accessible-name parity + Space activation
+  (ADR-0090, closes #125): one shared
+  `Document::accessible_name` (aria-labelledby >
+  aria-label > label > alt/value > content >
+  placeholder > title) feeds both the semantic
+  snapshot and the renderer activation identity;
+  `KeyboardKey::Space` activates button/checkbox/
+  radio and advances a focused select through the
+  same policy gates and identity/link rechecks as
+  Enter, never inserts text, never activates links,
+  password hard-deny unchanged; corpus
+  `accessible-space` fixture (17 fixtures).
+
+### Added
 - SPA history pushState/replaceState + popstate
   (ADR-0088, closes #119): `NavHistory` entries carry
   `{url, state JSON <=64KiB, same_document, scroll}`
