@@ -5,6 +5,27 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+- SPA history pushState/replaceState + popstate
+  (ADR-0088, closes #119): `NavHistory` entries carry
+  `{url, state JSON <=64KiB, same_document, scroll}`
+  (100-entry cap, oldest non-current evicts); JS
+  `history.pushState/replaceState/state/length` plus
+  read-only `location`/`window` popstate listeners, no
+  `location.assign`, no `hashchange` (residual);
+  push/replace URLs must be same-origin http/https
+  without userinfo, validated in JS and again in the
+  renderer before commit, state JSON-subset only and
+  never in snapshots/IPC/logs; committed pushes advance
+  DomEpoch (URL identity) but not NavigationId;
+  same-document traversal fetches nothing, restores
+  scroll, and dispatches `popstate` through the
+  existing PeekHistory/expected_target gate with
+  `same_document` bound into the traversal message
+  (fail-closed, gate identical, userinfo history
+  targets now hard-deny); corpus `spa-history` fixture
+  (15 fixtures), baseline explicitly promoted.
+
 ### Security
 - Link href handler-rewrite recheck (ADR-0086,
   closes #116): the `link_destinations` sidecar

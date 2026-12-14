@@ -115,7 +115,8 @@ redirect-hop re-gating slice, 0085 by the controlled
 form POST + submit-handler recheck slice, 0086 by
 the link href handler-rewrite recheck slice, 0087 by
 the single-write IPC frames + release p95 budget
-slice, so the next free number is 0088.
+slice, 0088 by the SPA history pushState/popstate
+slice, so the next free number is 0089.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
