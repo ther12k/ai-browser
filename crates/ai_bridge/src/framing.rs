@@ -1,5 +1,6 @@
 use ipc_proto::types::{
-    LayoutPaintEpoch, ObservedSnapshot, SemanticDiff, SemanticNode, SemanticSnapshot, TaintedText,
+    LayoutPaintEpoch, ObservedSnapshot, SemanticDiff, SemanticNode, SemanticRole, SemanticSnapshot,
+    TaintedText,
 };
 use rand::RngCore;
 
@@ -79,13 +80,28 @@ impl NonceFramer {
             occluded_by,
             readonly,
             self.scrub_tainted(&node.name),
+            // #138 redaction at the observation
+            // boundary: a password node's value never
+            // reaches the model, even if a forged
+            // snapshot carries one (the extractor
+            // already withholds it; this is the last
+            // gate before LLM context).
             node.value
                 .as_ref()
-                .map(|v| format!(" value=\"{}\"", self.scrub_tainted(v)))
+                .map(|v| {
+                    if matches!(node.role, SemanticRole::TextInput { is_password: true }) {
+                        " value=\"[redacted]\"".to_string()
+                    } else {
+                        format!(" value=\"{}\"", self.scrub_tainted(v))
+                    }
+                })
                 .unwrap_or_default(),
             node.href
                 .as_ref()
-                .map(|h| format!(" href=\"{}\"", self.scrub_tainted(h)))
+                .map(|h| format!(
+                    " href=\"{}\"",
+                    self.scrub(&strip_userinfo(h.as_untrusted_str()))
+                ))
                 .unwrap_or_default(),
         )
     }
@@ -123,7 +139,7 @@ impl NonceFramer {
             "epoch={}{} url={} title={}\n",
             snapshot.epoch.0,
             layout,
-            self.scrub(&snapshot.url),
+            self.scrub(&strip_userinfo(&snapshot.url)),
             self.scrub_tainted(&snapshot.title)
         ));
 
@@ -220,8 +236,47 @@ impl NonceFramer {
     }
 
     fn scrub(&self, raw: &str) -> String {
+        // #138: beyond the nonce tags, strip the
+        // invisible-instruction alphabet (Unicode
+        // tags, zero-width, bidi overrides, controls)
+        // at the framing boundary too — the taint
+        // filter strips them at extraction, but a
+        // forged snapshot must not reintroduce them
+        // into LLM context.
         raw.replace(&self.open_tag, "[redacted_tag]")
             .replace(&self.close_tag, "[redacted_tag]")
-            .replace(['\r', '\n'], " ")
+            .chars()
+            .filter_map(|ch| match ch {
+                '\r' | '\n' => Some(' '),
+                _ if ('\u{E0000}'..='\u{E007F}').contains(&ch)
+                    || matches!(
+                        ch,
+                        '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+                    || ch.is_control() =>
+                {
+                    None
+                }
+                _ => Some(ch),
+            })
+            .collect()
+    }
+}
+
+/// Remove embedded credentials from an absolute URL
+/// before it enters an observation (#138). Relative
+/// or unparseable spellings pass through as data;
+/// policy gates the destination itself.
+fn strip_userinfo(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        _ => raw.to_string(),
     }
 }
