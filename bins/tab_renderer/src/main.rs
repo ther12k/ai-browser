@@ -400,6 +400,25 @@ fn fragment_of(url: &str) -> Option<String> {
         .and_then(|parsed| parsed.fragment().map(str::to_string))
 }
 
+/// Decode percent escapes without treating `+` as a space. Invalid escapes
+/// stay literal and invalid UTF-8 is replaced lossily.
+fn decode_fragment(raw: &str) -> String {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut bytes = raw.as_bytes();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if let [b'%', hi, lo, tail @ ..] = bytes {
+            if let (Some(hi), Some(lo)) = ((*hi as char).to_digit(16), (*lo as char).to_digit(16)) {
+                decoded.push((hi * 16 + lo) as u8);
+                bytes = tail;
+                continue;
+            }
+        }
+        decoded.push(byte);
+        bytes = rest;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 /// True when `target` differs from `current` only in
 /// the fragment (ADR-0091): same scheme/authority/
 /// path/query, http/https only, AND a fragment is
@@ -620,6 +639,7 @@ struct RendererState {
     shm: ShmFrameStore,
     viewport: Rect,
     scroll_offset: (f32, f32),
+    pending_fragment_scroll: Option<String>,
     /// Scroll-container offsets by agent id (PR5), owned
     /// here because layout is recomputed per epoch: after
     /// each layout the offsets are written back onto the
@@ -782,6 +802,7 @@ impl RendererState {
             shm: ShmFrameStore::new(shm_dir).expect("failed to init shm frame store"),
             viewport,
             scroll_offset: (0.0, 0.0),
+            pending_fragment_scroll: None,
             container_scroll: std::collections::HashMap::new(),
             epoch: DomEpoch(1),
             layout_epoch: LayoutPaintEpoch(1),
@@ -994,6 +1015,7 @@ impl RendererState {
                         self.scroll_offset,
                     );
                     self.doc.url = request.url.clone();
+                    self.pending_fragment_scroll = fragment_of(&request.url);
                     hash_events.push((old_url, request.url));
                 } else if request.replace {
                     self.nav_history.replace_current(
@@ -1137,14 +1159,17 @@ impl RendererState {
                 extent_y = extent_y.max(bottom);
             }
         }
-        self.scroll_offset.0 = self
-            .scroll_offset
-            .0
-            .clamp(0.0, (extent_x - self.viewport.width).max(0.0));
-        self.scroll_offset.1 = self
-            .scroll_offset
-            .1
-            .clamp(0.0, (extent_y - self.viewport.height).max(0.0));
+        let max_x = (extent_x - self.viewport.width).max(0.0);
+        let max_y = (extent_y - self.viewport.height).max(0.0);
+        let clamp_scroll = |(x, y): (f32, f32)| (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        self.scroll_offset = clamp_scroll(self.scroll_offset);
+        if let Some(raw) = self.pending_fragment_scroll.take() {
+            self.scroll_to_fragment(&raw);
+            // Start alignment may put the viewport beyond the end when
+            // the target is near the trailing edge of the document.
+            self.scroll_offset = clamp_scroll(self.scroll_offset);
+            self.nav_history.save_current_scroll(self.scroll_offset);
+        }
         let snap = self.extractor.extract(
             &self.layout_tree,
             self.epoch,
@@ -1196,6 +1221,9 @@ impl RendererState {
             None => self.net.fetch_document_gated(url, &gate).await,
         }
         .ok()?;
+        // A successful fetch replaces the document. On failure any
+        // pending fragment still belongs to the document that stayed live.
+        self.pending_fragment_scroll = None;
         if let Some(preview) = resp.json_api_preview {
             let _ = write_frame(
                 stream,
@@ -1228,6 +1256,7 @@ impl RendererState {
         self.navigation_id = NavigationId(self.navigation_id.0 + 1);
         let landed_state = match mode {
             HistoryMode::Push => {
+                self.pending_fragment_scroll = fragment_of(&resp.final_url);
                 self.nav_history.push(resp.final_url.clone());
                 self.scroll_offset = (0.0, 0.0);
                 self.container_scroll.clear();
@@ -1358,9 +1387,12 @@ impl RendererState {
         // same-URL anchor is a no-entry commit; an
         // over-cap fragment URL commits the click only
         // (no entry, no event, no fetch of a URL the
-        // history caps refuse to record). No
-        // scroll-to-fragment in this slice (residual).
+        // history caps refuse to record). Valid anchors
+        // scroll even when re-clicking the same URL (ADR-0092).
         if post_body.is_none() && !is_form && fragment_only(&self.doc.url, &url) {
+            if url.len() <= js_runtime::MAX_HISTORY_URL_BYTES {
+                self.pending_fragment_scroll = fragment_of(&url);
+            }
             if url != self.doc.url && url.len() <= js_runtime::MAX_HISTORY_URL_BYTES {
                 self.nav_history.save_current_scroll(self.scroll_offset);
                 let entry = self.nav_history.current_entry();
@@ -2313,6 +2345,45 @@ impl RendererState {
             }
         }
         self.scroll_offset = (ox.max(0.0), oy.max(0.0));
+    }
+
+    /// Resolve a fragment against the freshly rebuilt layout, before
+    /// extracting the snapshot. DOM identity also covers non-agent nodes.
+    fn scroll_to_fragment(&mut self, raw: &str) {
+        if raw.is_empty() {
+            self.scroll_offset = (0.0, 0.0);
+            return;
+        }
+        let fragment = decode_fragment(raw);
+        let target = self
+            .doc
+            .get_element_by_id(&fragment)
+            .or_else(|| self.doc.get_anchor_by_name(&fragment));
+        let Some(target) = target else {
+            if fragment.eq_ignore_ascii_case("top") {
+                self.scroll_offset = (0.0, 0.0);
+            }
+            return;
+        };
+        let Some(target_box) = self
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node_id == Some(target))
+        else {
+            return;
+        };
+        let mut ancestors = std::iter::successors(Some(target_box), |b| {
+            b.parent.map(|id| self.layout_tree.get(id))
+        });
+        if ancestors.any(|b| b.style.display_none) {
+            return;
+        }
+        self.reveal_box_aligned(
+            target_box.id,
+            ScrollAlignment::Start,
+            ScrollAlignment::Start,
+        );
     }
 
     /// True when `target_box_id` paints fully inside the
@@ -6886,6 +6957,105 @@ mod tests {
             Some(String::new())
         );
         assert_eq!(fragment_of("https://example.test/app"), None);
+    }
+
+    #[tokio::test]
+    async fn renderer_fragment_scroll_lands_once_and_history_restores_scroll() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "fragment_scroll",
+            "<div style='height:900px'></div><div id='café'>Target</div>\
+             <div style='height:120px'></div><a id='legacy' name='old+name'>Legacy</a>\
+             <div style='display:none'><p id='hidden'>Hidden</p></div>\
+             <div style='height:1000px'></div>",
+        )
+        .await;
+        state.nav_history.push(state.doc.url.clone());
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        let commit_script = |state: &mut RendererState, script| {
+            let (dom, layout) = (state.epoch, state.layout_epoch);
+            state.js.eval_script(&mut state.doc, script).unwrap();
+            state.relayout_and_commit();
+            assert_eq!(state.epoch, DomEpoch(dom.0 + 1));
+            assert_eq!(state.layout_epoch, LayoutPaintEpoch(layout.0 + 1));
+        };
+        let target_y = |state: &RendererState, id| {
+            let node = state.doc.get_element_by_id(id).unwrap();
+            let tree = &state.layout_tree;
+            let b = tree
+                .boxes
+                .iter()
+                .find(|b| b.dom_node_id == Some(node))
+                .unwrap();
+            b.border_box.y
+        };
+        commit_script(&mut state, "location.hash = 'caf%C3%A9'");
+        let landed = state.scroll_offset;
+        let fragment_url = state.doc.url.clone();
+        assert!(landed.1 > 0.0);
+        assert!((landed.1 - target_y(&state, "café")).abs() < 0.5);
+        assert_eq!(state.nav_history.current_entry().scroll, landed);
+
+        state.scroll_offset.1 -= 50.0;
+        let entries = state.nav_history.len();
+        let dom = state.epoch;
+        assert_eq!(
+            state
+                .navigate_request(&mut stream, NavigationRequest::Get("#caf%C3%A9".into()))
+                .await,
+            Some(DomEpoch(dom.0 + 1))
+        );
+        assert_eq!(state.scroll_offset, landed);
+        assert_eq!(state.nav_history.len(), entries);
+
+        state.scroll_offset.1 -= 75.0;
+        let user_scroll = state.scroll_offset;
+        let back_url = state.nav_history.peek_back_entry().unwrap().url.clone();
+        state
+            .traverse_history(
+                &mut stream,
+                HistoryDirection::Back,
+                Some(back_url),
+                true,
+                None,
+            )
+            .await;
+        assert_eq!(state.scroll_offset, (0.0, 0.0));
+        state
+            .traverse_history(
+                &mut stream,
+                HistoryDirection::Forward,
+                Some(fragment_url),
+                true,
+                None,
+            )
+            .await;
+        assert_eq!(
+            state.scroll_offset, user_scroll,
+            "restore entry scroll, not anchor alignment"
+        );
+
+        commit_script(&mut state, "location.hash = 'missing'");
+        assert_eq!(state.scroll_offset, user_scroll);
+        commit_script(&mut state, "location.hash = 'hidden'");
+        assert_eq!(state.scroll_offset, user_scroll);
+        commit_script(&mut state, "location.hash = 'old+name'");
+        assert!((state.scroll_offset.1 - target_y(&state, "legacy")).abs() < 0.5);
+        let legacy_scroll = state.scroll_offset;
+        commit_script(&mut state, "history.pushState(null, '', '#caf%C3%A9')");
+        assert_eq!(state.scroll_offset, legacy_scroll);
+        commit_script(&mut state, "location.hash = '%54oP'");
+        assert_eq!(state.scroll_offset, (0.0, 0.0));
+        commit_script(&mut state, "location.hash = 'caf%C3%A9'");
+        assert_eq!(state.scroll_offset, landed);
+        commit_script(&mut state, "location.hash = ''");
+        assert_eq!(state.scroll_offset, (0.0, 0.0));
+        std::fs::remove_dir_all(shm_dir).unwrap();
+    }
+
+    #[test]
+    fn fragment_decoder_keeps_invalid_escapes_and_replaces_invalid_utf8() {
+        assert_eq!(decode_fragment("%FF+%4Z%"), "�+%4Z%");
     }
 
     #[tokio::test]

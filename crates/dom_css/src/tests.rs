@@ -143,6 +143,22 @@ fn create_append_and_remove_node_updates_tree_without_reusing_agent_ids() {
 }
 
 #[test]
+fn named_anchor_lookup_is_exact_and_connected_in_document_order() {
+    let mut doc = Document::parse_simple_html(
+        "about:blank",
+        "<div name='Spot'></div><a id='first' name='Spot'></a><a id='second' name='Spot'></a>",
+    );
+    let first = doc.get_element_by_id("first").unwrap();
+    assert_eq!(doc.get_anchor_by_name("Spot"), Some(first));
+    assert_eq!(doc.get_anchor_by_name("spot"), None);
+    assert!(doc.remove_node(first));
+    assert_eq!(
+        doc.get_anchor_by_name("Spot"),
+        doc.get_element_by_id("second")
+    );
+}
+
+#[test]
 fn get_element_by_id_ignores_detached_nodes_and_query_selector_finds_connected() {
     let mut doc = Document::parse_simple_html(
         "https://example.test/",

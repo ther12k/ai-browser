@@ -1451,6 +1451,7 @@ impl SemanticExtractor {
             let (raw_form_action, raw_form_post_body_len, raw_form_post_field_len) =
                 raw_form_submission(doc, node.id);
             boxes.push(LayoutBox {
+                dom_node_id: Some(node.id),
                 id: layout_id,
                 parent: node.parent.map(|p| LayoutBoxId(p.0)),
                 children: node.children.iter().map(|c| LayoutBoxId(c.0)).collect(),
@@ -2360,6 +2361,27 @@ mod tests {
             Some("note"),
             "textarea initial value is its text content"
         );
+    }
+
+    #[test]
+    fn layout_retains_dom_identity_without_agent_identity() {
+        let doc = Document::parse_simple_html("about:blank", "<div id='target'>Target</div>");
+        let id = doc.get_element_by_id("target").unwrap();
+        let tree = SemanticExtractor::layout_document(
+            &doc,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        let target = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node_id == Some(id))
+            .unwrap();
+        assert_eq!(target.agent_id, None);
     }
 
     #[test]

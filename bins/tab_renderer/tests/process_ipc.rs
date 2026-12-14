@@ -9604,3 +9604,72 @@ async fn fragment_link_matrix_ordinary_same_clear_and_form_get() {
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+#[tokio::test]
+async fn fragment_scroll_anchor_and_fresh_navigation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_counting_page(
+        listener,
+        "<!doctype html><h1 id='status' style='position:fixed;top:45px;left:0'>Start</h1>\
+         <a href='#target' style='display:block;height:40px'>Jump to target</a>\
+         <div style='height:1000px'></div><h2 id='target'>Destination</h2>\
+         <div style='height:1000px'></div>\
+         <script>window.onhashchange = function(e) {\
+           document.getElementById('status').setText('Changed to ' + location.hash);\
+         };</script>"
+            .into(),
+        Arc::clone(&seen),
+    )
+    .await;
+    let (mut child, client, _push_rx, _modal_rx, shm_dir) =
+        spawn_renderer_with_push("fragment_scroll").await;
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let start = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .unwrap();
+    let target = start
+        .nodes
+        .iter()
+        .find(|n| n.name.as_untrusted_str() == "Jump to target")
+        .unwrap()
+        .id;
+    assert_eq!(start.scroll_offset, (0.0, 0.0));
+    let landed = client
+        .execute_gated_action(
+            &mut policy,
+            start.epochs(),
+            AgentAction::Click {
+                node_id: target,
+                button: MouseButton::Left,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(landed.url, format!("{origin}/app#target"));
+    assert_eq!(landed.navigation_id, start.navigation_id);
+    assert_eq!(landed.epochs().dom.0, start.epochs().dom.0 + 1);
+    assert_eq!(landed.epochs().layout.0, start.epochs().layout.0 + 1);
+    assert!(landed.scroll_offset.1 > 0.0);
+    assert!(landed
+        .nodes
+        .iter()
+        .any(|n| n.name.as_untrusted_str() == "Changed to #target"));
+    assert_eq!(*seen.lock().unwrap(), ["/app"]);
+
+    let fresh = client
+        .navigate(&mut policy, &format!("{origin}/landing#target"))
+        .await
+        .unwrap();
+    assert_eq!(fresh.url, format!("{origin}/landing#target"));
+    assert_eq!(fresh.navigation_id.0, landed.navigation_id.0 + 1);
+    assert_eq!(fresh.scroll_offset, landed.scroll_offset);
+    assert_eq!(*seen.lock().unwrap(), ["/app", "/landing"]);
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}

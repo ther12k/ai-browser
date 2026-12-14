@@ -89,6 +89,7 @@ mod tests {
             style: style_visible(),
             paint: PaintStyle::default(),
             is_text: false,
+            dom_node_id: None,
             oracle_id: None,
         }
     }
