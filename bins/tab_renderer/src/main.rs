@@ -25,6 +25,7 @@ use layout::paint_order::{
 use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use net::TabNetworkClient;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 
 /// One session-history entry (ADR-0088). `state` is the
@@ -321,8 +322,19 @@ enum HumanOutcome {
 /// body is internal only — never logged or sent
 /// over IPC.
 enum NavigationRequest {
+    /// Link-click GET destination. A fragment-only
+    /// destination commits a same-document entry +
+    /// `hashchange` with no fetch (ADR-0091).
     Get(String),
-    Post { action: String, body: String },
+    /// Form GET submission destination (ADR-0091):
+    /// always a fetch, even when it resolves to the
+    /// current URL ± fragment — a submission is a
+    /// server round-trip, never a fragment entry.
+    FormGet(String),
+    Post {
+        action: String,
+        body: String,
+    },
 }
 
 impl NavigationRequest {
@@ -339,10 +351,13 @@ impl NavigationRequest {
                 body,
             });
         }
-        report
-            .requested_navigation
-            .clone()
-            .map(NavigationRequest::Get)
+        report.requested_navigation.clone().map(|href| {
+            if report.requested_navigation_is_form {
+                NavigationRequest::FormGet(href)
+            } else {
+                NavigationRequest::Get(href)
+            }
+        })
     }
 }
 
@@ -372,6 +387,43 @@ fn same_origin_http_url(current: &str, target: &str) -> bool {
         && joined.username().is_empty()
         && joined.password().is_none()
         && joined.origin() == base.origin()
+}
+
+/// The fragment of `url` (`None` when absent or
+/// unparseable). An empty fragment (`.../#`) is
+/// `Some("")`, distinct from absent for entry
+/// identity even though `location.hash` reads both
+/// as "".
+fn fragment_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.fragment().map(str::to_string))
+}
+
+/// True when `target` differs from `current` only in
+/// the fragment (ADR-0091): same scheme/authority/
+/// path/query, http/https only, AND a fragment is
+/// involved (present on either side). A fragment-only
+/// link click commits a same-document entry and
+/// dispatches `hashchange` instead of fetching the
+/// same document again. The identical URL with no
+/// fragment on either side is an ordinary link: it
+/// keeps the normal fetch path (Dot #129 P2) — only
+/// same-hash, hash-change, and clear-hash clicks are
+/// fragment navigations.
+fn fragment_only(current: &str, target: &str) -> bool {
+    let (Ok(mut base), Ok(mut joined)) = (url::Url::parse(current), url::Url::parse(target)) else {
+        return false;
+    };
+    if !matches!(base.scheme(), "http" | "https") || !matches!(joined.scheme(), "http" | "https") {
+        return false;
+    }
+    if base.fragment().is_none() && joined.fragment().is_none() {
+        return false;
+    }
+    base.set_fragment(None);
+    joined.set_fragment(None);
+    base == joined
 }
 
 /// Preconditions the focus target must still satisfy
@@ -884,53 +936,95 @@ impl RendererState {
             .set_history_snapshot(&url, state.as_deref(), length, cursor);
     }
 
-    /// Drain and commit queued push/replace requests
-    /// (ADR-0088), re-validating each against the live
-    /// document URL — same-origin, http/https, no
-    /// userinfo, URL/state caps — exactly as the JS layer
-    /// did (defense in depth: a compromised or buggy JS
-    /// layer still cannot mint a cross-origin entry).
-    /// Requests apply in call order; the first refusal
-    /// drops it and everything queued behind it and
-    /// resyncs the JS mirror to the last committed entry,
-    /// so page-visible state never claims an entry the
-    /// host refused. No fetch, no NavigationId change:
-    /// the document is the same, only its URL identity
-    /// moved — the caller's commit advances DomEpoch.
+    /// Drain and commit queued push/replace/fragment
+    /// requests (ADR-0088/0091), re-validating each
+    /// against the live document URL — same-origin,
+    /// http/https, no userinfo, URL/state caps, and for
+    /// fragment requests the fragment-only shape —
+    /// exactly as the JS layer did (defense in depth: a
+    /// compromised or buggy JS layer still cannot mint a
+    /// cross-origin entry). Requests apply in call
+    /// order; the first refusal drops it and everything
+    /// queued behind it and resyncs the JS mirror to the
+    /// last committed entry, so page-visible state never
+    /// claims an entry the host refused. A committed
+    /// fragment entry preserves the current entry's
+    /// state + state_origin and dispatches `hashchange`
+    /// (old/new URL pair) after the batch commits;
+    /// push/replaceState never dispatch it. A handler
+    /// that sets the hash again queues the next round:
+    /// at most 4 settle rounds run, excess requests are
+    /// dropped and the mirror resyncs, so a hashchange
+    /// ping-pong cannot loop the renderer. No fetch, no
+    /// NavigationId change: the document is the same,
+    /// only its URL identity moved — the caller's commit
+    /// advances DomEpoch once for the whole settle.
     fn apply_pending_history(&mut self) {
-        let requests = self.js.take_history_requests();
-        if requests.is_empty() {
-            return;
-        }
-        for request in requests {
-            let valid = request.url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
-                && request
-                    .state
-                    .as_ref()
-                    .is_none_or(|state| state.len() <= js_runtime::MAX_HISTORY_STATE_BYTES)
-                && self.live_document_group == self.nav_history.current_entry().document_group
-                && same_origin_http_url(&self.doc.url, &request.url);
-            if !valid {
+        for _round in 0..4 {
+            let requests = self.js.take_history_requests();
+            if requests.is_empty() {
                 break;
             }
-            self.nav_history.save_current_scroll(self.scroll_offset);
-            if request.replace {
-                self.nav_history.replace_current(
-                    request.url.clone(),
-                    request.state,
-                    origin_of(&self.doc.url),
-                );
-            } else {
-                self.nav_history.push_same_document(
-                    request.url.clone(),
-                    request.state,
-                    origin_of(&self.doc.url),
-                    self.scroll_offset,
-                );
+            let mut hash_events: Vec<(String, String)> = Vec::new();
+            for request in requests {
+                let valid = request.url.len() <= js_runtime::MAX_HISTORY_URL_BYTES
+                    && request
+                        .state
+                        .as_ref()
+                        .is_none_or(|state| state.len() <= js_runtime::MAX_HISTORY_STATE_BYTES)
+                    && self.live_document_group == self.nav_history.current_entry().document_group
+                    && same_origin_http_url(&self.doc.url, &request.url)
+                    && (!request.fragment || fragment_only(&self.doc.url, &request.url));
+                if !valid {
+                    break;
+                }
+                self.nav_history.save_current_scroll(self.scroll_offset);
+                if request.fragment {
+                    // Preserve state + owner origin exactly:
+                    // a fragment entry is the same document
+                    // state at a new fragment (ADR-0091).
+                    let entry = self.nav_history.current_entry();
+                    let state = entry.state.clone();
+                    let state_origin = entry.state_origin.clone();
+                    let old_url = self.doc.url.clone();
+                    self.nav_history.push_same_document(
+                        request.url.clone(),
+                        state,
+                        state_origin,
+                        self.scroll_offset,
+                    );
+                    self.doc.url = request.url.clone();
+                    hash_events.push((old_url, request.url));
+                } else if request.replace {
+                    self.nav_history.replace_current(
+                        request.url.clone(),
+                        request.state,
+                        origin_of(&self.doc.url),
+                    );
+                    self.doc.url = request.url;
+                } else {
+                    self.nav_history.push_same_document(
+                        request.url.clone(),
+                        request.state,
+                        origin_of(&self.doc.url),
+                        self.scroll_offset,
+                    );
+                    self.doc.url = request.url;
+                }
             }
-            self.doc.url = request.url;
+            self.sync_js_history();
+            if hash_events.is_empty() {
+                break;
+            }
+            for (old_url, new_url) in &hash_events {
+                let _report = self.js.dispatch_hashchange(&mut self.doc, old_url, new_url);
+            }
         }
-        self.sync_js_history();
+        // Settle excess (or a refusal's tail): dropped,
+        // mirror resynced to the last committed entry.
+        if !self.js.take_history_requests().is_empty() {
+            self.sync_js_history();
+        }
     }
 
     /// Whether traversing to `entry` is same-document
@@ -1198,26 +1292,23 @@ impl RendererState {
             }
         }
         let (new_epoch, _) = self.relayout_and_commit();
-        let _ = write_frame(
-            stream,
-            &IpcEnvelope {
-                tab_id: self.tab_id,
-                request_id: response_id,
-                payload: RendererToShell::NavigationCommitted {
-                    // The live document URL: an inline
-                    // script may have pushState'd during
-                    // load (ADR-0088), and the committed
-                    // identity is where the document
-                    // actually sits.
-                    url: self.doc.url.clone(),
-                    title: TaintedText::from_untrusted(self.doc.title.clone()),
-                    epoch: new_epoch,
-                    layout_epoch: self.layout_epoch,
-                    navigation_id: self.navigation_id,
-                },
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: response_id,
+            payload: RendererToShell::NavigationCommitted {
+                // The live document URL: an inline
+                // script may have pushState'd during
+                // load (ADR-0088), and the committed
+                // identity is where the document
+                // actually sits.
+                url: self.doc.url.clone(),
+                title: TaintedText::from_untrusted(self.doc.title.clone()),
+                epoch: new_epoch,
+                layout_epoch: self.layout_epoch,
+                navigation_id: self.navigation_id,
             },
-        )
-        .await;
+        };
+        let _ = self.write_reply(stream, envelope).await;
         self.push_frame_presented(stream).await;
         Some(new_epoch)
     }
@@ -1237,9 +1328,10 @@ impl RendererState {
         stream: &mut TcpStream,
         request: NavigationRequest,
     ) -> Option<DomEpoch> {
-        let (raw, post_body) = match request {
-            NavigationRequest::Get(href) => (href, None),
-            NavigationRequest::Post { action, body } => (action, Some(body)),
+        let (raw, post_body, is_form) = match request {
+            NavigationRequest::Get(href) => (href, None, false),
+            NavigationRequest::FormGet(href) => (href, None, true),
+            NavigationRequest::Post { action, body } => (action, Some(body), true),
         };
         // Resolve against the pre-push document URL
         // (ADR-0088): a handler pushState must not
@@ -1257,6 +1349,39 @@ impl RendererState {
             }
         }
         self.apply_pending_history();
+        // Fragment-only link click (ADR-0091): commit a
+        // same-document entry preserving state +
+        // state_origin and dispatch `hashchange` — no
+        // fetch, NavigationId unchanged, one DomEpoch
+        // advance for click + entry + handlers. A form
+        // submission never takes this path. An exact
+        // same-URL anchor is a no-entry commit; an
+        // over-cap fragment URL commits the click only
+        // (no entry, no event, no fetch of a URL the
+        // history caps refuse to record). No
+        // scroll-to-fragment in this slice (residual).
+        if post_body.is_none() && !is_form && fragment_only(&self.doc.url, &url) {
+            if url != self.doc.url && url.len() <= js_runtime::MAX_HISTORY_URL_BYTES {
+                self.nav_history.save_current_scroll(self.scroll_offset);
+                let entry = self.nav_history.current_entry();
+                let state = entry.state.clone();
+                let state_origin = entry.state_origin.clone();
+                let old_url = self.doc.url.clone();
+                self.nav_history.push_same_document(
+                    url.clone(),
+                    state,
+                    state_origin,
+                    self.scroll_offset,
+                );
+                self.doc.url = url.clone();
+                self.sync_js_history();
+                let _report = self.js.dispatch_hashchange(&mut self.doc, &old_url, &url);
+            }
+            let (new_epoch, _) = self.relayout_and_commit();
+            self.push_epoch_advanced(stream).await;
+            self.push_frame_presented(stream).await;
+            return Some(new_epoch);
+        }
         self.navigate_to(stream, &url, post_body, None, HistoryMode::Push)
             .await
     }
@@ -1294,21 +1419,18 @@ impl RendererState {
             self.nav_history.cursor(),
         );
         let (new_epoch, _) = self.relayout_and_commit();
-        let _ = write_frame(
-            stream,
-            &IpcEnvelope {
-                tab_id: self.tab_id,
-                request_id: response_id,
-                payload: RendererToShell::NavigationCommitted {
-                    url: "about:blank".to_string(),
-                    title: TaintedText::from_untrusted(self.doc.title.clone()),
-                    epoch: new_epoch,
-                    layout_epoch: self.layout_epoch,
-                    navigation_id: self.navigation_id,
-                },
+        let envelope = IpcEnvelope {
+            tab_id: self.tab_id,
+            request_id: response_id,
+            payload: RendererToShell::NavigationCommitted {
+                url: "about:blank".to_string(),
+                title: TaintedText::from_untrusted(self.doc.title.clone()),
+                epoch: new_epoch,
+                layout_epoch: self.layout_epoch,
+                navigation_id: self.navigation_id,
             },
-        )
-        .await;
+        };
+        let _ = self.write_reply(stream, envelope).await;
         self.push_frame_presented(stream).await;
         new_epoch
     }
@@ -1386,45 +1508,87 @@ impl RendererState {
     /// that), so a retry traverses the same target.
     /// Bounds, about:blank, and TOCTOU mismatches are
     /// no-ops and keep the committed reply below.
-    async fn send_navigation_failed_reply(
-        &self,
-        stream: &mut TcpStream,
-        response_id: Option<RequestId>,
-    ) {
-        if let Some(req_id) = response_id {
+    /// Emit a queued page-initiated traversal request
+    /// (ADR-0091), if any, bound to the current
+    /// navigation + epoch pair. Ordering contract
+    /// (Dot #129 P2): this push must reach the wire
+    /// BEFORE the RPC reply for the message that queued
+    /// it. The shell reader enqueues pushes and resolves
+    /// replies in wire order, so push-before-reply
+    /// guarantees the request is in the owner's queue
+    /// when the owner wakes on the reply and pumps —
+    /// reply-first let the pump observe `None` and the
+    /// request go stale on the next action.
+    async fn flush_pending_traversal<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) {
+        if let Some(direction) = self.js.take_pending_traversal() {
             let _ = write_frame(
                 stream,
                 &IpcEnvelope {
                     tab_id: self.tab_id,
-                    request_id: Some(req_id),
-                    payload: RendererToShell::NavigationFailed,
+                    request_id: None,
+                    payload: RendererToShell::PageHistoryTraversalRequested {
+                        direction,
+                        navigation_id: self.navigation_id,
+                        epoch: self.epoch,
+                        layout_epoch: self.layout_epoch,
+                    },
                 },
             )
             .await;
         }
     }
 
-    async fn send_navigation_committed_reply(
-        &self,
+    /// Write an RPC reply, flushing any queued
+    /// page-initiated traversal push first (see
+    /// `flush_pending_traversal`). Every reply site
+    /// goes through here so the ordering contract
+    /// cannot be bypassed by a new arm.
+    async fn write_reply<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        envelope: IpcEnvelope<RendererToShell>,
+    ) -> Result<(), ipc_proto::framing::FramingError> {
+        self.flush_pending_traversal(stream).await;
+        write_frame(stream, &envelope).await
+    }
+
+    async fn send_navigation_failed_reply(
+        &mut self,
         stream: &mut TcpStream,
         response_id: Option<RequestId>,
     ) {
         if let Some(req_id) = response_id {
-            let _ = write_frame(
-                stream,
-                &IpcEnvelope {
-                    tab_id: self.tab_id,
-                    request_id: Some(req_id),
-                    payload: RendererToShell::NavigationCommitted {
-                        url: self.doc.url.clone(),
-                        title: TaintedText::from_untrusted(self.doc.title.clone()),
-                        epoch: self.epoch,
-                        layout_epoch: self.layout_epoch,
-                        navigation_id: self.navigation_id,
+            let _ = self
+                .write_reply(
+                    stream,
+                    IpcEnvelope {
+                        tab_id: self.tab_id,
+                        request_id: Some(req_id),
+                        payload: RendererToShell::NavigationFailed,
                     },
+                )
+                .await;
+        }
+    }
+
+    async fn send_navigation_committed_reply(
+        &mut self,
+        stream: &mut TcpStream,
+        response_id: Option<RequestId>,
+    ) {
+        if let Some(req_id) = response_id {
+            let envelope = IpcEnvelope {
+                tab_id: self.tab_id,
+                request_id: Some(req_id),
+                payload: RendererToShell::NavigationCommitted {
+                    url: self.doc.url.clone(),
+                    title: TaintedText::from_untrusted(self.doc.title.clone()),
+                    epoch: self.epoch,
+                    layout_epoch: self.layout_epoch,
+                    navigation_id: self.navigation_id,
                 },
-            )
-            .await;
+            };
+            let _ = self.write_reply(stream, envelope).await;
         }
     }
 
@@ -1620,6 +1784,7 @@ impl RendererState {
         acc.dom_mutated = acc.dom_mutated || next.dom_mutated;
         if next.requested_navigation.is_some() {
             acc.requested_navigation = next.requested_navigation;
+            acc.requested_navigation_is_form = next.requested_navigation_is_form;
         }
         if next.requested_form_post.is_some() {
             acc.requested_form_post = next.requested_form_post;
@@ -2225,6 +2390,7 @@ impl RendererState {
             return;
         };
         if same_document {
+            let old_url = self.doc.url.clone();
             self.nav_history.save_current_scroll(self.scroll_offset);
             match direction {
                 HistoryDirection::Back => {
@@ -2237,30 +2403,36 @@ impl RendererState {
             self.doc.url = entry.url.clone();
             self.scroll_offset = entry.scroll;
             self.sync_js_history();
-            // Popstate handlers render the landed route and
-            // may push/replace once (JS budget); queued
-            // requests commit inside the relayout below,
+            // Popstate handlers render the landed route,
+            // then hashchange fires when the fragment
+            // changed (ADR-0091 ordering); one history
+            // mutation across both handlers is honoured
+            // (shared JS budget) and queued requests
+            // commit inside the relayout below,
             // re-validated like any other push.
-            let _report = self
-                .js
-                .dispatch_popstate(&mut self.doc, entry.state_for(&entry.url).as_deref());
+            let hashchange = (fragment_of(&old_url) != fragment_of(&entry.url))
+                .then(|| (old_url, entry.url.clone()));
+            let _report = self.js.dispatch_popstate(
+                &mut self.doc,
+                entry.state_for(&entry.url).as_deref(),
+                hashchange
+                    .as_ref()
+                    .map(|(old, new)| (old.as_str(), new.as_str())),
+            );
             let (new_epoch, _) = self.relayout_and_commit();
             if let Some(req_id) = response_id {
-                let _ = write_frame(
-                    stream,
-                    &IpcEnvelope {
-                        tab_id: self.tab_id,
-                        request_id: Some(req_id),
-                        payload: RendererToShell::NavigationCommitted {
-                            url: self.doc.url.clone(),
-                            title: TaintedText::from_untrusted(self.doc.title.clone()),
-                            epoch: new_epoch,
-                            layout_epoch: self.layout_epoch,
-                            navigation_id: self.navigation_id,
-                        },
+                let envelope = IpcEnvelope {
+                    tab_id: self.tab_id,
+                    request_id: Some(req_id),
+                    payload: RendererToShell::NavigationCommitted {
+                        url: self.doc.url.clone(),
+                        title: TaintedText::from_untrusted(self.doc.title.clone()),
+                        epoch: new_epoch,
+                        layout_epoch: self.layout_epoch,
+                        navigation_id: self.navigation_id,
                     },
-                )
-                .await;
+                };
+                let _ = self.write_reply(stream, envelope).await;
             }
             self.push_frame_presented(stream).await;
             return;
@@ -3728,15 +3900,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .is_none()
                 {
                     if let Some(req_id) = req_id {
-                        let _ = write_frame(
-                            &mut stream,
-                            &IpcEnvelope {
-                                tab_id,
-                                request_id: Some(req_id),
-                                payload: RendererToShell::NavigationFailed,
-                            },
-                        )
-                        .await;
+                        let _ = state
+                            .write_reply(
+                                &mut stream,
+                                IpcEnvelope {
+                                    tab_id,
+                                    request_id: Some(req_id),
+                                    payload: RendererToShell::NavigationFailed,
+                                },
+                            )
+                            .await;
                     }
                 }
             }
@@ -3755,22 +3928,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .is_some_and(|e| state.entry_is_same_document(e));
                 let url = entry.map(|e| e.url);
-                let _ = write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::HistoryTarget {
-                            direction,
-                            url,
-                            same_document,
-                            navigation_id: state.navigation_id,
-                            epoch: state.epoch,
-                            layout_epoch: state.layout_epoch,
+                let _ = state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::HistoryTarget {
+                                direction,
+                                url,
+                                same_document,
+                                navigation_id: state.navigation_id,
+                                epoch: state.epoch,
+                                layout_epoch: state.layout_epoch,
+                            },
                         },
-                    },
-                )
-                .await;
+                    )
+                    .await;
             }
             ShellToRenderer::GetSemanticTree {
                 viewport_only,
@@ -3796,49 +3970,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let form_post_bodies = state.form_post_bodies();
                 let form_post_field_lens = state.form_post_field_lens();
                 let link_destinations = state.link_destinations();
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::SemanticTree {
-                            observed: ObservedSnapshot {
-                                snapshot: snap,
-                                layout_epoch: state.layout_epoch,
-                                content_valid: true,
-                                readonly_nodes,
-                                form_actions,
-                                form_post_bodies,
-                                form_post_field_lens,
-                                link_destinations,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::SemanticTree {
+                                observed: ObservedSnapshot {
+                                    snapshot: snap,
+                                    layout_epoch: state.layout_epoch,
+                                    content_valid: true,
+                                    readonly_nodes,
+                                    form_actions,
+                                    form_post_bodies,
+                                    form_post_field_lens,
+                                    link_destinations,
+                                },
+                                navigation_id: state.navigation_id,
                             },
-                            navigation_id: state.navigation_id,
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::DiffSemanticTree {
                 since,
                 since_navigation,
             } => {
                 let diff = state.history.diff_since_observed(since, since_navigation);
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::SemanticDiff {
-                            diff,
-                            destination: ipc_proto::types::SnapshotEpochs {
-                                dom: state.epoch,
-                                layout: state.layout_epoch,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::SemanticDiff {
+                                diff,
+                                destination: ipc_proto::types::SnapshotEpochs {
+                                    dom: state.epoch,
+                                    layout: state.layout_epoch,
+                                },
+                                destination_navigation: state.navigation_id,
                             },
-                            destination_navigation: state.navigation_id,
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::CaptureViewport { include_som_boxes } => {
                 if let Some(frame) = state.rasterize_to_shm() {
@@ -3857,20 +4033,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Vec::new()
                     };
-                    write_frame(
-                        &mut stream,
-                        &IpcEnvelope {
-                            tab_id,
-                            request_id: req_id,
-                            payload: RendererToShell::ViewportCaptured {
-                                frame,
-                                epoch: state.epoch,
-                                layout_epoch: state.layout_epoch,
-                                som_boxes,
+                    state
+                        .write_reply(
+                            &mut stream,
+                            IpcEnvelope {
+                                tab_id,
+                                request_id: req_id,
+                                payload: RendererToShell::ViewportCaptured {
+                                    frame,
+                                    epoch: state.epoch,
+                                    layout_epoch: state.layout_epoch,
+                                    som_boxes,
+                                },
                             },
-                        },
-                    )
-                    .await?;
+                        )
+                        .await?;
                 }
             }
             ShellToRenderer::CaptureFramePng {
@@ -3889,15 +4066,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     viewport_height,
                     scale,
                 );
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::FramePngCapture(result),
-                    },
-                )
-                .await?;
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::FramePngCapture(result),
+                        },
+                    )
+                    .await?;
             }
             ShellToRenderer::WaitForNetworkIdle {
                 quiet_window_ms,
@@ -3905,18 +4083,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 let (timed_out, in_flight_requests) =
                     state.net.wait_for_idle(quiet_window_ms, timeout_ms).await;
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::NetworkIdleReached {
-                            timed_out,
-                            in_flight_requests,
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::NetworkIdleReached {
+                                timed_out,
+                                in_flight_requests,
+                            },
                         },
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
             }
             ShellToRenderer::PerformAction {
                 expected_epoch,
@@ -3936,15 +4115,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .await;
                 let outcome = result.as_ref().ok().map(|o| (o.new_epoch, o.navigation));
-                write_frame(
-                    &mut stream,
-                    &IpcEnvelope {
-                        tab_id,
-                        request_id: req_id,
-                        payload: RendererToShell::ActionResult(result),
-                    },
-                )
-                .await?;
+                state
+                    .write_reply(
+                        &mut stream,
+                        IpcEnvelope {
+                            tab_id,
+                            request_id: req_id,
+                            payload: RendererToShell::ActionResult(result),
+                        },
+                    )
+                    .await?;
                 if let Some((new_epoch, navigation)) = outcome {
                     // Scroll actions advance only the layout
                     // epoch; everything else also mutated
@@ -4138,6 +4318,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
+        // Page-initiated traversal (ADR-0091): reply
+        // sites already flushed the queued direction
+        // BEFORE their reply (Dot #129 P2 ordering);
+        // this drain is the fallback for arms with no
+        // reply (human input), emitting after the
+        // message's commit, bound to the navigation +
+        // epoch pair it was queued in. The shell owner
+        // pumps it through PeekHistory + policy; the
+        // renderer never moves the cursor for page JS.
+        state.flush_pending_traversal(&mut stream).await;
     }
 
     Ok(())
@@ -6636,6 +6826,212 @@ mod tests {
         ));
         state.apply_pending_history();
         assert_eq!(state.doc.url, "https://example.test/three");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[test]
+    fn fragment_only_matrix_fragment_variants() {
+        assert!(fragment_only(
+            "https://example.test/app",
+            "https://example.test/app#sec"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#one",
+            "https://example.test/app#two"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#one",
+            "https://example.test/app"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app?x=1#one",
+            "https://example.test/app?x=1#"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://example.test/other#sec"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app?x=1",
+            "https://example.test/app?x=2#sec"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://other.test/app#sec"
+        ));
+        // Dot #129 P2: identical URL, no fragment on
+        // either side, is an ordinary link (fetch),
+        // never a fragment no-op. Same hash and
+        // clear-hash stay fragment navigations.
+        assert!(!fragment_only(
+            "https://example.test/app",
+            "https://example.test/app"
+        ));
+        assert!(!fragment_only(
+            "https://example.test/app?x=1",
+            "https://example.test/app?x=1"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#sec",
+            "https://example.test/app#sec"
+        ));
+        assert!(fragment_only(
+            "https://example.test/app#",
+            "https://example.test/app"
+        ));
+        assert!(!fragment_only("about:blank", "about:blank#sec"));
+        assert_eq!(
+            fragment_of("https://example.test/app#"),
+            Some(String::new())
+        );
+        assert_eq!(fragment_of("https://example.test/app"), None);
+    }
+
+    #[tokio::test]
+    async fn renderer_fragment_entry_preserves_state_and_dispatches_hashchange() {
+        let (mut state, _stream, shm_dir) =
+            state_with_html("fragment_apply", "<h1 id=\"status\">start</h1>").await;
+        state
+            .nav_history
+            .push("https://example.test/app".to_string());
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "history.pushState({route: 'kept'}, '', '/route');                 window.addEventListener('hashchange', function(e) {                   document.getElementById('status').setText(                     'hash:' + e.oldURL + '>' + e.newURL + ':' + history.state.route);                 });",
+            )
+            .expect("push + listener script");
+        state.relayout_and_commit();
+        assert_eq!(state.doc.url, "https://example.test/route");
+        let epoch_before = state.epoch;
+        let navigation_before = state.navigation_id;
+        let length_before = state.nav_history.len();
+        state
+            .js
+            .eval_script(&mut state.doc, "location.hash = 'sec';")
+            .expect("hash set script");
+        state.relayout_and_commit();
+        assert_eq!(state.doc.url, "https://example.test/route#sec");
+        assert_eq!(state.nav_history.len(), length_before + 1);
+        assert_eq!(
+            state.nav_history.current_entry().state.as_deref(),
+            Some("{\"route\":\"kept\"}"),
+            "fragment entry preserves state"
+        );
+        assert_eq!(
+            state
+                .nav_history
+                .current_entry()
+                .state_for("https://example.test/route#sec")
+                .as_deref(),
+            Some("{\"route\":\"kept\"}"),
+            "fragment entry preserves state owner origin"
+        );
+        let status = state.doc.get_element_by_id("status").expect("status node");
+        assert_eq!(
+            state.doc.inner_text(status),
+            "hash:https://example.test/route>https://example.test/route#sec:kept"
+        );
+        assert_eq!(state.epoch.0, epoch_before.0 + 1, "one DomEpoch advance");
+        assert_eq!(state.navigation_id, navigation_before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn traversal_push_precedes_reply_on_wire() {
+        // Dot #129 P2 regression: the traversal push
+        // must be on the wire BEFORE the RPC reply for
+        // the message that queued it, deterministically
+        // (duplex stream, no scheduling involved), so
+        // the shell reader enqueues it before resolving
+        // the reply the owner pumps on.
+        let (mut state, _stream, shm_dir) =
+            state_with_html("traversal_order", "<html><body><p>x</p></body></html>").await;
+        state
+            .js
+            .eval_script(&mut state.doc, "history.back()")
+            .expect("queue back");
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        state
+            .write_reply(
+                &mut writer,
+                IpcEnvelope {
+                    tab_id: TabId(1),
+                    request_id: Some(RequestId(7)),
+                    payload: RendererToShell::NavigationFailed,
+                },
+            )
+            .await
+            .expect("write reply");
+        let first: IpcEnvelope<RendererToShell> =
+            read_frame(&mut reader).await.expect("first frame");
+        assert_eq!(first.request_id, None, "push first, no request id");
+        assert!(
+            matches!(
+                first.payload,
+                RendererToShell::PageHistoryTraversalRequested {
+                    direction: HistoryDirection::Back,
+                    ..
+                }
+            ),
+            "first frame is the traversal push: {:?}",
+            first.payload
+        );
+        let second: IpcEnvelope<RendererToShell> =
+            read_frame(&mut reader).await.expect("second frame");
+        assert_eq!(second.request_id, Some(RequestId(7)));
+        assert!(matches!(second.payload, RendererToShell::NavigationFailed));
+        let _ = std::fs::remove_dir_all(shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_hashchange_settle_loop_caps_ping_pong() {
+        let (mut state, _stream, shm_dir) =
+            state_with_html("fragment_settle", "<h1 id=\"status\">start</h1>").await;
+        state
+            .nav_history
+            .push("https://example.test/app".to_string());
+        state.doc.url = "https://example.test/app".to_string();
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        // Every hashchange flips the fragment: the settle
+        // loop must stop after 4 rounds, drop the excess,
+        // and resync the mirror to the committed entry.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "var flips = 0;                 window.addEventListener('hashchange', function(e) {                   flips += 1;                   document.getElementById('status').setText('flips:' + flips);                   location.hash = (location.hash === '#a') ? 'b' : 'a';                 });                 location.hash = 'a';",
+            )
+            .expect("ping-pong script");
+        let length_before = state.nav_history.len();
+        state.relayout_and_commit();
+        let status = state.doc.get_element_by_id("status").expect("status node");
+        assert_eq!(
+            state.doc.inner_text(status),
+            "flips:4",
+            "exactly 4 settle rounds dispatch hashchange"
+        );
+        assert_eq!(
+            state.nav_history.len(),
+            length_before + 4,
+            "initial set + 3 handler sets commit; the 4th handler set is excess"
+        );
+        assert_eq!(state.doc.url, "https://example.test/app#b");
+        // Mirror resynced: a fresh hash set reads the
+        // committed fragment, not the dropped excess.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "document.getElementById('status').setText(location.href);",
+            )
+            .expect("mirror read");
+        assert_eq!(state.doc.inner_text(status), "https://example.test/app#b");
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

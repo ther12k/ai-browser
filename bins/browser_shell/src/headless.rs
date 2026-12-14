@@ -361,6 +361,12 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
 
     let result = async {
         client.navigate(&mut policy, &url).await?;
+        // Page-initiated traversal queued by an inline
+        // script during load (ADR-0091) pumps through
+        // policy before the capture; cross-document or
+        // confirmation-required requests drop silently
+        // (headless denies modals anyway).
+        let _ = client.pump_page_history_traversals(&mut policy).await?;
         let snap = client.snapshot(false).await?;
         let frame = client
             .capture_frame_png(

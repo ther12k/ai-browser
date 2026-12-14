@@ -14,7 +14,7 @@
 //! actually written to the wire after the dispatcher returns `Ok` — a denied
 //! or user-rejected action therefore never reaches the renderer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -141,6 +141,34 @@ pub(crate) fn invalidate_observed(
     );
 }
 
+/// One queued page-initiated traversal request
+/// (ADR-0091), intercepted by the reader loop from
+/// `PageHistoryTraversalRequested`. Direction +
+/// binding only — the renderer never sends a URL or
+/// state for a page request; the pump peeks and
+/// policy-gates the actual target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageTraversalRequest {
+    pub direction: HistoryDirection,
+    pub navigation_id: NavigationId,
+    pub epoch: DomEpoch,
+    pub layout_epoch: LayoutPaintEpoch,
+}
+
+/// Cap on queued page traversal requests awaiting a
+/// pump (ADR-0091): the JS side holds a single pending
+/// slot per commit, so a deeper queue means requests
+/// arrived faster than the owner pumps — excess is
+/// dropped, never accumulated.
+pub const MAX_PAGE_TRAVERSAL_QUEUE: usize = 4;
+
+/// Chain cap (ADR-0091): at most this many consecutive
+/// page-initiated traversals are honoured without an
+/// intervening agent/human action, so a popstate
+/// handler calling `history.back()` / `forward()` in a
+/// ping-pong cannot walk the history unboundedly.
+pub const MAX_PAGE_TRAVERSAL_CHAIN: usize = 4;
+
 /// Concrete `SubagentTabHandle` speaking IPC to one sandboxed `tab_renderer`.
 pub struct GatedTabClient {
     tab_id: TabId,
@@ -162,6 +190,18 @@ pub struct GatedTabClient {
     /// of registering a waiter that can never be resolved (Task 07 gap:
     /// a dead renderer previously left pending RPCs hanging).
     disconnected: Arc<AtomicBool>,
+    /// Page-initiated traversal requests intercepted by
+    /// the reader loop (ADR-0091), capped at
+    /// `MAX_PAGE_TRAVERSAL_QUEUE`. Drained only by
+    /// `pump_page_history_traversals` — never forwarded
+    /// to `push_tx`, so an owner that does not pump
+    /// (GUI residual, ADR-0091) simply drops them.
+    page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>>,
+    /// Consecutive honoured page traversals since the
+    /// last agent/human action (ADR-0091 chain cap).
+    /// Reset by every agent navigate/action/traversal
+    /// and every human input send.
+    page_traversal_chain: Arc<StdMutex<usize>>,
     /// Bound on awaiting a single RPC response. On expiry the waiter is
     /// removed from `pending` (no leak) and the caller gets a timeout
     /// error; the client stays usable — a timeout is not a disconnect.
@@ -236,10 +276,13 @@ impl GatedTabClient {
         let (snapshot_tx, snapshot_rx) = watch::channel(placeholder_snapshot(tab_id));
 
         let disconnected = Arc::new(AtomicBool::new(false));
+        let page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>> =
+            Arc::new(StdMutex::new(VecDeque::new()));
         let reader_pending = Arc::clone(&pending);
         let reader_snapshot_tx = snapshot_tx.clone();
         let reader_push_tx = push_tx.clone();
         let reader_disconnected = Arc::clone(&disconnected);
+        let reader_page_traversals = Arc::clone(&page_traversals);
         tokio::spawn(async move {
             reader_loop(
                 read_half,
@@ -247,6 +290,7 @@ impl GatedTabClient {
                 reader_snapshot_tx,
                 reader_push_tx,
                 reader_disconnected,
+                reader_page_traversals,
             )
             .await;
         });
@@ -261,6 +305,8 @@ impl GatedTabClient {
             modal_tx,
             shm_dir: None,
             disconnected,
+            page_traversals,
+            page_traversal_chain: Arc::new(StdMutex::new(0)),
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
     }
@@ -280,6 +326,16 @@ impl GatedTabClient {
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
         self.rpc_timeout = timeout;
         self
+    }
+
+    /// An agent/human action intervenes (ADR-0091):
+    /// the consecutive page-traversal chain resets, so
+    /// the next page request starts a fresh chain.
+    fn reset_page_traversal_chain(&self) {
+        *self
+            .page_traversal_chain
+            .lock()
+            .expect("page traversal chain lock") = 0;
     }
 
     /// True once the background reader has exited (EOF / framing /
@@ -471,6 +527,7 @@ impl GatedTabClient {
         y: f32,
         button: MouseButton,
     ) -> Result<(), String> {
+        self.reset_page_traversal_chain();
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
@@ -497,6 +554,7 @@ impl GatedTabClient {
         key: impl Into<String>,
         modifiers: u8,
     ) -> Result<(), String> {
+        self.reset_page_traversal_chain();
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
@@ -527,6 +585,7 @@ impl GatedTabClient {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<(), String> {
+        self.reset_page_traversal_chain();
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
@@ -647,6 +706,7 @@ impl GatedTabClient {
         policy: &mut PolicyEngine,
         direction: HistoryDirection,
     ) -> Result<ObservationEnvelope, String> {
+        self.reset_page_traversal_chain();
         let (target, same_document, peek_navigation, peek_epochs) =
             self.peek_history(direction).await?;
         let envelope = self.snapshot(false).await?;
@@ -693,6 +753,137 @@ impl GatedTabClient {
         self.gated_traverse(policy, HistoryDirection::Forward).await
     }
 
+    /// Pump queued page-initiated traversal requests
+    /// (ADR-0091: JS `history.back()` / `forward()`)
+    /// through the existing gated traversal. Each
+    /// request is honoured only when ALL of these
+    /// hold, and silently dropped otherwise (no fetch,
+    /// no modal, no error to the page):
+    /// - the chain cap is not reached (max
+    ///   `MAX_PAGE_TRAVERSAL_CHAIN` consecutive page
+    ///   traversals without an intervening agent/human
+    ///   action);
+    /// - its navigation/epoch binding still matches a
+    ///   fresh envelope (stale requests drop);
+    /// - the peeked entry is same-document
+    ///   (cross-document, cross-origin, `about:blank`,
+    ///   and history-bound targets drop);
+    /// - policy auto-allows the exact peeked target
+    ///   under `page_go_back` / `page_go_forward`
+    ///   (`RequireConfirmation` denies for page JS;
+    ///   blocked/restricted hard-deny as usual).
+    ///
+    /// Returns the fresh envelope after the last
+    /// honoured traversal, or `None` when nothing
+    /// moved. Owners call this after each action,
+    /// before observing (corpus step loop, subagent
+    /// action loop, headless navigate).
+    pub async fn pump_page_history_traversals(
+        &self,
+        policy: &mut PolicyEngine,
+    ) -> Result<Option<ObservationEnvelope>, String> {
+        let mut latest: Option<ObservationEnvelope> = None;
+        loop {
+            let request = {
+                let mut queue = self
+                    .page_traversals
+                    .lock()
+                    .expect("page traversal queue lock");
+                queue.pop_front()
+            };
+            let Some(request) = request else {
+                break;
+            };
+            if *self
+                .page_traversal_chain
+                .lock()
+                .expect("page traversal chain lock")
+                >= MAX_PAGE_TRAVERSAL_CHAIN
+            {
+                // Ping-pong cap: drop this and everything
+                // queued behind it.
+                self.page_traversals
+                    .lock()
+                    .expect("page traversal queue lock")
+                    .clear();
+                break;
+            }
+            let envelope = self.snapshot(false).await?;
+            if envelope.navigation_id != request.navigation_id
+                || envelope.epochs().dom != request.epoch
+                || envelope.epochs().layout != request.layout_epoch
+            {
+                continue;
+            }
+            let (target, same_document, peek_navigation, peek_epochs) =
+                self.peek_history(request.direction).await?;
+            if peek_navigation != envelope.navigation_id
+                || peek_epochs != envelope.epochs()
+                || !same_document
+            {
+                continue;
+            }
+            let (action_kind, payload) = match request.direction {
+                HistoryDirection::Back => (
+                    "page_go_back",
+                    ShellToRenderer::GoBack {
+                        expected_target: target.clone(),
+                        expected_same_document: same_document,
+                        gate: policy.navigation_gate(Some(&envelope.url)),
+                    },
+                ),
+                HistoryDirection::Forward => (
+                    "page_go_forward",
+                    ShellToRenderer::GoForward {
+                        expected_target: target.clone(),
+                        expected_same_document: same_document,
+                        gate: policy.navigation_gate(Some(&envelope.url)),
+                    },
+                ),
+            };
+            let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
+            let pending_msg_for_hook = Arc::clone(&pending_msg);
+            let live_rx = self.snapshot_rx.clone();
+            if dispatch::dispatch_page_history(
+                policy,
+                action_kind,
+                target,
+                payload,
+                &live_rx,
+                move |msg| {
+                    *pending_msg_for_hook.lock().expect("pending msg lock") = Some(msg);
+                },
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let Some(msg) = pending_msg.lock().expect("pending msg lock").take() else {
+                continue;
+            };
+            match self.send_request(msg).await? {
+                RendererToShell::NavigationCommitted { .. } => {
+                    *self
+                        .page_traversal_chain
+                        .lock()
+                        .expect("page traversal chain lock") += 1;
+                    latest = Some(self.snapshot(false).await?);
+                }
+                // Same-document traversal never fetches, so
+                // a failure reply means the renderer
+                // refused (TOCTOU guard): drop, do not
+                // count it against the chain.
+                RendererToShell::NavigationFailed => continue,
+                other => {
+                    return Err(format!(
+                        "unexpected IPC response to page history traversal: {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(latest)
+    }
+
     /// Re-fetch the current document, policy-gated on
     /// its URL. `bypass_cache` is accepted for API
     /// compatibility; the renderer holds no cache, so
@@ -702,6 +893,7 @@ impl GatedTabClient {
         policy: &mut PolicyEngine,
         bypass_cache: bool,
     ) -> Result<ObservationEnvelope, String> {
+        self.reset_page_traversal_chain();
         let envelope = self.snapshot(false).await?;
         let target = envelope.url.clone();
         // Dot #107 loop1 P1: bind the IPC to the exact
@@ -780,6 +972,7 @@ async fn reader_loop(
     snapshot_tx: watch::Sender<ObservedSnapshot>,
     push_tx: Option<mpsc::Sender<RendererToShell>>,
     disconnected: Arc<AtomicBool>,
+    page_traversals: Arc<StdMutex<VecDeque<PageTraversalRequest>>>,
 ) {
     loop {
         let envelope: IpcEnvelope<RendererToShell> = match read_frame(&mut read_half).await {
@@ -853,6 +1046,31 @@ async fn reader_loop(
                 let _ = tx.send(msg);
                 continue;
             }
+        }
+
+        // Page-initiated traversal (ADR-0091): intercept
+        // into the capped internal queue for the owner
+        // to pump through policy — never only `push_tx`,
+        // so corpus/subagent/headless owners that pass
+        // no push channel still honour it, and a GUI
+        // owner that does not pump drops it safely.
+        if let RendererToShell::PageHistoryTraversalRequested {
+            direction,
+            navigation_id,
+            epoch,
+            layout_epoch,
+        } = msg
+        {
+            let mut queue = page_traversals.lock().expect("page traversal queue lock");
+            if queue.len() < MAX_PAGE_TRAVERSAL_QUEUE {
+                queue.push_back(PageTraversalRequest {
+                    direction,
+                    navigation_id,
+                    epoch,
+                    layout_epoch,
+                });
+            }
+            continue;
         }
 
         // Unsolicited push event: forward to browser_shell if it subscribed.
@@ -1027,6 +1245,7 @@ impl SubagentTabHandle for GatedTabClient {
         policy: &mut PolicyEngine,
         url: &str,
     ) -> Result<ObservationEnvelope, String> {
+        self.reset_page_traversal_chain();
         // Capture the dispatcher-approved message; it is only written to the
         // wire after dispatch returns Ok (denied/rejected => never sent).
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
@@ -1075,12 +1294,20 @@ impl SubagentTabHandle for GatedTabClient {
         GatedTabClient::reload(self, policy, false).await
     }
 
+    async fn pump_page_history_traversals(
+        &self,
+        policy: &mut PolicyEngine,
+    ) -> Result<Option<ObservationEnvelope>, String> {
+        GatedTabClient::pump_page_history_traversals(self, policy).await
+    }
+
     async fn execute_gated_action(
         &self,
         policy: &mut PolicyEngine,
         expected: SnapshotEpochs,
         action: AgentAction,
     ) -> Result<ObservationEnvelope, String> {
+        self.reset_page_traversal_chain();
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();

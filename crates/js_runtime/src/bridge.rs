@@ -113,14 +113,30 @@ pub(crate) struct HostBridge {
     pub(crate) pending_history: RefCell<Vec<crate::HistoryPushRequest>>,
     /// `window.addEventListener` registrations
     /// (registration id, event type, callback); only
-    /// `popstate` is dispatched. Counted in
-    /// `listener_count` under the same cap.
+    /// `popstate` and `hashchange` are dispatched
+    /// (ADR-0088/0091). Counted in `listener_count`
+    /// under the same cap, deduplicated by callback
+    /// identity per event type (PR #127).
     pub(crate) window_listeners: RefCell<Vec<(u64, String, JsObject)>>,
     /// `window.onpopstate` handler slot.
     pub(crate) window_onpopstate: RefCell<Option<JsObject>>,
+    /// `window.onhashchange` handler slot (ADR-0091).
+    pub(crate) window_onhashchange: RefCell<Option<JsObject>>,
     /// Remaining history mutations honoured inside the
-    /// current popstate dispatch (`None` outside one).
-    pub(crate) popstate_budget: Cell<Option<usize>>,
+    /// current history-event dispatch (`None` outside
+    /// one). Shared across the `popstate` and
+    /// `hashchange` handlers of one traversal
+    /// (ADR-0091): one mutation total, so the two
+    /// handlers cannot chain entries unboundedly.
+    pub(crate) history_event_budget: Cell<Option<usize>>,
+    /// Queued page-initiated traversal direction
+    /// (`history.back()` / `forward()`, ADR-0091):
+    /// a single pending slot, direction only — no URL
+    /// or state. Repeats while one is pending are
+    /// no-ops. The host drains it after the commit
+    /// and the shell policy-gates the actual target;
+    /// JS never moves the cursor synchronously.
+    pub(crate) pending_traversal: Cell<Option<ipc_proto::messages::HistoryDirection>>,
     /// Intrinsic `JSON` object + `stringify`/`parse`,
     /// captured before page script can overwrite the
     /// global (the `proxy_ctor` pattern).
@@ -196,7 +212,9 @@ mod tests {
             pending_history: RefCell::new(Vec::new()),
             window_listeners: RefCell::new(Vec::new()),
             window_onpopstate: RefCell::new(None),
-            popstate_budget: Cell::new(None),
+            window_onhashchange: RefCell::new(None),
+            history_event_budget: Cell::new(None),
+            pending_traversal: Cell::new(None),
             json_object: RefCell::new(None),
             json_stringify: RefCell::new(None),
             json_parse: RefCell::new(None),

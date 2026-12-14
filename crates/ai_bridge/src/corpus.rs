@@ -2888,6 +2888,25 @@ async fn execute_fixture(
     if let Err(reason) = verify_snapshot_viewport(&initial_snapshot, task) {
         return FixtureScorecard::failed(name, steps_total, format!("{name}: {reason}"));
     }
+    // Page-initiated traversal queued by an inline
+    // script during the start navigation (ADR-0091)
+    // pumps through policy before the initial frame,
+    // like any other owner drain point.
+    let initial_snapshot = match client.pump_page_history_traversals(policy).await {
+        Ok(Some(pumped)) => pumped,
+        Ok(None) => initial_snapshot,
+        Err(_) => {
+            debug_log("initial page traversal pump failed");
+            return FixtureScorecard::failed(
+                name,
+                steps_total,
+                format!("{name}: initial page traversal pump failed"),
+            );
+        }
+    };
+    if let Err(reason) = verify_snapshot_viewport(&initial_snapshot, task) {
+        return FixtureScorecard::failed(name, steps_total, format!("{name}: {reason}"));
+    }
     let epoch_start = initial_snapshot.epoch.0;
     let initial_frame = match client
         .capture_verified_frame_png(
@@ -2924,6 +2943,20 @@ async fn execute_fixture(
             &mut actions,
         )
         .await;
+        // Drain page-initiated traversals the step
+        // queued (ADR-0091: JS back/forward) after the
+        // action and before the next observe, through
+        // the same policy gate. A pump transport failure
+        // fails the step; a dropped request (cross-
+        // document, confirmation-required, stale, chain
+        // cap) is the designed silent outcome.
+        let outcome = match outcome {
+            Ok(()) => match client.pump_page_history_traversals(policy).await {
+                Ok(_) => Ok(()),
+                Err(_) => Err("page traversal pump failed".to_string()),
+            },
+            Err(reason) => Err(reason),
+        };
         match outcome {
             Ok(()) => steps_passed += 1,
             Err(reason) => {

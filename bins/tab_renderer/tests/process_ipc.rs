@@ -8922,3 +8922,685 @@ async fn click_enter_and_post_navigation_failure_error_explicitly_document_prese
     server.abort();
     let _ = std::fs::remove_dir_all(&shm_dir);
 }
+
+/// Tier 3 helper (ADR-0091): loopback server recording
+/// every request path, serving `page` for all paths.
+async fn serve_counting_page(
+    listener: TcpListener,
+    page: String,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let page = page.clone();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().expect("seen lock").push(path);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    page.len(),
+                    page
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    })
+}
+
+/// Tier 3 (ADR-0091): fragment navigation (location.hash
+/// setter + anchor click) and JS history.back/forward
+/// end to end — same-document entries, popstate THEN
+/// hashchange, state preserved, zero server hits after
+/// the initial fetch, no modal.
+#[tokio::test]
+async fn hashchange_js_back_forward_same_document_no_fetch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let page = "<!DOCTYPE html><html><head><title>Hash SPA</title></head><body>\
+        <h1 id=\"status\">Route one</h1>\
+        <button id=\"push\" style=\"display:block;width:220px;height:36px\">Open route two</button>\
+        <button id=\"hash\" style=\"display:block;width:220px;height:36px\">Set hash section</button>\
+        <a href=\"#anchor\" style=\"display:block;width:220px;height:36px\">Hash anchor link</a>\
+        <button id=\"jsback\" style=\"display:block;width:220px;height:36px\">JS back button</button>\
+        <button id=\"jsforward\" style=\"display:block;width:220px;height:36px\">JS forward button</button>\
+        <script>\
+        var status = document.getElementById('status');\
+        var log = '';\
+        document.getElementById('push').addEventListener('click', function() {\
+          history.pushState({route: 'two', secret: 'HASH-STATE-SECRET'}, '', '/route-two');\
+          status.setText('Route two');\
+        });\
+        document.getElementById('hash').addEventListener('click', function() {\
+          location.hash = 'sec';\
+        });\
+        document.getElementById('jsback').addEventListener('click', function() {\
+          history.back();\
+        });\
+        document.getElementById('jsforward').addEventListener('click', function() {\
+          history.forward();\
+        });\
+        window.addEventListener('popstate', function(e) {\
+          log += 'pop:' + (e.state ? e.state.route : 'one') + '|';\
+          status.setText(log);\
+        });\
+        window.addEventListener('hashchange', function(e) {\
+          log += 'hash:' + location.hash + ':' + (history.state ? history.state.route : 'null') + '|';\
+          status.setText(log);\
+        });\
+        </script></body></html>"
+        .to_string();
+    let server = serve_counting_page(listener, page, Arc::clone(&seen)).await;
+    let (mut child, client, mut push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("hashchange_js_back").await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let responder = {
+        let prompts = Arc::clone(&prompts);
+        tokio::spawn(async move {
+            while let Some(prompt) = modal_rx.recv().await {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                let _ = prompt.responder.send(true);
+            }
+        })
+    };
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let status_is = |snap: &ipc_proto::types::ObservationEnvelope, text: &str| {
+        snap.nodes.iter().any(|n| n.name.as_untrusted_str() == text)
+    };
+    let hits = |seen: &Arc<std::sync::Mutex<Vec<String>>>| seen.lock().expect("seen lock").clone();
+    let click = |snap: ipc_proto::types::ObservationEnvelope,
+                 client: GatedTabClient,
+                 mut policy: PolicyEngine,
+                 name: &'static str| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot"))
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click");
+        (snap, client, policy)
+    };
+
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .expect("navigate app");
+    assert_eq!(hits(&seen), vec!["/app".to_string()]);
+    let (snap, client, policy) = click(snap, client, policy, "Open route two").await;
+    assert!(snap.url.ends_with("/route-two"), "pushed: {}", snap.url);
+
+    // location.hash setter: fragment entry + hashchange,
+    // state preserved, no fetch, NavigationId unchanged.
+    let navigation_before = snap.navigation_id;
+    let (snap, client, policy) = click(snap, client, policy, "Set hash section").await;
+    assert!(
+        snap.url.ends_with("/route-two#sec"),
+        "hash url: {}",
+        snap.url
+    );
+    assert_eq!(snap.navigation_id, navigation_before);
+    assert!(
+        status_is(&snap, "hash:#sec:two|"),
+        "hashchange fired with preserved state: {:?}",
+        snap.nodes
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "hash set must not fetch"
+    );
+
+    // Anchor click to a fragment: intercepted, no fetch.
+    let (snap, client, policy) = click(snap, client, policy, "Hash anchor link").await;
+    assert!(
+        snap.url.ends_with("/route-two#anchor"),
+        "anchor url: {}",
+        snap.url
+    );
+    assert_eq!(snap.navigation_id, navigation_before);
+    assert!(
+        status_is(&snap, "hash:#sec:two|hash:#anchor:two|"),
+        "anchor hashchange: {:?}",
+        snap.nodes
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "anchor must not fetch"
+    );
+
+    // JS back(): async — the action snapshot still shows
+    // #anchor; the owner pump traverses through the gate
+    // to #sec, popstate THEN hashchange, no fetch.
+    let (snap, client, mut policy) = click(snap, client, policy, "JS back button").await;
+    assert!(
+        snap.url.ends_with("/route-two#anchor"),
+        "back() is async, no sync move: {}",
+        snap.url
+    );
+    let snap = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("pump page back")
+        .expect("page back honoured same-document");
+    assert!(
+        snap.url.ends_with("/route-two#sec"),
+        "pumped back: {}",
+        snap.url
+    );
+    assert!(
+        status_is(
+            &snap,
+            "hash:#sec:two|hash:#anchor:two|pop:two|hash:#sec:two|"
+        ),
+        "popstate then hashchange: {:?}",
+        snap.nodes
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "JS back must not fetch"
+    );
+
+    // JS forward() returns to #anchor the same way.
+    let (snap, client, mut policy) = click(snap, client, policy, "JS forward button").await;
+    assert!(snap.url.ends_with("/route-two#sec"));
+    let snap = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("pump page forward")
+        .expect("page forward honoured same-document");
+    assert!(
+        snap.url.ends_with("/route-two#anchor"),
+        "pumped forward: {}",
+        snap.url
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string()],
+        "JS forward must not fetch"
+    );
+
+    // Agent traversal over the same entries still works
+    // and also fetches nothing.
+    let snap = client.go_back(&mut policy).await.expect("agent back");
+    assert!(snap.url.ends_with("/route-two#sec"));
+    let snap = client.go_forward(&mut policy).await.expect("agent forward");
+    assert!(snap.url.ends_with("/route-two#anchor"));
+    assert_eq!(hits(&seen), vec!["/app".to_string()]);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0, "no modal ever fired");
+    assert!(
+        !format!("{:?}", snap.nodes).contains("HASH-STATE-SECRET"),
+        "history state must never ride the snapshot"
+    );
+    while let Ok(msg) = push_rx.try_recv() {
+        assert!(
+            !format!("{msg:?}").contains("HASH-STATE-SECRET"),
+            "history state must never ride IPC pushes"
+        );
+    }
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (ADR-0091): page-initiated traversal to a
+/// cross-document / about:blank / restricted target is
+/// silently dropped — no fetch, no modal, document and
+/// cursor unchanged — while agent traversal over the
+/// same entries still works.
+#[tokio::test]
+async fn js_back_cross_document_restricted_and_blank_dropped_no_modal() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let page = "<!DOCTYPE html><html><head><title>Drop SPA</title></head><body>\
+        <h1 id=\"status\">Drop page</h1>\
+        <button id=\"push\" style=\"display:block;width:220px;height:36px\">Push route</button>\
+        <button id=\"jsback\" style=\"display:block;width:220px;height:36px\">JS back button</button>\
+        <script>\
+        document.getElementById('push').addEventListener('click', function() {\
+          history.pushState({route: 'pushed'}, '', '/pushed');\
+          document.getElementById('status').setText('Pushed route');\
+        });\
+        document.getElementById('jsback').addEventListener('click', function() {\
+          history.back();\
+        });\
+        </script></body></html>"
+        .to_string();
+    let server = serve_counting_page(listener, page, Arc::clone(&seen)).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("js_back_dropped").await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let responder = {
+        let prompts = Arc::clone(&prompts);
+        tokio::spawn(async move {
+            while let Some(prompt) = modal_rx.recv().await {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                let _ = prompt.responder.send(true);
+            }
+        })
+    };
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let hits = |seen: &Arc<std::sync::Mutex<Vec<String>>>| seen.lock().expect("seen lock").clone();
+    let click = |snap: ipc_proto::types::ObservationEnvelope,
+                 client: GatedTabClient,
+                 mut policy: PolicyEngine,
+                 name: &'static str| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot"))
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click");
+        (snap, client, policy)
+    };
+
+    // about:blank target: JS back from the first fetched
+    // document drops (peeked entry is not same-document).
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/one"))
+        .await
+        .expect("navigate one");
+    let (snap, client, mut policy) = click(snap, client, policy, "JS back button").await;
+    assert!(snap.url.ends_with("/one"));
+    let pumped = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("pump blank-target back");
+    assert!(pumped.is_none(), "about:blank page back must drop");
+    assert_eq!(hits(&seen), vec!["/one".to_string()]);
+
+    // Restricted policy: even a same-document target
+    // hard-denies under a restricted session naming a
+    // different origin; the pump drops it, no modal.
+    let (snap, client, policy) = click(snap, client, policy, "Push route").await;
+    assert!(snap.url.ends_with("/pushed"));
+    let (snap, client, policy) = click(snap, client, policy, "JS back button").await;
+    assert!(snap.url.ends_with("/pushed"));
+    let restricted_session = SessionPolicy {
+        restricted_origin: Some("https://restricted.test".to_string()),
+        ..SessionPolicy::default()
+    };
+    let mut restricted_policy = PolicyEngine::new(restricted_session);
+    let pumped = client
+        .pump_page_history_traversals(&mut restricted_policy)
+        .await
+        .expect("pump restricted back");
+    assert!(pumped.is_none(), "restricted page back must drop");
+    assert_eq!(
+        hits(&seen),
+        vec!["/one".to_string()],
+        "restricted drop fetches nothing"
+    );
+    let mut policy = policy;
+
+    // Cross-document target: leave to a fetched document,
+    // then JS back would land on the SPA entry of the
+    // previous document — dropped, no fetch.
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/two"))
+        .await
+        .expect("navigate two");
+    assert_eq!(hits(&seen), vec!["/one".to_string(), "/two".to_string()]);
+    let (snap, client, mut policy) = click(snap, client, policy, "JS back button").await;
+    assert!(snap.url.ends_with("/two"));
+    let pumped = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("pump cross-document back");
+    assert!(pumped.is_none(), "cross-document page back must drop");
+    assert_eq!(
+        hits(&seen),
+        vec!["/one".to_string(), "/two".to_string()],
+        "cross-document drop fetches nothing"
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 0, "no modal ever fired");
+
+    // Agent back over the same entry still traverses
+    // (and re-fetches, cross-document).
+    let snap = client.go_back(&mut policy).await.expect("agent back");
+    assert!(
+        snap.url.ends_with("/pushed"),
+        "agent back lands: {}",
+        snap.url
+    );
+    assert_eq!(
+        hits(&seen),
+        vec![
+            "/one".to_string(),
+            "/two".to_string(),
+            "/pushed".to_string()
+        ]
+    );
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (ADR-0091): a popstate handler ping-ponging
+/// history.back()/forward() is capped at exactly 4
+/// consecutive page traversals; the excess request is
+/// dropped and the document stays put afterwards.
+#[tokio::test]
+async fn js_back_forward_ping_pong_capped_at_four() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let page = "<!DOCTYPE html><html><head><title>Ping Pong</title></head><body>\
+        <h1 id=\"status\">flips:0</h1>\
+        <button id=\"hasha\" style=\"display:block;width:220px;height:36px\">Set hash a</button>\
+        <button id=\"hashb\" style=\"display:block;width:220px;height:36px\">Set hash b</button>\
+        <button id=\"arm\" style=\"display:block;width:220px;height:36px\">Arm ping pong</button>\
+        <script>\
+        var armed = false; var flips = 0;\
+        document.getElementById('hasha').addEventListener('click', function() {\
+          location.hash = 'a';\
+        });\
+        document.getElementById('hashb').addEventListener('click', function() {\
+          location.hash = 'b';\
+        });\
+        document.getElementById('arm').addEventListener('click', function() {\
+          armed = true; history.back();\
+        });\
+        window.addEventListener('popstate', function(e) {\
+          if (!armed) { return; }\
+          flips += 1;\
+          document.getElementById('status').setText('flips:' + flips);\
+          if (location.hash === '#a') { history.forward(); } else { history.back(); }\
+        });\
+        </script></body></html>"
+        .to_string();
+    let server = serve_counting_page(listener, page, Arc::clone(&seen)).await;
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("js_ping_pong").await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let responder = {
+        let prompts = Arc::clone(&prompts);
+        tokio::spawn(async move {
+            while let Some(prompt) = modal_rx.recv().await {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                let _ = prompt.responder.send(true);
+            }
+        })
+    };
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let click = |snap: ipc_proto::types::ObservationEnvelope,
+                 client: GatedTabClient,
+                 mut policy: PolicyEngine,
+                 name: &'static str| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot"))
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click");
+        (snap, client, policy)
+    };
+
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .expect("navigate app");
+    let (snap, client, policy) = click(snap, client, policy, "Set hash a").await;
+    assert!(snap.url.ends_with("/app#a"), "hash a: {}", snap.url);
+    let (snap, client, policy) = click(snap, client, policy, "Set hash b").await;
+    assert!(snap.url.ends_with("/app#b"), "hash b: {}", snap.url);
+    let (snap, client, mut policy) = click(snap, client, policy, "Arm ping pong").await;
+    assert!(snap.url.ends_with("/app#b"), "arm is async: {}", snap.url);
+    // Pump: back #a (1), forward #b (2), back #a (3),
+    // forward #b (4); the handler's next back() hits the
+    // chain cap and drops.
+    let snap = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("pump ping pong")
+        .expect("ping pong traversals honoured up to the cap");
+    assert!(snap.url.ends_with("/app#b"), "capped at #b: {}", snap.url);
+    assert!(
+        snap.nodes
+            .iter()
+            .any(|n| n.name.as_untrusted_str() == "flips:4"),
+        "exactly 4 page traversals: {:?}",
+        snap.nodes
+    );
+    // Queue cleared by the cap: a second pump moves
+    // nothing.
+    let pumped = client
+        .pump_page_history_traversals(&mut policy)
+        .await
+        .expect("second pump");
+    assert!(pumped.is_none(), "excess ping-pong request dropped");
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec!["/app".to_string()],
+        "ping pong fetches nothing"
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 0, "no modal ever fired");
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
+
+/// Tier 3 (ADR-0091, Dot #129 P2): fragment-link
+/// matrix end to end — an ordinary link to the exact
+/// current URL (no fragment either side) still
+/// fetches; same-hash and clear-hash clicks are
+/// fragment navigations with no fetch; a form GET to
+/// the current path still fetches even with a
+/// fragment live.
+#[tokio::test]
+async fn fragment_link_matrix_ordinary_same_clear_and_form_get() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let page = "<!DOCTYPE html><html><head><title>Fragment matrix</title></head><body>\
+        <h1 id=\"status\">Ready</h1>\
+        <a href=\"/app\" style=\"display:block;width:220px;height:36px\">Same URL link</a>\
+        <button id=\"hash\" style=\"display:block;width:220px;height:36px\">Set hash section</button>\
+        <a href=\"#sec\" style=\"display:block;width:220px;height:36px\">Same hash link</a>\
+        <a href=\"/app\" style=\"display:block;width:220px;height:36px\">Clear hash link</a>\
+        <form action=\"/app\" method=\"get\">\
+        <input type=\"submit\" value=\"Form get submit\" style=\"display:block;width:220px;height:36px\">\
+        </form>\
+        <script>\
+        var status = document.getElementById('status');\
+        var log = '';\
+        document.getElementById('hash').addEventListener('click', function() {\
+          location.hash = 'sec';\
+        });\
+        window.addEventListener('hashchange', function() {\
+          log += 'hash:' + location.hash + '|';\
+          status.setText(log);\
+        });\
+        </script></body></html>"
+        .to_string();
+    let server = serve_counting_page(listener, page, Arc::clone(&seen)).await;
+    let (mut child, client, mut _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("fragment_link_matrix").await;
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let responder = {
+        let prompts = Arc::clone(&prompts);
+        tokio::spawn(async move {
+            while let Some(prompt) = modal_rx.recv().await {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                let _ = prompt.responder.send(true);
+            }
+        })
+    };
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let status_is = |snap: &ipc_proto::types::ObservationEnvelope, text: &str| {
+        snap.nodes.iter().any(|n| n.name.as_untrusted_str() == text)
+    };
+    let hits = |seen: &Arc<std::sync::Mutex<Vec<String>>>| seen.lock().expect("seen lock").clone();
+    let click = |snap: ipc_proto::types::ObservationEnvelope,
+                 client: GatedTabClient,
+                 mut policy: PolicyEngine,
+                 name: &'static str| async move {
+        let target = snap
+            .nodes
+            .iter()
+            .find(|n| n.name.as_untrusted_str() == name)
+            .unwrap_or_else(|| panic!("node {name:?} in snapshot"))
+            .id;
+        let snap = client
+            .execute_gated_action(
+                &mut policy,
+                snap.epochs(),
+                AgentAction::Click {
+                    node_id: target,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("click");
+        (snap, client, policy)
+    };
+
+    let snap = client
+        .navigate(&mut policy, &format!("{origin}/app"))
+        .await
+        .expect("navigate app");
+    assert_eq!(hits(&seen), vec!["/app".to_string()]);
+
+    // Ordinary link to the exact current URL, no
+    // fragment either side: normal fetch (Dot #129 P2).
+    let (snap, client, policy) = click(snap, client, policy, "Same URL link").await;
+    assert!(snap.url.ends_with("/app"), "same url: {}", snap.url);
+    assert!(
+        status_is(&snap, "Ready"),
+        "fresh document: {:?}",
+        snap.nodes
+    );
+    assert_eq!(
+        hits(&seen),
+        vec!["/app".to_string(), "/app".to_string()],
+        "ordinary same-URL link fetches"
+    );
+
+    // Set hash, then same-hash link: no fetch, no
+    // second hashchange.
+    let (snap, client, policy) = click(snap, client, policy, "Set hash section").await;
+    assert!(snap.url.ends_with("/app#sec"), "hash url: {}", snap.url);
+    assert!(
+        status_is(&snap, "hash:#sec|"),
+        "hashchange: {:?}",
+        snap.nodes
+    );
+    let (snap, client, policy) = click(snap, client, policy, "Same hash link").await;
+    assert!(
+        snap.url.ends_with("/app#sec"),
+        "same hash url: {}",
+        snap.url
+    );
+    assert!(
+        status_is(&snap, "hash:#sec|"),
+        "same-hash click fires no hashchange: {:?}",
+        snap.nodes
+    );
+    assert_eq!(hits(&seen).len(), 2, "same-hash link fetches nothing");
+
+    // Clear-hash link: fragment entry + hashchange,
+    // no fetch.
+    let (snap, client, policy) = click(snap, client, policy, "Clear hash link").await;
+    assert!(snap.url.ends_with("/app"), "cleared url: {}", snap.url);
+    assert!(
+        status_is(&snap, "hash:#sec|hash:|"),
+        "clear hashchange: {:?}",
+        snap.nodes
+    );
+    assert_eq!(hits(&seen).len(), 2, "clear-hash link fetches nothing");
+
+    // Form GET to the current path with a fragment
+    // live: still a server round-trip, fresh document.
+    let (snap, client, policy) = click(snap, client, policy, "Set hash section").await;
+    assert!(snap.url.ends_with("/app#sec"), "hash again: {}", snap.url);
+    let (snap, client, _policy) = click(snap, client, policy, "Form get submit").await;
+    assert!(snap.url.contains("/app"), "form url: {}", snap.url);
+    assert!(
+        status_is(&snap, "Ready"),
+        "form GET loaded a fresh document: {:?}",
+        snap.nodes
+    );
+    assert_eq!(hits(&seen).len(), 3, "form GET fetches exactly once");
+    // Exactly one modal: the agent form-submit
+    // confirmation (pre-existing policy); fragment
+    // links never prompt.
+    assert_eq!(prompts.load(Ordering::SeqCst), 1, "only form-submit modal");
+
+    shutdown_renderer(&client, &mut child).await;
+    drop(client);
+    responder.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&shm_dir);
+}
