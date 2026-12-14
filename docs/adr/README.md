@@ -130,7 +130,10 @@ owner-side custody / P0 proof-matrix slice, and
 [0096](0096-renderer-os-sandbox-s1.md) — partial renderer OS hardening
 and synthetic network placement (#136 remains open), and
 [0097](0097-ipc-fuzzing-resource-limits.md) — IPC fuzzing, admission,
-and resource limits (#137). The next free number is 0098.
+and resource limits (#137), and
+[0098](0098-prompt-injection-authority-separation.md) —
+prompt-injection authority separation (#138). The next free
+number is 0099.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 
