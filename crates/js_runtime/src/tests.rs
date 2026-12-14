@@ -5104,6 +5104,41 @@ fn history_state_is_a_clone_and_location_is_read_only() {
 }
 
 #[test]
+fn popstate_duplicate_registration_preserves_order_and_capacity() {
+    let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.set_history_snapshot("https://example.test/two", None, 3, 2);
+    js.eval_script(
+        &mut doc,
+        "var calls = '';\
+         function first() { calls += 'a'; }\
+         function second() { calls += 'b'; }\
+         window.addEventListener('popstate', first);\
+         addEventListener('popstate', first);\
+         window.addEventListener('popstate', second);\
+         window.addEventListener('another-event', first);",
+    )
+    .expect("register listeners");
+    assert_eq!(js.bridge.listener_count.get(), 3);
+
+    js.dispatch_popstate(&mut doc, None);
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('out').setText(calls);\
+         removeEventListener('popstate', first);",
+    )
+    .expect("record calls and remove first listener");
+    let out = doc.get_element_by_id("out").expect("out node");
+    assert_eq!(doc.inner_text(out), "ab");
+    assert_eq!(js.bridge.listener_count.get(), 2);
+
+    js.dispatch_popstate(&mut doc, None);
+    js.eval_script(&mut doc, "document.getElementById('out').setText(calls);")
+        .expect("record calls after removal");
+    assert_eq!(doc.inner_text(out), "abb");
+}
+
+#[test]
 fn popstate_dispatch_state_clone_and_single_mutation_budget() {
     let mut doc = doc_with("<html><body><div id=\"out\">x</div></body></html>");
     let mut js = JsRuntime::new(100_000);
