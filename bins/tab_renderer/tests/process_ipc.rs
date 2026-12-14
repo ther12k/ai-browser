@@ -8872,6 +8872,16 @@ async fn click_enter_and_post_navigation_failure_error_explicitly_document_prese
         err.starts_with("navigation failed:"),
         "explicit navigation failure: {err}"
     );
+    // ADR-0089: an unchanged document cannot prove the
+    // server did not process the submission, so the
+    // caller-visible error must state unknown completion
+    // and forbid automatic retry (double-submit risk).
+    assert!(
+        err.contains("completion is unknown")
+            && err.contains("may already have succeeded on the server")
+            && err.contains("do not retry automatically"),
+        "ambiguous submission must warn against auto-retry: {err}"
+    );
     let snap = client.snapshot(false).await.expect("snapshot after POST");
     assert!(
         snap.url.ends_with("/home"),

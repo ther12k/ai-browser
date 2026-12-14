@@ -1107,11 +1107,18 @@ impl SubagentTabHandle for GatedTabClient {
                 // navigation did not commit. Surface an
                 // explicit failure — never a success
                 // snapshot of the old document, which
-                // reads as a silent no-op click. No URL
-                // or page-derived text in the message.
+                // reads as a silent no-op click. Completion
+                // is unknown: a submission may already have
+                // been processed server-side even though the
+                // document is unchanged, so automatic retry
+                // could double-submit. No URL or
+                // page-derived text in the message.
                 Ok(outcome) if outcome.navigation == NavigationOutcome::Failed => Err(
                     "navigation failed: the action executed but its destination \
-                     could not be fetched; document unchanged, re-observe before retrying"
+                     could not be fetched; completion is unknown and a submission \
+                     may already have succeeded on the server even though the \
+                     document is unchanged; do not retry automatically — verify \
+                     the outcome and re-observe before any retry"
                         .to_string(),
                 ),
                 Ok(_outcome) => self.snapshot(true).await,
