@@ -119,9 +119,11 @@ slice, 0088 by the SPA history pushState/popstate
 slice, 0089 by the explicit navigation-failure
 outcome slice, 0090 by the accessible-name parity +
 Space activation slice, 0091 by the hashchange +
-JS history.back/forward slice, and
+JS history.back/forward slice,
 [0092](0092-gui-pump-scroll-to-fragment.md) by the GUI history pump +
-instant scroll-to-fragment slice. The next free number is 0093.
+instant scroll-to-fragment slice, and
+[0093](0093-human-approver-audit-marking.md) by the human approver audit
+slice. The next free number is 0094.
 (Medium round C bugfixes carry CHANGELOG only,
 per Gemini Neon High review 2026-12-12: no ADR per bugfix.)
 

@@ -346,6 +346,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
             let _ = prompt.responder.send(false);
         }
     });
+    // Headless modal responses keep the default non-human Harness attribution.
     let client = GatedTabClient::new(stream, TabId(1), modal_tx, None).with_shm_dir(shm_dir);
 
     let mut session = SessionPolicy::default();

@@ -2725,6 +2725,7 @@ async fn run_fixture_steps(
             let _ = prompt.responder.send(approve);
         }
     }));
+    // Corpus modal responses keep the default non-human Harness attribution.
     let client = GatedTabClient::new(stream, TabId(1), modal_tx, None)
         .with_shm_dir(shm_dir.clone())
         .with_rpc_timeout(Duration::from_secs(5));

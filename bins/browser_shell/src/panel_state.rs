@@ -1,3 +1,4 @@
+use ai_bridge::audit::HumanInputContext;
 use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::policy::RiskReason;
 use ai_bridge::subagent::{HandoffState, SubagentArtifact, SubagentProgressEvent, SubagentStatus};
@@ -96,6 +97,17 @@ impl TabSidePanelState {
 
     pub fn attach_handoff_channel(&mut self, tx: watch::Sender<HandoffState>) {
         self.handoff_tx = Some(tx);
+    }
+
+    /// Audit context for viewport input received in this phase:
+    /// takeover only while a handoff is actually in effect;
+    /// Idle/Finished browsing is ordinary GUI input (P2-02).
+    pub fn human_input_context(&self) -> HumanInputContext {
+        if matches!(self.phase, PanelPhase::UserTakenOver { .. }) {
+            HumanInputContext::Takeover
+        } else {
+            HumanInputContext::Gui
+        }
     }
 
     pub fn allows_human_viewport_input(&self) -> bool {
@@ -310,8 +322,15 @@ impl TabSidePanelState {
                 current_step,
                 pending_modal,
             } => {
+                // Stale approval: drop the responder without a
+                // vote. Sending false would audit as a human
+                // rejection the user never made (Dot #159 P2-01);
+                // channel-closed audits ChannelUnavailable/Denied.
+                let stale_approval = approved && pending_modal.epoch_invalidated;
                 let final_vote = approved && !pending_modal.epoch_invalidated;
-                let _ = pending_modal.prompt.responder.send(final_vote);
+                if !stale_approval {
+                    let _ = pending_modal.prompt.responder.send(final_vote);
+                }
 
                 self.push_card(
                     if final_vote {
@@ -319,7 +338,9 @@ impl TabSidePanelState {
                     } else {
                         CardBadge::Error
                     },
-                    if final_vote {
+                    if stale_approval {
+                        "Approval stale — action not sent"
+                    } else if final_vote {
                         "Action approved"
                     } else {
                         "Action rejected"
@@ -466,6 +487,7 @@ mod tests {
             status: SubagentStatus::Succeeded,
         });
         assert!(is_finished_succeeded(&panel));
+        assert_eq!(panel.human_input_context(), HumanInputContext::Gui);
         assert!(panel.allows_human_viewport_input());
         assert!(!panel.shows_agent_control_ring());
     }
@@ -482,7 +504,9 @@ mod tests {
         });
         assert!(is_running(&panel));
 
+        assert_eq!(panel.human_input_context(), HumanInputContext::Gui);
         panel.handle_ui_action(PanelUiAction::TakeOver);
+        assert_eq!(panel.human_input_context(), HumanInputContext::Takeover);
         assert_eq!(*rx.borrow(), HandoffState::UserTakenOver);
         assert!(matches!(panel.phase, PanelPhase::UserTakenOver { .. }));
         assert!(panel.allows_human_viewport_input());
@@ -516,12 +540,13 @@ mod tests {
         };
         assert!(pending_modal.epoch_invalidated);
 
-        // UI-level TOCTOU guard: approval of a stale modal must be rejected.
+        // UI-level TOCTOU guard: stale approval sends no vote
+        // at all (channel closes), never a false human rejection.
         panel.handle_ui_action(PanelUiAction::ApproveModal);
         assert_eq!(
             modal_rx.try_recv(),
-            Ok(false),
-            "stale modal approval must resolve to false"
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+            "stale modal approval must drop the responder"
         );
         assert!(is_running(&panel));
     }

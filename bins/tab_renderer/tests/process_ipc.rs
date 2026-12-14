@@ -9747,3 +9747,94 @@ async fn human_click_snapshot_barrier_orders_page_history_pump() {
     server.abort();
     std::fs::remove_dir_all(shm_dir).unwrap();
 }
+
+#[tokio::test]
+async fn audit_orders_human_takeover_before_agent_auto_allowed_click() {
+    use ai_bridge::audit::{ApprovalSource, AuditOutcome, AuditRecord, HumanInputContext};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let page = "<!doctype html><html><body><button style='width:120px;height:40px'>Continue</button></body></html>";
+    let server = tokio::spawn(serve_test_page(listener, page.to_string()));
+    let (mut child, client, _push_rx, mut modal_rx, shm_dir) =
+        spawn_renderer_with_push("approval_audit").await;
+    let mut session = SessionPolicy::default();
+    session.allowed_origins.insert(origin.clone());
+    let mut policy = PolicyEngine::new(session);
+    let initial = client
+        .navigate(&mut policy, &format!("{origin}/"))
+        .await
+        .unwrap();
+    let button = initial
+        .nodes
+        .iter()
+        .find(|node| node.role == SemanticRole::Button)
+        .unwrap();
+    client
+        .send_human_click_as(
+            HumanInputContext::Takeover,
+            button.bounds.x + button.bounds.width * 0.5,
+            button.bounds.y + button.bounds.height * 0.5,
+            MouseButton::Left,
+        )
+        .await
+        .unwrap();
+    // Ordinary GUI input (no handoff) audits HumanGuiInput.
+    client.send_human_key("x", 0).await.unwrap();
+    // The snapshot RPC is an ordered barrier after fire-and-forget input.
+    let live = client.snapshot(false).await.unwrap();
+    let button = live
+        .nodes
+        .iter()
+        .find(|node| node.role == SemanticRole::Button)
+        .unwrap();
+    tokio::select! {
+        result = client.execute_gated_action(
+            &mut policy,
+            live.epochs(),
+            AgentAction::Click {
+                node_id: button.id,
+                button: MouseButton::Left,
+            },
+        ) => { result.unwrap(); }
+        _ = modal_rx.recv() => panic!("agent click must auto-allow without a modal"),
+    }
+    assert!(matches!(
+        modal_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let records = client.audit_log().records();
+    assert_eq!(
+        records,
+        [
+            AuditRecord {
+                seq: 1,
+                source: ApprovalSource::AgentAutoAllow,
+                outcome: AuditOutcome::AutoAllowed,
+                action_kind: "navigate"
+            },
+            AuditRecord {
+                seq: 2,
+                source: ApprovalSource::HumanTakeover,
+                outcome: AuditOutcome::HumanInput,
+                action_kind: "human_click"
+            },
+            AuditRecord {
+                seq: 3,
+                source: ApprovalSource::HumanGuiInput,
+                outcome: AuditOutcome::HumanInput,
+                action_kind: "human_key"
+            },
+            AuditRecord {
+                seq: 4,
+                source: ApprovalSource::AgentAutoAllow,
+                outcome: AuditOutcome::AutoAllowed,
+                action_kind: "click"
+            },
+        ]
+    );
+    assert_eq!(policy.audit_log().records(), records);
+    shutdown_renderer(&client, &mut child).await;
+    server.abort();
+    std::fs::remove_dir_all(shm_dir).unwrap();
+}

@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod audit;
 pub mod corpus;
 pub mod dispatch;
 pub mod framing;
