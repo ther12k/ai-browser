@@ -17,6 +17,9 @@ members = [
 edition = "2021"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+# Workspace crates are not published to crates.io; this also makes
+# cargo-deny treat path dependencies as private (deny.toml, #140).
+publish = false
 
 [workspace.dependencies]
 ipc_proto = { path = "crates/ipc_proto" }
@@ -31,7 +34,7 @@ ai_bridge = { path = "crates/ai_bridge" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
 thiserror = "2"
 png = "0.17"

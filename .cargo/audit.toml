@@ -1,0 +1,12 @@
+[advisories]
+ignore = [
+    # paste 1.0.15: unmaintained build-time proc macro via boa_string and metal.
+    # Owner: repository maintainers. Reviewed: 2026-12-14. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on Boa or metal upgrades; remove when paste leaves the graph or the advisory is resolved.
+    "RUSTSEC-2024-0436",
+
+    # ttf-parser 0.25.1: unmaintained font dependency via fontdue and ab_glyph.
+    # Owner: repository maintainers. Reviewed: 2026-12-14. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on fontdue, ab_glyph, or egui upgrades; remove when ttf-parser leaves the graph or the advisory is resolved.
+    "RUSTSEC-2026-0192",
+]
