@@ -4,7 +4,10 @@ use ipc_proto::types::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::policy::{ApprovalRequest, PolicyDecision, PolicyEngine, PolicyViolation};
+use crate::audit::{ApprovalSource, AuditOutcome};
+use crate::policy::{
+    agent_action_kind, ApprovalRequest, PolicyDecision, PolicyEngine, PolicyViolation,
+};
 
 pub struct ModalPrompt {
     pub request: ApprovalRequest,
@@ -19,6 +22,66 @@ pub enum DispatchError {
     UserRejected,
     #[error("shell confirmation UI channel closed")]
     UiUnavailable,
+}
+
+#[derive(Clone, Copy)]
+enum DecisionStage {
+    BeforeModal,
+    AfterApproval,
+    NoModal,
+}
+
+// A successful recheck after confirmation is not a separate auto-approval.
+fn audit_decision(
+    policy: &PolicyEngine,
+    decision: &PolicyDecision,
+    kind: &'static str,
+    stage: DecisionStage,
+) {
+    match decision {
+        PolicyDecision::AutoAllow if !matches!(stage, DecisionStage::AfterApproval) => {
+            policy.record_audit(
+                ApprovalSource::AgentAutoAllow,
+                AuditOutcome::AutoAllowed,
+                kind,
+            );
+        }
+        PolicyDecision::HardDeny(_) => {
+            policy.record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+        }
+        PolicyDecision::RequireConfirmation(_) if !matches!(stage, DecisionStage::BeforeModal) => {
+            policy.record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+        }
+        _ => {}
+    }
+}
+
+async fn confirm(
+    policy: &PolicyEngine,
+    modal_tx: &mpsc::Sender<ModalPrompt>,
+    request: ApprovalRequest,
+    kind: &'static str,
+) -> Result<(), DispatchError> {
+    let (tx, rx) = oneshot::channel();
+    let decision = if modal_tx
+        .send(ModalPrompt {
+            request,
+            responder: tx,
+        })
+        .await
+        .is_ok()
+    {
+        rx.await.ok()
+    } else {
+        None
+    };
+    let (outcome, result) = match decision {
+        Some(true) => (AuditOutcome::Approved, Ok(())),
+        Some(false) => (AuditOutcome::Rejected, Err(DispatchError::UserRejected)),
+        None => (AuditOutcome::Denied, Err(DispatchError::UiUnavailable)),
+    };
+    policy.record_confirmation(outcome, kind);
+    result
 }
 
 /// Evaluates an `AgentAction` against a live `watch::Receiver<SemanticSnapshot>` so any
@@ -36,6 +99,8 @@ pub async fn dispatch_gated_action(
         let snap = latest_snapshot_rx.borrow();
         policy.evaluate_action(expected_epoch, &action, &snap)
     };
+    let kind = agent_action_kind(&action);
+    audit_decision(policy, &initial_decision, kind, DecisionStage::BeforeModal);
 
     match initial_decision {
         PolicyDecision::AutoAllow => {
@@ -55,19 +120,7 @@ pub async fn dispatch_gated_action(
         PolicyDecision::HardDeny(violation) => Err(DispatchError::Denied(violation)),
         PolicyDecision::RequireConfirmation(req) => {
             let approval_key = req.approval_key.clone();
-            let (tx, rx) = oneshot::channel();
-            modal_tx
-                .send(ModalPrompt {
-                    request: req,
-                    responder: tx,
-                })
-                .await
-                .map_err(|_| DispatchError::UiUnavailable)?;
-
-            let approved = rx.await.map_err(|_| DispatchError::UiUnavailable)?;
-            if !approved {
-                return Err(DispatchError::UserRejected);
-            }
+            confirm(policy, modal_tx, req, approval_key.action_kind).await?;
 
             // Re-borrow the live snapshot AFTER user confirmation to defeat TOCTOU swaps.
             policy.record_user_approval(approval_key);
@@ -75,6 +128,7 @@ pub async fn dispatch_gated_action(
                 let live_snap = latest_snapshot_rx.borrow();
                 policy.evaluate_action(expected_epoch, &action, &live_snap)
             };
+            audit_decision(policy, &live_decision, kind, DecisionStage::AfterApproval);
 
             match live_decision {
                 PolicyDecision::AutoAllow => {
@@ -111,6 +165,8 @@ pub async fn dispatch_gated_action_epochs(
         let observed = latest_snapshot_rx.borrow();
         policy.evaluate_action_epochs(expected, &action, &observed)
     };
+    let kind = agent_action_kind(&action);
+    audit_decision(policy, &initial_decision, kind, DecisionStage::BeforeModal);
 
     match initial_decision {
         PolicyDecision::AutoAllow => {
@@ -125,25 +181,14 @@ pub async fn dispatch_gated_action_epochs(
         PolicyDecision::HardDeny(violation) => Err(DispatchError::Denied(violation)),
         PolicyDecision::RequireConfirmation(req) => {
             let approval_key = req.approval_key.clone();
-            let (tx, rx) = oneshot::channel();
-            modal_tx
-                .send(ModalPrompt {
-                    request: req,
-                    responder: tx,
-                })
-                .await
-                .map_err(|_| DispatchError::UiUnavailable)?;
-
-            let approved = rx.await.map_err(|_| DispatchError::UiUnavailable)?;
-            if !approved {
-                return Err(DispatchError::UserRejected);
-            }
+            confirm(policy, modal_tx, req, approval_key.action_kind).await?;
 
             policy.record_user_approval(approval_key);
             let live_decision = {
                 let observed = latest_snapshot_rx.borrow();
                 policy.evaluate_action_epochs(expected, &action, &observed)
             };
+            audit_decision(policy, &live_decision, kind, DecisionStage::AfterApproval);
 
             match live_decision {
                 PolicyDecision::AutoAllow => {
@@ -177,6 +222,7 @@ pub fn dispatch_gated_capture_epochs(
         let observed = latest_snapshot_rx.borrow();
         policy.evaluate_capture_epochs(expected, &observed, viewport_width, viewport_height, scale)
     };
+    audit_decision(policy, &decision, "capture", DecisionStage::NoModal);
     match decision {
         PolicyDecision::AutoAllow => {
             ipc_send(ShellToRenderer::CaptureFramePng {
@@ -205,6 +251,8 @@ pub async fn dispatch_gated_navigate(
         let observed = latest_snapshot_rx.borrow();
         policy.evaluate_navigate(&url, Some(&observed.snapshot))
     };
+    let kind = "navigate";
+    audit_decision(policy, &initial_decision, kind, DecisionStage::BeforeModal);
 
     match initial_decision {
         PolicyDecision::AutoAllow => {
@@ -217,25 +265,14 @@ pub async fn dispatch_gated_navigate(
         PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
         PolicyDecision::RequireConfirmation(req) => {
             let approval_key = req.approval_key.clone();
-            let (tx, rx) = oneshot::channel();
-            modal_tx
-                .send(ModalPrompt {
-                    request: req,
-                    responder: tx,
-                })
-                .await
-                .map_err(|_| DispatchError::UiUnavailable)?;
-
-            let approved = rx.await.map_err(|_| DispatchError::UiUnavailable)?;
-            if !approved {
-                return Err(DispatchError::UserRejected);
-            }
+            confirm(policy, modal_tx, req, kind).await?;
 
             policy.record_user_approval(approval_key);
             let live_decision = {
                 let observed = latest_snapshot_rx.borrow();
                 policy.evaluate_navigate(&url, Some(&observed.snapshot))
             };
+            audit_decision(policy, &live_decision, kind, DecisionStage::AfterApproval);
             match live_decision {
                 PolicyDecision::AutoAllow => {
                     ipc_send(ShellToRenderer::Navigate {
@@ -275,6 +312,12 @@ pub async fn dispatch_gated_history(
         let observed = latest_snapshot_rx.borrow();
         policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
     };
+    audit_decision(
+        policy,
+        &initial_decision,
+        action_kind,
+        DecisionStage::BeforeModal,
+    );
     match initial_decision {
         PolicyDecision::AutoAllow => {
             ipc_send(message);
@@ -283,23 +326,18 @@ pub async fn dispatch_gated_history(
         PolicyDecision::HardDeny(v) => Err(DispatchError::Denied(v)),
         PolicyDecision::RequireConfirmation(req) => {
             let approval_key = req.approval_key.clone();
-            let (tx, rx) = oneshot::channel();
-            modal_tx
-                .send(ModalPrompt {
-                    request: req,
-                    responder: tx,
-                })
-                .await
-                .map_err(|_| DispatchError::UiUnavailable)?;
-            let approved = rx.await.map_err(|_| DispatchError::UiUnavailable)?;
-            if !approved {
-                return Err(DispatchError::UserRejected);
-            }
+            confirm(policy, modal_tx, req, action_kind).await?;
             policy.record_user_approval(approval_key);
             let live_decision = {
                 let observed = latest_snapshot_rx.borrow();
                 policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
             };
+            audit_decision(
+                policy,
+                &live_decision,
+                action_kind,
+                DecisionStage::AfterApproval,
+            );
             match live_decision {
                 PolicyDecision::AutoAllow => {
                     ipc_send(message);
@@ -337,6 +375,7 @@ pub fn dispatch_page_history(
         let observed = latest_snapshot_rx.borrow();
         policy.evaluate_history_traversal(action_kind, target.as_deref(), &observed)
     };
+    audit_decision(policy, &decision, action_kind, DecisionStage::NoModal);
     match decision {
         PolicyDecision::AutoAllow => {
             ipc_send(message);
@@ -371,6 +410,7 @@ pub fn dispatch_gated_capture(
             scale,
         )
     };
+    audit_decision(policy, &decision, "capture", DecisionStage::NoModal);
     match decision {
         PolicyDecision::AutoAllow => {
             ipc_send(ShellToRenderer::CaptureFramePng {
@@ -393,6 +433,7 @@ pub fn dispatch_gated_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{AuditRecord, ConfirmationApprover};
     use crate::policy::SessionPolicy;
     use crate::tab_client::invalidate_observed;
     use ipc_proto::messages::MouseButton;
@@ -448,6 +489,168 @@ mod tests {
         }
     }
 
+    fn click() -> AgentAction {
+        AgentAction::Click {
+            node_id: AgentNodeId(1),
+            button: MouseButton::Left,
+        }
+    }
+
+    #[tokio::test]
+    async fn click_auto_allow_and_hard_deny_are_attributed_to_policy() {
+        let mut snapshot = observed(5);
+        snapshot.snapshot.nodes[0].visibility = VisibilityState::Visible;
+        snapshot.snapshot.nodes[0].occluded_by = None;
+        let expected = snapshot.epochs();
+        let (_snap_tx, snap_rx) = watch::channel(snapshot);
+        let (modal_tx, mut modal_rx) = mpsc::channel(1);
+        let mut policy = PolicyEngine::new(SessionPolicy::default());
+        let mut sent = None;
+        dispatch_gated_action_epochs(&mut policy, expected, click(), &snap_rx, &modal_tx, |msg| {
+            sent = Some(msg)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(sent, Some(ShellToRenderer::PerformAction { .. })));
+        let stale = SnapshotEpochs {
+            dom: DomEpoch(0),
+            ..expected
+        };
+        assert!(matches!(
+            dispatch_gated_action_epochs(
+                &mut policy,
+                stale,
+                click(),
+                &snap_rx,
+                &modal_tx,
+                |_| panic!("denied click dispatched")
+            )
+            .await,
+            Err(DispatchError::Denied(
+                PolicyViolation::StaleSnapshotEpoch { .. }
+            ))
+        ));
+        assert!(matches!(
+            modal_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            policy.audit_log().records(),
+            [
+                AuditRecord {
+                    seq: 1,
+                    source: ApprovalSource::AgentAutoAllow,
+                    outcome: AuditOutcome::AutoAllowed,
+                    action_kind: "click"
+                },
+                AuditRecord {
+                    seq: 2,
+                    source: ApprovalSource::PolicyHardDeny,
+                    outcome: AuditOutcome::Denied,
+                    action_kind: "click"
+                },
+            ]
+        );
+    }
+
+    async fn check_modal_attribution(
+        approver: Option<ConfirmationApprover>,
+        answer: Option<bool>,
+        source: ApprovalSource,
+        outcome: AuditOutcome,
+    ) {
+        let snapshot = observed(5);
+        let expected = snapshot.epochs();
+        let (_snap_tx, snap_rx) = watch::channel(snapshot);
+        let (modal_tx, mut modal_rx) = mpsc::channel::<ModalPrompt>(1);
+        let mut policy = PolicyEngine::new(SessionPolicy::default());
+        let audit = policy.audit_log();
+        if let Some(approver) = approver {
+            policy.set_audit_context(audit.clone(), approver);
+        }
+        let mut sent = None;
+        let (result, ()) = tokio::join!(
+            async {
+                let modal_tx = modal_tx;
+                dispatch_gated_action_epochs(
+                    &mut policy,
+                    expected,
+                    click(),
+                    &snap_rx,
+                    &modal_tx,
+                    |msg| sent = Some(msg),
+                )
+                .await
+            },
+            async {
+                let prompt = modal_rx.recv().await.expect("confirmation modal");
+                assert!(audit.is_empty());
+                if let Some(answer) = answer {
+                    prompt.responder.send(answer).unwrap();
+                }
+            }
+        );
+        match answer {
+            Some(true) => assert!(result.is_ok()),
+            Some(false) => assert!(matches!(result, Err(DispatchError::UserRejected))),
+            None => assert!(matches!(result, Err(DispatchError::UiUnavailable))),
+        }
+        assert_eq!(sent.is_some(), answer == Some(true));
+        assert_eq!(
+            audit.records(),
+            [AuditRecord {
+                seq: 1,
+                source,
+                outcome,
+                action_kind: "click"
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn modal_approval_defaults_to_non_human_harness() {
+        check_modal_attribution(
+            None,
+            Some(true),
+            ApprovalSource::HarnessConfirmation,
+            AuditOutcome::Approved,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn modal_approval_from_human_owner_is_marked_human() {
+        check_modal_attribution(
+            Some(ConfirmationApprover::Human),
+            Some(true),
+            ApprovalSource::HumanConfirmation,
+            AuditOutcome::Approved,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn modal_rejection_from_human_owner_is_marked_human() {
+        check_modal_attribution(
+            Some(ConfirmationApprover::Human),
+            Some(false),
+            ApprovalSource::HumanConfirmation,
+            AuditOutcome::Rejected,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_modal_records_denial_not_approval() {
+        check_modal_attribution(
+            Some(ConfirmationApprover::Human),
+            None,
+            ApprovalSource::HumanConfirmation,
+            AuditOutcome::Denied,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn modal_human_scroll_invalidates_pending_confirmation() {
         // Dot P3-01: a human scroll while the confirmation
@@ -458,8 +661,9 @@ mod tests {
         let (modal_tx, mut modal_rx) = mpsc::channel(1);
         let sent = Arc::new(AtomicBool::new(false));
         let sent_flag = Arc::clone(&sent);
+        let mut policy = PolicyEngine::new(SessionPolicy::default());
+        let audit = policy.audit_log();
         let dispatch = tokio::spawn(async move {
-            let mut policy = PolicyEngine::new(SessionPolicy::default());
             dispatch_gated_action_epochs(
                 &mut policy,
                 SnapshotEpochs {
@@ -485,6 +689,23 @@ mod tests {
             "scroll during modal must deny, got {result:?}"
         );
         assert!(!sent.load(Ordering::SeqCst), "IPC must never be sent");
+        assert_eq!(
+            audit.records(),
+            [
+                AuditRecord {
+                    seq: 1,
+                    source: ApprovalSource::HarnessConfirmation,
+                    outcome: AuditOutcome::Approved,
+                    action_kind: "click"
+                },
+                AuditRecord {
+                    seq: 2,
+                    source: ApprovalSource::PolicyHardDeny,
+                    outcome: AuditOutcome::Denied,
+                    action_kind: "click"
+                },
+            ]
+        );
     }
 
     #[test]
@@ -516,6 +737,15 @@ mod tests {
             "confirmation-required page traversal must deny, got {result:?}"
         );
         assert!(!sent.load(Ordering::SeqCst), "IPC must never be sent");
+        assert_eq!(
+            policy.audit_log().records(),
+            [AuditRecord {
+                seq: 1,
+                source: ApprovalSource::PolicyHardDeny,
+                outcome: AuditOutcome::Denied,
+                action_kind: "page_go_back",
+            }]
+        );
 
         let sent = Arc::new(AtomicBool::new(false));
         let sent_flag = Arc::clone(&sent);

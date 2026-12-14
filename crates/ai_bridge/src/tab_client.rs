@@ -34,6 +34,7 @@ use ipc_proto::types::{
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
+use crate::audit::{ApprovalSource, AuditLog, AuditOutcome, ConfirmationApprover};
 use crate::dispatch::{self, ModalPrompt};
 use crate::policy::PolicyEngine;
 use crate::subagent::SubagentTabHandle;
@@ -171,6 +172,8 @@ pub const MAX_PAGE_TRAVERSAL_CHAIN: usize = 4;
 
 /// Concrete `SubagentTabHandle` speaking IPC to one sandboxed `tab_renderer`.
 pub struct GatedTabClient {
+    audit: AuditLog,
+    approver: ConfirmationApprover,
     tab_id: TabId,
     write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
     pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
@@ -308,7 +311,24 @@ impl GatedTabClient {
             page_traversals,
             page_traversal_chain: Arc::new(StdMutex::new(0)),
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            audit: AuditLog::default(),
+            approver: ConfirmationApprover::default(),
         }
+    }
+
+    pub fn with_audit_log(mut self, log: AuditLog) -> Self {
+        self.audit = log;
+        self
+    }
+
+    /// Set by the owner of the confirmation channel; defaults to Harness.
+    pub fn with_confirmation_approver(mut self, approver: ConfirmationApprover) -> Self {
+        self.approver = approver;
+        self
+    }
+
+    pub fn audit_log(&self) -> AuditLog {
+        self.audit.clone()
     }
 
     /// Point the client at the shared-memory directory holding
@@ -390,6 +410,7 @@ impl GatedTabClient {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
+        policy.set_audit_context(self.audit.clone(), self.approver);
         dispatch::dispatch_gated_capture_epochs(
             policy,
             expected,
@@ -540,7 +561,13 @@ impl GatedTabClient {
         write_frame(&mut *writer, &envelope).await.map_err(|err| {
             self.disconnected.store(true, Ordering::Release);
             format!("ipc human click write failed: {err}")
-        })
+        })?;
+        self.audit.record(
+            ApprovalSource::HumanTakeover,
+            AuditOutcome::HumanInput,
+            "human_click",
+        );
+        Ok(())
     }
 
     /// Send an unsolicited human key press to the renderer
@@ -570,7 +597,13 @@ impl GatedTabClient {
         write_frame(&mut *writer, &envelope).await.map_err(|err| {
             self.disconnected.store(true, Ordering::Release);
             format!("ipc human key write failed: {err}")
-        })
+        })?;
+        self.audit.record(
+            ApprovalSource::HumanTakeover,
+            AuditOutcome::HumanInput,
+            "human_key",
+        );
+        Ok(())
     }
 
     /// Send an unsolicited human scroll to the renderer
@@ -661,6 +694,7 @@ impl GatedTabClient {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
+        policy.set_audit_context(self.audit.clone(), self.approver);
         dispatch::dispatch_gated_history(
             policy,
             action_kind,
@@ -844,6 +878,7 @@ impl GatedTabClient {
             let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
             let pending_msg_for_hook = Arc::clone(&pending_msg);
             let live_rx = self.snapshot_rx.clone();
+            policy.set_audit_context(self.audit.clone(), self.approver);
             if dispatch::dispatch_page_history(
                 policy,
                 action_kind,
@@ -1251,6 +1286,7 @@ impl SubagentTabHandle for GatedTabClient {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
+        policy.set_audit_context(self.audit.clone(), self.approver);
         dispatch::dispatch_gated_navigate(
             policy,
             url.to_string(),
@@ -1311,6 +1347,7 @@ impl SubagentTabHandle for GatedTabClient {
         let pending_msg: Arc<StdMutex<Option<ShellToRenderer>>> = Arc::new(StdMutex::new(None));
         let pending_msg_for_hook = Arc::clone(&pending_msg);
         let live_rx = self.snapshot_rx.clone();
+        policy.set_audit_context(self.audit.clone(), self.approver);
         dispatch::dispatch_gated_action_epochs(
             policy,
             expected,

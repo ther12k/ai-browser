@@ -15,6 +15,7 @@ use std::time::Duration;
 use ai_bridge::adapters::anthropic::AnthropicProvider;
 use ai_bridge::adapters::gemini::GeminiProvider;
 use ai_bridge::adapters::openai_compat::OpenAiCompatProvider;
+use ai_bridge::audit::ConfirmationApprover;
 use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::policy::{PolicyEngine, SessionPolicy};
 use ai_bridge::provider::{ModelCapabilities, ModelTier};
@@ -1187,6 +1188,7 @@ async fn run_ipc_bridge(
     // (capture_som_png_base64) can encode real PNGs from live frames.
     let client = Arc::new(
         GatedTabClient::new(stream, TabId(1), modal_tx, Some(push_tx))
+            .with_confirmation_approver(ConfirmationApprover::Human)
             .with_shm_dir(shm_dir.clone()),
     );
     let _ = client_slot.set(Arc::clone(&client));

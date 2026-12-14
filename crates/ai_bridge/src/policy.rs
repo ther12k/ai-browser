@@ -7,6 +7,8 @@ use ipc_proto::types::{
 use std::collections::{HashMap, HashSet};
 use url::Url;
 
+use crate::audit::{ApprovalSource, AuditLog, AuditOutcome, ConfirmationApprover};
+
 /// Encoded length of `text` under
 /// `application/x-www-form-urlencoded` (space -> `+`,
 /// alphanumerics and `* - . _` literal, else `%XX`) —
@@ -207,7 +209,23 @@ impl Default for SessionPolicy {
     }
 }
 
+pub(crate) fn agent_action_kind(action: &AgentAction) -> &'static str {
+    match action {
+        AgentAction::Click { .. } => "click",
+        AgentAction::TypeText { .. } => "type_text",
+        AgentAction::SelectOption { .. } => "select_option",
+        AgentAction::ScrollToNode { .. } => "scroll_to_node",
+        AgentAction::ScrollIntoView { .. } => "scroll_into_view",
+        AgentAction::ScrollContainer { .. } => "scroll_container",
+        AgentAction::Focus { .. } => "focus",
+        AgentAction::ScrollBy { .. } => "scroll_by",
+        AgentAction::PressKey { .. } => "press_key",
+    }
+}
+
 pub struct PolicyEngine {
+    audit: AuditLog,
+    approver: ConfirmationApprover,
     policy: SessionPolicy,
     actions_this_turn: u32,
     granted_approvals: HashSet<ApprovalKey>,
@@ -231,7 +249,31 @@ impl PolicyEngine {
             policy,
             actions_this_turn: 0,
             granted_approvals: HashSet::new(),
+            audit: AuditLog::default(),
+            approver: ConfirmationApprover::default(),
         }
+    }
+
+    pub fn set_audit_context(&mut self, log: AuditLog, approver: ConfirmationApprover) {
+        self.audit = log;
+        self.approver = approver;
+    }
+
+    pub fn audit_log(&self) -> AuditLog {
+        self.audit.clone()
+    }
+
+    pub(crate) fn record_audit(
+        &self,
+        source: ApprovalSource,
+        outcome: AuditOutcome,
+        kind: &'static str,
+    ) {
+        self.audit.record(source, outcome, kind);
+    }
+
+    pub(crate) fn record_confirmation(&self, outcome: AuditOutcome, kind: &'static str) {
+        self.record_audit(self.approver.source(), outcome, kind);
     }
 
     pub fn reset_turn_budget(&mut self) {
@@ -894,7 +936,7 @@ impl PolicyEngine {
                     epoch: snapshot.epoch,
                     layout_epoch: layout_epoch.unwrap_or(LayoutPaintEpoch(0)),
                     target_node: focused.map(|n| n.id),
-                    action_kind: "press_key",
+                    action_kind: agent_action_kind(action),
                 },
                 format!("PressKey {key:?}"),
                 reasons,
@@ -904,14 +946,15 @@ impl PolicyEngine {
         let node_map: HashMap<AgentNodeId, &SemanticNode> =
             snapshot.nodes.iter().map(|n| (n.id, n)).collect();
 
-        let (target_id, action_kind) = match action {
-            AgentAction::Click { node_id, .. } => (*node_id, "click"),
-            AgentAction::TypeText { node_id, .. } => (*node_id, "type_text"),
-            AgentAction::SelectOption { node_id, .. } => (*node_id, "select_option"),
-            AgentAction::ScrollToNode { node_id } => (*node_id, "scroll_to_node"),
-            AgentAction::ScrollIntoView { node_id, .. } => (*node_id, "scroll_into_view"),
-            AgentAction::ScrollContainer { node_id, .. } => (*node_id, "scroll_container"),
-            AgentAction::Focus { node_id } => (*node_id, "focus"),
+        let action_kind = agent_action_kind(action);
+        let target_id = match action {
+            AgentAction::Click { node_id, .. }
+            | AgentAction::TypeText { node_id, .. }
+            | AgentAction::SelectOption { node_id, .. }
+            | AgentAction::ScrollToNode { node_id }
+            | AgentAction::ScrollIntoView { node_id, .. }
+            | AgentAction::ScrollContainer { node_id, .. }
+            | AgentAction::Focus { node_id } => *node_id,
             AgentAction::ScrollBy { .. } | AgentAction::PressKey { .. } => unreachable!(),
         };
 
