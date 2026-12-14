@@ -1,6 +1,8 @@
 //! Element-level accessors: class list, attributes, dataset,
 //! tag name, focus, and form-control value/checked state.
 
+use std::collections::HashMap;
+
 use crate::arena::{Document, DomNodeId, NodeKind};
 
 /// `dataset[prop]` write with an invalid property name
@@ -127,6 +129,14 @@ impl EffectiveSubmitter {
             Self::NoDefaultButton | Self::DisabledSubmitter(_) => None,
         }
     }
+}
+
+/// Per-snapshot accessible-name index (Dot #126 r2):
+/// id lookup + resolved label associations, built in
+/// one tree walk and never retained across mutations.
+struct AccessibleNameIndex {
+    by_id: HashMap<String, DomNodeId>,
+    labels_for: HashMap<DomNodeId, Vec<DomNodeId>>,
 }
 
 impl Document {
@@ -324,6 +334,260 @@ impl Document {
             NodeKind::Element { attrs, .. } => attrs.get(name).cloned(),
             _ => None,
         }
+    }
+
+    /// The ONE accessible-name computation (ADR-0090),
+    /// shared by the semantic snapshot (layout) and the
+    /// renderer's activation identity, so the name the
+    /// agent observes is exactly the name policy
+    /// approval binds to. Bounded simplified accName:
+    /// `aria-labelledby` (max 16 connected refs, no
+    /// recursion into a ref's own labelledby, so cycles
+    /// terminate), then non-empty `aria-label` > associated
+    /// `<label for>` / wrapping `<label>` (labelable
+    /// controls; nested control subtrees excluded so a
+    /// wrapped select's options never pollute the name)
+    /// then `alt` (img / input[type=image]) > `value`
+    /// (input submit/reset/button), then descendant text
+    /// (never for input/select/textarea, whose text is
+    /// value/options), then `placeholder`, then `title`.
+    /// Whitespace is collapsed. Empty when nothing names
+    /// the element; never a panic.
+    pub fn accessible_name(&self, id: DomNodeId) -> String {
+        // Single-node path (renderer identity): build
+        // the index once for this call; never cached
+        // across DOM mutations.
+        let index = self.accessible_name_index();
+        self.accessible_name_indexed(id, &index)
+    }
+
+    /// All accessible names by arena index, computed
+    /// with ONE id/label index for the whole snapshot
+    /// (Dot #126 r2 P2: per-node root walks made this
+    /// controls x labels x nodes). The index is built
+    /// fresh per call and dropped with it, so it can
+    /// never go stale across a DOM mutation.
+    pub fn accessible_names(&self) -> Vec<String> {
+        let index = self.accessible_name_index();
+        (0..self.nodes.len())
+            .map(|i| self.accessible_name_indexed(DomNodeId(i), &index))
+            .collect()
+    }
+
+    fn accessible_name_index(&self) -> AccessibleNameIndex {
+        fn is_labelable(doc: &Document, cand: DomNodeId) -> bool {
+            match &doc.nodes[cand.0].kind {
+                NodeKind::Element { tag: t, attrs: a } => {
+                    matches!(t.as_str(), "button" | "select" | "textarea")
+                        || (t == "input"
+                            && !a
+                                .get("type")
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden")))
+                }
+                _ => false,
+            }
+        }
+        let mut by_id: HashMap<String, DomNodeId> = HashMap::new();
+        let mut labels: Vec<DomNodeId> = Vec::new();
+        let mut implicit: HashMap<DomNodeId, DomNodeId> = HashMap::new();
+        // One preorder walk with exit markers: id index
+        // (first in tree order wins), label list in tree
+        // order, and each implicit label's first
+        // labelable descendant (innermost open label
+        // only, so nested-label controls never leak to
+        // an outer label).
+        let mut open_labels: Vec<DomNodeId> = Vec::new();
+        let mut stack: Vec<(DomNodeId, bool)> = vec![(self.root, false)];
+        let mut seen = vec![false; self.nodes.len()];
+        while let Some((cur, exiting)) = stack.pop() {
+            if cur.0 >= self.nodes.len() {
+                continue;
+            }
+            if exiting {
+                if open_labels.last() == Some(&cur) {
+                    open_labels.pop();
+                }
+                continue;
+            }
+            if seen[cur.0] {
+                continue;
+            }
+            seen[cur.0] = true;
+            let cur_node = &self.nodes[cur.0];
+            stack.push((cur, true));
+            for child in cur_node.children.iter().rev() {
+                stack.push((*child, false));
+            }
+            let NodeKind::Element { tag: t, attrs: a } = &cur_node.kind else {
+                continue;
+            };
+            if let Some(id_attr) = a.get("id").filter(|v| !v.is_empty()) {
+                by_id.entry(id_attr.clone()).or_insert(cur);
+            }
+            if t == "label" {
+                labels.push(cur);
+                if !a.contains_key("for") {
+                    open_labels.push(cur);
+                }
+            } else if is_labelable(self, cur) {
+                if let Some(label) = open_labels.last() {
+                    implicit.entry(*label).or_insert(cur);
+                }
+            }
+        }
+        let mut labels_for: HashMap<DomNodeId, Vec<DomNodeId>> = HashMap::new();
+        for label in labels {
+            let NodeKind::Element { attrs: a, .. } = &self.nodes[label.0].kind else {
+                continue;
+            };
+            let labeled = if let Some(for_id) = a.get("for") {
+                if for_id.is_empty() {
+                    None
+                } else {
+                    by_id
+                        .get(for_id)
+                        .copied()
+                        .filter(|target| is_labelable(self, *target))
+                }
+            } else {
+                implicit.get(&label).copied()
+            };
+            if let Some(target) = labeled {
+                labels_for.entry(target).or_default().push(label);
+            }
+        }
+        AccessibleNameIndex { by_id, labels_for }
+    }
+
+    fn accessible_name_indexed(&self, id: DomNodeId, index: &AccessibleNameIndex) -> String {
+        fn norm(raw: &str) -> String {
+            raw.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        let Some(node) = self.nodes.get(id.0) else {
+            return String::new();
+        };
+        let NodeKind::Element { tag, attrs } = &node.kind else {
+            return String::new();
+        };
+        if let Some(refs) = attrs.get("aria-labelledby") {
+            let mut parts: Vec<String> = Vec::new();
+            for ref_id in refs.split_whitespace().take(16) {
+                if let Some(target) = index.by_id.get(ref_id).copied() {
+                    if target == id {
+                        continue;
+                    }
+                    let text = self
+                        .get_attribute(target, "aria-label")
+                        .map(|v| norm(&v))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| norm(&self.inner_text(target)));
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+        if let Some(label) = attrs.get("aria-label") {
+            let label = norm(label);
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        let input_type = attrs
+            .get("type")
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let labelable = matches!(tag.as_str(), "button" | "select" | "textarea")
+            || (tag == "input" && input_type != "hidden");
+        if labelable {
+            // Labels resolved once in the index (tree
+            // order, explicit+implicit, wrap+for once).
+            let label_ids: &[DomNodeId] =
+                index.labels_for.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+            let mut parts: Vec<String> = Vec::new();
+            for label_id in label_ids.iter().copied() {
+                // Label text excluding nested control
+                // subtrees (options/value are not name).
+                let mut text = String::new();
+                let mut stack: Vec<DomNodeId> = self.nodes[label_id.0]
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    .collect();
+                let mut steps = 0usize;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > self.nodes.len() {
+                        break;
+                    }
+                    let Some(cur_node) = self.nodes.get(cur.0) else {
+                        continue;
+                    };
+                    match &cur_node.kind {
+                        NodeKind::Text(t) => {
+                            let t = norm(t);
+                            if !t.is_empty() {
+                                if !text.is_empty() {
+                                    text.push(' ');
+                                }
+                                text.push_str(&t);
+                            }
+                        }
+                        NodeKind::Element { tag: t, .. }
+                            if matches!(
+                                t.as_str(),
+                                "input" | "select" | "textarea" | "button" | "script" | "style"
+                            ) => {}
+                        _ => {
+                            for child in cur_node.children.iter().rev() {
+                                stack.push(*child);
+                            }
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+        if tag == "img" || (tag == "input" && input_type == "image") {
+            if let Some(alt) = attrs.get("alt") {
+                let alt = norm(alt);
+                if !alt.is_empty() {
+                    return alt;
+                }
+            }
+        }
+        if tag == "input" && matches!(input_type.as_str(), "submit" | "reset" | "button") {
+            if let Some(value) = attrs.get("value") {
+                let value = norm(value);
+                if !value.is_empty() {
+                    return value;
+                }
+            }
+        }
+        if !matches!(tag.as_str(), "input" | "select" | "textarea") {
+            let text = norm(&self.inner_text(id));
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        for attr in ["placeholder", "title"] {
+            if let Some(value) = attrs.get(attr) {
+                let value = norm(value);
+                if !value.is_empty() {
+                    return value;
+                }
+            }
+        }
+        String::new()
     }
 
     /// Sets attribute `name` to `value` on element `id` (no-op on non-elements).

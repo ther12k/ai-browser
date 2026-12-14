@@ -64,7 +64,7 @@ use crate::tab_client::GatedTabClient;
 /// Cap on fixture directories in one corpus run. The
 /// committed corpus holds 5-9; the runner allows a little
 /// headroom and single-fixture temp corpora in tests.
-pub const MAX_CORPUS_FIXTURES: usize = 16;
+pub const MAX_CORPUS_FIXTURES: usize = 17;
 /// Cap on files inside one fixture directory.
 pub const MAX_FIXTURE_FILES: usize = 32;
 /// Cap on one corpus file (page, task, or baseline).
@@ -787,9 +787,12 @@ fn validate_task(task: &CorpusTask) -> Result<(), String> {
                 expect,
                 confirm,
             } => {
-                if !matches!(key.as_str(), "tab" | "shift_tab" | "enter" | "escape") {
+                if !matches!(
+                    key.as_str(),
+                    "tab" | "shift_tab" | "enter" | "escape" | "space"
+                ) {
                     return Err(format!(
-                        "step {index} press_key key must be tab|shift_tab|enter|escape"
+                        "step {index} press_key key must be tab|shift_tab|enter|escape|space"
                     ));
                 }
                 check_expect_confirm(index, expect, *confirm)?;
@@ -3635,6 +3638,7 @@ async fn run_step(
                 "tab" => KeyboardKey::Tab,
                 "shift_tab" => KeyboardKey::ShiftTab,
                 "enter" => KeyboardKey::Enter,
+                "space" => KeyboardKey::Space,
                 _ => KeyboardKey::Escape,
             };
             dispatch_step_action(
@@ -4552,8 +4556,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=16).contains(&fixtures.len()),
-            "corpus must hold 5-16 fixtures, found {}",
+            (5..=17).contains(&fixtures.len()),
+            "corpus must hold 5-17 fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {

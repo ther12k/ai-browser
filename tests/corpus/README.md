@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Sixteen fictional, offline fixtures lock the observe -> verify -> act ->
+Seventeen fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -37,7 +37,7 @@ popstate re-render with no fetch, cross-origin and oversized-state
 pushState refused in page JS), and `scroll-filter-regrow` (scroll to the
 last item, filter the same container until it fits, restore the items
 without scrolling, then verify the first item is visible and clickable
-while the last is out of view). The
+while the last is out of view), and `accessible-space` (label/aria-labelledby names, Space toggle + select advance skipping disabled, Space on text refused, Space submit confirmed). The
 benchmark session is restricted to the fixture origin in policy and
 in the renderer's network client, so encoded or JS-constructed
 external URLs cannot leave the fixture either.

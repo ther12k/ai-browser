@@ -1944,10 +1944,10 @@ impl RendererState {
         ActivationIdentity {
             tag,
             role: self.doc.get(dom_id).role,
-            accessible_name: self
-                .doc
-                .get_attribute(dom_id, "aria-label")
-                .unwrap_or_else(|| self.doc.inner_text(dom_id)),
+            // ADR-0090: same shared computation the
+            // snapshot name comes from — parity by
+            // construction, not by parallel formulas.
+            accessible_name: self.doc.accessible_name(dom_id),
             href: self.doc.get_attribute(dom_id, "href"),
             control_type: self.doc.get_attribute(dom_id, "type"),
             name: self.doc.get_attribute(dom_id, "name"),
@@ -2618,7 +2618,7 @@ impl RendererState {
         // Observed activation identity for Enter (Dot
         // #105 P1): policy approved this focused node;
         // keydown must not swap it.
-        let observed_activation = if key == KeyboardKey::Enter {
+        let observed_activation = if matches!(key, KeyboardKey::Enter | KeyboardKey::Space) {
             focused.map(|(dom_id, agent_id)| (agent_id, self.activation_identity(dom_id)))
         } else {
             None
@@ -2631,7 +2631,7 @@ impl RendererState {
         // covers an ancestor anchor when Enter activates
         // a descendant control inside a link, and a
         // handler adding an href where none was evaluated.
-        let observed_link = if key == KeyboardKey::Enter {
+        let observed_link = if matches!(key, KeyboardKey::Enter | KeyboardKey::Space) {
             focused.and_then(|(dom_id, _)| link_activation_href(&self.doc, dom_id))
         } else {
             None
@@ -2790,7 +2790,7 @@ impl RendererState {
                     }
                 }
             }
-            KeyboardKey::Enter => {
+            KeyboardKey::Enter | KeyboardKey::Space => {
                 if let Some((dom_id, agent_id)) = focused {
                     if self.doc.is_disabled(dom_id) {
                         self.relayout_and_commit();
@@ -2798,6 +2798,13 @@ impl RendererState {
                     }
                     let role = self.doc.get(dom_id).role;
                     match role {
+                        Some(SemanticRole::Link) if key == KeyboardKey::Space => {
+                            // ADR-0090 defense in depth:
+                            // policy already denies; Space
+                            // never activates a link here.
+                            self.relayout_and_commit();
+                            return Err(ActionError::NodeNotInteractive(agent_id));
+                        }
                         Some(
                             SemanticRole::Button
                             | SemanticRole::Link
@@ -2863,6 +2870,12 @@ impl RendererState {
                                 }
                             }
                         }
+                        Some(SemanticRole::TextInput { .. }) if key == KeyboardKey::Space => {
+                            // Space never inserts text
+                            // (TypeText policy bypass).
+                            self.relayout_and_commit();
+                            return Err(ActionError::NodeNotInteractive(agent_id));
+                        }
                         Some(SemanticRole::TextInput { .. }) => {
                             if report.dom_mutated {
                                 self.revalidate_after_handler(
@@ -2876,6 +2889,10 @@ impl RendererState {
                                 submit_navigation = r.requested_navigation.clone();
                                 Self::merge_report(&mut report, r);
                             }
+                        }
+                        Some(SemanticRole::TextArea) if key == KeyboardKey::Space => {
+                            self.relayout_and_commit();
+                            return Err(ActionError::NodeNotInteractive(agent_id));
                         }
                         Some(SemanticRole::TextArea) => {
                             if !self.doc.is_readonly(dom_id) {
@@ -2938,6 +2955,10 @@ impl RendererState {
                                     Self::merge_report(&mut report, r);
                                 }
                             }
+                        }
+                        _ if key == KeyboardKey::Space => {
+                            self.relayout_and_commit();
+                            return Err(ActionError::NodeNotInteractive(agent_id));
                         }
                         _ => {}
                     }
@@ -5859,6 +5880,92 @@ mod tests {
             )
             .await;
         assert_eq!(result.unwrap_err(), ActionError::InvalidOption(size));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_space_toggles_advances_select_denies_text_link() {
+        use ipc_proto::messages::KeyboardKey;
+        // ADR-0090: Space activates checkbox/select/button
+        // through the Enter identity rechecks; text/link
+        // refuse explicitly with no insertion/navigation.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "keyboard_space",
+            "<form><div id=\"log\"></div>\
+             <label>Fictional agree <input id=\"cb\" type=\"checkbox\" style=\"width:24px;height:24px\"></label>\
+             <label for=\"sel\">Fictional size</label>\
+             <select id=\"sel\" style=\"width:160px;height:36px\">\
+               <option value=\"s\">Small</option><option value=\"m\" selected>Medium</option>\
+               <option value=\"l\" disabled>Large</option><option value=\"xl\">XL</option></select>\
+             <input id=\"q\" type=\"text\" aria-label=\"Query\" style=\"width:160px;height:36px\">\
+             <a id=\"lnk\" href=\"/next\">Fictional next</a>\
+             <button id=\"go\" type=\"submit\" style=\"width:160px;height:40px\">Go</button></form>\
+             <script>\
+             var log = document.getElementById('log');\
+             document.getElementById('cb').addEventListener('change', function() { log.setText(log.textContent + 'change;'); });\
+             document.getElementById('sel').addEventListener('change', function() { log.setText(log.textContent + 'sel:' + document.getElementById('sel').value + ';'); });\
+             document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); log.setText(log.textContent + 'submit;'); });\
+             </script>",
+        )
+        .await;
+        let scripts = std::mem::take(&mut state.doc.scripts);
+        for script in &scripts {
+            state
+                .js
+                .eval_script(&mut state.doc, script)
+                .expect("script");
+        }
+        state.relayout_and_commit();
+        // Accessible-name parity: label-derived names are
+        // the snapshot names the agent acts on.
+        let agree = agent_id_named(&state, "Fictional agree");
+        let size = agent_id_named(&state, "Fictional size");
+        let query = agent_id_named(&state, "Query");
+        let link = agent_id_named(&state, "Fictional next");
+        let go = agent_id_named(&state, "Go");
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab cb");
+        press(&mut state, &mut stream, KeyboardKey::Space)
+            .await
+            .expect("space cb");
+        let cb_dom = state.doc.lookup_agent_node(agree).expect("cb");
+        assert_eq!(state.doc.get(cb_dom).checked, Some(true));
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab sel");
+        press(&mut state, &mut stream, KeyboardKey::Space)
+            .await
+            .expect("space sel");
+        let sel_dom = state.doc.lookup_agent_node(size).expect("sel");
+        assert_eq!(state.doc.select_value(sel_dom), "xl", "disabled skipped");
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab q");
+        let result = press(&mut state, &mut stream, KeyboardKey::Space).await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeNotInteractive(query));
+        let q_dom = state.doc.lookup_agent_node(query).expect("q");
+        assert_eq!(state.doc.get(q_dom).value.as_deref(), None, "no insertion");
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab link");
+        let result = press(&mut state, &mut stream, KeyboardKey::Space).await;
+        assert_eq!(result.unwrap_err(), ActionError::NodeNotInteractive(link));
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab go");
+        let out = press(&mut state, &mut stream, KeyboardKey::Space)
+            .await
+            .expect("space go");
+        assert_eq!(out.focused_node, Some(go));
+        let log = state
+            .doc
+            .inner_text(state.doc.get_element_by_id("log").expect("log"));
+        assert!(
+            log.contains("change;") && log.contains("sel:xl;") && log.contains("submit;"),
+            "{log}"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

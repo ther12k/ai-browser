@@ -300,6 +300,10 @@ pub enum KeyboardKey {
     ShiftTab,
     Enter,
     Escape,
+    /// ADR-0090: activates button/checkbox/radio,
+    /// advances a focused select; never inserts text
+    /// and never activates a link.
+    Space,
 }
 
 impl KeyboardKey {
@@ -309,6 +313,7 @@ impl KeyboardKey {
             KeyboardKey::Tab | KeyboardKey::ShiftTab => "Tab",
             KeyboardKey::Enter => "Enter",
             KeyboardKey::Escape => "Escape",
+            KeyboardKey::Space => " ",
         }
     }
     pub fn shift(self) -> bool {

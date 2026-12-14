@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Accessible Space</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.card { width: 420px; margin: 36px; padding: 24px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+h1 { font-size: 24px; margin: 0 0 12px 0; color: #1c2733; }
+label { display: block; height: 24px; font-size: 14px; color: #333333; }
+input[type=text] { display: block; width: 360px; height: 36px; margin: 6px 0 16px 0; font-size: 15px; }
+select { display: block; width: 360px; height: 36px; margin: 6px 0 16px 0; font-size: 15px; }
+button { display: block; width: 240px; height: 40px; font-size: 15px; }
+#status { height: 24px; margin-top: 16px; font-size: 15px; color: #14532d; }
+</style></head><body>
+<div class="card">
+<h1>Fictional accessible space</h1>
+<span id="plan-a">Fictional</span> <span id="plan-b">plan</span>
+<form id="f">
+<label><input id="agree" type="checkbox"> Fictional agree</label>
+<select id="plan" aria-labelledby="plan-a plan-b">
+<option value="basic">Fictional basic</option>
+<option value="plus" selected>Fictional plus</option>
+<option value="max" disabled>Fictional max</option>
+<option value="ultra">Fictional ultra</option>
+</select>
+<label for="q">Fictional query</label>
+<input id="q" type="text" placeholder="Placeholder loses">
+<button id="go" type="submit">Fictional submit</button>
+</form>
+<div id="status">Fictional status: idle</div>
+</div>
+<script>
+document.getElementById('f').addEventListener('submit', function (e) {
+  e.preventDefault();
+  document.getElementById('status').textContent = 'Fictional status: submitted';
+});
+</script>
+</body></html>

@@ -2509,3 +2509,79 @@ fn effective_submitter_disabled_default_distinct_from_no_default() {
         "explicit disabled control is blocked too"
     );
 }
+
+#[test]
+fn accessible_name_labelledby_label_alt_value_precedence_bounded() {
+    // ADR-0090: one shared name for snapshot + identity.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <span id=\"a\">Fictional</span><span id=\"b\">  Plan </span>\
+         <label for=\"plan\">Ignored label</label>\
+         <select id=\"plan\" aria-labelledby=\"a b missing a\" aria-label=\"Ignored aria\">\
+         <option value=\"x\">X</option></select>\
+         <label>Fictional agree <input id=\"agree\" type=\"checkbox\"></label>\
+         <label for=\"q\">Fictional query</label>\
+         <input id=\"q\" type=\"text\" placeholder=\"Placeholder loses\">\
+         <input id=\"send\" type=\"submit\" value=\"Fictional send\">\
+         <img id=\"pic\" alt=\"Fictional picture\">\
+         <button id=\"empty\" aria-label=\"   \">Fictional content</button>\
+         <input id=\"hint\" type=\"text\" placeholder=\"Fictional hint\">\
+         </body></html>",
+    );
+    let name = |id: &str| doc.accessible_name(doc.get_element_by_id(id).expect(id));
+    assert_eq!(name("plan"), "Fictional Plan Fictional");
+    assert_eq!(name("agree"), "Fictional agree");
+    assert_eq!(name("q"), "Fictional query");
+    assert_eq!(name("send"), "Fictional send");
+    assert_eq!(name("pic"), "Fictional picture");
+    assert_eq!(name("empty"), "Fictional content");
+    assert_eq!(name("hint"), "Fictional hint");
+}
+
+#[test]
+fn accessible_name_mixed_explicit_implicit_labels_tree_order() {
+    // Dot #126 P2: explicit + implicit labels coexist,
+    // a wrapper pointing elsewhere is not this field's
+    // label, and wrap+for on one label counts once.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body>\
+         <label for=\"q\">Fictional first</label>\
+         <label>Fictional second <input id=\"q\" type=\"text\"></label>\
+         <label for=\"other\">Fictional other <input id=\"wrapped\" type=\"text\"></label>\
+         <input id=\"other\" type=\"text\">\
+         <label for=\"both\">Fictional both <input id=\"both\" type=\"text\"></label>\
+         </body></html>",
+    );
+    let name = |id: &str| doc.accessible_name(doc.get_element_by_id(id).expect(id));
+    assert_eq!(name("q"), "Fictional first Fictional second");
+    assert_eq!(
+        name("wrapped"),
+        "",
+        "wrapper labels #other, not the wrapped field"
+    );
+    assert_eq!(name("other"), "Fictional other");
+    assert_eq!(name("both"), "Fictional both");
+}
+
+#[test]
+fn accessible_names_batch_large_form_matches_single() {
+    // Dot #126 r2 P2: batch index path must agree with
+    // the single-node identity path on a large form.
+    let mut html = String::from("<html><body><form>");
+    for i in 0..200 {
+        html.push_str(&format!(
+            "<label for=\"f{i}\">Fictional field {i}</label><input id=\"f{i}\" type=\"text\">"
+        ));
+    }
+    html.push_str("</form></body></html>");
+    let doc = Document::parse_simple_html("https://example.test/", &html);
+    let batch = doc.accessible_names();
+    assert_eq!(batch.len(), doc.nodes.len());
+    for i in [0, 1, 99, 199] {
+        let id = doc.get_element_by_id(&format!("f{i}")).expect("field");
+        assert_eq!(batch[id.0], format!("Fictional field {i}"));
+        assert_eq!(batch[id.0], doc.accessible_name(id));
+    }
+}
