@@ -324,7 +324,7 @@ pub async fn run_headless(args: HeadlessArgs) -> Result<String, String> {
     let renderer_exe = locate_tab_renderer()?;
     let shm_dir = std::env::temp_dir().join(format!("ai_browser_headless_{}", std::process::id()));
     std::fs::create_dir_all(&shm_dir).map_err(|err| format!("create shm dir: {err}"))?;
-    // S1 synthetic profile: renderer fetch is restricted to the
+    // Synthetic profile (partial hardening): renderer fetch is restricted to the
     // operator-named origin; no unrestricted fallback.
     let operator_origin = ipc_proto::types::FrameOrigin::of_url(&url)
         .as_serialized()

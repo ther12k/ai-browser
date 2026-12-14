@@ -132,7 +132,7 @@ impl TabNetworkClient {
         Self::build(user_agent, Some(parsed.origin().ascii_serialization()))
     }
 
-    /// Owner-declared single-origin client for GUI/headless S1
+    /// Owner-declared single-origin client for GUI/headless synthetic
     /// synthetic profile: fetches and redirect hops may only reach
     /// this exact http/https origin. No unrestricted fallback.
     pub fn new_allowed_origin(user_agent: &str, allowed_origin: &str) -> Result<Self, NetError> {

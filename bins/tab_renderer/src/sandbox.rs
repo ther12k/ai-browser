@@ -1,4 +1,5 @@
-//! Renderer OS sandbox (issue #136, ADR-0096): S1 confinement proof.
+//! Renderer OS sandbox (issue #136 remains open, ADR-0096):
+//! partial-hardening evidence, not S1 endpoint-confinement proof.
 //!
 //! The renderer runs untrusted page content (Boa JS, DOM, layout) and,
 //! as a scoped temporary exception, non-credential network fetches.
@@ -720,7 +721,7 @@ mod imp {
     }
 }
 
-/// S1 proof (issue #136): a real subprocess applies the sandbox and
+/// Partial-hardening evidence (issue #136 remains open): a real subprocess applies the sandbox and
 /// attempts prohibited and permitted operations. The parent asserts
 /// the exact outcomes plus the absence of unauthorized effects
 /// (secret unread, outside write absent, disallowed listener never

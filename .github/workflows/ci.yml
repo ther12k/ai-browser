@@ -70,7 +70,7 @@ jobs:
       - name: Check workspace (incl. tests)
         run: cargo check --workspace --tests --locked
 
-      # S1 sandbox proof identity (ADR-0096): record the exact
+      # Partial-hardening evidence identity (ADR-0096): record the exact
       # evidenced environment for this run.
       - name: Record sandbox proof identity
         run: |

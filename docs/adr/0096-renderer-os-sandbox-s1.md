@@ -1,7 +1,7 @@
-# ADR-0096: Renderer OS sandbox S1 and network placement
+# ADR-0096: Partial renderer OS hardening and synthetic network placement
 
-**Status:** Accepted
-**Closes:** #136
+**Status:** Accepted for partial hardening only.
+**Tracking:** #136 remains open; S1 endpoint-confinement proof is pending.
 
 ## Context
 
@@ -19,14 +19,14 @@ guard) stood between page content and the host.
 
 ## Decision
 
-### Supported configuration
+### Launch prerequisites and evidence scope
 
 ```yaml
 configuration_id: linux-x86_64-landlock4-v1
 target_os: Linux
 architecture: x86_64 (aarch64 code path present, not yet proof-covered)
-kernel: ">= 6.7 required (Landlock ABI >= 4); PASS evidenced only
-  on the exact environments below"
+kernel: "Linux x86_64; Landlock ABI >= 4 is a launch prerequisite,
+  not an S1 proof claim"
 execution_environment: owner-spawned tab_renderer child process
 sandbox_backend: Landlock (FS + TCP connect ports) + seccomp denylist
   + no_new_privs + capability bounding-set drop + rlimits
@@ -37,19 +37,22 @@ enabled_capabilities: IPC to owner, frame writes to per-tab shm dir,
   non-credential http/https fetch (scoped exception below)
 credential_mode: synthetic-only
 unsupported_configuration_behavior: refuse-launch
-proof_status: PASS only for evidenced environments: local VM
-  (kernel 7.0, Landlock ABI 8, renderer as root with verified-zero
-  capabilities) and CI ubuntu-latest x86_64 non-root, whose exact
-  kernel/identity/Landlock ABI are recorded by the CI
-  "Record sandbox proof identity" step for each run. Other
-  kernels/ABIs/architectures are unproven and do not inherit PASS;
-  ABI < 4 and non-Linux refuse launch.
+proof_status: "Partial evidence for the controls exercised on the
+  recorded local VM (kernel 7.0, Landlock ABI 8, renderer as root with
+  verified-zero capabilities) and x86_64 CI environments only, whose
+  exact kernel/identity/Landlock ABI are recorded by the CI
+  'Record sandbox proof identity' step for each run. This does not
+  establish S1 or endpoint-scoped OS egress. Other kernels, ABIs,
+  and architectures are not covered unless separately evidenced.
+  ABI < 4 and non-Linux refuse launch (launch prerequisite, separate
+  from evidence coverage)."
 ```
 
-Any other configuration is unsupported and inherits nothing. In
-particular a kernel without Landlock ABI 4, a non-Linux host, or a
-missing sandbox requirement refuses launch — there is no unsandboxed
-fallback mode in the shipped binary.
+Launch prerequisites are behavior, not environment certification:
+a kernel without Landlock ABI 4, a non-Linux host, or a missing
+sandbox requirement refuses launch — there is no unsandboxed
+fallback mode in the shipped binary. Evidence coverage extends only
+to the recorded environments above.
 
 ### Confinement applied before untrusted content
 
@@ -79,8 +82,9 @@ before IPC connect, fetch, or any page content:
 - Landlock network rules: TCP connect only to ports 80, 443, the
   owner IPC port, and owner-declared extra ports (corpus fixture
   origin; Tier3 test fixture range, tests only). Production
-  GUI/headless declare no extras, so non-default-port origins are
-  outside the S1 profile and fetches to them fail closed. No bind
+  GUI/headless declare the operator origin's port when non-default;
+  ports not declared by the owner are denied and fetches to them
+  fail closed. No bind
   rule, so the renderer cannot listen. Seccomp allows only
   SOCK_STREAM sockets: UDP/DNS datagram egress is denied at socket
   creation (hostname resolution must use /etc/hosts or TCP DNS;
@@ -139,19 +143,20 @@ eligibility.
   requirement and never connects; with it, it connects to the
   owner (positive control).
 - Existing Tier3 process IPC and corpus suites spawn the real
-  renderer through the same scrubbed contract, proving IPC,
-  fetch-to-fixture-origin, snapshot, and frame capture still work
-  confined.
+  renderer through the same scrubbed contract. Tier3 confirms IPC
+  and fixture operation under its test-only port policy; corpus
+  confirms the restricted fixture-origin path. Neither establishes
+  endpoint-scoped OS confinement for the normal renderer.
 - Env-scrub contract unit tests in `ai_bridge::sandbox`.
 
 ### Residual risks (documented, not waived)
 
-- TCP connect is port-scoped, not host-scoped: a native exploit
-  could reach arbitrary hosts on ports 80/443 (and owner-declared
-  ports where declared). Application policy and the
-  restricted-origin guard remain the host-level controls until
-  owner-proxying lands (#141 lane). This is a bounded synthetic-only
-  profile, not general web egress proof.
+- The OS TCP policy is port-scoped, not destination-scoped: a
+  native exploit could reach arbitrary hosts on ports 80/443 (and
+  owner-declared ports where declared). The restricted-origin
+  client is an application-layer control, not an OS endpoint
+  boundary, until owner-proxying lands (#141 lane). This is a
+  bounded synthetic-only profile, not general web egress proof.
 - `clone3` is allowed (glibc thread creation may require it; its
   flags struct is uninspectable by seccomp). Namespace creation via
   `clone` flags, `unshare`, and `setns` is denied; any namespace
@@ -160,7 +165,7 @@ eligibility.
   are permitted. Tightening to an allowlist is follow-up work once
   the syscall surface is measured.
 - aarch64 and Landlock ABI 4-7 have code paths but no proof
-  coverage yet; PASS covers only the evidenced environments above.
+  coverage yet; evidence covers only the recorded environments above.
 - Resource exhaustion (CPU/memory) is bounded only by existing
   action budgets and fd/file-size rlimits; #137 owns IPC/resource
   limits.
@@ -172,14 +177,18 @@ eligibility.
   shm dir on a supported kernel.
 - #137 (IPC fuzz/limits) and #138 (prompt-injection authority)
   inherit this confinement as their baseline; changes to sandbox,
-  spawn env, or network placement invalidate this proof and require
-  re-running the S1 tests (ADR-0095 evidence rules).
-- G-REAL still requires #137/#138/#146/#147/#153 proofs on an
-  identical candidate; this ADR alone authorizes no real accounts.
+  spawn env, or network placement invalidate this evidence and
+  require re-running the partial-hardening tests (ADR-0095 rules).
+- This establishes a partial synthetic-only baseline. #136 remains
+  open for independent endpoint-confinement evidence; track
+  owner-mediated traffic separately under #141. G-REAL remains
+  blocked pending #136 and the remaining ADR-0095 prerequisites
+  (#137/#138/#146/#147/#153) on the same candidate. No real
+  accounts or credentials are authorized.
 
 ## Rollback
 
 R2 disable-first: revert this change as a whole. Never ship a
 configuration that silently launches the renderer unsandboxed; if
-confinement regresses on a supported configuration, that
-configuration stops launching until fixed.
+confinement regresses on a launch-prerequisite configuration,
+that configuration stops launching until fixed.
