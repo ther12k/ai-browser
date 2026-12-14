@@ -32,6 +32,7 @@ use ipc_proto::types::{
     DomEpoch, LayoutPaintEpoch, NavigationId, ObservationEnvelope, ObservedSnapshot, RequestId,
     SemanticDiff, SemanticSnapshot, SnapshotEpochs, TabId, TaintedText,
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -175,6 +176,50 @@ pub const MAX_PAGE_TRAVERSAL_QUEUE: usize = 4;
 /// ping-pong cannot walk the history unboundedly.
 pub const MAX_PAGE_TRAVERSAL_CHAIN: usize = 4;
 
+/// Write one frame wholly or retire the connection (Dot #166
+/// loop2 P2). The write is bounded by `deadline`; on error,
+/// timeout, or cancellation of the writing future, the
+/// retire guard marks the client disconnected so a partially
+/// written frame can never leave a half-usable stream that
+/// later sends keep using. The caller additionally shuts the
+/// write half down on the error/timeout paths it observes.
+async fn write_frame_or_retire<W>(
+    writer: &mut W,
+    envelope: &IpcEnvelope<ShellToRenderer>,
+    disconnected: &AtomicBool,
+    deadline: Duration,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    struct RetireGuard<'a> {
+        disconnected: &'a AtomicBool,
+        armed: bool,
+    }
+    impl Drop for RetireGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.disconnected.store(true, Ordering::Release);
+            }
+        }
+    }
+    let mut guard = RetireGuard {
+        disconnected,
+        armed: true,
+    };
+    let result = match tokio::time::timeout(deadline, write_frame(writer, envelope)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("ipc write failed: {err}")),
+        Err(_elapsed) => Err(format!(
+            "ipc write timed out after {deadline:?} (renderer not draining)"
+        )),
+    };
+    if result.is_ok() {
+        guard.armed = false;
+    }
+    result
+}
+
 /// Cancellation-safe pending-waiter registration (ADR-0097,
 /// Dot #166 loop1 P2): the bookkeeping entry lives exactly as
 /// long as the `send_request` future. Response, timeout, and
@@ -203,9 +248,9 @@ pub struct GatedTabClient {
     audit: AuditLog,
     approver: ConfirmationApprover,
     tab_id: TabId,
-    write_half: Mutex<tokio::net::tcp::OwnedWriteHalf>,
+    write_half: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     pending: Arc<StdMutex<HashMap<RequestId, oneshot::Sender<RendererToShell>>>>,
-    next_request_id: AtomicU64,
+    next_request_id: Arc<AtomicU64>,
     /// Kept so the watch channel stays open for borrowers
     /// even if the reader task exits; the reader is the only
     /// writer (Dot P2-02).
@@ -322,9 +367,9 @@ impl GatedTabClient {
 
         Self {
             tab_id,
-            write_half: Mutex::new(write_half),
+            write_half: Arc::new(Mutex::new(write_half)),
             pending,
-            next_request_id: AtomicU64::new(1),
+            next_request_id: Arc::new(AtomicU64::new(1)),
             _snapshot_tx: snapshot_tx,
             snapshot_rx,
             modal_tx,
@@ -986,45 +1031,92 @@ impl GatedTabClient {
         if self.is_disconnected() {
             return Err("renderer IPC disconnected".to_string());
         }
-        // Serialize id allocation with the wire write (Dot
-        // #166 loop1 P2): the renderer's replay guard assumes
-        // request ids arrive in allocation order, so the id
-        // must be allocated while holding the writer lock —
-        // allocating first and locking later lets parallel
-        // callers write out of order and a legitimate RPC
-        // would be dropped as a replay.
-        let mut writer = self.write_half.lock().await;
-        let id = RequestId(self.next_request_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        {
-            // Queue limit (ADR-0097): pending RPC bookkeeping
-            // is bounded; a caller past the cap fails closed
-            // immediately instead of accumulating waiters.
-            let mut pending = self.pending.lock().expect("pending lock");
-            if pending.len() >= MAX_PENDING_RPCS {
-                return Err(format!(
-                    "ipc pending rpc limit reached ({MAX_PENDING_RPCS})"
-                ));
+        // Single write owner (Dot #166 loop2 P2): a spawned
+        // task owns lock acquisition, id allocation, waiter
+        // registration, and the frame write, so cancelling
+        // the caller future can never abandon a half-written
+        // frame or hold the writer lock without a deadline.
+        // The owner either writes the frame wholly (bounded
+        // by FRAME_COMPLETION_DEADLINE) or retires the
+        // connection; if the caller is gone by the time the
+        // write completes, the owner removes the waiter it
+        // registered instead of leaking quota.
+        let (result_tx, result_rx) =
+            oneshot::channel::<Result<(RequestId, oneshot::Receiver<RendererToShell>), String>>();
+        let write_half = Arc::clone(&self.write_half);
+        let pending = Arc::clone(&self.pending);
+        let next_request_id = Arc::clone(&self.next_request_id);
+        let disconnected = Arc::clone(&self.disconnected);
+        let tab_id = self.tab_id;
+        tokio::spawn(async move {
+            let mut writer = write_half.lock().await;
+            // Recheck after acquiring the lock: the connection
+            // may have been retired while this RPC queued
+            // behind another writer.
+            if disconnected.load(Ordering::Acquire) {
+                let _ = result_tx.send(Err("renderer IPC disconnected".to_string()));
+                return;
             }
-            pending.insert(id, tx);
-        }
+            // Serialize id allocation with the wire write
+            // (Dot #166 loop1 P2): wire order equals
+            // allocation order, matching the renderer's
+            // replay guard.
+            let id = RequestId(next_request_id.fetch_add(1, Ordering::Relaxed));
+            let (tx, rx) = oneshot::channel();
+            {
+                // Queue limit (ADR-0097): pending RPC
+                // bookkeeping is bounded; a caller past the
+                // cap fails closed immediately.
+                let mut pending = pending.lock().expect("pending lock");
+                if pending.len() >= MAX_PENDING_RPCS {
+                    let _ = result_tx.send(Err(format!(
+                        "ipc pending rpc limit reached ({MAX_PENDING_RPCS})"
+                    )));
+                    return;
+                }
+                pending.insert(id, tx);
+            }
+            let envelope = IpcEnvelope {
+                tab_id,
+                request_id: Some(id),
+                payload,
+            };
+            match write_frame_or_retire(
+                &mut *writer,
+                &envelope,
+                &disconnected,
+                FRAME_COMPLETION_DEADLINE,
+            )
+            .await
+            {
+                Ok(()) => {
+                    drop(writer);
+                    if result_tx.send(Ok((id, rx))).is_err() {
+                        // Caller cancelled during the write:
+                        // the frame completed wholly, but no
+                        // one will await the response, so the
+                        // waiter must not leak.
+                        pending.lock().expect("pending lock").remove(&id);
+                    }
+                }
+                Err(err) => {
+                    pending.lock().expect("pending lock").remove(&id);
+                    disconnected.store(true, Ordering::Release);
+                    let _ = writer.shutdown().await;
+                    let _ = result_tx.send(Err(err));
+                }
+            }
+        });
+        let (id, rx) = result_rx
+            .await
+            .map_err(|_| "ipc write owner exited".to_string())??;
         // From here the waiter entry is owned by the guard:
-        // every exit path — response, timeout, write error,
-        // or caller cancellation — removes it.
+        // response, timeout, or caller cancellation all
+        // remove it (Dot #166 loop1 P2).
         let _guard = PendingGuard {
             pending: Arc::clone(&self.pending),
             id,
         };
-        let envelope = IpcEnvelope {
-            tab_id: self.tab_id,
-            request_id: Some(id),
-            payload,
-        };
-        if let Err(err) = write_frame(&mut *writer, &envelope).await {
-            self.disconnected.store(true, Ordering::Release);
-            return Err(format!("ipc write failed: {err}"));
-        }
-        drop(writer);
         match tokio::time::timeout(self.rpc_timeout, rx).await {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(_closed)) => {
@@ -1737,5 +1829,103 @@ mod tests {
             "cancelled RPC must release its pending waiter"
         );
         assert!(!client.is_disconnected());
+    }
+
+    /// Writer stub that never accepts bytes: a renderer that
+    /// stopped draining its socket.
+    struct PendingWriter;
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn peek_envelope() -> IpcEnvelope<ShellToRenderer> {
+        IpcEnvelope {
+            tab_id: TabId(3),
+            request_id: Some(RequestId(1)),
+            payload: ShellToRenderer::PeekHistory {
+                direction: HistoryDirection::Back,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_retires_connection() {
+        // Dot #166 loop2 P2: cancelling during the write
+        // phase must not leave a half-usable stream — the
+        // retire guard marks the client disconnected.
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&disconnected);
+        let task = tokio::spawn(async move {
+            let mut writer = PendingWriter;
+            write_frame_or_retire(
+                &mut writer,
+                &peek_envelope(),
+                &flag,
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "cancelled write must retire the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_timeout_retires_connection() {
+        // The writer lock/write has a deadline even when the
+        // peer never drains: timeout retires the connection
+        // instead of holding the lock forever.
+        let disconnected = AtomicBool::new(false);
+        let mut writer = PendingWriter;
+        let result = write_frame_or_retire(
+            &mut writer,
+            &peek_envelope(),
+            &disconnected,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn successful_write_does_not_retire_connection() {
+        let disconnected = AtomicBool::new(false);
+        let mut buf: Vec<u8> = Vec::new();
+        let result = write_frame_or_retire(
+            &mut buf,
+            &peek_envelope(),
+            &disconnected,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(!disconnected.load(Ordering::Acquire));
+        assert!(!buf.is_empty());
     }
 }
