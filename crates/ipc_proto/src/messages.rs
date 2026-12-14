@@ -82,10 +82,19 @@ pub enum ShellToRenderer {
     /// the peek, so approval cannot be retargeted.
     GoBack {
         expected_target: Option<String>,
+        /// Whether the peeked entry shares the live
+        /// document (ADR-0088): bound like the URL so a
+        /// same-URL entry of the other kind cannot be
+        /// substituted between peek and traversal. A
+        /// mismatch refuses to move (fail-closed); the
+        /// policy gate is identical either way — a
+        /// same-document traversal never bypasses it.
+        expected_same_document: bool,
         gate: NavigationGate,
     },
     GoForward {
         expected_target: Option<String>,
+        expected_same_document: bool,
         gate: NavigationGate,
     },
     ResizeViewport {
@@ -348,6 +357,13 @@ pub enum RendererToShell {
     HistoryTarget {
         direction: HistoryDirection,
         url: Option<String>,
+        /// The peeked entry shares the live document
+        /// (ADR-0088): traversal will not fetch, will
+        /// restore scroll and dispatch `popstate`. The
+        /// shell policy-gates the URL identically and
+        /// binds this flag into the traversal message;
+        /// the entry's state never rides IPC.
+        same_document: bool,
         navigation_id: NavigationId,
         epoch: DomEpoch,
         layout_epoch: LayoutPaintEpoch,

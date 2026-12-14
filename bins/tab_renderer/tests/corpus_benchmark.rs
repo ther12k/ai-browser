@@ -35,8 +35,8 @@ async fn corpus_benchmark_committed_corpus_passes_baseline() {
         );
     }
     assert_eq!(
-        report.summary.fixtures, 14,
-        "committed corpus holds 14 fixtures"
+        report.summary.fixtures, 15,
+        "committed corpus holds 15 fixtures"
     );
     assert!(
         report.all_passed(),

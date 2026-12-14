@@ -553,7 +553,7 @@ impl GatedTabClient {
     async fn peek_history(
         &self,
         direction: HistoryDirection,
-    ) -> Result<(Option<String>, NavigationId, SnapshotEpochs), String> {
+    ) -> Result<(Option<String>, bool, NavigationId, SnapshotEpochs), String> {
         match self
             .send_request(ShellToRenderer::PeekHistory { direction })
             .await?
@@ -561,11 +561,13 @@ impl GatedTabClient {
             RendererToShell::HistoryTarget {
                 direction: replied,
                 url,
+                same_document,
                 navigation_id,
                 epoch,
                 layout_epoch,
             } if replied == direction => Ok((
                 url,
+                same_document,
                 navigation_id,
                 SnapshotEpochs {
                     dom: epoch,
@@ -631,7 +633,11 @@ impl GatedTabClient {
         }
     }
 
-    /// Shared back/forward flow: peek the target,
+    /// Shared back/forward flow: peek the target (and
+    /// whether it is same-document, ADR-0088 — the
+    /// destination gate below is identical either way;
+    /// same-document only tells the renderer not to
+    /// fetch, it never skips policy),
     /// take a fresh envelope, and refuse when the
     /// peek belongs to a different navigation/epoch
     /// pair than the envelope policy will evaluate
@@ -641,7 +647,8 @@ impl GatedTabClient {
         policy: &mut PolicyEngine,
         direction: HistoryDirection,
     ) -> Result<ObservationEnvelope, String> {
-        let (target, peek_navigation, peek_epochs) = self.peek_history(direction).await?;
+        let (target, same_document, peek_navigation, peek_epochs) =
+            self.peek_history(direction).await?;
         let envelope = self.snapshot(false).await?;
         if envelope.navigation_id != peek_navigation || envelope.epochs() != peek_epochs {
             return Err(
@@ -654,6 +661,7 @@ impl GatedTabClient {
                 "go_back",
                 ShellToRenderer::GoBack {
                     expected_target: target.clone(),
+                    expected_same_document: same_document,
                     gate: policy.navigation_gate(Some(&envelope.url)),
                 },
             ),
@@ -661,6 +669,7 @@ impl GatedTabClient {
                 "go_forward",
                 ShellToRenderer::GoForward {
                     expected_target: target.clone(),
+                    expected_same_document: same_document,
                     gate: policy.navigation_gate(Some(&envelope.url)),
                 },
             ),

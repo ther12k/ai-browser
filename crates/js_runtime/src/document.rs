@@ -10,6 +10,7 @@ use boa_engine::{js_string, Context, JsObject, JsString, JsValue, NativeFunction
 
 use crate::bridge::HostBridge;
 use crate::element::{arg_string, arg_string_strict, build_element_object, build_js_array};
+use crate::history::{build_location_object, current_url};
 
 /// Minimal `document` host object backed by the bridge's active
 /// document: `getElementById`, `createElement`, `createTextNode`
@@ -155,6 +156,34 @@ pub(crate) fn build_document_object(context: &mut Context, bridge: *const HostBr
         }),
     )
     .name(js_string!("get activeElement"))
+    .length(0)
+    .constructor(false)
+    .build();
+    // `document.location` (ADR-0088): the same read-only
+    // location snapshot as `window.location`, built fresh
+    // per access against the live bridge URL. `document.URL`
+    // is its href string.
+    let get_location = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            let bridge = unsafe { &*bridge };
+            Ok(JsValue::from(build_location_object(ctx, bridge)))
+        }),
+    )
+    .name(js_string!("get location"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let get_url = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            let bridge = unsafe { &*bridge };
+            Ok(JsValue::from(JsString::from(
+                current_url(bridge).unwrap_or_else(|| "about:blank".to_string()),
+            )))
+        }),
+    )
+    .name(js_string!("get URL"))
     .length(0)
     .constructor(false)
     .build();
@@ -370,6 +399,18 @@ pub(crate) fn build_document_object(context: &mut Context, bridge: *const HostBr
     // Live focus accessor (Task 43): `activeElement` reads the
     // DOM at access time, so it tracks focus moves, blur, and
     // removal of the focused element (falling back to <body>).
+    init.accessor(
+        js_string!("location"),
+        Some(get_location),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("URL"),
+        Some(get_url),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
     init.accessor(
         js_string!("activeElement"),
         Some(get_active_element),
