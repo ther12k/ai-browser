@@ -6,6 +6,10 @@ move to a release section when merged via PR.
 ## Unreleased
 
 ### Added
+
+- Owner-side approval audit with explicit GUI human, takeover, harness, and
+  policy attribution. The bounded in-memory log carries no page content and
+  is not exposed to agents or IPC (ADR-0093, closes #131).
 - GUI human clicks and keys pump policy-gated page history, and
   fragment navigation instantly scrolls to its target in the same
   renderer commit. Same-document Back/Forward restore saved viewport and
