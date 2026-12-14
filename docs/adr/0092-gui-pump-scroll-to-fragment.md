@@ -40,8 +40,16 @@ without scrolling. This decision supersedes those two residuals.
   unmatched ASCII-case-insensitive `top` scrolls the document to origin.
   Missing targets, display-none chains and fixed subtrees do not scroll.
   Other targets align start/start through nested scroll containers, then
-  the document, clamped to the available scroll range. The final document
-  offset is saved to the landed history entry.
+  the document, clamped to the available scroll range. The final viewport
+  and container offsets are saved to the landed history entry.
+- Same-document Back/Forward saves the leaving entry's live viewport and
+  container offsets and restores the destination entry's offsets. Relayout
+  prunes missing container IDs and clamps offsets to current extents.
+  Fetched traversal does not restore saved container offsets: agent node
+  IDs are reallocated, so saved offsets could target unrelated nodes.
+  Fetching into a history group invalidates that group's saved container
+  offsets even for later same-document traversal. Existing live-offset
+  preservation on a same-URL fetch is unchanged.
 
 ## Consequences
 
