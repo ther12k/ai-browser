@@ -1,5 +1,6 @@
 mod raster;
 
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
@@ -50,6 +51,7 @@ struct NavEntry {
     same_document: bool,
     document_group: u64,
     scroll: (f32, f32),
+    container_scroll: HashMap<AgentNodeId, (f32, f32)>,
 }
 
 impl std::fmt::Debug for NavEntry {
@@ -63,6 +65,7 @@ impl std::fmt::Debug for NavEntry {
             .field("same_document", &self.same_document)
             .field("document_group", &self.document_group)
             .field("scroll", &self.scroll)
+            .field("container_scroll_count", &self.container_scroll.len())
             .finish()
     }
 }
@@ -113,6 +116,7 @@ impl NavHistory {
                 same_document: false,
                 document_group: 0,
                 scroll: (0.0, 0.0),
+                container_scroll: HashMap::new(),
             }],
             cursor: 0,
             next_group: 1,
@@ -166,6 +170,7 @@ impl NavHistory {
             same_document: false,
             document_group: group,
             scroll: (0.0, 0.0),
+            container_scroll: HashMap::new(),
         });
         self.cursor = self.entries.len() - 1;
         self.enforce_cap();
@@ -184,6 +189,7 @@ impl NavHistory {
     ) -> u64 {
         self.entries.truncate(self.cursor + 1);
         let group = self.entries[self.cursor].document_group;
+        let container_scroll = self.current_entry().container_scroll.clone();
         self.entries.push(NavEntry {
             url,
             state,
@@ -191,6 +197,7 @@ impl NavHistory {
             same_document: true,
             document_group: group,
             scroll,
+            container_scroll,
         });
         self.cursor = self.entries.len() - 1;
         self.enforce_cap();
@@ -215,9 +222,14 @@ impl NavHistory {
 
     /// Record the live scroll offset on the current entry
     /// before leaving it (bug #54).
-    fn save_current_scroll(&mut self, offset: (f32, f32)) {
+    fn save_current_scroll(
+        &mut self,
+        offset: (f32, f32),
+        container_scroll: &HashMap<AgentNodeId, (f32, f32)>,
+    ) {
         if let Some(entry) = self.entries.get_mut(self.cursor) {
             entry.scroll = offset;
+            entry.container_scroll.clone_from(container_scroll);
         }
     }
 
@@ -723,6 +735,11 @@ fn aligned_shift(
 }
 
 impl RendererState {
+    fn save_current_scroll_state(&mut self) {
+        self.nav_history
+            .save_current_scroll(self.scroll_offset, &self.container_scroll);
+    }
+
     fn new(tab_id: TabId, shm_dir: PathBuf) -> Self {
         Self::new_with_net(
             tab_id,
@@ -999,7 +1016,7 @@ impl RendererState {
                 if !valid {
                     break;
                 }
-                self.nav_history.save_current_scroll(self.scroll_offset);
+                self.save_current_scroll_state();
                 if request.fragment {
                     // Preserve state + owner origin exactly:
                     // a fragment entry is the same document
@@ -1168,7 +1185,7 @@ impl RendererState {
             // Start alignment may put the viewport beyond the end when
             // the target is near the trailing edge of the document.
             self.scroll_offset = clamp_scroll(self.scroll_offset);
-            self.nav_history.save_current_scroll(self.scroll_offset);
+            self.save_current_scroll_state();
         }
         let snap = self.extractor.extract(
             &self.layout_tree,
@@ -1243,7 +1260,7 @@ impl RendererState {
         // then start the new document at the top (Push) or at
         // the entry's saved offset (Traverse) — never inherit
         // the previous page's offset by accident (bug #54).
-        self.nav_history.save_current_scroll(self.scroll_offset);
+        self.save_current_scroll_state();
         // Scroll-container offsets belong to the leaving
         // document; only a reload of the same URL keeps
         // them (agent ids are reallocated identically for
@@ -1299,6 +1316,14 @@ impl RendererState {
             }
         };
         self.live_document_group = self.nav_history.current_entry().document_group;
+        // A fetch rebuilds node identities, even when it lands in an old
+        // history group. Do not let a later same-document traversal apply
+        // container offsets from the previous instance of that group.
+        for entry in &mut self.nav_history.entries {
+            if entry.document_group == self.live_document_group {
+                entry.container_scroll.clear();
+            }
+        }
         // Fresh document, fresh JS state: no globals from the
         // previous page may leak across this navigation.
         self.js.reset_for_navigation();
@@ -1394,7 +1419,7 @@ impl RendererState {
                 self.pending_fragment_scroll = fragment_of(&url);
             }
             if url != self.doc.url && url.len() <= js_runtime::MAX_HISTORY_URL_BYTES {
-                self.nav_history.save_current_scroll(self.scroll_offset);
+                self.save_current_scroll_state();
                 let entry = self.nav_history.current_entry();
                 let state = entry.state.clone();
                 let state_origin = entry.state_origin.clone();
@@ -1433,7 +1458,7 @@ impl RendererState {
         response_id: Option<RequestId>,
         restore_scroll: (f32, f32),
     ) -> DomEpoch {
-        self.nav_history.save_current_scroll(self.scroll_offset);
+        self.save_current_scroll_state();
         self.scroll_offset = restore_scroll;
         self.container_scroll.clear();
         self.navigation_id = NavigationId(self.navigation_id.0 + 1);
@@ -2462,7 +2487,7 @@ impl RendererState {
         };
         if same_document {
             let old_url = self.doc.url.clone();
-            self.nav_history.save_current_scroll(self.scroll_offset);
+            self.save_current_scroll_state();
             match direction {
                 HistoryDirection::Back => {
                     self.nav_history.go_back();
@@ -2473,6 +2498,7 @@ impl RendererState {
             }
             self.doc.url = entry.url.clone();
             self.scroll_offset = entry.scroll;
+            self.container_scroll = entry.container_scroll.clone();
             self.sync_js_history();
             // Popstate handlers render the landed route,
             // then hashchange fires when the fragment
@@ -7050,6 +7076,81 @@ mod tests {
         assert_eq!(state.scroll_offset, landed);
         commit_script(&mut state, "location.hash = ''");
         assert_eq!(state.scroll_offset, (0.0, 0.0));
+        std::fs::remove_dir_all(shm_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn renderer_fragment_history_restores_container_scroll() {
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "fragment_container_scroll",
+            "<div style='height:900px'></div>\
+             <div id='pane' style='height:120px; overflow-y:auto'>\
+             <div style='height:300px'></div><div id='target'>Target</div>\
+             <div style='height:300px'></div></div><div style='height:900px'></div>",
+        )
+        .await;
+        let start_url = state.doc.url.clone();
+        state.nav_history.push(start_url.clone());
+        state.live_document_group = state.nav_history.current_entry().document_group;
+        state.sync_js_history();
+        let pane_node = state.doc.get_element_by_id("pane").unwrap();
+        let pane = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.dom_node_id == Some(pane_node) && b.is_scroll_container())
+            .unwrap()
+            .agent_id
+            .unwrap();
+        assert_eq!(state.container_scroll.get(&pane), None);
+        state
+            .navigate_request(&mut stream, NavigationRequest::Get("#target".into()))
+            .await
+            .unwrap();
+        let fragment_url = state.doc.url.clone();
+        let revealed = state.container_scroll[&pane];
+        let viewport = state.scroll_offset;
+        assert!(revealed.1 > 0.0);
+        assert!(viewport.1 > 0.0);
+        assert_eq!(
+            state
+                .nav_history
+                .current_entry()
+                .container_scroll
+                .get(&pane),
+            Some(&revealed)
+        );
+
+        let user_offset = (0.0, 42.0);
+        let base_offset = (0.0, 16.0);
+        // An absent map entry is the initial zero offset.
+        for (base, fragment) in [(None, revealed), (Some(base_offset), user_offset)] {
+            state
+                .traverse_history(
+                    &mut stream,
+                    HistoryDirection::Back,
+                    Some(start_url.clone()),
+                    true,
+                    None,
+                )
+                .await;
+            assert_eq!(state.container_scroll.get(&pane).copied(), base);
+            assert_eq!(state.scroll_offset, (0.0, 0.0));
+            // A scroll on the base entry must not affect the fragment entry.
+            state.container_scroll.insert(pane, base_offset);
+            state
+                .traverse_history(
+                    &mut stream,
+                    HistoryDirection::Forward,
+                    Some(fragment_url.clone()),
+                    true,
+                    None,
+                )
+                .await;
+            assert_eq!(state.container_scroll.get(&pane), Some(&fragment));
+            assert_eq!(state.scroll_offset, viewport);
+            state.container_scroll.insert(pane, user_offset);
+        }
         std::fs::remove_dir_all(shm_dir).unwrap();
     }
 
