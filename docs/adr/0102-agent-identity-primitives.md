@@ -16,13 +16,14 @@ Reconnect creates a new session, not automatic authority.
 
 - `AgentId` / `SessionId` / `PartitionId` are opaque newtypes with
   private fields and no `Deserialize`: only the registry mints
-  them, monotonic and never reused within a registry, so a stale
-  ID cannot alias a later principal.
+  them, monotonic, checked (exhaustion fails closed, never wraps),
+  and bound to the issuing registry instance, so IDs from
+  another registry never compare equal or authorize here.
 - `register_agent` issues an `AgentId` with its own persistent
   `PartitionId` (the #146 storage boundary; survives reconnects
   and retirement for cleanup addressing).
 - `connect` mints a fresh `SessionId` per (re)connect for a live
-  agent; `disconnect` ends it. `session_authorizes` requires the
+  agent; `disconnect` ends it. `session_belongs_to` requires the
   session to be live, belong to the named agent, and the agent to
   be live — checked against the registry every time, so an old
   session never regains authority and a session cannot authorize

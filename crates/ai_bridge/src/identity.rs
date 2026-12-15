@@ -21,6 +21,7 @@
 //!   tab ownership groups are #145.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipc_proto::types::TabId;
 
@@ -28,15 +29,25 @@ macro_rules! opaque_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(u64);
+        pub struct $name {
+            issuer: u64,
+            value: u64,
+        }
 
         impl $name {
-            /// Numeric value for logging/serialization at
-            /// the shell boundary. Presenting a number is
-            /// not proof of identity; the registry lookup
-            /// is.
+            /// Numeric value for diagnostics only.
+            /// Presenting a number is never
+            /// authentication; the issuing registry's
+            /// lookup is the boundary.
             pub fn get(self) -> u64 {
-                self.0
+                self.value
+            }
+
+            /// Issuing registry instance. IDs from
+            /// different registries never compare equal,
+            /// even with the same numeric value.
+            pub fn issuer(self) -> u64 {
+                self.issuer
             }
         }
     };
@@ -64,8 +75,9 @@ struct AgentRecord {
 /// Shell-side issuer + lifecycle registry. IDs are
 /// monotonic and never reused within a registry, so a
 /// stale ID can never alias a later principal.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IdentityRegistry {
+    issuer: u64,
     next_agent: u64,
     next_session: u64,
     next_partition: u64,
@@ -77,19 +89,37 @@ pub struct IdentityRegistry {
 
 impl IdentityRegistry {
     pub fn new() -> Self {
-        Self::default()
+        static NEXT_ISSUER: AtomicU64 = AtomicU64::new(0);
+        Self {
+            issuer: NEXT_ISSUER.fetch_add(1, Ordering::Relaxed) + 1,
+            next_agent: 0,
+            next_session: 0,
+            next_partition: 0,
+            next_tab: 0,
+            agents: HashMap::new(),
+            sessions: HashMap::new(),
+            tabs: HashMap::new(),
+        }
     }
 
-    fn mint(next: &mut u64) -> u64 {
-        *next += 1;
-        *next
+    /// Checked mint: counter exhaustion fails closed
+    /// (`None`) in release too — never wraps into reuse.
+    fn mint(next: &mut u64) -> Option<u64> {
+        *next = next.checked_add(1)?;
+        Some(*next)
     }
 
     /// Register a new agent principal with its own
     /// persistent partition.
-    pub fn register_agent(&mut self) -> (AgentId, PartitionId) {
-        let agent = AgentId(Self::mint(&mut self.next_agent));
-        let partition = PartitionId(Self::mint(&mut self.next_partition));
+    pub fn register_agent(&mut self) -> Option<(AgentId, PartitionId)> {
+        let agent = AgentId {
+            issuer: self.issuer,
+            value: Self::mint(&mut self.next_agent)?,
+        };
+        let partition = PartitionId {
+            issuer: self.issuer,
+            value: Self::mint(&mut self.next_partition)?,
+        };
         self.agents.insert(
             agent,
             AgentRecord {
@@ -97,7 +127,7 @@ impl IdentityRegistry {
                 live: true,
             },
         );
-        (agent, partition)
+        Some((agent, partition))
     }
 
     /// The agent's partition, if the agent exists
@@ -117,7 +147,10 @@ impl IdentityRegistry {
         if !self.is_live_agent(agent) {
             return None;
         }
-        let session = SessionId(Self::mint(&mut self.next_session));
+        let session = SessionId {
+            issuer: self.issuer,
+            value: Self::mint(&mut self.next_session)?,
+        };
         self.sessions.insert(session, agent);
         Some(session)
     }
@@ -128,11 +161,13 @@ impl IdentityRegistry {
         self.sessions.remove(&session)
     }
 
-    /// Authority check: the session is live *and*
-    /// belongs to `agent` *and* the agent is live.
-    /// A reconnected session is a different ID, so an
-    /// old session never regains authority.
-    pub fn session_authorizes(&self, session: SessionId, agent: AgentId) -> bool {
+    /// Identity binding only: the session is live
+    /// *and* belongs to `agent` *and* the agent is
+    /// live. This is not permission for an action —
+    /// callers must separately enforce capabilities
+    /// (#148). A reconnected session is a different
+    /// ID, so an old session never regains binding.
+    pub fn session_belongs_to(&self, session: SessionId, agent: AgentId) -> bool {
         self.sessions.get(&session) == Some(&agent) && self.is_live_agent(agent)
     }
 
@@ -142,7 +177,7 @@ impl IdentityRegistry {
         if !self.is_live_agent(agent) {
             return None;
         }
-        let tab = TabId(Self::mint(&mut self.next_tab));
+        let tab = TabId(Self::mint(&mut self.next_tab)?);
         self.tabs.insert(tab, agent);
         Some(tab)
     }
@@ -180,15 +215,15 @@ mod tests {
     #[test]
     fn identity_ids_are_distinct_and_never_reused() {
         let mut reg = IdentityRegistry::new();
-        let (a1, p1) = reg.register_agent();
-        let (a2, p2) = reg.register_agent();
+        let (a1, p1) = reg.register_agent().expect("register");
+        let (a2, p2) = reg.register_agent().expect("register");
         assert_ne!(a1, a2);
         assert_ne!(p1, p2);
         assert_eq!(reg.partition_of(a1), Some(p1));
         assert_eq!(reg.partition_of(a2), Some(p2));
         // Retire + register again: fresh IDs, no aliasing.
         assert!(reg.retire_agent(a1));
-        let (a3, p3) = reg.register_agent();
+        let (a3, p3) = reg.register_agent().expect("register");
         assert_ne!(a3, a1);
         assert_ne!(p3, p1);
     }
@@ -196,35 +231,35 @@ mod tests {
     #[test]
     fn identity_reconnect_mints_new_session_old_has_no_authority() {
         let mut reg = IdentityRegistry::new();
-        let (agent, partition) = reg.register_agent();
+        let (agent, partition) = reg.register_agent().expect("register");
         let s1 = reg.connect(agent).expect("connect");
-        assert!(reg.session_authorizes(s1, agent));
+        assert!(reg.session_belongs_to(s1, agent));
         assert_eq!(reg.disconnect(s1), Some(agent));
-        assert!(!reg.session_authorizes(s1, agent));
+        assert!(!reg.session_belongs_to(s1, agent));
         // Reconnect: new session, same persistent
         // partition, old session stays dead.
         let s2 = reg.connect(agent).expect("reconnect");
         assert_ne!(s1, s2);
-        assert!(reg.session_authorizes(s2, agent));
-        assert!(!reg.session_authorizes(s1, agent));
+        assert!(reg.session_belongs_to(s2, agent));
+        assert!(!reg.session_belongs_to(s1, agent));
         assert_eq!(reg.partition_of(agent), Some(partition));
     }
 
     #[test]
     fn identity_session_cannot_authorize_another_agent() {
         let mut reg = IdentityRegistry::new();
-        let (a1, _) = reg.register_agent();
-        let (a2, _) = reg.register_agent();
+        let (a1, _) = reg.register_agent().expect("register");
+        let (a2, _) = reg.register_agent().expect("register");
         let s1 = reg.connect(a1).expect("connect");
-        assert!(reg.session_authorizes(s1, a1));
-        assert!(!reg.session_authorizes(s1, a2));
+        assert!(reg.session_belongs_to(s1, a1));
+        assert!(!reg.session_belongs_to(s1, a2));
     }
 
     #[test]
     fn identity_tab_bound_to_owner_until_close() {
         let mut reg = IdentityRegistry::new();
-        let (a1, _) = reg.register_agent();
-        let (a2, _) = reg.register_agent();
+        let (a1, _) = reg.register_agent().expect("register");
+        let (a2, _) = reg.register_agent().expect("register");
         let tab = reg.issue_tab(a1).expect("tab");
         assert_eq!(reg.tab_owner(tab), Some(a1));
         assert_ne!(reg.tab_owner(tab), Some(a2));
@@ -238,12 +273,12 @@ mod tests {
     #[test]
     fn identity_retire_revokes_sessions_and_tabs_partition_remains() {
         let mut reg = IdentityRegistry::new();
-        let (agent, partition) = reg.register_agent();
+        let (agent, partition) = reg.register_agent().expect("register");
         let session = reg.connect(agent).expect("connect");
         let tab = reg.issue_tab(agent).expect("tab");
         assert!(reg.retire_agent(agent));
         assert!(!reg.is_live_agent(agent));
-        assert!(!reg.session_authorizes(session, agent));
+        assert!(!reg.session_belongs_to(session, agent));
         assert_eq!(reg.tab_owner(tab), None);
         assert_eq!(reg.connect(agent), None);
         assert_eq!(reg.issue_tab(agent), None);
@@ -251,5 +286,35 @@ mod tests {
         // retiring twice is a no-op.
         assert_eq!(reg.partition_of(agent), Some(partition));
         assert!(!reg.retire_agent(agent));
+    }
+    #[test]
+    fn identity_ids_from_other_registry_never_authorize() {
+        let mut reg_a = IdentityRegistry::new();
+        let mut reg_b = IdentityRegistry::new();
+        let (agent_a, _) = reg_a.register_agent().expect("register a");
+        let (agent_b, _) = reg_b.register_agent().expect("register b");
+        // Same numeric value, different issuer.
+        assert_eq!(agent_a.get(), agent_b.get());
+        assert_ne!(agent_a, agent_b);
+        let session_a = reg_a.connect(agent_a).expect("connect a");
+        assert!(!reg_b.session_belongs_to(session_a, agent_b));
+        assert_eq!(reg_b.connect(agent_a), None);
+        assert_eq!(reg_b.issue_tab(agent_a), None);
+        assert_eq!(reg_b.partition_of(agent_a), None);
+    }
+
+    #[test]
+    fn identity_counter_exhaustion_fails_closed() {
+        let mut reg = IdentityRegistry::new();
+        reg.next_agent = u64::MAX;
+        assert_eq!(reg.register_agent(), None);
+        let (agent, _) = {
+            reg.next_agent = 0;
+            reg.register_agent().expect("register")
+        };
+        reg.next_session = u64::MAX;
+        assert_eq!(reg.connect(agent), None);
+        reg.next_tab = u64::MAX;
+        assert_eq!(reg.issue_tab(agent), None);
     }
 }

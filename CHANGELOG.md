@@ -9,7 +9,7 @@ move to a release section when merged via PR.
 
 - Agent identity primitives (ADR-0102, #144): shell-issued opaque
   `AgentId`/`SessionId`/`PartitionId` (private fields, no
-  `Deserialize`, monotonic, never reused), persistent partition vs
+  `Deserialize`, monotonic checked, issuer-bound), persistent partition vs
   ephemeral session, reconnect mints a new session with no
   authority carried over, tab binding, retire revokes sessions
   and tabs.
