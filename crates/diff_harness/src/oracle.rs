@@ -899,7 +899,6 @@ struct ChromiumBox {
     interactive: bool,
 }
 
-
 /// `checked` is required-but-nullable: serde would
 /// otherwise treat a missing Option field as None,
 /// indistinguishable from an explicit null report.
