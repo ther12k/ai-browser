@@ -1,12 +1,13 @@
-# Workflow corpus C1 (#152) — version 5
+# Workflow corpus C1 (#152) — version 6
 
 Versioned fixtures for login, navigation, and forms
 with expected outcomes and failure classification.
-This manifest (version 5) catalogues the merged
+This manifest (version 6) catalogues the merged
 fictional corpus fixtures (`tests/corpus/`, ADR-0074)
 plus the new C1 fixtures `login-post` (ADR-0111),
 `form-validation` (ADR-0112), `form-review`
-(ADR-0113), and `spa-handoff` (ADR-0114)
+(ADR-0113), `spa-handoff` (ADR-0114), and
+`nav-failure` (ADR-0115)
 covering those workflows and pins their exact
 step/outcome shape in
 `crates/ai_bridge/tests/workflow_corpus.rs`, following
@@ -73,13 +74,14 @@ benchmark scorecard's job.
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 | WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
 | WF-16 | navigation | `spa-handoff` | 29 | 11 | 1 × `policy_refusal` (readonly typing) |
+| WF-17 | navigation | `nav-failure` | 11 | 2 | 2 × `navigation_failure` (dead link + dead form POST) |
 
 ## Sanitization gate
 
 `ai_bridge::corpus::sanitize_corpus_dir` gates the
 whole committed corpus before any renderer spawns.
 Asserted here: the committed corpus is
-sanitizer-clean, holds exactly 21 fixtures under the
+sanitizer-clean, holds exactly 22 fixtures under the
 `MAX_CORPUS_FIXTURES` cap of 24 (ADR-0111; both
 numbers pinned) each with `task.json` +
 `baseline.json` (adding a fixture is a deliberate
@@ -129,8 +131,22 @@ pairings are explicit parse errors.
   storage persistence is claimed. Its baseline was
   promoted from the CI benchmark scorecard (no
   local Rust run; ADR-0114) and reviewed as a
-  diff. Further C1 fixture (nav-failure) remains
-  a later slice.
+  diff.
+- `nav-failure` (WF-17) locks the
+  navigation-failure workflow: a typed draft
+  survives a link navigation whose redirect hop
+  targets a dead loopback destination
+  (`navigation_failed`, do-not-retry warning,
+  document and draft value asserted unchanged)
+  and a form POST to the same dead destination
+  (`navigation_failed`, completion-unknown
+  warning, draft value asserted unchanged
+  again), then a recovery link lands on the
+  done page. Whether a real server processed a
+  submission is not claimed. Its baseline was
+  promoted from the CI benchmark scorecard (no
+  local Rust run; ADR-0115) and reviewed as a
+  diff.
 - `form-review` (WF-15) locks the review-before-
   confirm workflow: confirming before any review
   stays in-page (`review required`), the review
