@@ -435,7 +435,8 @@ pub fn our_oracle_semantics(
                 // explicit role must not reclassify a password
                 // input into a value-carrying class.
                 let native_password = b.dom_node_id.is_some_and(|id| {
-                    doc.tag_name(id).is_some_and(|t| t.eq_ignore_ascii_case("input"))
+                    doc.tag_name(id)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("input"))
                         && doc
                             .get_attribute(id, "type")
                             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
@@ -444,12 +445,12 @@ pub fn our_oracle_semantics(
                     (String::new(), !raw_value.is_empty())
                 } else {
                     match class.as_str() {
-                    "password" => (String::new(), !raw_value.is_empty()),
-                    "textbox" | "textarea" | "select" => {
-                        let present = !raw_value.is_empty();
-                        (raw_value, present)
-                    }
-                    _ => (String::new(), false),
+                        "password" => (String::new(), !raw_value.is_empty()),
+                        "textbox" | "textarea" | "select" => {
+                            let present = !raw_value.is_empty();
+                            (raw_value, present)
+                        }
+                        _ => (String::new(), false),
                     }
                 };
                 (
@@ -2245,9 +2246,7 @@ mod tests {
         let chromium = semantic_at("feed", "generic");
         let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
         assert!(
-            mismatches
-                .iter()
-                .any(|m| m.field == "has_aria_labelledby"),
+            mismatches.iter().any(|m| m.field == "has_aria_labelledby"),
             "{mismatches:?}"
         );
     }
