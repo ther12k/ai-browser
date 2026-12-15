@@ -27,6 +27,12 @@ move to a release section when merged via PR.
   grow/shrink group (`flex: 120px 2 0`, `flex: 120px 2`),
   matching the factor-first forms; invalid declarations
   still preserve the cascade winner (#80).
+- Visual verification CLI can open `media_query_narrow`:
+  golden case source/viewport now come from shared
+  `GOLDEN_CASES` metadata (source `media_query.html`,
+  480×720) with an explicit oracle exclusion (480px is
+  below headless Chromium's 500px minimum window), and
+  a CLI smoke test asserts PNG dimensions (#81).
 - GET/POST form serialization no longer drops named fields
   marked only `aria-disabled="true"` (#91): entry-list
   construction now uses HTML-disabled (own `disabled` /

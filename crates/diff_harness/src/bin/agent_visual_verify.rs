@@ -172,7 +172,14 @@ fn main() {
         std::process::exit(verdict.exit_code());
     }
 
-    let html_path = fixtures_dir.join(format!("{fixture}.html"));
+    // Resolve source + viewport from shared case metadata
+    // (#81): `media_query_narrow` renders `media_query.html`
+    // at 480×720, not a nonexistent same-named file.
+    let Some(case) = diff_harness::golden_case_by_name(&fixture) else {
+        eprintln!("unknown golden fixture: {fixture}");
+        std::process::exit(2);
+    };
+    let html_path = fixtures_dir.join(format!("{}.html", case.source));
     let baseline_path = root.join(format!("tests/golden/{fixture}.json"));
     let html = match std::fs::read_to_string(&html_path) {
         Ok(h) => h,
@@ -194,8 +201,19 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let rendered =
-        diff_harness::render_fixture(&html, baseline.viewport_width, baseline.viewport_height);
+    if (baseline.viewport_width, baseline.viewport_height)
+        != (case.viewport_width, case.viewport_height)
+    {
+        eprintln!(
+            "baseline viewport {}x{} does not match case {}x{}",
+            baseline.viewport_width,
+            baseline.viewport_height,
+            case.viewport_width,
+            case.viewport_height
+        );
+        std::process::exit(2);
+    }
+    let rendered = diff_harness::render_fixture(&html, case.viewport_width, case.viewport_height);
     if let Some(out_path) = &out {
         if let Err(err) = std::fs::write(out_path, &rendered.png) {
             eprintln!("cannot write {}: {err}", out_path.display());
@@ -228,7 +246,27 @@ fn main() {
     // fixture is reported with its exclusion reason and
     // fails when the oracle is required — it never passes
     // by omission.
-    let oracle_ok = oracle_gate(&fixtures_dir, Some(&[fixture.as_str()]), &scorecard_out);
+    // An explicitly excluded case (#81 narrow viewport
+    // below Chromium's minimum) is SKIPPED with its
+    // reason, never PASS and never a silent omission.
+    let oracle_ok = match diff_harness::oracle::oracle_excluded_outcome(&fixture) {
+        Some(outcome) => {
+            print_outcome(&outcome);
+            let written = write_scorecard(&scorecard_out, &outcome);
+            if oracle_required() {
+                // Required + excluded fails closed: an
+                // excluded case can never satisfy a
+                // required oracle gate.
+                println!("chromium oracle: required but fixture is excluded");
+                GateVerdict::Fail
+            } else if written {
+                GateVerdict::Skipped
+            } else {
+                GateVerdict::Fail
+            }
+        }
+        None => oracle_gate(&fixtures_dir, Some(&[fixture.as_str()]), &scorecard_out),
+    };
     if let Some(compare_path) = &compare {
         match std::fs::read(compare_path) {
             Ok(other_png) => match diff_harness::visual_diff_png(&rendered.png, &other_png) {

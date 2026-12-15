@@ -111,7 +111,11 @@ pub const ORACLE_EXCLUDED_FIXTURES: &[(&str, &str)] = &[
     ),
     (
         "media_query",
-        "viewport-variant golden; oracle viewport is fixed per fixture",
+        "wide variant of the media-query golden; geometry covered by golden gates",
+    ),
+    (
+        "media_query_narrow",
+        "480px viewport is below headless Chromium 500px minimum window width (verified CI: 480 request yields 500 viewport, 2x scale ignored); golden + CLI smoke cover it",
     ),
     (
         "example_equivalent",
@@ -1270,17 +1274,41 @@ pub fn validate_registry(fixtures_dir: &Path) -> Result<(), String> {
             return Err(format!("fixture {name:?} is both registered and excluded"));
         }
     }
-    for name in &golden {
-        if !registered.contains(name.as_str()) && !excluded.contains(name.as_str()) {
+    // Completeness is per golden *case* (#81): an aliased
+    // case shares its source file with another case, so
+    // file stems alone cannot prove coverage.
+    let cases: BTreeSet<&str> = crate::GOLDEN_CASES.iter().map(|c| c.name).collect();
+    if cases.len() != crate::GOLDEN_CASES.len() {
+        return Err("golden case registry has duplicate names".to_string());
+    }
+    // Reverse coverage: a fixture file no case
+    // references is an orphan, not silent dead weight.
+    let sources: BTreeSet<&str> = crate::GOLDEN_CASES.iter().map(|c| c.source).collect();
+    for stem in &golden {
+        if !sources.contains(stem.as_str()) {
             return Err(format!(
-                "golden fixture {name:?} is neither oracle-registered nor excluded with a reason"
+                "golden fixture file {stem:?} is not referenced by any golden case"
+            ));
+        }
+    }
+    for case in crate::GOLDEN_CASES {
+        if !golden.contains(case.source) {
+            return Err(format!(
+                "golden case {:?} source {:?} has no fixture file",
+                case.name, case.source
+            ));
+        }
+        if !registered.contains(case.name) && !excluded.contains(case.name) {
+            return Err(format!(
+                "golden case {:?} is neither oracle-registered nor excluded with a reason",
+                case.name
             ));
         }
     }
     for name in registered.iter().chain(excluded.iter()) {
-        if !golden.contains(*name) {
+        if !cases.contains(name) {
             return Err(format!(
-                "oracle registry names {name:?} but no golden fixture file exists"
+                "oracle registry names {name:?} but no golden case exists"
             ));
         }
     }
@@ -1385,6 +1413,34 @@ pub fn run_oracle(
 ) -> Result<OracleOutcome, String> {
     let (bin, reason) = find_chromium();
     run_oracle_with_bin(fixtures_dir, names, require, bin, &reason)
+}
+
+/// Exclusion reason for a golden case, if any (#81).
+pub fn oracle_exclusion(name: &str) -> Option<&'static str> {
+    ORACLE_EXCLUDED_FIXTURES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, reason)| *reason)
+}
+
+/// Current skip scorecard for an excluded case (#81):
+/// verdict `skipped` with the exclusion reason recorded
+/// on the fixture card, so a consumer never reads a
+/// missing or stale artifact.
+pub fn oracle_excluded_outcome(name: &str) -> Option<OracleOutcome> {
+    let reason = oracle_exclusion(name)?;
+    let case = crate::golden_case_by_name(name)?;
+    let spec = OracleFixture {
+        name: case.name,
+        viewport_width: case.viewport_width,
+        viewport_height: case.viewport_height,
+    };
+    let mut card = error_scorecard(&spec, 0, reason.to_string());
+    card.verdict = "skipped".to_string();
+    Some(OracleOutcome::Skipped {
+        reason: format!("excluded: {reason}"),
+        summary: summarize("skipped", 1, vec![card]),
+    })
 }
 
 #[cfg(test)]
@@ -1644,8 +1700,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("oracle")).expect("mkdir");
         std::fs::write(dir.join("unregistered_new.html"), "<html></html>").expect("write");
-        let err = validate_registry(&dir).expect_err("unregistered fixture must fail");
-        assert!(err.contains("neither"), "{err}");
+        let err = validate_registry(&dir).expect_err("incomplete registry must fail");
+        assert!(err.contains("not referenced by any golden case"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
