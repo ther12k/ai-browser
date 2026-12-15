@@ -7,6 +7,39 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 spa-handoff fixture
+  (ADR-0114, Refs #152): manifest version 5 adds
+  WF-16 `spa-handoff` — an empty draft shows
+  the in-page error with the URL label unchanged,
+  a typed draft is handed
+  to a `pushState` route through history state
+  and rendered exactly there with the input
+  cleared (actual value asserted), history back
+  restores the exact draft from the draft entry
+  state (value asserted), forward re-renders the
+  handoff from state, and an edited draft hands
+  off the distinct updated value, traversed back
+  and forward again with values asserted and the
+  old handoff absent; readonly typing
+  is policy-refused and the rendered reference
+  proves no mutation; committed fixture count 21
+  under the pinned cap of 24; baseline promoted
+  from the CI scorecard with evidence.
+  Same-document page script plus history state
+  only; no server-side session, cross-document
+  state transfer, or storage persistence claimed.
+  Synthetic only, G-REAL HOLD; #152 stays open.
+
+- Snapshot known-empty value contract (Refs #152):
+  value-bearing controls (text input, textarea,
+  select) with an absent/empty raw value now
+  surface `Some("")` when the visual-honesty gate
+  passes, distinct from unavailable/withheld
+  (`None`: password, camouflaged/hidden,
+  whitespace-only). Corpus `value_equals` stays
+  strict, so a missing value never satisfies an
+  empty-value assertion.
+
 - Workflow corpus C1 form-review fixture
   (ADR-0113, Refs #152): manifest version 4 adds
   WF-15 `form-review` — confirming before review

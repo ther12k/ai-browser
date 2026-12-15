@@ -62,7 +62,7 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 20 (ADR-0113; ADR-0111
+/// committed corpus holds 21 (ADR-0114; ADR-0111
 /// raised the cap 17 -> 24 deliberately for the C1
 /// workflow slices);
 /// the runner allows headroom for the remaining C1
@@ -2127,6 +2127,14 @@ pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> 
     )
 }
 
+/// Strict value equality: the snapshot producer surfaces
+/// known-empty as `Some("")` and unavailable/withheld as
+/// `None`, so a missing value never satisfies any
+/// `value_equals` expectation, including the empty one.
+fn node_value_matches(actual: Option<&str>, want: &str) -> bool {
+    actual == Some(want)
+}
+
 /// Compare a scorecard against its committed baseline.
 /// Bidirectional, like the golden harness: a regression
 /// (fewer steps, changed hash/epoch/flags, worse layout
@@ -3462,7 +3470,7 @@ async fn run_step(
                     }
                     if let Some(want) = value_equals {
                         let actual = node.value.as_ref().map(|value| value.as_untrusted_str());
-                        if actual != Some(want.as_str()) {
+                        if !node_value_matches(actual, want) {
                             return Err("node value does not match expectation".to_string());
                         }
                     }
@@ -4276,6 +4284,15 @@ mod tests {
             .replace("initial_to_final_png_change_percent", "png_diff_percent");
         let read: CorpusBaseline = serde_json::from_str(&json).expect("old-name baseline reads");
         assert_eq!(read.initial_to_final_png_change_percent, 17.6563);
+    }
+
+    #[test]
+    fn node_value_matches_empty_expectation_against_missing_value() {
+        assert!(!node_value_matches(None, ""));
+        assert!(node_value_matches(Some(""), ""));
+        assert!(node_value_matches(Some("fictional-name"), "fictional-name"));
+        assert!(!node_value_matches(None, "fictional-name"));
+        assert!(!node_value_matches(Some("fictional-name"), ""));
     }
 
     #[test]

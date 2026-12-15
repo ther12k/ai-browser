@@ -1,12 +1,12 @@
-# Workflow corpus C1 (#152) — version 4
+# Workflow corpus C1 (#152) — version 5
 
 Versioned fixtures for login, navigation, and forms
 with expected outcomes and failure classification.
-This manifest (version 4) catalogues the merged
+This manifest (version 5) catalogues the merged
 fictional corpus fixtures (`tests/corpus/`, ADR-0074)
 plus the new C1 fixtures `login-post` (ADR-0111),
-`form-validation` (ADR-0112), and `form-review`
-(ADR-0113)
+`form-validation` (ADR-0112), `form-review`
+(ADR-0113), and `spa-handoff` (ADR-0114)
 covering those workflows and pins their exact
 step/outcome shape in
 `crates/ai_bridge/tests/workflow_corpus.rs`, following
@@ -72,13 +72,14 @@ benchmark scorecard's job.
 | WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 | WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
+| WF-16 | navigation | `spa-handoff` | 29 | 11 | 1 × `policy_refusal` (readonly typing) |
 
 ## Sanitization gate
 
 `ai_bridge::corpus::sanitize_corpus_dir` gates the
 whole committed corpus before any renderer spawns.
 Asserted here: the committed corpus is
-sanitizer-clean, holds exactly 20 fixtures under the
+sanitizer-clean, holds exactly 21 fixtures under the
 `MAX_CORPUS_FIXTURES` cap of 24 (ADR-0111; both
 numbers pinned) each with `task.json` +
 `baseline.json` (adding a fixture is a deliberate
@@ -104,6 +105,32 @@ pairings are explicit parse errors.
 
 ## Not claimed
 
+- `spa-handoff` (WF-16) locks the SPA draft
+  handoff workflow: an empty draft shows the
+  in-page `draft required` error with the URL
+  label unchanged, a typed draft is
+  handed to a `pushState` route through history
+  state and rendered exactly there with the input
+  cleared (asserted via the input's actual
+  value, so retention cannot satisfy it),
+  history back restores the exact draft from the
+  draft entry state (input value asserted),
+  forward re-renders the handoff from state, and
+  editing the draft after returning hands off
+  the distinct updated value, which is then
+  traversed back and forward again with the
+  input value asserted at each stop (the old
+  handoff is asserted absent, so stale state
+  cannot satisfy the step); readonly typing
+  is policy-refused and the rendered reference
+  value proves it was not mutated. The handoff is same-document
+  page script plus history state; no server-side
+  session, cross-document state transfer, or
+  storage persistence is claimed. Its baseline was
+  promoted from the CI benchmark scorecard (no
+  local Rust run; ADR-0114) and reviewed as a
+  diff. Further C1 fixture (nav-failure) remains
+  a later slice.
 - `form-review` (WF-15) locks the review-before-
   confirm workflow: confirming before any review
   stays in-page (`review required`), the review
@@ -119,9 +146,7 @@ pairings are explicit parse errors.
   server-side review session or multi-page review
   flow is claimed. Its baseline was promoted from
   the CI benchmark scorecard (no local Rust run;
-  ADR-0113) and reviewed as a diff. Further C1
-  fixtures (spa-handoff, nav-failure) remain later
-  slices.
+  ADR-0113) and reviewed as a diff.
 - `form-validation` (WF-14) locks page-script
   validation: each invalid submit (empty required
   name, too-short invite code, unchecked agree) is

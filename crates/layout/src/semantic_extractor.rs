@@ -1802,8 +1802,24 @@ impl SemanticExtractor {
                 continue;
             }
 
+            // Known-empty is distinct from unavailable: a
+            // value-bearing control whose raw value is absent
+            // or empty surfaces `Some("")` only when the
+            // visual-honesty gate passes, so consumers can
+            // assert emptiness strictly. A withheld value
+            // (password, camouflaged/hidden, whitespace-only
+            // normalization) stays `None` and can never
+            // satisfy an empty-value assertion.
             let safe_value = match (&role, &b.raw_value) {
                 (SemanticRole::TextInput { is_password: true }, _) => None,
+                (
+                    SemanticRole::TextInput { .. } | SemanticRole::TextArea | SemanticRole::Select,
+                    raw,
+                ) if raw.as_deref().is_none_or(str::is_empty) => {
+                    check_visual_honesty(&b.style, bounds, occlusion.visibility, &self.taint_cfg)
+                        .ok()
+                        .map(|()| TaintedText::from_untrusted(String::new()))
+                }
                 (_, Some(v)) => extract_safe_tainted_text(
                     v,
                     &b.style,
@@ -2026,6 +2042,84 @@ mod tests {
             },
         );
         (snapshot, budget, tree)
+    }
+
+    #[test]
+    fn snapshot_known_empty_value_is_distinct_from_unavailable() {
+        let html = concat!(
+            "<input type=\"text\" aria-label=\"Empty\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<input type=\"password\" aria-label=\"Secret\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<input type=\"text\" aria-label=\"Camouflaged\" value=\"populated\" ",
+            "style=\"display:block; width:200px; height:36px; ",
+            "color:#ffffff; background-color:#ffffff\">",
+            "<input type=\"text\" aria-label=\"Camouflaged empty\" ",
+            "style=\"display:block; width:200px; height:36px; ",
+            "color:#ffffff; background-color:#ffffff\">",
+            "<input type=\"text\" aria-label=\"Whitespace\" value=\" \" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<textarea aria-label=\"Empty note\" ",
+            "style=\"display:block; width:200px; height:60px\"></textarea>",
+            "<textarea aria-label=\"Filled note\" ",
+            "style=\"display:block; width:200px; height:60px\">note</textarea>",
+            "<select aria-label=\"Empty plan\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<option value=\"\" selected>None</option></select>",
+            "<select aria-label=\"Filled plan\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<option value=\"plus\" selected>Plus</option></select>",
+        );
+        let (snapshot, _, _) = extract_html(html, 64);
+        let by_name = |name: &str| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == name)
+                .unwrap_or_else(|| panic!("node {name} in {snapshot:?}"))
+        };
+        assert_eq!(
+            by_name("Empty")
+                .value
+                .as_ref()
+                .map(|v| v.as_untrusted_str()),
+            Some(""),
+            "known-empty input surfaces Some(empty)"
+        );
+        assert_eq!(by_name("Secret").value, None, "password value withheld");
+        // Withheld controls never surface a known-empty
+        // value: they are dropped from the snapshot or
+        // carry `None`, never `Some("")`.
+        for (name, want) in [
+            ("Empty note", Some("")),
+            ("Filled note", Some("note")),
+            ("Empty plan", Some("")),
+            ("Filled plan", Some("plus")),
+        ] {
+            assert_eq!(
+                by_name(name).value.as_ref().map(|v| v.as_untrusted_str()),
+                want,
+                "{name} known value contract"
+            );
+        }
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == "Whitespace")
+                .is_none_or(|n| n.value.is_none()),
+            "whitespace-only value stays unavailable, not known-empty"
+        );
+        for name in ["Camouflaged", "Camouflaged empty"] {
+            let node = snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == name);
+            assert!(
+                node.is_none_or(|n| n.value.is_none()),
+                "{name} withheld value must stay unavailable, got {node:?}"
+            );
+        }
     }
 
     #[test]
