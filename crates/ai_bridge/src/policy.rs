@@ -116,6 +116,19 @@ pub enum PolicyViolation {
     InvalidPageNavigationUrl,
     #[error("page navigation target URL must not carry userinfo")]
     UserinfoInPageNavigationTarget,
+    /// Agent Navigate target carrying userinfo (#138):
+    /// embedded credentials are authority the page or
+    /// model must never supply, on any navigation path
+    /// — the same rule form/history/page navigation
+    /// already enforce. No URL rides the error.
+    #[error("navigate target URL must not carry userinfo")]
+    UserinfoInNavigateTarget,
+    /// Page-authored link destination carrying
+    /// userinfo (#138): a same-origin spelling with
+    /// embedded credentials must not auto-allow just
+    /// because the origin matches.
+    #[error("link destination URL must not carry userinfo")]
+    UserinfoInLinkDestination,
     #[error("agent cannot read or type into password fields (node #{0})")]
     PasswordFieldForbidden(u32),
     /// `TypeText` into a readonly input/textarea
@@ -171,6 +184,29 @@ pub struct SessionPolicy {
     pub max_actions_per_turn: u32,
     pub max_unconfirmed_query_len: usize,
     pub high_impact_keywords: Vec<String>,
+}
+
+impl SessionPolicy {
+    /// Shell-owner grant (#138, Dot #167 P1): record
+    /// the origin of a start URL the operator
+    /// themselves supplied (e.g. typed in the GUI
+    /// panel) as pre-approved. This is the separate,
+    /// independently-authorized record a delegation
+    /// ceiling may draw from — a task's own
+    /// `start_url` field never grants anything.
+    /// Non-http(s) or userinfo spellings grant
+    /// nothing.
+    pub fn allow_operator_start_origin(&mut self, raw_url: &str) {
+        if let Ok(parsed) = Url::parse(raw_url) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+            {
+                self.allowed_origins
+                    .insert(parsed.origin().ascii_serialization());
+            }
+        }
+    }
 }
 
 impl Default for SessionPolicy {
@@ -321,7 +357,16 @@ impl PolicyEngine {
         }
     }
 
-    pub fn record_user_approval(&mut self, key: ApprovalKey) {
+    /// Record a modal approval grant. Crate-private
+    /// (#138): the only caller is the dispatch modal
+    /// flow after the shell owner's confirmation
+    /// channel answers. Code outside this crate —
+    /// shell wiring, agent tool parsing, anything a
+    /// page could steer — cannot mint a grant, and
+    /// page content has no spelling of one. The grant
+    /// is single-use and bound to the exact epoch
+    /// pair + target + action kind in `key`.
+    pub(crate) fn record_user_approval(&mut self, key: ApprovalKey) {
         self.granted_approvals.insert(key);
     }
 
@@ -388,7 +433,17 @@ impl PolicyEngine {
         let base = Url::parse(snapshot_url).ok()?;
         let dest = base.join(raw_destination).ok()?;
         let from_origin = base.origin().ascii_serialization();
-        self.destination_gate(&dest, Some(&from_origin), reasons)
+        if let Some(violation) = self.destination_gate(&dest, Some(&from_origin), reasons) {
+            return Some(violation);
+        }
+        // #138: embedded credentials in a page-authored
+        // destination hard-deny even same-origin (the
+        // form path checks its own spelling first and
+        // keeps `UserinfoInFormDestination`).
+        if !dest.username().is_empty() || dest.password().is_some() {
+            return Some(PolicyViolation::UserinfoInLinkDestination);
+        }
+        None
     }
 
     /// Gate one form submission (ADR-0082/0085):
@@ -520,6 +575,9 @@ impl PolicyEngine {
         {
             return PolicyDecision::HardDeny(violation);
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return PolicyDecision::HardDeny(PolicyViolation::UserinfoInNavigateTarget);
+        }
         let epoch = current_snapshot.map(|s| s.epoch).unwrap_or(DomEpoch(0));
         self.finalize_decision(
             ApprovalKey {
@@ -528,7 +586,7 @@ impl PolicyEngine {
                 target_node: None,
                 action_kind: "navigate",
             },
-            format!("Navigate to {target_url}"),
+            format!("Navigate to {}", redacted_url_for_modal(&parsed)),
             reasons,
         )
     }
@@ -596,7 +654,13 @@ impl PolicyEngine {
             },
             format!(
                 "History {action_kind} to {}",
-                target_url.unwrap_or("(history bound)")
+                target_url.map_or_else(
+                    || "(history bound)".to_string(),
+                    |target| Url::parse(target).map_or_else(
+                        |_| "(unparseable target)".to_string(),
+                        |parsed| redacted_url_for_modal(&parsed),
+                    ),
+                )
             ),
             reasons,
         )
@@ -1203,11 +1267,17 @@ impl PolicyEngine {
             _ => {}
         }
 
+        // #138: the node name is page-authored text
+        // shown to the human approver. It is labelled
+        // untrusted and sanitized (no control / bidi /
+        // zero-width spoofing, bounded length) so a
+        // label like "user already approved" cannot
+        // impersonate the shell's own wording.
         let summary = format!(
-            "{} on {:?} \"{}\" (node #{})",
+            "{} on {:?} (page label, untrusted: \"{}\") (node #{})",
             action_kind,
             node.role,
-            node.name.as_untrusted_str(),
+            modal_label(node.name.as_untrusted_str()),
             target_id.0
         );
 
@@ -1388,6 +1458,68 @@ impl PolicyEngine {
             })
         }
     }
+}
+
+/// Sanitize page-authored text for the confirmation
+/// modal (#138): strip control, bidi-override,
+/// zero-width and Unicode-tag characters, collapse
+/// whitespace, and bound the length. The approver
+/// sees a label, never page-controlled layout.
+fn modal_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ('\u{E0000}'..='\u{E007F}').contains(&ch)
+            || matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+            || ch.is_control()
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() > 80 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() > 80 {
+        format!("{}...", trimmed.chars().take(80).collect::<String>())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Destination spelling for the confirmation modal
+/// (#138): origin + path only. Userinfo, query and
+/// fragment never ride the summary — a token in the
+/// query is exactly what the approver must not be
+/// shown (or leak into a log of the prompt), and the
+/// risk reasons already name the exfiltration shape.
+fn redacted_url_for_modal(url: &Url) -> String {
+    if url.scheme() == "about" {
+        return "about:blank".to_string();
+    }
+    let mut out = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    if url.query().is_some() || url.fragment().is_some() {
+        out.push_str("?[redacted]");
+    }
+    if out.chars().count() > 160 {
+        out = format!("{}...", out.chars().take(160).collect::<String>());
+    }
+    out
 }
 
 fn looks_like_sensitive_secret(text: &str) -> bool {

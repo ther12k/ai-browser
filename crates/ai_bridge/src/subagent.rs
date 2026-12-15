@@ -192,21 +192,60 @@ pub struct BrowserSubagent {
 }
 
 impl BrowserSubagent {
+    /// Spawn a subagent under capability attenuation
+    /// (#138): the task description is delegation
+    /// input — in the orchestrator wiring it is model
+    /// output, which untrusted page content can
+    /// steer — so it may only NARROW the operator's
+    /// `base_policy`, never expand it.
+    ///
+    /// - `allowed_domains` may name only origins in
+    ///   the operator's own record (`base_policy`
+    ///   allowed origins / task origin); anything
+    ///   else is dropped, so a steered delegation
+    ///   cannot pre-approve a cross-origin
+    ///   destination and skip the confirmation modal.
+    ///   The task's `start_url` is a proposal that
+    ///   passes the ordinary navigation gate — it
+    ///   contributes nothing to the ceiling. A shell
+    ///   owner with a trusted start origin grants it
+    ///   separately in `base_policy` (see
+    ///   `SessionPolicy::allow_operator_start_origin`).
+    /// - `denied_domains` always extend the block
+    ///   list (narrowing is always safe), and blocked
+    ///   wins over allowed.
+    /// - `max_steps` is clamped to the operator's
+    ///   action budget.
+    /// - `SharedUserSession` is downgraded to
+    ///   `IsolatedEphemeral`: no delegation input can
+    ///   grant shared-session access (G-REAL / #146
+    ///   own that decision, with Rizky approval).
     pub fn spawn_new(
-        task: BrowserSubagentTask,
+        mut task: BrowserSubagentTask,
         base_policy: SessionPolicy,
         handoff_rx: watch::Receiver<HandoffState>,
         progress_tx: mpsc::Sender<SubagentProgressEvent>,
     ) -> Self {
         let mut scoped = base_policy;
+        task.max_steps = task.max_steps.min(scoped.max_actions_per_turn);
         scoped.max_actions_per_turn = task.max_steps;
         scoped
             .blocked_origins
             .extend(task.denied_domains.iter().cloned());
+        // Ceiling from the operator record only
+        // (Dot #167 P1): no task field — start_url
+        // included — may widen it.
+        let mut ceiling: HashSet<String> = scoped.allowed_origins.clone();
+        if let Some(task_origin) = &scoped.task_origin {
+            ceiling.insert(task_origin.clone());
+        }
         for origin in &task.allowed_domains {
-            if !scoped.blocked_origins.contains(origin) {
+            if ceiling.contains(origin) && !scoped.blocked_origins.contains(origin) {
                 scoped.allowed_origins.insert(origin.clone());
             }
+        }
+        if matches!(task.profile_isolation, ProfileIsolation::SharedUserSession) {
+            task.profile_isolation = ProfileIsolation::IsolatedEphemeral;
         }
 
         Self {
@@ -216,6 +255,21 @@ impl BrowserSubagent {
             handoff_rx,
             progress_tx,
         }
+    }
+
+    /// Effective profile isolation after attenuation:
+    /// delegation input can never raise this to
+    /// `SharedUserSession`.
+    pub fn profile_isolation(&self) -> ProfileIsolation {
+        self.task.profile_isolation
+    }
+
+    /// Origins pre-approved for cross-origin
+    /// navigation after attenuation — operator
+    /// record only. Shell-visible evidence for the
+    /// delegation ceiling; never a page/agent tool.
+    pub fn approved_origins(&self) -> Vec<String> {
+        self.policy.navigation_gate(None).approved_origins
     }
 
     pub async fn run(
@@ -1030,6 +1084,115 @@ mod tests {
             &diff,
             current,
             NavigationId(0)
+        ));
+    }
+
+    #[test]
+    fn delegation_input_cannot_expand_operator_capability() {
+        // #138 attenuation: a steered delegation naming
+        // a new allowed origin, a bigger budget, and a
+        // shared session gains none of them; narrowing
+        // (denied domains) and the operator/start
+        // origins still work (positive control).
+        let mut base = SessionPolicy::default();
+        base.allowed_origins
+            .insert("https://operator.test".to_string());
+        base.task_origin = Some("https://task.test".to_string());
+        let task = BrowserSubagentTask {
+            task_id: "attenuation".into(),
+            goal: "g".into(),
+            start_url: Some("https://start.test/page".into()),
+            done_condition: "d".into(),
+            allowed_domains: [
+                "https://evil.test".to_string(),
+                "https://operator.test".to_string(),
+                "https://start.test".to_string(),
+                "https://task.test".to_string(),
+                "https://denied.test".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            denied_domains: ["https://denied.test".to_string()].into_iter().collect(),
+            profile_isolation: ProfileIsolation::SharedUserSession,
+            max_steps: 10_000,
+            timeout_secs: 30,
+            record_keyframes: false,
+        };
+        let (_handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
+        let (progress_tx, _progress_rx) = mpsc::channel(1);
+        let mut agent = BrowserSubagent::spawn_new(task, base, handoff_rx, progress_tx);
+        assert_eq!(
+            agent.profile_isolation(),
+            ProfileIsolation::IsolatedEphemeral
+        );
+        let gate = agent.policy.navigation_gate(None);
+        assert!(
+            !gate
+                .approved_origins
+                .contains(&"https://evil.test".to_string()),
+            "steered allowed origin must not be pre-approved: {gate:?}"
+        );
+        assert!(gate
+            .approved_origins
+            .contains(&"https://operator.test".to_string()));
+        assert!(
+            !gate
+                .approved_origins
+                .contains(&"https://start.test".to_string()),
+            "task start_url origin must not widen the ceiling: {gate:?}"
+        );
+        assert!(gate
+            .approved_origins
+            .contains(&"https://task.test".to_string()));
+        assert!(gate
+            .blocked_origins
+            .contains(&"https://denied.test".to_string()));
+        assert!(
+            !gate
+                .approved_origins
+                .contains(&"https://denied.test".to_string()),
+            "blocked wins over allowed"
+        );
+        // Budget clamped to the operator default (25):
+        // the 26th action hard-denies.
+        let snapshot = ipc_proto::types::SemanticSnapshot {
+            epoch: DomEpoch(1),
+            url: "https://start.test/page".into(),
+            title: TaintedText::from_untrusted("t".into()),
+            viewport: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            scroll_offset: (0.0, 0.0),
+            nodes: vec![],
+            has_opaque_canvas_or_webgl: false,
+        };
+        for step in 1..=25 {
+            assert_eq!(
+                agent.policy.evaluate_action(
+                    DomEpoch(1),
+                    &AgentAction::ScrollBy {
+                        delta_x: 0.0,
+                        delta_y: 10.0,
+                    },
+                    &snapshot,
+                ),
+                crate::policy::PolicyDecision::AutoAllow,
+                "step {step} within operator budget"
+            );
+        }
+        assert!(matches!(
+            agent.policy.evaluate_action(
+                DomEpoch(1),
+                &AgentAction::ScrollBy {
+                    delta_x: 0.0,
+                    delta_y: 10.0,
+                },
+                &snapshot,
+            ),
+            crate::policy::PolicyDecision::HardDeny(_)
         ));
     }
 }

@@ -7,6 +7,17 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Prompt-injection authority separation (ADR-0098, #138): page
+  content is data, never authority — tool calls refuse smuggled
+  approval/capability fields whole, delegation input can only
+  narrow the operator policy (operator-record allowed-origin ceiling, budget
+  clamp, shared-session downgrade), approval grants are mintable
+  only by the dispatch modal flow, embedded-credential
+  destinations hard-deny on Navigate/link paths, the modal
+  summary labels page text untrusted and redacts query/fragment,
+  and the observation frame redacts password values and URL
+  userinfo. Append-only redteam fixtures with positive controls.
+  #136 and G-REAL remain open/blocked.
 - IPC fuzzing, admission, and resource limits (ADR-0097, #137):
   structural per-message caps in `ipc_proto::limits` enforced
   fail-closed on both receive paths (whole-message refusal,

@@ -265,12 +265,12 @@ async fn full_stack_subagent_navigates_and_clicks_real_js_page() {
     };
     let (_handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
     let (progress_tx, _progress_rx) = mpsc::channel(64);
-    let mut subagent = BrowserSubagent::spawn_new(
-        task,
-        ai_bridge::policy::SessionPolicy::default(),
-        handoff_rx,
-        progress_tx,
-    );
+    // Shell-owner grant (#138): the fixture origin is
+    // authorized in the operator base policy, not by
+    // the task's allowed_domains/start_url fields.
+    let mut base_policy = ai_bridge::policy::SessionPolicy::default();
+    base_policy.allow_operator_start_origin(&page_url);
+    let mut subagent = BrowserSubagent::spawn_new(task, base_policy, handoff_rx, progress_tx);
 
     let artifact = tokio::time::timeout(Duration::from_secs(30), subagent.run(&client, &router))
         .await
