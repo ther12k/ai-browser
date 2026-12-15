@@ -7,6 +7,23 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Session/isolation corpus C2 (#153): 14 scenario-level
+  regression fixtures (ISO-01..ISO-14, manifest in
+  `docs/isolation-corpus.md`) combining identity, tab
+  ownership/groups, partitioned jars/storage, and
+  encrypted persistent jars — two partitions same origin
+  zero leakage, encrypted restart per partition,
+  cross-partition file swap and cross-profile copy
+  rejected, revoke/offline-revoke durable across restart
+  with the other partition intact, ephemeral restart
+  persists nothing and refuses existing jars, cross-agent
+  tab/group ops denied, disconnect/reconnect/retire
+  authority lifecycle, foreign-registry IDs carry no
+  authority, and Set-Cookie/origin/label injection
+  fixtures gain no privilege. Synthetic only; no
+  shell/dispatch/MCP or real-account claim (#148-#151,
+  G-REAL still blocked).
+
 - Encrypted persistent cookie jars (ADR-0105, #147):
   owner-side `EncryptedJarStore` — per-partition DEK wrapped
   by a per-profile KEK held only in the OS keyring (Linux
