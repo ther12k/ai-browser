@@ -588,11 +588,44 @@ pub fn compare_semantics(
     for s in ours {
         let c = chromium_by_id[s.oracle_id.as_str()];
         if s.role_class != c.role_class {
+            // Known classes verbatim; an unknown explicit
+            // role token is page text, so fingerprint it.
+            let known = |class: &str| {
+                matches!(
+                    class,
+                    "button"
+                        | "link"
+                        | "textbox"
+                        | "password"
+                        | "checkbox"
+                        | "radio"
+                        | "select"
+                        | "textarea"
+                        | "heading1"
+                        | "heading2"
+                        | "heading3"
+                        | "heading4"
+                        | "heading5"
+                        | "heading6"
+                        | "navigation"
+                        | "dialog"
+                        | "image"
+                        | "canvas"
+                        | "generic"
+                )
+            };
+            let show = |class: &str| {
+                if known(class) {
+                    class.to_string()
+                } else {
+                    text_fingerprint(class)
+                }
+            };
             push(
                 &s.oracle_id,
                 "role_class",
-                s.role_class.clone(),
-                c.role_class.clone(),
+                show(&s.role_class),
+                show(&c.role_class),
             );
         }
         let nameable = s.role_class != "generic"
@@ -724,8 +757,11 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
     // value, and state per marked element, mapped into
     // the same normalized taxonomy as our dump. Password
     // values are reduced to presence in the page, before
-    // serialization, so the value never reaches the DOM
-    // dump, scorecard, or log.
+    // serialization, so the value never enters the
+    // semantic probe JSON, scorecard, or log. (The
+    // fixture's own value attribute still appears in
+    // Chromium's serialized DOM transport; suppression
+    // protects the projection, not that transport.)
     let script =
         "<script>(function(){function norm(s){return (s||'').split(/\\s+/).filter(function(p){return p;}).join(' ');}\
          function roleClass(el){var role=el.getAttribute('role');\
@@ -856,10 +892,22 @@ struct ChromiumBox {
     value: String,
     native_password: bool,
     value_present: bool,
+    #[serde(deserialize_with = "de_required_checked")]
     checked: Option<bool>,
     disabled: bool,
     readonly: bool,
     interactive: bool,
+}
+
+
+/// `checked` is required-but-nullable: serde would
+/// otherwise treat a missing Option field as None,
+/// indistinguishable from an explicit null report.
+fn de_required_checked<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<bool>::deserialize(deserializer)
 }
 
 /// Parse the probe JSON block out of `--dump-dom` output.
@@ -2079,6 +2127,37 @@ mod tests {
             "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}}]}}{PROBE_END}"
         );
         assert!(parse_chromium_probe(&dom).is_err());
+    }
+
+    #[test]
+    fn oracle_probe_each_missing_semantic_key_is_error() {
+        // Every semantic key is required, including
+        // required-but-nullable checked: omitting any one
+        // key from an otherwise valid probe must fail.
+        let keys = [
+            ",\"role_class\":\"generic\"",
+            ",\"name\":\"\"",
+            ",\"has_aria_label\":false",
+            ",\"has_aria_labelledby\":false",
+            ",\"value\":\"\"",
+            ",\"native_password\":false",
+            ",\"value_present\":false",
+            ",\"checked\":null",
+            ",\"disabled\":false",
+            ",\"readonly\":false",
+            ",\"interactive\":false",
+        ];
+        for key in keys {
+            let semantic = SEMANTIC_JSON.replacen(key, "", 1);
+            assert_ne!(semantic, SEMANTIC_JSON, "key {key} present in fixture");
+            let dom = format!(
+                "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10{semantic}}}]}}{PROBE_END}"
+            );
+            assert!(
+                parse_chromium_probe(&dom).is_err(),
+                "omitting {key} must fail"
+            );
+        }
     }
 
     #[test]

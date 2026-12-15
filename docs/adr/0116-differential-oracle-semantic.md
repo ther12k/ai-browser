@@ -48,7 +48,12 @@ geometry already exists, so this slice adds semantic.
   themselves equality-checked.
   A generic element's name is prohibited in Chromium
   but is descendant text in our snapshot; comparing it
-  would gate on taxonomy, not behavior.
+  would gate on taxonomy, not behavior. The probe name
+  is a DOM-derived accessible-name subset
+  (labelledby/label/associated label/alt/value/text),
+  not Chromium's computed accessible name: e.g.
+  aria-hidden descendants are not excluded, so a shared
+  mistake there would not be caught by this gate.
 - Value is compared exactly for textbox/textarea/
   select, with value presence compared for every
   value-carrying class. Password is compared by
