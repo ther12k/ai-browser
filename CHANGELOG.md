@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Tab ownership registry + groups (ADR-0103, #145): every tab op
+  (read/control/close/takeover) validates owner + live session,
+  cross-agent always denied, no transfer path; issuer-bound
+  `TabGroupId`, groups are UI-only and grant no access,
+  deterministic minimal-UI group listing.
+
 - Agent identity primitives (ADR-0102, #144): shell-issued opaque
   `AgentId`/`SessionId`/`PartitionId` (private fields, no
   `Deserialize`, monotonic checked, issuer-bound), persistent partition vs
