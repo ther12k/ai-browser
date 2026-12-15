@@ -161,7 +161,7 @@ fn parse_expires(value: &str) -> Option<u64> {
     let sec: u64 = hms.next()?.parse().ok()?;
     // Bound remotely supplied components before any arithmetic:
     // out-of-range dates are ignored, never wrapped or panicking.
-    if !(1970..=9999).contains(&year) || day == 0 || hour > 23 || min > 59 || sec > 60 {
+    if !(1601..=9999).contains(&year) || day == 0 || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
@@ -183,6 +183,8 @@ fn parse_expires(value: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
     if days < 0 {
+        // Valid pre-epoch date: already expired (expiry-only
+        // deletion), not an ignored attribute.
         return Some(0);
     }
     Some(days as u64 * 86_400 + hour * 3600 + min * 60 + sec)
@@ -674,6 +676,8 @@ impl OwnerFetchClient {
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            // UTF-8 with replacement decoding; charset handling
+            // must be verified before navigation routing (#136).
             let text = String::from_utf8_lossy(&bytes).into_owned();
             return Ok(OwnerResponse {
                 final_url: parsed.to_string(),

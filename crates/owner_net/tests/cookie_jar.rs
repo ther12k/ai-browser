@@ -209,3 +209,22 @@ fn clear_host_drops_parent_domain_cookies_too() {
     assert!(!jar.has_cookie("example.test", "a"));
     assert!(jar.has_cookie("other.test", "b"));
 }
+
+#[test]
+fn pre_epoch_expires_deletes_existing_cookie() {
+    let mut jar = CookieJar::new();
+    assert!(jar.store_set_cookie_at(&url("https://example.test/"), "a=1; Path=/", NOW));
+    assert!(jar.store_set_cookie_at(
+        &url("https://example.test/"),
+        "a=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        NOW
+    ));
+    assert!(!jar.has_cookie("example.test", "a"));
+    assert!(jar.store_set_cookie_at(&url("https://example.test/"), "a=1; Path=/", NOW));
+    assert!(jar.store_set_cookie_at(
+        &url("https://example.test/"),
+        "a=; Path=/; Expires=Mon, 01 Jan 1601 00:00:00 GMT",
+        NOW
+    ));
+    assert!(!jar.has_cookie("example.test", "a"));
+}
