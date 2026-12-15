@@ -2127,11 +2127,12 @@ pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> 
     )
 }
 
-/// Snapshot nodes carry no value for an empty input, so an
-/// empty `value_equals` expectation matches a missing value;
-/// a non-empty expectation still requires the exact value.
+/// Strict value equality: the snapshot producer surfaces
+/// known-empty as `Some("")` and unavailable/withheld as
+/// `None`, so a missing value never satisfies any
+/// `value_equals` expectation, including the empty one.
 fn node_value_matches(actual: Option<&str>, want: &str) -> bool {
-    actual.unwrap_or("") == want
+    actual == Some(want)
 }
 
 /// Compare a scorecard against its committed baseline.
@@ -4287,7 +4288,7 @@ mod tests {
 
     #[test]
     fn node_value_matches_empty_expectation_against_missing_value() {
-        assert!(node_value_matches(None, ""));
+        assert!(!node_value_matches(None, ""));
         assert!(node_value_matches(Some(""), ""));
         assert!(node_value_matches(Some("fictional-name"), "fictional-name"));
         assert!(!node_value_matches(None, "fictional-name"));

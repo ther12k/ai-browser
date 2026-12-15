@@ -30,6 +30,16 @@ move to a release section when merged via PR.
   state transfer, or storage persistence claimed.
   Synthetic only, G-REAL HOLD; #152 stays open.
 
+- Snapshot known-empty value contract (Refs #152):
+  value-bearing controls (text input, textarea,
+  select) with an absent/empty raw value now
+  surface `Some("")` when the visual-honesty gate
+  passes, distinct from unavailable/withheld
+  (`None`: password, camouflaged/hidden,
+  whitespace-only). Corpus `value_equals` stays
+  strict, so a missing value never satisfies an
+  empty-value assertion.
+
 - Workflow corpus C1 form-review fixture
   (ADR-0113, Refs #152): manifest version 4 adds
   WF-15 `form-review` — confirming before review

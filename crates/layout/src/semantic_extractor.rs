@@ -1802,8 +1802,26 @@ impl SemanticExtractor {
                 continue;
             }
 
+            // Known-empty is distinct from unavailable: a
+            // value-bearing control whose raw value is absent
+            // or empty surfaces `Some("")` only when the
+            // visual-honesty gate passes, so consumers can
+            // assert emptiness strictly. A withheld value
+            // (password, camouflaged/hidden, whitespace-only
+            // normalization) stays `None` and can never
+            // satisfy an empty-value assertion.
             let safe_value = match (&role, &b.raw_value) {
                 (SemanticRole::TextInput { is_password: true }, _) => None,
+                (
+                    SemanticRole::TextInput { .. }
+                    | SemanticRole::TextArea
+                    | SemanticRole::Select,
+                    raw,
+                ) if raw.as_deref().map_or(true, str::is_empty) => {
+                    check_visual_honesty(&b.style, bounds, occlusion.visibility, &self.taint_cfg)
+                        .ok()
+                        .map(|()| TaintedText::from_untrusted(String::new()))
+                }
                 (_, Some(v)) => extract_safe_tainted_text(
                     v,
                     &b.style,
@@ -2026,6 +2044,44 @@ mod tests {
             },
         );
         (snapshot, budget, tree)
+    }
+
+    #[test]
+    fn snapshot_known_empty_value_is_distinct_from_unavailable() {
+        let html = concat!(
+            "<input type=\"text\" aria-label=\"Empty\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<input type=\"password\" aria-label=\"Secret\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<input type=\"text\" aria-label=\"Camouflaged\" value=\"populated\" ",
+            "style=\"display:block; width:200px; height:36px; ",
+            "color:#ffffff; background-color:#ffffff\">",
+            "<input type=\"text\" aria-label=\"Camouflaged empty\" ",
+            "style=\"display:block; width:200px; height:36px; ",
+            "color:#ffffff; background-color:#ffffff\">",
+        );
+        let (snapshot, _, _) = extract_html(html, 64);
+        let by_name = |name: &str| {
+            snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == name)
+                .unwrap_or_else(|| panic!("node {name} in {snapshot:?}"))
+        };
+        assert_eq!(
+            by_name("Empty").value.as_ref().map(|v| v.as_untrusted_str()),
+            Some(""),
+            "known-empty input surfaces Some(empty)"
+        );
+        assert_eq!(by_name("Secret").value, None, "password value withheld");
+        assert_eq!(
+            by_name("Camouflaged").value, None,
+            "populated but withheld value stays unavailable"
+        );
+        assert_eq!(
+            by_name("Camouflaged empty").value, None,
+            "empty but withheld value stays unavailable, not known-empty"
+        );
     }
 
     #[test]
