@@ -1392,10 +1392,7 @@ fn has_prefilled_password_value(decoded: &str) -> bool {
         if (is_password || ambiguous_type) && values.iter().any(|v| !v.is_empty()) {
             return true;
         }
-        if !terminated
-            && tag.contains("password")
-            && values.iter().any(|v| !v.is_empty())
-        {
+        if !terminated && tag.contains("password") && values.iter().any(|v| !v.is_empty()) {
             return true;
         }
         rest = after_name;
