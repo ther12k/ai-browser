@@ -1405,6 +1405,14 @@ pub fn run_oracle(
     run_oracle_with_bin(fixtures_dir, names, require, bin, &reason)
 }
 
+/// Exclusion reason for a golden case, if any (#81).
+pub fn oracle_exclusion(name: &str) -> Option<&'static str> {
+    ORACLE_EXCLUDED_FIXTURES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, reason)| *reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1919,10 +1927,3 @@ mod tests {
     }
 }
 
-/// Exclusion reason for a golden case, if any (#81).
-pub fn oracle_exclusion(name: &str) -> Option<&'static str> {
-    ORACLE_EXCLUDED_FIXTURES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, reason)| *reason)
-}
