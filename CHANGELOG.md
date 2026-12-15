@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Deterministic two-account HTTPS fixture (ADR-0099, #139): new
+  test-support crate `test_fixture` serving synthetic alice/bob
+  accounts over localhost HTTPS (login redirect, own-marker
+  dashboard, logout invalidation, logical-clock session expiry)
+  with a server-side request ledger for later isolation E2E
+  assertions. Synthetic only; #136 and G-REAL remain open/blocked.
 - Prompt-injection authority separation (ADR-0098, #138): page
   content is data, never authority — tool calls refuse smuggled
   approval/capability fields whole, delegation input can only
