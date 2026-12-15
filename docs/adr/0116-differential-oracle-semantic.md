@@ -7,7 +7,7 @@ for network/security differential)
 ## Context
 
 The Chromium oracle (ADR-0071) compared only layout
-geometry for the 16 registered fixtures: border boxes
+geometry for the registered fixtures: border boxes
 within the unchanged 2px threshold, empty allowlist,
 fail-closed SKIPPED locally and required in CI. Golden
 baselines prove we did not drift from ourselves;
@@ -24,8 +24,9 @@ geometry already exists, so this slice adds semantic.
 - The existing probe (injected into the temporary
   Chromium copy only) also reports, per `data-oracle`
   element: normalized role class, accessible name,
-  `aria-label` presence, value, value presence,
-  checked, disabled, readonly, and interactive. The
+  `aria-label`/`aria-labelledby` presence, value,
+  value presence, checked, disabled, readonly, and
+  interactive. The
   fields are required in the probe JSON: a probe that
   stops reporting semantics is a malformed-probe
   error, never a silent geometry-only pass.
@@ -42,27 +43,39 @@ geometry already exists, so this slice adds semantic.
   Chromium accessibility-tree dump.
 - Accessible name is compared exactly
   (whitespace-collapsed, never substring) only for
-  nameable role classes or elements with `aria-label`.
+  nameable role classes or elements with `aria-label`
+  or `aria-labelledby`; both label-attribute flags are
+  themselves equality-checked.
   A generic element's name is prohibited in Chromium
   but is descendant text in our snapshot; comparing it
   would gate on taxonomy, not behavior.
 - Value is compared exactly for textbox/textarea/
-  select. Password is compared by presence only: the
-  probe reduces it in the page before serialization
-  and our dump reduces it at the source, so a
-  credential value never enters probe JSON, the
-  scorecard, or a CI log; a projection carrying one
-  is rejected outright.
+  select, with value presence compared for every
+  value-carrying class. Password is compared by
+  presence only, and suppression keys on the native
+  control type (`input type=password`) on both
+  producers, independent of the projected role, so an
+  explicit role cannot reclassify a credential into a
+  value-carrying class: the probe reduces it in the
+  page before serialization and our dump reduces it
+  at the source, so a credential value never enters
+  probe JSON, the scorecard, or a CI log; a
+  projection carrying one is rejected outright.
 - Checked/disabled/readonly/interactive are compared
-  exactly. Set equality by oracle id holds on both
-  sides, as with geometry.
+  exactly, including effective disabled inherited
+  from a disabled fieldset (first-legend exception),
+  covered by the `disabled_fieldset` fixture. Set
+  equality by oracle id holds on both sides, as with
+  geometry.
 - Scorecard: per-fixture `semantic_elements`,
   `semantic_mismatch_count`, and bounded mismatch
   entries; the summary carries the total. Mismatch
   diagnostics carry oracle id + field, enum/bool
   values verbatim, and name/value only as length +
   FNV-1a hash — no raw page text in the scorecard or
-  CI log, as before. Any semantic mismatch fails the
+  CI log, as before; the hash is a diagnostic aid,
+  not a confidentiality boundary, and stays
+  synthetic-fixture-only. Any semantic mismatch fails the
   fixture verdict even when geometry agrees.
 - Mutation tests prove each compared field, broken
   one at a time, is detected, including a
@@ -70,9 +83,10 @@ geometry already exists, so this slice adds semantic.
 
 ## Boundaries
 
-- Geometry threshold (2px), the empty allowlist, the
-  fixture registry, and SKIPPED/required behavior are
-  unchanged. No threshold loosening.
+- Geometry threshold (2px), the empty allowlist, and
+  SKIPPED/required behavior are unchanged; the
+  registry grows by the `disabled_fieldset` fixture.
+  No threshold loosening.
 - Synthetic fixtures only; no real accounts, no live
   shell wiring claim. G-REAL HOLD unchanged.
 - Network and security differential are not claimed
