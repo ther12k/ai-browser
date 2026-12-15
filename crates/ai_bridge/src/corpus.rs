@@ -2075,6 +2075,13 @@ pub fn latency_budget_failures(
 /// vacuously perfect: it scores 0 with the sentinel, so
 /// a baseline that lost its boxes can never pass
 /// (Dot #90 loop 1 P2-02).
+/// Snapshot nodes carry no value for an empty input, so an
+/// empty `value_equals` expectation matches a missing value;
+/// a non-empty expectation still requires the exact value.
+fn node_value_matches(actual: Option<&str>, want: &str) -> bool {
+    actual.unwrap_or("") == want
+}
+
 pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> (f64, f64) {
     if expected.is_empty() {
         return (0.0, 4096.0);
@@ -2125,6 +2132,13 @@ pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> 
         round4(accurate as f64 * 100.0 / denominator as f64),
         round4(worst),
     )
+}
+
+/// Snapshot nodes carry no value for an empty input, so an
+/// empty `value_equals` expectation matches a missing value;
+/// a non-empty expectation still requires the exact value.
+fn node_value_matches(actual: Option<&str>, want: &str) -> bool {
+    actual.unwrap_or("") == want
 }
 
 /// Compare a scorecard against its committed baseline.
@@ -3462,7 +3476,7 @@ async fn run_step(
                     }
                     if let Some(want) = value_equals {
                         let actual = node.value.as_ref().map(|value| value.as_untrusted_str());
-                        if actual != Some(want.as_str()) {
+                        if !node_value_matches(actual, want) {
                             return Err("node value does not match expectation".to_string());
                         }
                     }
@@ -4276,6 +4290,15 @@ mod tests {
             .replace("initial_to_final_png_change_percent", "png_diff_percent");
         let read: CorpusBaseline = serde_json::from_str(&json).expect("old-name baseline reads");
         assert_eq!(read.initial_to_final_png_change_percent, 17.6563);
+    }
+
+    #[test]
+    fn node_value_matches_empty_expectation_against_missing_value() {
+        assert!(node_value_matches(None, ""));
+        assert!(node_value_matches(Some(""), ""));
+        assert!(node_value_matches(Some("fictional-name"), "fictional-name"));
+        assert!(!node_value_matches(None, "fictional-name"));
+        assert!(!node_value_matches(Some("fictional-name"), ""));
     }
 
     #[test]
