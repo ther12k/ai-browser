@@ -1,34 +1,34 @@
 {
-    "actions": 9,
-    "epoch_end": 6,
-    "epoch_start": 2,
-    "expected_boxes": [
-        {
-            "height": 20.0,
-            "name": "Fictional handoff done",
-            "role": "heading",
-            "width": 800.0,
-            "x": 0.0,
-            "y": 0.0
-        },
-        {
-            "height": 20.0,
-            "name": "Fictional SPA handoff completed.",
-            "role": "text",
-            "width": 800.0,
-            "x": 0.0,
-            "y": 20.0
-        }
-    ],
-    "final_frame_verified": true,
-    "fixture": "spa-handoff",
-    "frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "initial_frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "initial_to_final_png_change_percent": 0.0,
-    "layout_box_accuracy_percent": 100.0,
-    "layout_box_max_delta_px": 0.0,
-    "redactions": 0,
-    "steps_passed": 17,
-    "steps_total": 17,
-    "taint_flags": []
+  "actions": 9,
+  "epoch_end": 10,
+  "epoch_start": 2,
+  "expected_boxes": [
+    {
+      "height": 20.0,
+      "name": "Fictional handoff done",
+      "role": "heading",
+      "width": 800.0,
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "height": 20.0,
+      "name": "Fictional SPA handoff completed.",
+      "role": "text",
+      "width": 800.0,
+      "x": 0.0,
+      "y": 20.0
+    }
+  ],
+  "final_frame_verified": true,
+  "fixture": "spa-handoff",
+  "frame_sha256": "f73f94652e903e2b995286a50fb7fe9945e69442eabf07f2be21d96dd242603e",
+  "initial_frame_sha256": "233ada3fbb1fb9bc141d5ac5e0f9541f5c981fc0bf1968ce35562288d14eb6e8",
+  "initial_to_final_png_change_percent": 75.6516,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "redactions": 0,
+  "steps_passed": 17,
+  "steps_total": 17,
+  "taint_flags": []
 }
