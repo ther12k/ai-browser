@@ -625,15 +625,13 @@ pub fn compare_semantics(
             );
         }
         let value_class = |class: &str| matches!(class, "textbox" | "textarea" | "select");
-        if value_class(&s.role_class) || value_class(&c.role_class) {
-            if s.value != c.value {
-                push(
-                    &s.oracle_id,
-                    "value",
-                    text_fingerprint(&s.value),
-                    text_fingerprint(&c.value),
-                );
-            }
+        if (value_class(&s.role_class) || value_class(&c.role_class)) && s.value != c.value {
+            push(
+                &s.oracle_id,
+                "value",
+                text_fingerprint(&s.value),
+                text_fingerprint(&c.value),
+            );
         }
         if (value_class(&s.role_class)
             || value_class(&c.role_class)
