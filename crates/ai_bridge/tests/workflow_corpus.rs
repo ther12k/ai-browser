@@ -100,7 +100,7 @@ const CASES: &[Case] = &[
         id: "WF-05",
         fixture: "spa-history",
         category: Category::Navigation,
-        steps_total: 28,
+        steps_total: 29,
         ok_actions: 13,
         refusals: &[(PolicyDenied, 1)],
     },

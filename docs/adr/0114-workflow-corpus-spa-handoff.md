@@ -22,7 +22,7 @@ forward, and replaced — not stale — after an edit.
 
 - New fictional fixture `spa-handoff` (WF-16,
   manifest version 5, committed count 21 under
-  the unchanged cap of 24): 28 steps — an empty
+  the unchanged cap of 24): 29 steps — an empty
   draft shows the in-page `draft required` error
   with the URL label unchanged; a typed draft is
   handed to a

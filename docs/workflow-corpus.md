@@ -72,7 +72,7 @@ benchmark scorecard's job.
 | WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 | WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
-| WF-16 | navigation | `spa-handoff` | 28 | 11 | 1 × `policy_refusal` (readonly typing) |
+| WF-16 | navigation | `spa-handoff` | 29 | 11 | 1 × `policy_refusal` (readonly typing) |
 
 ## Sanitization gate
 

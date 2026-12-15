@@ -28,7 +28,7 @@
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "redactions": 0,
-  "steps_passed": 28,
-  "steps_total": 28,
+  "steps_passed": 29,
+  "steps_total": 29,
   "taint_flags": []
 }

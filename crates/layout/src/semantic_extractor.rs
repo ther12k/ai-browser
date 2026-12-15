@@ -2057,6 +2057,18 @@ mod tests {
             "<input type=\"text\" aria-label=\"Camouflaged empty\" ",
             "style=\"display:block; width:200px; height:36px; ",
             "color:#ffffff; background-color:#ffffff\">",
+            "<input type=\"text\" aria-label=\"Whitespace\" value=\" \" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<textarea aria-label=\"Empty note\" ",
+            "style=\"display:block; width:200px; height:60px\"></textarea>",
+            "<textarea aria-label=\"Filled note\" ",
+            "style=\"display:block; width:200px; height:60px\">note</textarea>",
+            "<select aria-label=\"Empty plan\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<option value=\"\" selected>None</option></select>",
+            "<select aria-label=\"Filled plan\" ",
+            "style=\"display:block; width:200px; height:36px\">",
+            "<option value=\"plus\" selected>Plus</option></select>",
         );
         let (snapshot, _, _) = extract_html(html, 64);
         let by_name = |name: &str| {
@@ -2078,6 +2090,26 @@ mod tests {
         // Withheld controls never surface a known-empty
         // value: they are dropped from the snapshot or
         // carry `None`, never `Some("")`.
+        for (name, want) in [
+            ("Empty note", Some("")),
+            ("Filled note", Some("note")),
+            ("Empty plan", Some("")),
+            ("Filled plan", Some("plus")),
+        ] {
+            assert_eq!(
+                by_name(name).value.as_ref().map(|v| v.as_untrusted_str()),
+                want,
+                "{name} known value contract"
+            );
+        }
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == "Whitespace")
+                .is_none_or(|n| n.value.is_none()),
+            "whitespace-only value stays unavailable, not known-empty"
+        );
         for name in ["Camouflaged", "Camouflaged empty"] {
             let node = snapshot
                 .nodes
