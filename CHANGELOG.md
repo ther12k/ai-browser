@@ -16,7 +16,11 @@ move to a release section when merged via PR.
   profile/partition/generation, fail-closed load (tamper,
   unknown format, missing key, revoked), crash-safe tombstone
   revocation incl. keyring-down offline logout, 0700/0600 +
-  O_NOFOLLOW + flock + atomic rename filesystem discipline.
+  O_NOFOLLOW + flock + atomic rename filesystem discipline
+  (existing jar/tombstone destination owner/type/mode checked
+  before replacement; post-rename directory-sync failure
+  reported as `DurabilityUncertain`, distinct from pre-rename
+  `WriteFailed`).
   Synthetic only; shell wiring deferred (#148/#151), G-REAL
   remains blocked.
 

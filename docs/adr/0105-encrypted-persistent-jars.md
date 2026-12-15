@@ -124,9 +124,10 @@ security identity. Resolution:
 | Unknown version / aead_id / wrap_aead_id / magic / reserved != 0 | Refuse load, preserve file, no best-effort parse |
 | Jar exists, KEK missing | Refuse (`MissingKey`), no regeneration |
 | Tombstone exists for partition | Refuse load/save (`Revoked`), even if jar file still present |
-| Write failure (incl. oversized plaintext) | Report `WriteFailed`; last valid file preserved (temp+rename, B5) |
+| Write failure before the rename (incl. oversized plaintext) | Report `WriteFailed`; destination unchanged, last valid file preserved, temp removed (temp+rename, B5); cached generation retained for the retry |
+| Directory-sync failure after the rename/unlink landed | Report `DurabilityUncertain`, distinct from `WriteFailed`: the new state is already visible in the live filesystem, only crash durability is in doubt (a crash may revert to the previous file). Cached state is reconciled to the landed generation/revocation before reporting, so a retry is safe, never reuses the landed generation, and its directory sync also covers the earlier rename |
 | Profile lock held by another process | Refuse persistent open (`Locked`); no concurrent writers |
-| Unsafe directory/file (symlink, wrong mode/owner, non-regular) | Refuse persistent mode; preserve data |
+| Unsafe directory/file (symlink, wrong mode/owner, non-regular) | Refuse persistent mode; preserve data. On the write side the existing destination (jar on save, tombstone on revoke) is checked for owner/type/mode before replacement — before the temp is created and again immediately before the rename — and a lookup error other than not-found propagates (`UnsafePath`) instead of reading as absent |
 
 Recovery is deliberate: a refused jar is never merged with
 ephemeral state, and ephemeral cookies are never promoted
@@ -204,9 +205,21 @@ into `browser_shell`, never `tab_renderer`):
   path components, no traversal.
 - Atomic write: same-directory temp (`O_CREAT|O_EXCL`, 0600),
   write all, fsync file, rename over target, fsync directory.
+  An existing destination must first pass the same
+  owner/type/mode check as the read path (non-symlink regular
+  file, owner == effective UID, mode `0600`), checked before
+  the temp is created and again immediately before the rename;
+  a wrong-owner/wrong-mode/symlinked/non-regular destination
+  is refused (`UnsafePath`) and preserved, never renamed over,
+  and destination/tombstone/jar lookup errors other than
+  not-found propagate rather than reading as absent.
   Interrupted writes leave either the old valid jar or a
   stray temp (swept on open), never a torn jar. Plaintext is
-  never written to any temp file.
+  never written to any temp file. Failure phase is reported
+  distinctly: pre-rename `WriteFailed` (destination unchanged)
+  vs post-rename directory-sync `DurabilityUncertain`
+  (destination already replaced, crash durability in doubt;
+  cached state reconciled before reporting, B3).
 - Bounds: file size cap 4 MiB checked from metadata before
   reading and again on bytes read; ciphertext_len must equal
   remaining bytes exactly; plaintext cap 4 MiB; cookie count
