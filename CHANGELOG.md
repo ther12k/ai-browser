@@ -7,6 +7,23 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 first slice (ADR-0110,
+  Refs #152): version 1 manifest
+  (`docs/workflow-corpus.md`, WF-01..WF-12) over the
+  merged fictional login/navigation/forms/injection
+  corpus fixtures with exact step/outcome counts and
+  failure classification for every refusal class
+  (policy/human/renderer/navigation/target-absent),
+  pinned by `crates/ai_bridge/tests/workflow_corpus.rs`
+  together with a baseline fixture/step-total check, the sanitization
+  gate clean on the committed corpus at exactly the
+  17-fixture cap, each sanitizer violation class
+  refused on synthetic temp corpora, task-parser
+  expected refusals, and the #139 fixture version
+  pin. No new fixture/baseline (promotion remains
+  explicit with evidence), synthetic only, G-REAL
+  HOLD; #152 stays open.
+
 - Two Agents, Two Accounts, One Browser — synthetic
   headless E2E (ADR-0109, Refs #151): two MCP
   agents on one shared registry/engine
