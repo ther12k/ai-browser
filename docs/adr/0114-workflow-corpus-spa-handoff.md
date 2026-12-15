@@ -22,7 +22,7 @@ forward, and replaced — not stale — after an edit.
 
 - New fictional fixture `spa-handoff` (WF-16,
   manifest version 5, committed count 21 under
-  the unchanged cap of 24): 15 steps — a typed
+  the unchanged cap of 24): 17 steps — a typed
   draft is handed to a `pushState` route through
   history state and rendered exactly there;
   history back restores the exact draft in-page;
@@ -31,7 +31,8 @@ forward, and replaced — not stale — after an edit.
   again renders the distinct updated value with
   the old handoff asserted absent, so stale state
   cannot satisfy the step; readonly typing is
-  policy-refused (`policy_refusal`).
+  policy-refused (`policy_refusal`); a final
+  local link lands on the done page.
 - The handoff under test is same-document page
   script plus history state. No server-side
   session, cross-document state transfer, or

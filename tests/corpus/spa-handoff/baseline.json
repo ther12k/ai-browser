@@ -1,15 +1,23 @@
 {
-    "actions": 8,
+    "actions": 9,
     "epoch_end": 6,
     "epoch_start": 2,
     "expected_boxes": [
         {
             "height": 20.0,
-            "name": "Fictional SPA handoff",
+            "name": "Fictional handoff done",
             "role": "heading",
             "width": 800.0,
             "x": 0.0,
             "y": 0.0
+        },
+        {
+            "height": 20.0,
+            "name": "Fictional SPA handoff completed.",
+            "role": "text",
+            "width": 800.0,
+            "x": 0.0,
+            "y": 20.0
         }
     ],
     "final_frame_verified": true,
@@ -20,7 +28,7 @@
     "layout_box_accuracy_percent": 100.0,
     "layout_box_max_delta_px": 0.0,
     "redactions": 0,
-    "steps_passed": 15,
-    "steps_total": 15,
+    "steps_passed": 17,
+    "steps_total": 17,
     "taint_flags": []
 }
