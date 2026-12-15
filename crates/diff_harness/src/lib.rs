@@ -35,6 +35,59 @@ pub mod oracle;
 
 pub const GEOMETRY_TOLERANCE_PX: f32 = 4.0;
 
+/// One golden case: baseline name, fixture source stem,
+/// and viewport. Shared by the golden test, the visual
+/// verification CLI, and oracle registry validation so
+/// an aliased case (e.g. `media_query_narrow` rendering
+/// `media_query.html` at 480×720) cannot drift (#81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoldenCase {
+    pub name: &'static str,
+    pub source: &'static str,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+}
+
+const fn golden_case(name: &'static str, source: &'static str, w: u32, h: u32) -> GoldenCase {
+    GoldenCase {
+        name,
+        source,
+        viewport_width: w,
+        viewport_height: h,
+    }
+}
+
+pub const GOLDEN_CASES: &[GoldenCase] = &[
+    golden_case("centered_card", "centered_card", 1280, 720),
+    golden_case("box_model", "box_model", 1280, 720),
+    golden_case("text_wrap", "text_wrap", 1280, 720),
+    golden_case("flex_row", "flex_row", 1280, 720),
+    golden_case("hidden_tainted", "hidden_tainted", 1280, 720),
+    golden_case("form_controls", "form_controls", 1280, 720),
+    golden_case("form_controls_states", "form_controls_states", 1280, 720),
+    golden_case("media_query", "media_query", 1280, 720),
+    golden_case("media_query_narrow", "media_query", 480, 720),
+    golden_case("example_equivalent", "example_equivalent", 1280, 720),
+    golden_case("flex_core", "flex_core", 1280, 720),
+    golden_case("inline_block", "inline_block", 1280, 720),
+    golden_case("box_sizing", "box_sizing", 1280, 720),
+    golden_case("inline_separator", "inline_separator", 1280, 720),
+    golden_case("positioning", "positioning", 1280, 720),
+    golden_case("stacking", "stacking", 1280, 720),
+    golden_case("occlusion", "occlusion", 1280, 720),
+    golden_case("overflow_clip", "overflow_clip", 1280, 720),
+    golden_case("scroll_container", "scroll_container", 1280, 720),
+    golden_case("box_sizing_minmax", "box_sizing_minmax", 1280, 720),
+    golden_case("box_sizing_percent", "box_sizing_percent", 1280, 720),
+    golden_case("box_sizing_flex_basis", "box_sizing_flex_basis", 1280, 720),
+    golden_case("text_kerning", "text_kerning", 1280, 720),
+    golden_case("text_multiline", "text_multiline", 1280, 720),
+];
+
+pub fn golden_case_by_name(name: &str) -> Option<GoldenCase> {
+    GOLDEN_CASES.iter().find(|c| c.name == name).copied()
+}
+
 /// Exact visual diff (PR5): implemented in
 /// `compositor::visual_diff` so the `ai_bridge`
 /// verified-frame hook shares it; re-exported here as the

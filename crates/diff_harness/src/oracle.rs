@@ -92,6 +92,14 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_flex_basis"),
     fixture("text_kerning"),
     fixture("text_multiline"),
+    // Narrow media-query case at its real 480×720
+    // viewport (#81); Chromium window is calibrated to
+    // the fixture viewport in `run_one_fixture`.
+    OracleFixture {
+        name: "media_query_narrow",
+        viewport_width: 480,
+        viewport_height: 720,
+    },
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -111,7 +119,7 @@ pub const ORACLE_EXCLUDED_FIXTURES: &[(&str, &str)] = &[
     ),
     (
         "media_query",
-        "viewport-variant golden; oracle viewport is fixed per fixture",
+        "wide variant of the media-query golden; narrow 480x720 case is oracle-registered",
     ),
     (
         "example_equivalent",
@@ -1270,17 +1278,31 @@ pub fn validate_registry(fixtures_dir: &Path) -> Result<(), String> {
             return Err(format!("fixture {name:?} is both registered and excluded"));
         }
     }
-    for name in &golden {
-        if !registered.contains(name.as_str()) && !excluded.contains(name.as_str()) {
+    // Completeness is per golden *case* (#81): an aliased
+    // case shares its source file with another case, so
+    // file stems alone cannot prove coverage.
+    let cases: BTreeSet<&str> = crate::GOLDEN_CASES.iter().map(|c| c.name).collect();
+    if cases.len() != crate::GOLDEN_CASES.len() {
+        return Err("golden case registry has duplicate names".to_string());
+    }
+    for case in crate::GOLDEN_CASES {
+        if !golden.contains(case.source) {
             return Err(format!(
-                "golden fixture {name:?} is neither oracle-registered nor excluded with a reason"
+                "golden case {:?} source {:?} has no fixture file",
+                case.name, case.source
+            ));
+        }
+        if !registered.contains(case.name) && !excluded.contains(case.name) {
+            return Err(format!(
+                "golden case {:?} is neither oracle-registered nor excluded with a reason",
+                case.name
             ));
         }
     }
     for name in registered.iter().chain(excluded.iter()) {
-        if !golden.contains(*name) {
+        if !cases.contains(name) {
             return Err(format!(
-                "oracle registry names {name:?} but no golden fixture file exists"
+                "oracle registry names {name:?} but no golden case exists"
             ));
         }
     }
@@ -1644,8 +1666,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("oracle")).expect("mkdir");
         std::fs::write(dir.join("unregistered_new.html"), "<html></html>").expect("write");
-        let err = validate_registry(&dir).expect_err("unregistered fixture must fail");
-        assert!(err.contains("neither"), "{err}");
+        let err = validate_registry(&dir).expect_err("incomplete registry must fail");
+        assert!(err.contains("no fixture file"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

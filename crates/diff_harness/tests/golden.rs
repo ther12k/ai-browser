@@ -7,34 +7,7 @@
 
 use std::path::PathBuf;
 
-use diff_harness::{evaluate, render_fixture, Baseline, DiffVerdict};
-
-const FIXTURES: &[(&str, &str, u32, u32)] = &[
-    ("centered_card", "centered_card", 1280, 720),
-    ("box_model", "box_model", 1280, 720),
-    ("text_wrap", "text_wrap", 1280, 720),
-    ("flex_row", "flex_row", 1280, 720),
-    ("hidden_tainted", "hidden_tainted", 1280, 720),
-    ("form_controls", "form_controls", 1280, 720),
-    ("form_controls_states", "form_controls_states", 1280, 720),
-    ("media_query", "media_query", 1280, 720),
-    ("media_query_narrow", "media_query", 480, 720),
-    ("example_equivalent", "example_equivalent", 1280, 720),
-    ("flex_core", "flex_core", 1280, 720),
-    ("inline_block", "inline_block", 1280, 720),
-    ("box_sizing", "box_sizing", 1280, 720),
-    ("inline_separator", "inline_separator", 1280, 720),
-    ("positioning", "positioning", 1280, 720),
-    ("stacking", "stacking", 1280, 720),
-    ("occlusion", "occlusion", 1280, 720),
-    ("overflow_clip", "overflow_clip", 1280, 720),
-    ("scroll_container", "scroll_container", 1280, 720),
-    ("box_sizing_minmax", "box_sizing_minmax", 1280, 720),
-    ("box_sizing_percent", "box_sizing_percent", 1280, 720),
-    ("box_sizing_flex_basis", "box_sizing_flex_basis", 1280, 720),
-    ("text_kerning", "text_kerning", 1280, 720),
-    ("text_multiline", "text_multiline", 1280, 720),
-];
+use diff_harness::{evaluate, render_fixture, Baseline, DiffVerdict, GOLDEN_CASES};
 
 fn golden_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden")
@@ -49,9 +22,10 @@ fn load_fixture(name: &str) -> String {
 #[test]
 fn golden_fixtures_pass_all_three_gates() {
     let update = std::env::var_os("UPDATE_GOLDEN").is_some();
-    for (baseline_name, fixture_name, width, height) in FIXTURES {
-        let html = load_fixture(fixture_name);
-        let rendered = render_fixture(&html, *width, *height);
+    for case in GOLDEN_CASES {
+        let (baseline_name, width, height) = (case.name, case.viewport_width, case.viewport_height);
+        let html = load_fixture(case.source);
+        let rendered = render_fixture(&html, width, height);
         assert!(
             rendered.diagnostics.is_empty(),
             "{baseline_name}: fixture must parse with zero CSS diagnostics, got {:?}",
@@ -63,7 +37,7 @@ fn golden_fixtures_pass_all_three_gates() {
         );
         let baseline_path = golden_root().join(format!("{baseline_name}.json"));
         if update {
-            let baseline = rendered.baseline(baseline_name, *width, *height);
+            let baseline = rendered.baseline(baseline_name, width, height);
             let json = serde_json::to_string_pretty(&baseline).expect("serialize baseline");
             std::fs::write(&baseline_path, format!("{json}\n"))
                 .unwrap_or_else(|err| panic!("write {}: {err}", baseline_path.display()));
