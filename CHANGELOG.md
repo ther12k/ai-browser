@@ -25,8 +25,11 @@ move to a release section when merged via PR.
   high-impact/cross-origin/sensitive risk) run only
   after shell confirmer approval of the exact
   operation (deny-all default, single-use, hard-deny
-  never confirmable), with snapshot/epoch/expiry
-  revalidation immediately before dispatch. Session
+  never confirmable; every material destination shown
+  with its kind and complete origin), with
+  identical-snapshot and fresh-clock expiry
+  revalidation immediately before dispatch (no
+  trusted clock = fail closed). Session
   create/destroy remain shell-only explicit grant (no
   MCP tool); disconnect is guaranteed on stdio
   EOF/error/drop. Synthetic source only; G-REAL HOLD.

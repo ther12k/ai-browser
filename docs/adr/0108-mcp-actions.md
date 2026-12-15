@@ -71,17 +71,32 @@ expired/stale-generation/missing-Read) are folded in.
   the policy approval key is consumed by
   re-evaluation, and capability re-authorization
   carries `human_confirmed` only for that operation.
+  The confirmation request lists every material
+  destination with its kind (`page` / `submit` /
+  `navigate`), each with its complete canonical
+  origin — only the path may truncate, query/fragment
+  are redacted, userinfo and typed text never shown —
+  and confirmation is never requested when a material
+  destination cannot be displayed whole (#183 Astra
+  final P2).
 - Freshness revalidation immediately before dispatch
-  (#182 P3): the snapshot is re-observed and must be
-  identical to the decided snapshot (page URL, nodes,
-  sidecars, epoch pair, content validity), the
-  resolved effects must equal the authorized/shown
-  effects, and every affected origin is re-authorized
-  against fresh shell time (optional shell clock; the
-  stdio clock drives it), so mutation/revocation/
-  expiry during a slow snapshot or confirmation
-  denies. `page.observe` likewise revalidates expiry
-  against fresh time before output.
+  (#182 P3, #183 Astra final P1): the snapshot is
+  re-observed and must be identical to the decided
+  snapshot (page URL, nodes, sidecars, epoch pair,
+  content validity), so an approval or auto-allow can
+  never transfer across a same-epoch origin, node
+  state, readonly/actionability, or submission-context
+  change; the resolved effects must also equal the
+  authorized/shown effects, and every affected origin
+  is re-authorized against fresh shell time, so
+  mutation/revocation/expiry during a slow snapshot
+  or confirmation denies. A trusted revalidation
+  clock is mandatory (`set_clock` / the stdio clock):
+  without one `page.observe` and every action fail
+  closed before invoking the source — request-start
+  time is never reused as fresh time (#183 Astra
+  final P2). `McpAction` `Debug` is redacted (no typed
+  text, no navigation URL).
 - `page.type` replaces field text (`clear_first`,
   never `press_enter` — submission is `page.submit`
   only, and only on a node with a form action).
