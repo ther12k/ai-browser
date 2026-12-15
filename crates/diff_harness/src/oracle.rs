@@ -92,14 +92,6 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_flex_basis"),
     fixture("text_kerning"),
     fixture("text_multiline"),
-    // Narrow media-query case at its real 480×720
-    // viewport (#81); Chromium window is calibrated to
-    // the fixture viewport in `run_one_fixture`.
-    OracleFixture {
-        name: "media_query_narrow",
-        viewport_width: 480,
-        viewport_height: 720,
-    },
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -119,7 +111,11 @@ pub const ORACLE_EXCLUDED_FIXTURES: &[(&str, &str)] = &[
     ),
     (
         "media_query",
-        "wide variant of the media-query golden; narrow 480x720 case is oracle-registered",
+        "wide variant of the media-query golden; geometry covered by golden gates",
+    ),
+    (
+        "media_query_narrow",
+        "480px viewport is below headless Chromium 500px minimum window width (verified CI: 480 request yields 500 viewport, 2x scale ignored); golden + CLI smoke cover it",
     ),
     (
         "example_equivalent",
@@ -1081,12 +1077,7 @@ fn run_chromium_with_limits(
     }
 }
 
-fn chromium_base_args(
-    window_width: u32,
-    window_height: u32,
-    scale: u32,
-    profile_dir: &Path,
-) -> Vec<String> {
+fn chromium_base_args(window_width: u32, window_height: u32, profile_dir: &Path) -> Vec<String> {
     vec![
         "--headless=new".to_string(),
         "--disable-gpu".to_string(),
@@ -1094,7 +1085,7 @@ fn chromium_base_args(
         "--disable-dev-shm-usage".to_string(),
         "--no-first-run".to_string(),
         "--hide-scrollbars".to_string(),
-        format!("--force-device-scale-factor={scale}"),
+        "--force-device-scale-factor=1".to_string(),
         format!("--window-size={window_width},{window_height}"),
         format!("--user-data-dir={}", profile_dir.display()),
     ]
@@ -1150,18 +1141,12 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         // shortfall until the viewport equals the fixture
         // viewport exactly. Non-convergence is an oracle
         // error, never a comparison at the wrong viewport.
-        // Headless Chromium enforces a 500px minimum
-        // window width (#81: 480 request -> 500 viewport).
-        // A 2x device scale keeps the CSS viewport at
-        // the fixture size while the window stays above
-        // the minimum; geometry is measured in CSS px.
-        let scale: u32 = if spec.viewport_width < 500 { 2 } else { 1 };
-        let mut window_width = spec.viewport_width * scale;
-        let mut window_height = spec.viewport_height * scale;
+        let mut window_width = spec.viewport_width;
+        let mut window_height = spec.viewport_height;
         let mut attempts = 0u32;
         let (chromium, font_verified) = loop {
             attempts += 1;
-            let mut args = chromium_base_args(window_width, window_height, scale, &profile_dir);
+            let mut args = chromium_base_args(window_width, window_height, &profile_dir);
             args.push("--virtual-time-budget=10000".to_string());
             args.push("--dump-dom".to_string());
             args.push(file_url(&probe_path));
@@ -1180,10 +1165,10 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
                 require_verified_font(&html, &dump)?;
                 break (dump.boxes, dump.font_verified);
             }
-            let next_width = window_width as i64
-                + (spec.viewport_width as i64 - dump.viewport_width as i64) * scale as i64;
-            let next_height = window_height as i64
-                + (spec.viewport_height as i64 - dump.viewport_height as i64) * scale as i64;
+            let next_width =
+                window_width as i64 + spec.viewport_width as i64 - dump.viewport_width as i64;
+            let next_height =
+                window_height as i64 + spec.viewport_height as i64 - dump.viewport_height as i64;
             if next_width <= 0
                 || next_height <= 0
                 || (next_width as u32 == window_width && next_height as u32 == window_height)
@@ -1203,8 +1188,8 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
             // the inset is not constant, so fail instead
             // of chasing it.
             if attempts >= 3
-                || window_width > (spec.viewport_width + 400) * scale
-                || window_height > (spec.viewport_height + 400) * scale
+                || window_width > spec.viewport_width + 400
+                || window_height > spec.viewport_height + 400
             {
                 return Err(format!(
                     "chromium oracle viewport {}x{} did not converge to fixture viewport {}x{}",
@@ -1227,7 +1212,7 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         // require a non-blank PNG. Informational next to
         // the structural gate, but a blank/failed shot is
         // still an oracle error, not a silent omission.
-        let mut shot_args = chromium_base_args(window_width, window_height, scale, &profile_dir);
+        let mut shot_args = chromium_base_args(window_width, window_height, &profile_dir);
         shot_args.push(format!("--screenshot={}", shot_path.display()));
         shot_args.push(file_url(&html_path));
         let (shot_success, _, shot_stderr) = run_chromium(bin, &shot_args)?;
@@ -1932,4 +1917,12 @@ mod tests {
         assert_eq!(stdout, b"hello");
         assert_eq!(stderr, "warn");
     }
+}
+
+/// Exclusion reason for a golden case, if any (#81).
+pub fn oracle_exclusion(name: &str) -> Option<&'static str> {
+    ORACLE_EXCLUDED_FIXTURES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, reason)| *reason)
 }

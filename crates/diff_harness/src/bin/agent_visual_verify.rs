@@ -246,7 +246,16 @@ fn main() {
     // fixture is reported with its exclusion reason and
     // fails when the oracle is required — it never passes
     // by omission.
-    let oracle_ok = oracle_gate(&fixtures_dir, Some(&[fixture.as_str()]), &scorecard_out);
+    // An explicitly excluded case (#81 narrow viewport
+    // below Chromium's minimum) is SKIPPED with its
+    // reason, never PASS and never a silent omission.
+    let oracle_ok = match diff_harness::oracle::oracle_exclusion(&fixture) {
+        Some(reason) => {
+            println!("chromium oracle: SKIPPED (excluded: {reason})");
+            GateVerdict::Skipped
+        }
+        None => oracle_gate(&fixtures_dir, Some(&[fixture.as_str()]), &scorecard_out),
+    };
     if let Some(compare_path) = &compare {
         match std::fs::read(compare_path) {
             Ok(other_png) => match diff_harness::visual_diff_png(&rendered.png, &other_png) {
