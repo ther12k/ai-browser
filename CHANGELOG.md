@@ -7,6 +7,18 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Capability engine (ADR-0106, #148): shell-issued
+  scoped grants {agent, session, tab scope, canonical
+  origins, actions, expiry (≤24h, exclusive), approval
+  mode, revocation generation} validated default-deny
+  with live session/tab-ownership rechecks, immutable
+  scope (page content cannot expand), single/session/
+  generation revocation with stale-replay denial,
+  human-confirmation mode that is never an allow,
+  redirect-hop re-authorization, and a bounded redacted
+  audit trail. Engine only; MCP dispatch wiring is
+  #149/#150, G-REAL remains HOLD.
+
 - Session/isolation corpus C2 (#153): 14 scenario-level
   regression fixtures (ISO-01..ISO-14, manifest in
   `docs/isolation-corpus.md`) combining identity, tab
