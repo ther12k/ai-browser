@@ -25,7 +25,19 @@ move to a release section when merged via PR.
   times. Headed screenshots and the live
   shell/renderer pair remain owed (#135/#143);
   #151 stays open, G-REAL HOLD. Criteria mapping in
-  `docs/two-agents-e2e.md`.
+  `docs/two-agents-e2e.md`. Oracles: the dispatch
+  oracle counts every shell-source `perform()` entry
+  (not only successes), the server ledger is compared
+  through a monotonic cursor so every request is
+  asserted exactly once, and the secret scan covers a
+  shell-lifetime transcript preserved across restarts.
+- `McpServer` shell accessors: `registry_mut()` and
+  `engine_mut()` return `Option<MutexGuard<'_, ..>>`
+  (`None` = poisoned lock, fail closed); `policy_mut()`
+  and `source_mut()` borrow `&mut self`. A guard lives
+  only as long as that borrow: never hold it across
+  `handle_line` or connection teardown (`disconnect` /
+  drop), which acquire the same mutexes.
 
 - MCP actions capability-scoped (ADR-0108, #150):
   `page.navigate`/`page.click`/`page.type`/
