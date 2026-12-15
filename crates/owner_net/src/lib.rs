@@ -688,3 +688,73 @@ impl OwnerFetchClient {
         }
     }
 }
+
+/// Partition key for cookie-jar isolation (#146): the
+/// shell maps its issuer-bound `PartitionId` to
+/// `(issuer, value)`. Mandatory on every partitioned
+/// API — there is no global/default jar to fall back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartitionKey {
+    pub issuer: u64,
+    pub value: u64,
+}
+
+impl PartitionKey {
+    pub fn new(issuer: u64, value: u64) -> Self {
+        Self { issuer, value }
+    }
+}
+
+/// One cookie jar per partition (#146). Two partitions
+/// can hold different logins for the same origin
+/// simultaneously; a cookie stored under one key is
+/// never visible under another.
+#[derive(Default)]
+pub struct PartitionedCookieJars {
+    jars: std::collections::HashMap<PartitionKey, CookieJar>,
+}
+
+impl std::fmt::Debug for PartitionedCookieJars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionedCookieJars")
+            .field("partitions", &self.jars.len())
+            .finish()
+    }
+}
+
+impl PartitionedCookieJars {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn partition_count(&self) -> usize {
+        self.jars.len()
+    }
+
+    pub fn store_set_cookie(&mut self, partition: PartitionKey, url: &Url, header: &str) -> bool {
+        self.jars
+            .entry(partition)
+            .or_default()
+            .store_set_cookie(url, header)
+    }
+
+    pub fn cookie_header(
+        &mut self,
+        partition: PartitionKey,
+        url: &Url,
+        context: RequestContext,
+    ) -> Option<String> {
+        self.jars.get_mut(&partition)?.cookie_header(url, context)
+    }
+
+    pub fn has_cookie(&self, partition: PartitionKey, host: &str, name: &str) -> bool {
+        self.jars
+            .get(&partition)
+            .is_some_and(|jar| jar.has_cookie(host, name))
+    }
+
+    /// Partition teardown: drop only that partition's jar.
+    pub fn clear_partition(&mut self, partition: PartitionKey) -> bool {
+        self.jars.remove(&partition).is_some()
+    }
+}
