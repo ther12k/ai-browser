@@ -7,6 +7,19 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Encrypted persistent cookie jars (ADR-0105, #147):
+  owner-side `EncryptedJarStore` — per-partition DEK wrapped
+  by a per-profile KEK held only in the OS keyring (Linux
+  Secret Service; explicit ephemeral mode otherwise, never
+  overwriting an existing jar), canonical header +
+  XChaCha20-Poly1305 format v1 with header/wrap AAD binding
+  profile/partition/generation, fail-closed load (tamper,
+  unknown format, missing key, revoked), crash-safe tombstone
+  revocation incl. keyring-down offline logout, 0700/0600 +
+  O_NOFOLLOW + flock + atomic rename filesystem discipline.
+  Synthetic only; shell wiring deferred (#148/#151), G-REAL
+  remains blocked.
+
 - Session/storage partition (ADR-0104, #146): partitioned
   owner-side cookie jars (mandatory partition key, no global
   fallback), session-scoped origin storage + cache keyed by
