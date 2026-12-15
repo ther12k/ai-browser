@@ -7,8 +7,8 @@ button { display: block; width: 180px; height: 40px; padding: 0; border: 0; font
 fieldset { border: 0; margin: 36px; padding: 0; width: 420px; }
 legend { padding: 0; height: 40px; }
 fieldset .fs-legend { margin: 0; }
-fieldset .fs-inside { margin: 0; }
-fieldset .spacer { display: block; height: 12px; width: 420px; background-color: #eeeeee; }
+fieldset .fs-inside { margin: 0; border-top: 12px solid #ffffff; }
+fieldset label { border-top: 12px solid #ffffff; }
 fieldset .fs-input { margin: 6px 0 0 0; }
 </style></head><body>
 <form data-oracle="form">
@@ -20,9 +20,7 @@ fieldset .fs-input { margin: 6px 0 0 0; }
 </form>
 <fieldset disabled>
 <legend><button type="button" class="fs-legend" data-oracle="legend-button">Legend action</button></legend>
-<div class="spacer"></div>
 <button type="button" class="fs-inside" data-oracle="fieldset-button">Inside action</button>
-<div class="spacer"></div>
 <label for="inside-name">Inside name</label>
 <input class="fs-input" data-oracle="fieldset-input" id="inside-name" type="text" value="Rizky">
 </fieldset>
