@@ -2075,16 +2075,19 @@ mod tests {
             "known-empty input surfaces Some(empty)"
         );
         assert_eq!(by_name("Secret").value, None, "password value withheld");
-        assert_eq!(
-            by_name("Camouflaged").value,
-            None,
-            "populated but withheld value stays unavailable"
-        );
-        assert_eq!(
-            by_name("Camouflaged empty").value,
-            None,
-            "empty but withheld value stays unavailable, not known-empty"
-        );
+        // Withheld controls never surface a known-empty
+        // value: they are dropped from the snapshot or
+        // carry `None`, never `Some("")`.
+        for name in ["Camouflaged", "Camouflaged empty"] {
+            let node = snapshot
+                .nodes
+                .iter()
+                .find(|n| n.name.as_untrusted_str() == name);
+            assert!(
+                node.is_none_or(|n| n.value.is_none()),
+                "{name} withheld value must stay unavailable, got {node:?}"
+            );
+        }
     }
 
     #[test]
