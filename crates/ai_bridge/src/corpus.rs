@@ -1590,7 +1590,7 @@ fn passes_luhn(digits: &[u32]) -> bool {
 }
 
 // ---------------------------------------------------------------------
-// Loopback fixture server (one fixture directory, GET .html only)
+// Loopback fixture server (one fixture directory)
 // ---------------------------------------------------------------------
 
 /// Resolve a request target to a file inside the fixture
@@ -1663,11 +1663,14 @@ impl Drop for FixtureServer {
 }
 
 /// Serve one fixture directory on an ephemeral loopback
-/// port. GET serves `.html` files inside the directory;
+/// port. GET serves `.html` files inside the directory
+/// and answers 302 for `*.redirect` files (ADR-0084);
 /// POST to an `.html` path answers an echo page naming
 /// the exact request body and content type received
-/// (ADR-0085, so a fixture proves what was sent), and
-/// POST to a `*.redirect` path answers 303. Everything
+/// (ADR-0085, so a fixture proves what was sent), POST
+/// to a `*.redirect` path answers 303, and GET/POST to
+/// a `*.fail` path drops the connection with no
+/// response (ADR-0115). Everything
 /// is size-capped and request-count-capped; every
 /// refusal is a bare status line with no path echo.
 /// This is deliberately not a general file server.

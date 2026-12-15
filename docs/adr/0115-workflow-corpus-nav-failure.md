@@ -44,8 +44,12 @@ working link afterwards.
   fixture locks the unknown-completion warning,
   not server behaviour.
 - Baseline promoted from the CI benchmark
-  scorecard (no local Rust run) and reviewed as a
-  diff; promotion evidence is recorded in the PR.
+  scorecard of run 49609251307 at 9734093
+  (11/11 steps, baseline-mismatch failures only;
+  no local Rust run), reviewed as a diff, and
+  verified green at the exact PR head; the run
+  and capture commit are recorded in the PR
+  body.
   Synthetic/fictional only; G-REAL HOLD.
 
 ## Consequences
