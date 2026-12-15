@@ -20,11 +20,13 @@ tracing.workspace = true
 png.workspace = true
 # Visual-diff hook only: no wgpu in the bridge.
 compositor.workspace = true
+# Renderer-aligned HTML parsing for the corpus
+# sanitizer password-prefill gate (ADR-0111).
+dom_css.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true
 layout.workspace = true
-dom_css.workspace = true
 # Two-agents milestone E2E (#151): owner-side jars +
 # encrypted store and the two-account HTTPS fixture.
 # Dev-only: ai_bridge production code must never link

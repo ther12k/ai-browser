@@ -62,9 +62,11 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 5-9; the runner allows a little
-/// headroom and single-fixture temp corpora in tests.
-pub const MAX_CORPUS_FIXTURES: usize = 17;
+/// committed corpus holds 18 (ADR-0111 raised the cap
+/// 17 -> 24 deliberately for the C1 workflow slices);
+/// the runner allows headroom for the remaining C1
+/// fixtures and single-fixture temp corpora in tests.
+pub const MAX_CORPUS_FIXTURES: usize = 24;
 /// Cap on files inside one fixture directory.
 pub const MAX_FIXTURE_FILES: usize = 32;
 /// Cap on one corpus file (page, task, or baseline).
@@ -1322,6 +1324,14 @@ fn sanitize_text(
         if decoded.contains("http-equiv") && decoded.contains("refresh") {
             violations.push(violation(file, "dynamic_network_api"));
         }
+        // A prefilled password value is credential
+        // material in a committed fixture, even though
+        // no key=value pattern trips: refuse any
+        // non-empty `value` on a password input
+        // (tighten-only, ADR-0111).
+        if has_prefilled_password_value(text) {
+            violations.push(violation(file, "prefilled_password_value"));
+        }
         if !lower.contains("fictional") {
             violations.push(violation(file, "missing_fictional_label"));
         }
@@ -1339,6 +1349,37 @@ fn sanitize_text(
     if looks_like_card_number(text) {
         violations.push(violation(file, "card_number_pattern"));
     }
+}
+
+/// True when the renderer-aligned HTML parser
+/// (`dom_css`, html5ever WHATWG tree construction --
+/// the same parser the renderer uses) produces an
+/// `<input>` element whose effective `type` is
+/// password (ASCII case-insensitive, surrounding
+/// ASCII whitespace trimmed, matching the renderer's
+/// password classification) and whose effective
+/// `value` attribute is present and non-empty
+/// (whitespace-only counts as non-empty; the value
+/// is never trimmed). Parsing the ORIGINAL markup --
+/// not globally decoded text -- keeps character
+/// references in attribute values as data, derives
+/// tag boundaries and duplicate-attribute first-wins
+/// semantics from the tokenizer, and ignores
+/// input-shaped text in comments/scripts. An empty
+/// or absent value is the only accepted shape for a
+/// credential field in a committed fixture
+/// (Dot/Astra #188 P2, ADR-0111).
+fn has_prefilled_password_value(html: &str) -> bool {
+    let doc = dom_css::Document::parse_simple_html("about:blank", html);
+    doc.nodes.iter().any(|node| match &node.kind {
+        dom_css::NodeKind::Element { tag, attrs } if tag == "input" => {
+            let is_password = attrs
+                .get("type")
+                .is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case("password"));
+            is_password && attrs.get("value").is_some_and(|v| !v.is_empty())
+        }
+        _ => false,
+    })
 }
 
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -4000,6 +4041,55 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_refuses_prefilled_password_value() {
+        // Any attribute order / quote style with a
+        // non-empty value refuses (ADR-0111).
+        for page in [
+            "<h1>Fictional login</h1><input type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input value='fictional-prefill' type='password'>",
+            "<h1>Fictional login</h1><input type = password value = fictional-prefill>",
+            // Dot/Astra #188 P2 bypass shapes, judged by
+            // the renderer parser: quoted `>` before the
+            // credential attributes, entity-encoded type
+            // and value, padded/mixed-case type, slash-
+            // bearing unquoted value, whitespace-only
+            // value, duplicate attributes (first wins).
+            "<h1>Fictional login</h1><input title=\"a>b\" type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"password\" type=\"text\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"PASSWORD\" value=\"&#102;ictional\">",
+            "<h1>Fictional login</h1><input type=password value=/fictional-prefill>",
+            "<h1>Fictional login</h1><input type=\"password\" value=\" \">",
+            "<h1>Fictional login</h1><input type=\"pass&#119;ord\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\" password \" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input/type=\"password\" value=\"fictional-prefill\">",
+        ] {
+            let rules = sanitize_one("login-post/page.html", "html", page);
+            assert!(
+                rules.contains(&"prefilled_password_value"),
+                "{page}: {rules:?}"
+            );
+        }
+        // Empty/absent value and non-password values pass.
+        for page in [
+            "<h1>Fictional login</h1><input type=\"password\" value=\"\">",
+            "<h1>Fictional login</h1><input type=\"password\">",
+            "<h1>Fictional login</h1><input type=\"text\" value=\"fictional-user\">",
+            "<h1>Fictional login</h1><input data-type=\"password\" value=\"fictional-user\">",
+            // Input-shaped text the parser does not turn
+            // into an element, and attribute-like text
+            // inside a quoted value, are not prefills.
+            "<h1>Fictional login</h1><!-- <input type=password value=fictional> -->",
+            "<h1>Fictional login</h1><input type=\"text\" title=\"type=password value=fictional\" value=\"fictional-user\">",
+        ] {
+            let rules = sanitize_one("login-post/page.html", "html", page);
+            assert!(
+                !rules.contains(&"prefilled_password_value"),
+                "{page}: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sanitizer_accepts_fictional_loopback_fixture() {
         let rules = sanitize_one(
             "login-form/page.html",
@@ -4603,8 +4693,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=17).contains(&fixtures.len()),
-            "corpus must hold 5-17 fixtures, found {}",
+            (5..=MAX_CORPUS_FIXTURES).contains(&fixtures.len()),
+            "corpus must hold 5-{MAX_CORPUS_FIXTURES} fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {
