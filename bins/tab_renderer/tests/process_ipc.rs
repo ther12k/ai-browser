@@ -10208,18 +10208,32 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
         .expect("slow accept timeout")
         .expect("slow accept signal");
 
-    // Owner close path: shell sends Shutdown, then terminates the
-    // child it owns (no tab registry exists yet — that is #145).
-    let _ = client_a.shutdown().await;
-    child_a.kill().await.expect("kill tab A renderer");
+    // Owner close lifecycle, mirroring browser_shell: send
+    // Shutdown, wait up to 2s for graceful exit, kill/reap only
+    // on timeout. Timing starts at the close request. The
+    // renderer is blocked in the slow fetch, so it cannot
+    // process Shutdown — the fallback kill must be taken, and
+    // that distinction is asserted, not assumed.
     let started = Instant::now();
+    client_a.shutdown().await.expect("shutdown frame written");
+    let graceful = tokio::time::timeout(Duration::from_secs(2), child_a.wait()).await;
+    let fallback_kill = graceful.is_err();
+    if fallback_kill {
+        child_a.kill().await.expect("fallback kill tab A");
+        let _ = child_a.wait().await;
+    }
+    assert!(
+        fallback_kill,
+        "blocked renderer must take the owner fallback-kill path"
+    );
     let nav_result = tokio::time::timeout(Duration::from_secs(5), nav_a)
         .await
         .expect("pending nav must fail, not hang")
         .expect("nav task");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "pending nav must fail fast after crash"
+        started.elapsed() < Duration::from_secs(4),
+        "pending nav must fail within owner-close bound, took {:?}",
+        started.elapsed()
     );
     let nav_err = nav_result.expect_err("pending nav on closed tab must fail");
     assert!(
