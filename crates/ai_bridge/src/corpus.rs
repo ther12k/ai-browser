@@ -1392,8 +1392,7 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
                 let after = after.trim_start();
                 if let Some(quoted) = after.strip_prefix(['"', '\'']) {
                     let quote = after.as_bytes()[0] as char;
-                    let value: String =
-                        quoted.chars().take_while(|c| *c != quote).collect();
+                    let value: String = quoted.chars().take_while(|c| *c != quote).collect();
                     return Some(value);
                 }
                 let value: String = after

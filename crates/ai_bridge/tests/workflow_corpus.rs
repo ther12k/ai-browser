@@ -654,9 +654,7 @@ fn workflow_corpus_sanitizer_accepts_clean_fixture_and_refuses_violations() {
         |c| {
             c.write(
                 "fixture/page.html",
-                &format!(
-                    "{CLEAN_PAGE}<input type=\"password\" value=\"fictional-prefill\">"
-                ),
+                &format!("{CLEAN_PAGE}<input type=\"password\" value=\"fictional-prefill\">"),
             )
         },
         "prefilled_password_value",
