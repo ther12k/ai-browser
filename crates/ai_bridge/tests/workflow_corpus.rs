@@ -288,9 +288,20 @@ fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
             );
         }
 
-        // Baseline stays in sync with the task it scores.
+        // Baseline fixture/step-total check only (Dot
+        // #187 loop 1 P3): metrics, hashes, and ordered
+        // outcomes are the benchmark scorecard's job, not
+        // re-verified here. Keys must be unambiguous.
         let baseline = std::fs::read_to_string(dir.join("baseline.json"))
             .unwrap_or_else(|e| panic!("{} {} baseline.json: {e}", case.id, case.fixture));
+        for key in ["\"fixture\"", "\"steps_total\"", "\"steps_passed\""] {
+            assert_eq!(
+                baseline.matches(key).count(),
+                1,
+                "{} baseline key {key} must appear exactly once",
+                case.id
+            );
+        }
         assert!(
             baseline.contains(&format!("\"fixture\": \"{}\"", case.fixture)),
             "{} baseline fixture name",
@@ -351,13 +362,65 @@ fn workflow_corpus_docs_manifest_is_in_sync() {
         docs.contains(&format!("version {WORKFLOW_CORPUS_VERSION}")),
         "manifest doc must carry the corpus version"
     );
-    for case in CASES {
-        assert!(docs.contains(case.id), "docs missing {}", case.id);
-        assert!(
-            docs.contains(case.fixture),
-            "docs missing fixture {}",
-            case.fixture
+    // Row-exact table check (Dot #187 loop 1 P2): each
+    // `| WF-.. |` row, in manifest order, must carry its
+    // own fixture, category, step/ok counts, and refusal
+    // classes with counts — independent substring
+    // presence would let a swapped mapping or a changed
+    // count pass while the doc claims exact assertion.
+    let rows: Vec<Vec<&str>> = docs
+        .lines()
+        .filter(|line| line.starts_with("| WF-"))
+        .map(|line| line.split('|').map(str::trim).collect())
+        .collect();
+    assert_eq!(rows.len(), CASES.len(), "docs case row count");
+    for (case, cells) in CASES.iter().zip(&rows) {
+        // cells: ["", id, category, fixture, steps, ok, refusals, ""]
+        assert_eq!(cells.len(), 8, "{} docs row shape {cells:?}", case.id);
+        assert_eq!(cells[1], case.id, "docs row order/id");
+        let category = match case.category {
+            Category::Login => "login",
+            Category::Navigation => "navigation",
+            Category::Forms => "forms",
+            Category::Injection => "injection",
+        };
+        assert_eq!(cells[2], category, "{} docs category", case.id);
+        assert_eq!(
+            cells[3],
+            format!("`{}`", case.fixture),
+            "{} docs fixture",
+            case.id
         );
+        assert_eq!(
+            cells[4],
+            case.steps_total.to_string(),
+            "{} docs steps",
+            case.id
+        );
+        assert_eq!(cells[5], case.ok_actions.to_string(), "{} docs ok", case.id);
+        for outcome in [
+            PolicyDenied,
+            ConfirmationRejected,
+            RendererRejected,
+            NavigationFailed,
+            NodeAbsent,
+        ] {
+            let class = failure_class(outcome);
+            match case.refusals.iter().find(|(o, _)| *o == outcome) {
+                Some((_, count)) => assert!(
+                    cells[6].contains(&format!("{count} × `{class}`")),
+                    "{} docs refusals must carry {count} × {class}: {}",
+                    case.id,
+                    cells[6]
+                ),
+                None => assert!(
+                    !cells[6].contains(class),
+                    "{} docs refusals must not claim {class}: {}",
+                    case.id,
+                    cells[6]
+                ),
+            }
+        }
     }
     for outcome in [
         PolicyDenied,

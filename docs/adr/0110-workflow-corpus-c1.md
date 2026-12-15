@@ -35,7 +35,9 @@ promotion run; that is a separate reviewed slice.
   `target_absent`); every class is exercised by at
   least one case.
 - `crates/ai_bridge/tests/workflow_corpus.rs` pins
-  manifest ↔ fixture ↔ baseline sync, the committed
+  manifest ↔ fixture exact sync plus a
+  baseline fixture/step-total check (not full
+  baseline synchronization), the committed
   corpus sanitizer-clean at exactly the fixture cap,
   each sanitizer violation class refused on
   synthetic temp corpora, task-parser expected

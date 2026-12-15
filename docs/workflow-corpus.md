@@ -44,9 +44,13 @@ case below (asserted).
 Exact assertions per case: task parses via
 `parse_task`, task name equals the fixture, step
 count and per-class outcome counts match this table
-exactly, and `baseline.json` names the same fixture
-with `steps_total`/`steps_passed` equal to the task
-step count (baseline promoted fully passing).
+exactly (row-keyed: id, category, fixture, counts,
+refusal classes), and `baseline.json` names the same
+fixture with `steps_total`/`steps_passed` equal to
+the task step count. That is a fixture/step-total
+baseline check, not full baseline synchronization:
+metrics, hashes, and ordered outcomes remain the
+benchmark scorecard's job.
 
 | Case | Category | Fixture | Steps | Ok | Expected refusals |
 | --- | --- | --- | --- | --- | --- |

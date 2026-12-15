@@ -15,7 +15,7 @@ move to a release section when merged via PR.
   failure classification for every refusal class
   (policy/human/renderer/navigation/target-absent),
   pinned by `crates/ai_bridge/tests/workflow_corpus.rs`
-  together with baseline/task sync, the sanitization
+  together with a baseline fixture/step-total check, the sanitization
   gate clean on the committed corpus at exactly the
   17-fixture cap, each sanitizer violation class
   refused on synthetic temp corpora, task-parser
