@@ -86,14 +86,28 @@
 //! so two agents connected to the same browser are
 //! authorized against the same tabs, sessions, and
 //! grants — revoking or disconnecting one connection
-//! is immediately visible to the other, and neither
-//! can reach the other's tab through a stale private
-//! copy. Locks are held only for the authorization
-//! decision itself, never across a shell source or
-//! confirmer call; a poisoned lock fails closed
-//! (generic denial) rather than authorizing against
-//! possibly torn state. The shell must not hold a
+//! is visible to every subsequent authorization
+//! check on the other, and neither can reach the
+//! other's tab through a stale private copy. Locks
+//! are held only for the authorization decision
+//! itself, never across a shell source or confirmer
+//! call; a poisoned lock fails closed (generic
+//! denial) rather than authorizing against possibly
+//! torn state. The shell must not hold a
 //! registry/engine guard across a `handle_line` call.
+//!
+//! Revocation ordering contract: final authorization
+//! and source dispatch are separate steps, so an
+//! action that has passed its final authorization
+//! may still dispatch if a revocation lands after
+//! that check. This slice therefore requires the
+//! shell to serialize lifecycle operations (revoke /
+//! disconnect / retire) with dispatch admission —
+//! the proven case is the serialized one. Before
+//! concurrent/live wiring claims immediate
+//! revocation, it must define a single trusted
+//! dispatch admission point ordered with revocation
+//! (without holding these locks through callbacks).
 
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -3257,8 +3271,10 @@ mod tests {
             (agent_a, session_a, tab_a, agent_b, session_b, tab_b)
         };
         let issue = |agent, session, tab| {
-            let registry = registry.lock().expect("registry lock");
+            // One lock order everywhere: engine, then
+            // registry (matching McpServer).
             let mut engine = engine.lock().expect("engine lock");
+            let registry = registry.lock().expect("registry lock");
             engine
                 .issue(
                     &registry,
@@ -3353,6 +3369,32 @@ mod tests {
                 .expect("registry lock")
                 .session_agent(session_b),
             Some(agent_b)
+        );
+        // Poisoned shared state fails closed: generic
+        // denial, source never asked, teardown does
+        // not panic.
+        let observe_calls_before = server_b.source_mut().observe_calls.len();
+        let poisoned = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("engine lock");
+            panic!("poison the engine lock");
+        })
+        .join();
+        let denied = call(&mut server_b, "page.observe", json!({ "tab_id": tab_b.0 }));
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            server_b.source_mut().observe_calls.len(),
+            observe_calls_before
+        );
+        let denied = call(&mut server_b, "tabs.list", json!({}));
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(server_b.disconnect(), 0);
+        assert_eq!(
+            registry
+                .lock()
+                .expect("registry lock")
+                .session_agent(session_b),
+            None
         );
     }
 }

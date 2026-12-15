@@ -1225,10 +1225,12 @@ impl Shell {
         // the new registry/engine, even though the new
         // tab ids reuse the same numbers.
         {
+            // One lock order everywhere: engine, then
+            // registry (matching McpServer).
+            let mut engine = self.core.engine.lock().expect("engine lock");
             let registry = self.core.registry.lock().expect("registry lock");
             assert!(!registry.session_belongs_to(old_alice.0, alice.agent));
             assert!(!registry.session_belongs_to(old_bob.0, bob.agent));
-            let mut engine = self.core.engine.lock().expect("engine lock");
             for (capability, session, tab) in [
                 (old_alice.1, alice.session, alice.tab),
                 (old_bob.1, bob.session, bob.tab),
