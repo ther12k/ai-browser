@@ -190,6 +190,7 @@ pub struct OracleSemantic {
     pub has_aria_label: bool,
     pub has_aria_labelledby: bool,
     pub value: String,
+    pub native_password: bool,
     pub value_present: bool,
     pub checked: Option<bool>,
     pub disabled: bool,
@@ -467,6 +468,7 @@ pub fn our_oracle_semantics(
                                 .is_some_and(|v| !normalize_ws(&v).is_empty())
                         }),
                         value,
+                        native_password,
                         value_present,
                         checked: b.checked,
                         disabled: b.disabled,
@@ -511,7 +513,7 @@ fn validate_semantics(semantics: &[OracleSemantic], side: &str) -> Result<(), St
         }
         // A password value must never be present in a
         // semantic projection, from either engine.
-        if s.role_class == "password" && !s.value.is_empty() {
+        if (s.native_password || s.role_class == "password") && !s.value.is_empty() {
             return Err(format!(
                 "{side} oracle element {:?} carries a password value",
                 s.oracle_id
@@ -634,6 +636,8 @@ pub fn compare_semantics(
         }
         if (value_class(&s.role_class)
             || value_class(&c.role_class)
+            || s.native_password
+            || c.native_password
             || s.role_class == "password"
             || c.role_class == "password")
             && s.value_present != c.value_present
@@ -643,6 +647,14 @@ pub fn compare_semantics(
                 "value_present",
                 s.value_present.to_string(),
                 c.value_present.to_string(),
+            );
+        }
+        if s.native_password != c.native_password {
+            push(
+                &s.oracle_id,
+                "native_password",
+                s.native_password.to_string(),
+                c.native_password.to_string(),
             );
         }
         if s.checked != c.checked {
@@ -765,7 +777,7 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
          x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
          offset_width:el.offsetWidth,offset_height:el.offsetHeight,\
          role_class:rc,name:accName(el),has_aria_label:!!norm(el.getAttribute('aria-label')),has_aria_labelledby:!!norm(el.getAttribute('aria-labelledby')),\
-         value:val,value_present:present,\
+         value:val,native_password:nativePw,value_present:present,\
          checked:(rc==='checkbox'||rc==='radio')?(el.getAttribute('aria-checked')!==null?el.getAttribute('aria-checked')==='true':!!el.checked):null,\
          disabled:!!el.disabled||(el.matches&&el.matches(':disabled'))||el.getAttribute('aria-disabled')==='true',readonly:!!el.readOnly||el.getAttribute('aria-readonly')==='true',\
          interactive:['button','link','textbox','password','checkbox','radio','select','textarea'].indexOf(rc)>=0});}\
@@ -842,6 +854,7 @@ struct ChromiumBox {
     has_aria_label: bool,
     has_aria_labelledby: bool,
     value: String,
+    native_password: bool,
     value_present: bool,
     checked: Option<bool>,
     disabled: bool,
@@ -889,6 +902,7 @@ pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
             has_aria_label: b.has_aria_label,
             has_aria_labelledby: b.has_aria_labelledby,
             value: b.value,
+            native_password: b.native_password,
             value_present: b.value_present,
             checked: b.checked,
             disabled: b.disabled,
@@ -1935,7 +1949,7 @@ mod tests {
 
     /// Semantic fields every probe entry must carry
     /// (ADR-0116); appended inside the entry object.
-    const SEMANTIC_JSON: &str = ",\"role_class\":\"generic\",\"name\":\"\",\"has_aria_label\":false,\"has_aria_labelledby\":false,\"value\":\"\",\"value_present\":false,\"checked\":null,\"disabled\":false,\"readonly\":false,\"interactive\":false";
+    const SEMANTIC_JSON: &str = ",\"role_class\":\"generic\",\"name\":\"\",\"has_aria_label\":false,\"has_aria_labelledby\":false,\"value\":\"\",\"native_password\":false,\"value_present\":false,\"checked\":null,\"disabled\":false,\"readonly\":false,\"interactive\":false";
 
     fn semantic_at(id: &str, role_class: &str) -> OracleSemantic {
         OracleSemantic {
@@ -1945,6 +1959,7 @@ mod tests {
             has_aria_label: false,
             has_aria_labelledby: false,
             value: String::new(),
+            native_password: false,
             value_present: false,
             checked: None,
             disabled: false,
@@ -2220,11 +2235,31 @@ mod tests {
             role=\"textbox\" value=\"dummy-pin-1234\">";
         let semantics = our_oracle_semantics(html, 1280, 720).expect("semantic dump");
         assert_eq!(semantics.len(), 1);
+        assert_eq!(semantics[0].role_class, "textbox");
+        assert!(semantics[0].native_password);
         assert_eq!(semantics[0].value, "");
         assert!(semantics[0].value_present);
         assert!(
             !format!("{:?}", semantics[0]).contains("dummy-pin-1234"),
             "raw projection must not contain the dummy value"
+        );
+    }
+
+    #[test]
+    fn oracle_semantic_native_password_presence_compared_under_non_value_role() {
+        // Both sides agree on a non-value role for a native
+        // password control: presence must still compare,
+        // keyed on native identity carried in the projection.
+        let mut ours = semantic_at("pin", "generic");
+        ours.native_password = true;
+        ours.value_present = true;
+        let mut chromium = semantic_at("pin", "generic");
+        chromium.native_password = true;
+        chromium.value_present = false;
+        let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
+        assert!(
+            mismatches.iter().any(|m| m.field == "value_present"),
+            "{mismatches:?}"
         );
     }
 
@@ -2272,6 +2307,14 @@ mod tests {
         assert_eq!(submit.role_class, "button");
         assert_eq!(submit.name, "Join standup");
         assert_eq!(by_id["form"].role_class, "generic");
+        // Role-overridden native password in the live
+        // fixture: Chromium probe must suppress its dummy
+        // value too, or the oracle value comparison fails.
+        let override_pin = by_id["pin-override"];
+        assert_eq!(override_pin.role_class, "textbox");
+        assert!(override_pin.native_password);
+        assert!(override_pin.value_present);
+        assert_eq!(override_pin.value, "");
         // Disabled fieldset: first-legend button stays
         // enabled, descendants outside it are disabled.
         assert!(!by_id["legend-button"].disabled);
