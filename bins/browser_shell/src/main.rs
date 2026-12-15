@@ -1019,6 +1019,15 @@ async fn run_subagent_dispatcher(
         };
         let task_router = Arc::clone(&router);
         let task_proxy = proxy.clone();
+        // Operator record (#138): the start URL came
+        // from the user's own GUI panel input, so the
+        // shell owner grants its origin separately in
+        // the base policy. The task field itself
+        // grants nothing (delegation attenuation).
+        let mut base_policy = SessionPolicy::default();
+        if let Some(start_url) = &req.start_url {
+            base_policy.allow_operator_start_origin(start_url);
+        }
         let task = BrowserSubagentTask {
             task_id: format!("shell-{seq}"),
             goal: req.goal,
@@ -1044,12 +1053,8 @@ async fn run_subagent_dispatcher(
                     }
                 }
             });
-            let mut agent = BrowserSubagent::spawn_new(
-                task,
-                SessionPolicy::default(),
-                req.handoff_rx,
-                progress_tx,
-            );
+            let mut agent =
+                BrowserSubagent::spawn_new(task, base_policy, req.handoff_rx, progress_tx);
             let artifact = agent.run(&*client, &task_router).await;
             let _ = task_proxy.send_event(ShellWakeEvent::SubagentCompleted(artifact));
         });

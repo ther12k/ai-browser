@@ -10,7 +10,7 @@ move to a release section when merged via PR.
 - Prompt-injection authority separation (ADR-0098, #138): page
   content is data, never authority — tool calls refuse smuggled
   approval/capability fields whole, delegation input can only
-  narrow the operator policy (allowed-origin ceiling, budget
+  narrow the operator policy (operator-record allowed-origin ceiling, budget
   clamp, shared-session downgrade), approval grants are mintable
   only by the dispatch modal flow, embedded-credential
   destinations hard-deny on Navigate/link paths, the modal

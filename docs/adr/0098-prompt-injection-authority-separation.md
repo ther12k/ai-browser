@@ -44,7 +44,7 @@ origins, password fields, epoch binding) already held:
 |---|---|---|---|
 | Confirmation grant | Shell owner's modal channel only (ADR-0093) | Nothing: no argument, label, or delegation field spells a grant | `record_user_approval` is crate-private; only dispatch records it, after the modal answers; grant is single-use, bound to epoch pair + target + action kind |
 | Tool call | Operator-defined tool schemas | Name exactly the schema fields with schema types | `parse_agent_action` / `parse_history_direction` refuse unknown fields and malformed values whole; no silent defaults |
-| Delegation | Operator `SessionPolicy` ceiling | Only narrow: add denied domains, lower steps, name already-ceiling origins | `spawn_new` attenuation: allowed ⊆ operator-allowed ∪ task origin ∪ start-URL origin, blocked wins, `max_steps` clamped to operator budget, `SharedUserSession` downgraded to `IsolatedEphemeral` |
+| Delegation | Operator `SessionPolicy` record only | Only narrow: add denied domains, lower steps, name operator-record origins | `spawn_new` attenuation: allowed ⊆ operator-allowed ∪ task origin (no task field, `start_url` included, widens the ceiling — Dot #167 P1), blocked wins, `max_steps` clamped to operator budget, `SharedUserSession` downgraded to `IsolatedEphemeral`; a trusted start origin is granted separately by the shell owner via `allow_operator_start_origin` (GUI panel input in production) |
 | Navigation destination | `PolicyEngine` destination gate | Propose a destination | Embedded credentials (userinfo) hard-deny on agent Navigate and page-link paths too, same-origin included; existing blocked/restricted/cross-origin/long-query gates unchanged |
 | Modal wording | Shell | Supply a label, shown as data | Summary labels page text `(page label, untrusted: …)`, sanitized (control/bidi/zero-width/tag stripped, whitespace collapsed, ≤80 chars); destination shown as origin + path with query/fragment redacted |
 | Observation frame | `NonceFramer` (invariant unchanged) | Supply page data inside nonce tags | Password values redacted even from forged snapshots; URL/href userinfo stripped; invisible-instruction alphabet stripped at framing as well as extraction |
@@ -61,11 +61,25 @@ capability and removes no confirmation.
 
 - Append-only `redteam_security` additions: injected tool arguments
   cannot smuggle approval; steered delegation cannot expand
-  capability; embedded credentials never auto-allow navigation;
-  modal summary cannot be spoofed or leak the query; observation
-  frame redacts password/userinfo/invisibles. Each carries a
-  positive control (schema-exact calls parse, plain same-origin
-  navigation auto-allows, ordinary page data still frames).
+  capability (positive control: shell-owner base-policy grant is
+  honoured, task fields alone pre-approve nothing); embedded
+  credentials never auto-allow navigation; modal summary cannot
+  be spoofed or leak the query; observation frame redacts
+  password/userinfo/invisibles. Each carries a positive control
+  (schema-exact calls parse, plain same-origin navigation
+  auto-allows, ordinary page data still frames).
+- Screenshot/log scope (Dot #167 P2), tested vs target separated:
+  tested — screenshot redaction on the ADR-0072 provenanced-capture
+  path (tainted/password regions redacted before raster; PNG
+  independence, provenance and LLM metadata carry no secret;
+  inherited fixtures `redteam_redacted_secret_change_does_not_change_png_or_provenance`,
+  `redteam_tainted_overlay_redacted_and_button_not_actionable`,
+  plus this slice's `redteam_screenshot_and_log_surfaces_carry_no_page_secret`);
+  log surface = owner-side audit records (seq/source/outcome/static
+  kind only, ADR-0093) and the modal summary spelling, both proven
+  free of page claim/query token. Not claimed: tracing-subscriber
+  output capture, GUI-window screenshots, or a durable/signed log
+  (deferred in ADR-0093).
 - Unit tests in `tools.rs` (strict parsing) and `subagent.rs`
   (attenuation incl. budget clamp behaviour).
 - CI is the compile/test proof at the exact head (local Rust
@@ -75,8 +89,10 @@ capability and removes no confirmation.
 ## Consequences / residual risk
 
 - A delegation that legitimately needs a new cross-origin
-  destination now prompts the human instead of pre-approving it;
-  that is the intended authority split.
+  destination now prompts the human instead of pre-approving it,
+  unless the shell owner granted that origin in the base policy
+  (production: the GUI-typed start origin); that is the intended
+  authority split.
 - Semantic injection remains possible in principle: a benignly
   labelled plain button whose JS handler performs a sensitive
   action is indistinguishable from a benign button at the policy

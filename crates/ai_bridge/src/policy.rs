@@ -186,6 +186,29 @@ pub struct SessionPolicy {
     pub high_impact_keywords: Vec<String>,
 }
 
+impl SessionPolicy {
+    /// Shell-owner grant (#138, Dot #167 P1): record
+    /// the origin of a start URL the operator
+    /// themselves supplied (e.g. typed in the GUI
+    /// panel) as pre-approved. This is the separate,
+    /// independently-authorized record a delegation
+    /// ceiling may draw from — a task's own
+    /// `start_url` field never grants anything.
+    /// Non-http(s) or userinfo spellings grant
+    /// nothing.
+    pub fn allow_operator_start_origin(&mut self, raw_url: &str) {
+        if let Ok(parsed) = Url::parse(raw_url) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+            {
+                self.allowed_origins
+                    .insert(parsed.origin().ascii_serialization());
+            }
+        }
+    }
+}
+
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {

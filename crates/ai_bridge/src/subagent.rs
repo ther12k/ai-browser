@@ -199,12 +199,18 @@ impl BrowserSubagent {
     /// steer — so it may only NARROW the operator's
     /// `base_policy`, never expand it.
     ///
-    /// - `allowed_domains` may name only origins the
-    ///   operator already allowed, the task origin,
-    ///   or the start URL's origin; anything else is
-    ///   dropped, so a steered delegation cannot
-    ///   pre-approve a cross-origin destination and
-    ///   skip the confirmation modal.
+    /// - `allowed_domains` may name only origins in
+    ///   the operator's own record (`base_policy`
+    ///   allowed origins / task origin); anything
+    ///   else is dropped, so a steered delegation
+    ///   cannot pre-approve a cross-origin
+    ///   destination and skip the confirmation modal.
+    ///   The task's `start_url` is a proposal that
+    ///   passes the ordinary navigation gate — it
+    ///   contributes nothing to the ceiling. A shell
+    ///   owner with a trusted start origin grants it
+    ///   separately in `base_policy` (see
+    ///   `SessionPolicy::allow_operator_start_origin`).
     /// - `denied_domains` always extend the block
     ///   list (narrowing is always safe), and blocked
     ///   wins over allowed.
@@ -226,18 +232,12 @@ impl BrowserSubagent {
         scoped
             .blocked_origins
             .extend(task.denied_domains.iter().cloned());
+        // Ceiling from the operator record only
+        // (Dot #167 P1): no task field — start_url
+        // included — may widen it.
         let mut ceiling: HashSet<String> = scoped.allowed_origins.clone();
         if let Some(task_origin) = &scoped.task_origin {
             ceiling.insert(task_origin.clone());
-        }
-        if let Some(start_origin) = task
-            .start_url
-            .as_deref()
-            .and_then(|raw| url::Url::parse(raw).ok())
-            .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
-            .map(|parsed| parsed.origin().ascii_serialization())
-        {
-            ceiling.insert(start_origin);
         }
         for origin in &task.allowed_domains {
             if ceiling.contains(origin) && !scoped.blocked_origins.contains(origin) {
@@ -262,6 +262,14 @@ impl BrowserSubagent {
     /// `SharedUserSession`.
     pub fn profile_isolation(&self) -> ProfileIsolation {
         self.task.profile_isolation
+    }
+
+    /// Origins pre-approved for cross-origin
+    /// navigation after attenuation — operator
+    /// record only. Shell-visible evidence for the
+    /// delegation ceiling; never a page/agent tool.
+    pub fn approved_origins(&self) -> Vec<String> {
+        self.policy.navigation_gate(None).approved_origins
     }
 
     pub async fn run(
@@ -1089,6 +1097,7 @@ mod tests {
         let mut base = SessionPolicy::default();
         base.allowed_origins
             .insert("https://operator.test".to_string());
+        base.task_origin = Some("https://task.test".to_string());
         let task = BrowserSubagentTask {
             task_id: "attenuation".into(),
             goal: "g".into(),
@@ -1098,6 +1107,7 @@ mod tests {
                 "https://evil.test".to_string(),
                 "https://operator.test".to_string(),
                 "https://start.test".to_string(),
+                "https://task.test".to_string(),
                 "https://denied.test".to_string(),
             ]
             .into_iter()
@@ -1125,9 +1135,15 @@ mod tests {
         assert!(gate
             .approved_origins
             .contains(&"https://operator.test".to_string()));
+        assert!(
+            !gate
+                .approved_origins
+                .contains(&"https://start.test".to_string()),
+            "task start_url origin must not widen the ceiling: {gate:?}"
+        );
         assert!(gate
             .approved_origins
-            .contains(&"https://start.test".to_string()));
+            .contains(&"https://task.test".to_string()));
         assert!(gate
             .blocked_origins
             .contains(&"https://denied.test".to_string()));
