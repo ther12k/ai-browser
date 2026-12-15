@@ -1032,7 +1032,10 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
         // Location) are scanned like any other text
         // below, so an external hop target still
         // trips the external-url gate.
-        if !matches!(extension.as_str(), "html" | "json" | "md" | "redirect" | "fail") {
+        if !matches!(
+            extension.as_str(),
+            "html" | "json" | "md" | "redirect" | "fail"
+        ) {
             violations.push(violation(&relative, "unsupported_extension"));
             continue;
         }
@@ -1752,9 +1755,8 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                 // deterministic and never depends on a
                 // fixed host port being dead.
                 if (method == "GET" || method == "POST")
-                    && resolve_fixture_path(&dir, target).is_some_and(|path| {
-                        path.extension().is_some_and(|e| e == "fail")
-                    })
+                    && resolve_fixture_path(&dir, target)
+                        .is_some_and(|path| path.extension().is_some_and(|e| e == "fail"))
                 {
                     let _ = socket.shutdown().await;
                     return;
