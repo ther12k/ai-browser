@@ -43,10 +43,18 @@
 //!   the default confirmer denies everything, and a
 //!   policy hard-deny can never be confirmed away.
 //!   Immediately before dispatch the snapshot is
-//!   re-observed and epoch, origin, and capability
-//!   (against fresh shell time when a clock is set)
-//!   are revalidated, so a mutation or expiry during
-//!   confirmation denies with zero side-effect.
+//!   re-observed and must be identical to the decided
+//!   snapshot (page URL, nodes, and sidecars, not only
+//!   the epoch pair), and capability is revalidated
+//!   against fresh shell time, so a same-epoch mutation
+//!   or expiry during confirmation denies with zero
+//!   side-effect. A trusted revalidation clock is
+//!   mandatory for `page.observe` and every action:
+//!   without one they fail closed rather than reuse
+//!   request-start time. Confirmation requests list
+//!   every material destination with its kind (page,
+//!   navigate, submit), each with its complete
+//!   canonical origin; only the path may truncate.
 //!
 //! Everything else — `cookies.export`,
 //! `credentials.read`, `javascript.eval`,
@@ -65,10 +73,12 @@
 //! allow/deny/confirmation outcome is recorded in the
 //! respective redacted audit logs.
 //!
-//! Time is shell-supplied (`now_unix` / the
-//! `serve_stdio` clock / an optional revalidation
-//! clock): the client never supplies the clock its
-//! capability expiry is judged against.
+//! Time is shell-supplied (`now_unix` for the initial
+//! check, plus a mandatory trusted revalidation clock
+//! — `set_clock` or the `serve_stdio` clock — for
+//! observe output and pre-dispatch expiry): the client
+//! never supplies the clock its capability expiry is
+//! judged against, and missing fresh time fails closed.
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -111,12 +121,33 @@ pub trait McpObserveSource {
 /// dispatch at the exact epoch pair it was approved
 /// against. The shell/renderer must recheck the
 /// epochs at dispatch; `false` means not dispatched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum McpAction {
     Navigate { url: String },
     Click { node: AgentNodeId },
     Type { node: AgentNodeId, text: String },
     Submit { node: AgentNodeId },
+}
+
+/// Redacted `Debug` (#183 Astra P3): a stray log of a
+/// dispatch action must never expose the typed text or
+/// the full navigation URL (query secrets included).
+impl std::fmt::Debug for McpAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Navigate { .. } => f
+                .debug_struct("Navigate")
+                .field("url", &"[redacted]")
+                .finish(),
+            Self::Click { node } => f.debug_struct("Click").field("node", node).finish(),
+            Self::Type { node, text } => f
+                .debug_struct("Type")
+                .field("node", node)
+                .field("text", &format_args!("[redacted {} bytes]", text.len()))
+                .finish(),
+            Self::Submit { node } => f.debug_struct("Submit").field("node", node).finish(),
+        }
+    }
 }
 
 /// Shell-side action dispatch. Invoked only after
@@ -142,10 +173,15 @@ pub struct McpConfirmationRequest {
     pub epochs: SnapshotEpochs,
     pub node: Option<AgentNodeId>,
     pub summary: String,
-    /// Sanitized effective destination (origin + path,
-    /// query/fragment redacted, never userinfo or typed
-    /// text): the navigate target, form/link effect
-    /// destination, or page location for click/type.
+    /// Every material destination with its kind,
+    /// `page -> …; submit -> …; navigate -> …` as
+    /// applicable, each sanitized (complete canonical
+    /// origin + path, query/fragment redacted, never
+    /// userinfo or typed text; only the path may
+    /// truncate). Confirmation is never requested when
+    /// a material destination cannot be displayed, so
+    /// this is always `Some` on a live request; the
+    /// shell must show it to the approver.
     pub destination: Option<String>,
     pub policy_reasons: Vec<RiskReason>,
     pub capability_confirmation: bool,
@@ -174,9 +210,11 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
     /// Bind a connection. Fails closed (`None`) if the
     /// session is not live; capability liveness is
     /// rechecked against shell time on every call.
-    /// Confirmation defaults to deny-all and no
-    /// revalidation clock is set until the shell
-    /// supplies them.
+    /// Confirmation defaults to deny-all. Until the
+    /// shell installs a trusted revalidation clock
+    /// (`set_clock` / `serve_stdio`), `page.observe`
+    /// and every action fail closed — request-start
+    /// time is never reused as fresh time.
     pub fn new(
         registry: IdentityRegistry,
         engine: CapabilityEngine,
@@ -218,11 +256,14 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         self.clock = Some(Box::new(clock));
     }
 
-    fn fresh_now(&mut self, fallback: u64) -> u64 {
-        match &mut self.clock {
-            Some(clock) => clock(),
-            None => fallback,
-        }
+    /// Fresh trusted time for expiry revalidation,
+    /// never earlier than the request-start floor (a
+    /// clock step backwards cannot resurrect an expired
+    /// grant). `None` when no clock is installed:
+    /// callers must fail closed, never fall back to
+    /// request-start time (#183 Astra P2).
+    fn fresh_now(&mut self, floor: u64) -> Option<u64> {
+        self.clock.as_mut().map(|clock| clock().max(floor))
     }
 
     /// Shell-only access to the trusted registry /
@@ -423,6 +464,11 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         {
             return result_response(id, tool_error());
         }
+        // No trusted revalidation clock: fail closed
+        // before invoking the source (#183 Astra P2).
+        if self.clock.is_none() {
+            return result_response(id, tool_error());
+        }
         let preflight = self.engine.authorize_read_preflight(
             &self.registry,
             self.capability,
@@ -443,8 +489,11 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // origin: content is withheld unless the grant
         // independently authorizes this origin/action.
         // Revalidated against fresh shell time so a
-        // slow snapshot cannot outlive the grant.
-        let fresh = self.fresh_now(now_unix);
+        // slow snapshot cannot outlive the grant;
+        // missing fresh time denies.
+        let Some(fresh) = self.fresh_now(now_unix) else {
+            return result_response(id, tool_error());
+        };
         let decision = self.engine.authorize(
             &self.registry,
             self.capability,
@@ -597,6 +646,16 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
                 .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
             return result_response(id, tool_error());
         }
+        // No trusted revalidation clock: an actionable
+        // configuration without fresh time fails closed
+        // before preflight, source, or confirmation —
+        // delayed dispatch can never reuse request-start
+        // time past expiry (#183 Astra P2).
+        if self.clock.is_none() {
+            self.policy
+                .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+            return result_response(id, tool_error());
+        }
         let preflight = self.engine.authorize_action_preflight(
             &self.registry,
             self.capability,
@@ -659,7 +718,17 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             PolicyDecision::RequireConfirmation(request) => Some(request),
         };
         let confirmed = if capability_confirmation || policy_request.is_some() {
-            let destination = confirmation_destination(&action, &observed, &approved_effects);
+            // Every material destination, with kinds,
+            // must be displayable before a human is asked
+            // (#183 Astra P2): an undisplayable origin
+            // denies instead of confirming blind.
+            let Some(destination) =
+                confirmation_destination(&action, &observed, &approved_effects)
+            else {
+                self.policy
+                    .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+                return result_response(id, tool_error());
+            };
             let request = McpConfirmationRequest {
                 action: action.capability_action(),
                 tab,
@@ -677,16 +746,16 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
                             _ => String::new(),
                         };
                         format!(
-                            "MCP {kind} on tab {}{node} at epoch {}/{} -> {}{payload}",
-                            tab.0,
-                            epochs.dom.0,
-                            epochs.layout.0,
-                            destination.as_deref().unwrap_or("(no destination)"),
+                            "MCP {kind} on tab {}{node} at epoch {}/{} -> {destination}{payload}",
+                            tab.0, epochs.dom.0, epochs.layout.0,
                         )
                     },
-                    |request| request.summary.clone(),
+                    // Policy wording plus the same complete
+                    // destination list, so the summary alone
+                    // never omits a material effect.
+                    |request| format!("{} Destination(s): {destination}", request.summary),
                 ),
-                destination,
+                destination: Some(destination),
                 policy_reasons: policy_request
                     .as_ref()
                     .map_or_else(Vec::new, |request| request.reasons.clone()),
@@ -740,7 +809,11 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
                 .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
             return result_response(id, tool_error());
         }
-        let fresh = self.fresh_now(now_unix);
+        let Some(fresh) = self.fresh_now(now_unix) else {
+            self.policy
+                .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+            return result_response(id, tool_error());
+        };
         let Some((final_decision, fresh_effects)) =
             self.authorize_action_origins(tab, &action, &fresh_observed, confirmed, fresh)
         else {
@@ -865,7 +938,11 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             } else {
                 match std::str::from_utf8(&buf) {
                     Ok(line) => {
-                        let now = self.fresh_now(0);
+                        // `serve_stdio` always installs the
+                        // clock; if it were ever absent, judge
+                        // expiry at end-of-time (fail closed),
+                        // never at request-start time.
+                        let now = self.fresh_now(0).unwrap_or(u64::MAX);
                         self.handle_line(line, now)
                     }
                     Err(_) => Some(error_response(Value::Null, -32700, "parse error")),
@@ -1082,39 +1159,69 @@ fn resolved_effects(
     Some(resolved)
 }
 
-/// Effective destination of an action for the
+/// Every material destination of an action for the
 /// confirmation request, built from the same resolved
-/// effects authorization used, sanitized for display:
-/// navigate target, first effect destination, or the
-/// page location. Origin + path only; query and
-/// fragment are redacted, userinfo never shown, typed
-/// text never included.
+/// effects authorization used, each labeled with its
+/// kind (#183 Astra P2): the navigate target, or the
+/// page location plus every effect destination (form
+/// submission and/or link navigation) — never only
+/// the first effect. `None` when any material
+/// destination cannot be displayed safely; the caller
+/// denies instead of asking for blind confirmation.
+/// Query and fragment are redacted, userinfo is never
+/// shown, typed text is never included.
 fn confirmation_destination(
     action: &ParsedAction,
     observed: &ObservedSnapshot,
     effects: &[(CapabilityAction, String)],
 ) -> Option<String> {
-    let raw = match action {
-        ParsedAction::Navigate { url } => url.clone(),
-        _ => effects
-            .first()
-            .map(|(_, target)| target.clone())
-            .unwrap_or_else(|| observed.snapshot.url.clone()),
-    };
-    sanitized_destination(&raw)
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    match action {
+        ParsedAction::Navigate { url } => entries.push(("navigate", url.as_str())),
+        _ => {
+            entries.push(("page", observed.snapshot.url.as_str()));
+            for (effect_action, target) in effects {
+                let label = match effect_action {
+                    CapabilityAction::Submit => "submit",
+                    CapabilityAction::Navigate => "navigate",
+                    CapabilityAction::Click => "click",
+                    CapabilityAction::Type => "type",
+                    CapabilityAction::Read => "read",
+                };
+                entries.push((label, target.as_str()));
+            }
+        }
+    }
+    let mut shown = Vec::with_capacity(entries.len());
+    for (label, raw) in entries {
+        shown.push(format!("{label} -> {}", sanitized_destination(raw)?));
+    }
+    Some(shown.join("; "))
 }
 
+/// One destination for display: the complete canonical
+/// origin, always whole, plus the path truncated only
+/// past 160 chars. An origin too long to display whole
+/// (over the 512-char origin cap) is `None`, never a
+/// truncated origin whose suffix the approver cannot
+/// see (#183 Astra P2).
 fn sanitized_destination(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
-    let mut out = format!("{}{}", url.origin().ascii_serialization(), url.path());
+    let origin = url.origin().ascii_serialization();
+    if origin.chars().count() > 512 {
+        return None;
+    }
+    let path = url.path();
+    let mut out = if path.chars().count() > 160 {
+        format!("{origin}{}...", path.chars().take(160).collect::<String>())
+    } else {
+        format!("{origin}{path}")
+    };
     if url.query().is_some() || url.fragment().is_some() {
         out.push_str("?[redacted]");
-    }
-    if out.chars().count() > 160 {
-        out = format!("{}...", out.chars().take(160).collect::<String>());
     }
     Some(out)
 }
@@ -2643,10 +2750,7 @@ mod tests {
             .filter(|record| record.action_kind == "submit")
             .map(|record| record.outcome)
             .collect();
-        assert_eq!(
-            outcomes,
-            vec![AuditOutcome::Approved, AuditOutcome::Denied]
-        );
+        assert_eq!(outcomes, vec![AuditOutcome::Approved, AuditOutcome::Denied]);
     }
 
     #[test]
