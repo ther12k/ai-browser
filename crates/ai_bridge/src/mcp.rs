@@ -639,7 +639,7 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             .registry
             .authorize_tab_op(self.session, tab, TabOp::Control)
         {
-            // Terminal denial audit (#183 Astra P2):
+            // Terminal denial audit (#183 Astra P3):
             // every action outcome is accounted, even
             // before capability preflight runs.
             self.policy
@@ -787,12 +787,12 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // denies here with zero side-effect.
         let Some(fresh_observed) = self.source.observe(tab) else {
             // Approved-then-aborted must still record a
-            // terminal denial (#183 Astra P2).
+            // terminal denial (#183 Astra P3).
             self.policy
                 .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
             return result_response(id, tool_error());
         };
-        // Full snapshot binding (#183 Astra P2): the
+        // Full snapshot binding (#183 Astra P1): the
         // fresh snapshot must be identical to the one
         // capability/policy/confirmation decided on —
         // page URL, nodes, and sidecars included — so
@@ -1361,6 +1361,7 @@ mod tests {
         swap_url_after_observe: bool,
         disable_first_node_after_observe: bool,
         drop_page_after_observe: bool,
+        mutate_after_observe: Option<fn(&mut ObservedSnapshot)>,
     }
 
     impl McpObserveSource for SyntheticSource {
@@ -1390,6 +1391,11 @@ mod tests {
             if self.drop_page_after_observe {
                 self.drop_page_after_observe = false;
                 self.pages.remove(&tab);
+            }
+            if let Some(mutate) = self.mutate_after_observe.take() {
+                if let Some(stored) = self.pages.get_mut(&tab) {
+                    mutate(stored);
+                }
             }
             if self.swap_form_action_after_observe {
                 self.swap_form_action_after_observe = false;
@@ -1575,7 +1581,7 @@ mod tests {
         source
             .pages
             .insert(second_own_tab, snapshot("https://example.test/second"));
-        let server = McpServer::new(
+        let mut server = McpServer::new(
             registry,
             engine,
             PolicyEngine::new(SessionPolicy::default()),
@@ -1584,6 +1590,11 @@ mod tests {
             source,
         )
         .expect("server");
+        // Trusted revalidation clock is mandatory for
+        // observe/actions (#183 Astra P2); fixtures
+        // install one pinned at NOW unless a test
+        // overrides or removes it.
+        server.set_clock(|| NOW);
         Fixture {
             server,
             agent,
@@ -2187,7 +2198,10 @@ mod tests {
         assert!(seen[0].policy_reasons.contains(&RiskReason::FormSubmission));
         assert_eq!(
             seen[0].destination.as_deref(),
-            Some("https://example.test/submit")
+            Some(
+                "page -> https://example.test/account; \
+                 submit -> https://example.test/submit"
+            )
         );
         // Policy audit records reject/approve/reject.
         let outcomes: Vec<AuditOutcome> = fx
@@ -2583,13 +2597,13 @@ mod tests {
         assert!(seen[0].capability_confirmation);
         assert_eq!(
             seen[0].destination.as_deref(),
-            Some("https://example.test/landing?[redacted]")
+            Some("navigate -> https://example.test/landing?[redacted]")
         );
         assert!(seen[0].summary.contains("https://example.test/landing"));
         assert!(!seen[0].summary.contains("secret-value"));
         assert_eq!(
             seen[1].destination.as_deref(),
-            Some("https://example.test/account")
+            Some("page -> https://example.test/account")
         );
         assert!(seen[1].summary.contains("12 bytes of text, not shown"));
         assert!(!seen[1].summary.contains("s3cr3t-value"));
@@ -2643,7 +2657,10 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(
             seen[0].destination.as_deref(),
-            Some("https://example.test/next")
+            Some(
+                "page -> https://example.test/account; \
+                 navigate -> https://example.test/next"
+            )
         );
         assert!(seen[0].summary.contains("https://example.test/next"));
         assert_eq!(fx.server.source_mut().perform_calls.len(), 1);
@@ -2671,7 +2688,7 @@ mod tests {
 
     #[test]
     fn mcp_fresh_snapshot_must_equal_decided_snapshot() {
-        // Astra #183 P2-1: same-epoch page-origin
+        // Astra #183 P1: same-epoch page-origin
         // change during an initially same-origin
         // (auto-allowed) navigation denies.
         let mut fx = fixture_actions();
@@ -2697,7 +2714,7 @@ mod tests {
 
     #[test]
     fn mcp_terminal_denials_are_audited() {
-        // Astra #183 P2-2: foreign-tab denial records
+        // Astra #183 P3: foreign-tab denial records
         // a redacted denial without invoking the source.
         let mut fx = fixture_actions();
         initialize(&mut fx.server);
@@ -2751,6 +2768,255 @@ mod tests {
             .map(|record| record.outcome)
             .collect();
         assert_eq!(outcomes, vec![AuditOutcome::Approved, AuditOutcome::Denied]);
+    }
+
+    #[test]
+    fn mcp_same_epoch_context_change_denies_without_dispatch() {
+        // Astra #183 P1: approval/auto-allow binds the
+        // exact decided snapshot. Same epoch pair, any
+        // policy-relevant change before dispatch denies
+        // with zero perform() calls.
+
+        // Capability-confirmed type: page origin swaps
+        // to another granted origin after confirmation
+        // for the first origin.
+        let mut fx = fixture_with(
+            ApprovalMode::HumanConfirmationRequired,
+            false,
+            vec![CapabilityAction::Type],
+            vec![
+                "https://example.test".to_string(),
+                "https://other.test".to_string(),
+            ],
+        );
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.set_confirmer(|_| true);
+        fx.server.source_mut().mutate_after_observe = Some(|page| {
+            page.snapshot.url = "https://other.test/account".to_string();
+        });
+        let mut typing = with_node(action_args(tab), 3);
+        typing["text"] = json!("hello");
+        let response = call(&mut fx.server, "page.type", typing);
+        assert_eq!(response["result"]["isError"], true);
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+
+        // Ordinary input becomes a password input.
+        let mut fx = fixture_actions();
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.source_mut().mutate_after_observe = Some(|page| {
+            page.snapshot.nodes[2].role = SemanticRole::TextInput { is_password: true };
+        });
+        let mut typing = with_node(action_args(tab), 3);
+        typing["text"] = json!("hello");
+        let response = call(&mut fx.server, "page.type", typing);
+        assert_eq!(response["result"]["isError"], true);
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+
+        // Readonly sidecar appears for the typed node.
+        let mut fx = fixture_actions();
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.source_mut().mutate_after_observe = Some(|page| {
+            page.readonly_nodes.push(AgentNodeId(3));
+        });
+        let mut typing = with_node(action_args(tab), 3);
+        typing["text"] = json!("hello");
+        let response = call(&mut fx.server, "page.type", typing);
+        assert_eq!(response["result"]["isError"], true);
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+
+        // Actionability flips for the clicked node.
+        let mut fx = fixture_actions();
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.source_mut().mutate_after_observe = Some(|page| {
+            page.snapshot.nodes[0].actionable = false;
+        });
+        let response = call(&mut fx.server, "page.click", with_node(action_args(tab), 1));
+        assert_eq!(response["result"]["isError"], true);
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+
+        // Form destination unchanged, but the material
+        // submission context (POST body size) changes
+        // after confirmation.
+        let mut fx = fixture_actions();
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.set_confirmer(|_| true);
+        fx.server.source_mut().mutate_after_observe = Some(|page| {
+            page.form_post_bodies = vec![(AgentNodeId(6), 1_000_000)];
+        });
+        let response = call(
+            &mut fx.server,
+            "page.submit",
+            with_node(action_args(tab), 6),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+    }
+
+    #[test]
+    fn mcp_missing_revalidation_clock_fails_closed() {
+        // Astra #183 P2: no trusted clock means no
+        // observe output and no dispatch — request-start
+        // time is never reused as fresh time, so a
+        // delayed dispatch cannot slip past expiry.
+        let mut fx = fixture_actions();
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server.clock = None;
+        let confirmations = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&confirmations);
+        fx.server.set_confirmer(move |_| {
+            counter.set(counter.get() + 1);
+            true
+        });
+        let response = call(
+            &mut fx.server,
+            "page.observe",
+            json!({ "tab_id": tab.0 }),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        let response = call(&mut fx.server, "page.click", with_node(action_args(tab), 1));
+        assert_eq!(response["result"]["isError"], true);
+        let response = call(
+            &mut fx.server,
+            "page.submit",
+            with_node(action_args(tab), 6),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        // Source and confirmer were never invoked.
+        assert!(fx.server.source_mut().observe_calls.is_empty());
+        assert!(fx.server.source_mut().perform_calls.is_empty());
+        assert_eq!(confirmations.get(), 0);
+        // Installing the clock restores normal service.
+        fx.server.set_clock(|| NOW);
+        let response = call(&mut fx.server, "page.click", with_node(action_args(tab), 1));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(fx.server.source_mut().perform_calls.len(), 1);
+    }
+
+    #[test]
+    fn mcp_confirmation_lists_every_material_effect() {
+        // Astra #183 P2: a click that both submits a
+        // form and navigates shows page + submit +
+        // navigate destinations with kinds, redacted.
+        let mut fx = fixture_with(
+            ApprovalMode::HumanConfirmationRequired,
+            false,
+            vec![
+                CapabilityAction::Click,
+                CapabilityAction::Submit,
+                CapabilityAction::Navigate,
+            ],
+            vec!["https://example.test".to_string()],
+        );
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        fx.server
+            .source_mut()
+            .pages
+            .get_mut(&tab)
+            .expect("page")
+            .link_destinations
+            .push((
+                AgentNodeId(6),
+                TaintedText::from_untrusted(
+                    "https://example.test/landing?token=secret-value".to_string(),
+                ),
+            ));
+        let seen: Rc<std::cell::RefCell<Vec<McpConfirmationRequest>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = Rc::clone(&seen);
+        fx.server.set_confirmer(move |request| {
+            recorder.borrow_mut().push(request.clone());
+            true
+        });
+        let response = call(&mut fx.server, "page.click", with_node(action_args(tab), 6));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].destination.as_deref(),
+            Some(
+                "page -> https://example.test/account; \
+                 submit -> https://example.test/submit; \
+                 navigate -> https://example.test/landing?[redacted]"
+            )
+        );
+        assert!(seen[0].summary.contains("submit -> https://example.test/submit"));
+        assert!(seen[0]
+            .summary
+            .contains("navigate -> https://example.test/landing"));
+        assert!(!seen[0].summary.contains("secret-value"));
+        assert_eq!(fx.server.source_mut().perform_calls.len(), 1);
+    }
+
+    #[test]
+    fn mcp_confirmation_preserves_complete_long_origin() {
+        // Astra #183 P2: a valid long hostname is shown
+        // whole, suffix included; only the path
+        // truncates, and the query stays redacted.
+        let host = format!(
+            "{}.{}.{}.example.test",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63)
+        );
+        let mut fx = fixture_with(
+            ApprovalMode::HumanConfirmationRequired,
+            false,
+            vec![CapabilityAction::Navigate],
+            vec![format!("https://{host}")],
+        );
+        initialize(&mut fx.server);
+        let tab = fx.own_tab;
+        let seen: Rc<std::cell::RefCell<Vec<McpConfirmationRequest>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = Rc::clone(&seen);
+        fx.server.set_confirmer(move |request| {
+            recorder.borrow_mut().push(request.clone());
+            true
+        });
+        let mut nav = action_args(tab);
+        nav["url"] = json!(format!(
+            "https://{host}/{}?token=secret-value",
+            "p".repeat(200)
+        ));
+        let response = call(&mut fx.server, "page.navigate", nav);
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        let destination = seen[0].destination.as_deref().expect("destination");
+        assert!(
+            destination.starts_with(&format!("navigate -> https://{host}/")),
+            "{destination}"
+        );
+        assert!(destination.ends_with("...?[redacted]"), "{destination}");
+        assert!(seen[0].summary.contains(&host));
+        assert!(!seen[0].summary.contains("secret-value"));
+        assert_eq!(fx.server.source_mut().perform_calls.len(), 1);
+    }
+
+    #[test]
+    fn mcp_action_debug_is_redacted() {
+        // Astra #183 P3: derived Debug must not leak
+        // typed text or full navigation URLs.
+        let typing = McpAction::Type {
+            node: AgentNodeId(3),
+            text: "s3cr3t-value".to_string(),
+        };
+        let shown = format!("{typing:?}");
+        assert!(!shown.contains("s3cr3t-value"), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+        let navigate = McpAction::Navigate {
+            url: "https://example.test/x?token=secret-value".to_string(),
+        };
+        let shown = format!("{navigate:?}");
+        assert!(!shown.contains("secret-value"), "{shown}");
+        assert!(!shown.contains("example.test"), "{shown}");
     }
 
     #[test]
