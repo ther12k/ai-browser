@@ -2258,7 +2258,7 @@ mod tests {
         let err = compare_semantics(&spec(), &[leaking.clone()], &[leaking])
             .expect_err("native password value must be rejected");
         assert!(!err.contains("dummy-sentinel-9999"), "{err}");
-        assert!(PROBE_JS.contains("nativePw"));
+        assert!(inject_probe("<body></body>").contains("nativePw"));
     }
 
     #[test]
