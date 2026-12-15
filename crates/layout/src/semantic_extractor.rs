@@ -2067,7 +2067,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("node {name} in {snapshot:?}"))
         };
         assert_eq!(
-            by_name("Empty").value.as_ref().map(|v| v.as_untrusted_str()),
+            by_name("Empty")
+                .value
+                .as_ref()
+                .map(|v| v.as_untrusted_str()),
             Some(""),
             "known-empty input surfaces Some(empty)"
         );
