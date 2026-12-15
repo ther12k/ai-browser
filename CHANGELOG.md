@@ -7,6 +7,23 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 spa-handoff fixture
+  (ADR-0114, Refs #152): manifest version 5 adds
+  WF-16 `spa-handoff` — a typed draft is handed
+  to a `pushState` route through history state
+  and rendered exactly there, history back
+  restores the exact draft, forward re-renders
+  the handoff from state, and an edited draft
+  hands off the distinct updated value with the
+  old handoff asserted absent; readonly typing
+  is policy-refused; committed fixture count 21
+  under the pinned cap of 24; baseline promoted
+  from the CI scorecard with evidence.
+  Same-document page script plus history state
+  only; no server-side session, cross-document
+  state transfer, or storage persistence claimed.
+  Synthetic only, G-REAL HOLD; #152 stays open.
+
 - Workflow corpus C1 form-review fixture
   (ADR-0113, Refs #152): manifest version 4 adds
   WF-15 `form-review` — confirming before review
