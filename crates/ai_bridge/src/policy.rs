@@ -370,6 +370,14 @@ impl PolicyEngine {
         self.granted_approvals.insert(key);
     }
 
+    /// Drop a recorded approval without consuming it
+    /// (#150 Dot P2): an approved operation that
+    /// aborts before dispatch must leave no reusable
+    /// approval behind for a later operation.
+    pub(crate) fn discard_user_approval(&mut self, key: &ApprovalKey) {
+        self.granted_approvals.remove(key);
+    }
+
     /// The one destination gate every navigation path
     /// shares (ADR-0082): explicit Navigate, link
     /// click, Enter-on-link, form submission, and
