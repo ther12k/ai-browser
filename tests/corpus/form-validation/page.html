@@ -34,7 +34,7 @@ document.getElementById('signup').addEventListener('submit', function (e) {
   }
   if (document.getElementById('invite-code').value.length < 4) {
     e.preventDefault();
-    status.textContent = 'Fictional status: invite code too short';
+    status.textContent = 'Fictional status: invite code too short (' + document.getElementById('invite-code').value.length + ')';
     return;
   }
   if (!document.getElementById('agree').checked) {
