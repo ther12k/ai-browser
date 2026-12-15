@@ -7,6 +7,20 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 login-post fixture
+  (ADR-0111, Refs #152): manifest version 2 adds
+  WF-13 `login-post` — a login-shaped POST where
+  password typing is refused and the exact echo
+  body `account=fictional-user&remember=on`
+  proves the credential field never reached the
+  wire; runner cap raised deliberately 17 -> 24
+  with committed count (18) and cap both pinned;
+  sanitizer tightened to refuse a prefilled
+  password value (`prefilled_password_value`);
+  baseline promoted from the CI scorecard with
+  evidence. Synthetic only, G-REAL HOLD; #152
+  stays open.
+
 - Workflow corpus C1 first slice (ADR-0110,
   Refs #152): version 1 manifest
   (`docs/workflow-corpus.md`, WF-01..WF-12) over the
