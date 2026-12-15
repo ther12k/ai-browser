@@ -74,7 +74,7 @@ benchmark scorecard's job.
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 | WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
 | WF-16 | navigation | `spa-handoff` | 29 | 11 | 1 × `policy_refusal` (readonly typing) |
-| WF-17 | navigation | `nav-failure` | 11 | 2 | 2 × `navigation_failure` (dead link + dead form POST) |
+| WF-17 | navigation | `nav-failure` | 11 | 2 | 2 × `navigation_failure` (failed link + failed form POST) |
 
 ## Sanitization gate
 
@@ -134,11 +134,11 @@ pairings are explicit parse errors.
   diff.
 - `nav-failure` (WF-17) locks the
   navigation-failure workflow: a typed draft
-  survives a link navigation whose redirect hop
-  targets a dead loopback destination
+  survives a link navigation to a
+  fixture-owned failure boundary
   (`navigation_failed`, do-not-retry warning,
-  document and draft value asserted unchanged)
-  and a form POST to the same dead destination
+  heading/URL marker observable, draft value asserted unchanged)
+  and a form POST to the same failure boundary
   (`navigation_failed`, completion-unknown
   warning, draft value asserted unchanged
   again), then a recovery link lands on the

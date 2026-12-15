@@ -22,18 +22,22 @@ working link afterwards.
 - New fictional fixture `nav-failure` (WF-17,
   manifest version 6, committed count 22 under
   the unchanged cap of 24): 11 steps — a typed
-  draft, a link whose redirect hop targets a
-  dead loopback destination fails with
+  draft, a link to a
+  fixture-owned failure boundary fails with
   `navigation_failed` and the do-not-retry
-  warning, the document and the draft value are
-  asserted unchanged, a form POST to the same
-  dead destination fails with
+  warning, the original heading and URL marker remain
+  observable and the draft value is asserted
+  unchanged, a form POST to the same
+  failure boundary fails with
   `navigation_failed` and the
   completion-unknown warning, the draft value is
   asserted unchanged again, and a recovery link
   lands on the done page.
-- The dead destination is a loopback redirect
-  target that refuses connections; no external
+- The failure boundary is a `*.fail` fixture
+  file: the corpus server drops the connection
+  with no response, so the failure is
+  deterministic and fixture-owned, never a
+  fixed host port assumed dead; no external
   network, real site, or real account is
   involved. Whether a real server processed a
   submission is explicitly not claimed — the

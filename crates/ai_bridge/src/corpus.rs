@@ -1032,7 +1032,7 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
         // Location) are scanned like any other text
         // below, so an external hop target still
         // trips the external-url gate.
-        if !matches!(extension.as_str(), "html" | "json" | "md" | "redirect") {
+        if !matches!(extension.as_str(), "html" | "json" | "md" | "redirect" | "fail") {
             violations.push(violation(&relative, "unsupported_extension"));
             continue;
         }
@@ -1608,11 +1608,12 @@ pub fn resolve_fixture_path(fixture_dir: &Path, target: &str) -> Option<PathBuf>
         return None;
     }
     let candidate = Path::new(relative);
-    // ADR-0084: `.redirect` files answer 302 (see
+    // ADR-0084: `.redirect` files answer 302 and
+    // ADR-0115 `.fail` files drop the connection (see
     // serve_fixture_dir); everything else stays html.
     if candidate
         .extension()
-        .is_none_or(|ext| ext != "html" && ext != "redirect")
+        .is_none_or(|ext| ext != "html" && ext != "redirect" && ext != "fail")
     {
         return None;
     }
@@ -1744,6 +1745,20 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                     .unwrap_or_default();
                 let method = method.as_str();
                 let target = target.as_str();
+                // ADR-0115: a `*.fail` fixture file is a
+                // fixture-owned failure boundary: the
+                // server drops the connection with no
+                // response, so navigation failure is
+                // deterministic and never depends on a
+                // fixed host port being dead.
+                if (method == "GET" || method == "POST")
+                    && resolve_fixture_path(&dir, target).is_some_and(|path| {
+                        path.extension().is_some_and(|e| e == "fail")
+                    })
+                {
+                    let _ = socket.shutdown().await;
+                    return;
+                }
                 // ADR-0084: a `*.redirect` fixture file
                 // whose first line is a Location target
                 // answers 302, so corpus fixtures can

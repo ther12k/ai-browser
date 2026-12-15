@@ -17,7 +17,7 @@ move to a release section when merged via PR.
   on the done page; committed fixture count 22
   under the pinned cap of 24; baseline promoted
   from the CI scorecard with evidence.
-  Loopback dead destination only; no real server
+  Loopback failure boundary only; no real server
   processing claimed.
 
 - Workflow corpus C1 spa-handoff fixture
