@@ -9,4 +9,21 @@ ignore = [
     # Owner: repository maintainers. Reviewed: 2026-12-14. Expires: 2027-02-12 UTC (exclusive).
     # Recheck on fontdue, ab_glyph, or egui upgrades; remove when ttf-parser leaves the graph or the advisory is resolved.
     "RUSTSEC-2026-0192",
+    # zbus_names 3.0.0: unmaintained; lockfile-only via keyring weak feature dep (#147),
+    # async secret-service/zbus stack not selected/compiled/linked; no fixed upgrade.
+    # Owner: repository maintainers. Reviewed: 2026-12-15. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
+    "RUSTSEC-2026-0371",
+
+    # zvariant 4.2.0: unmaintained; lockfile-only via keyring weak feature dep (#147),
+    # async secret-service/zbus stack not selected/compiled/linked; no fixed upgrade.
+    # Owner: repository maintainers. Reviewed: 2026-12-15. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
+    "RUSTSEC-2026-0370",
+
+    # zvariant_derive 4.2.0: unmaintained; lockfile-only via keyring weak feature dep (#147),
+    # async secret-service/zbus stack not selected/compiled/linked; no fixed upgrade.
+    # Owner: repository maintainers. Reviewed: 2026-12-15. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
+    "RUSTSEC-2026-0372",
 ]

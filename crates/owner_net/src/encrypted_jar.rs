@@ -147,7 +147,7 @@ fn from_hex_16(text: &str) -> Option<[u8; 16]> {
         }
     };
     let mut out = [0u8; 16];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(out)
@@ -555,19 +555,32 @@ fn aead_decrypt(
         .map_err(|_| JarStoreError::AuthenticationFailed)
 }
 
-/// Assemble a complete jar file. Key/nonce injection points are
-/// crate-private and exist for the known-answer test; production
-/// callers generate fresh random nonces per encryption.
-fn encrypt_blob(
+/// Parameters for assembling a complete jar file. Key/nonce
+/// injection points are crate-private and exist for the
+/// known-answer test; production callers generate fresh random
+/// nonces per encryption.
+struct BlobParams<'a> {
     profile: ProfileId,
     partition: DurablePartitionId,
     generation: u64,
-    kek: &[u8; KEY_LEN],
-    dek: &[u8; KEY_LEN],
-    wrap_nonce: &[u8; NONCE_LEN],
-    data_nonce: &[u8; NONCE_LEN],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, JarStoreError> {
+    kek: &'a [u8; KEY_LEN],
+    dek: &'a [u8; KEY_LEN],
+    wrap_nonce: &'a [u8; NONCE_LEN],
+    data_nonce: &'a [u8; NONCE_LEN],
+    plaintext: &'a [u8],
+}
+
+fn encrypt_blob(params: &BlobParams<'_>) -> Result<Vec<u8>, JarStoreError> {
+    let BlobParams {
+        profile,
+        partition,
+        generation,
+        kek,
+        dek,
+        wrap_nonce,
+        data_nonce,
+        plaintext,
+    } = *params;
     let wrapped_dek = aead_encrypt(
         kek,
         wrap_nonce,
@@ -650,15 +663,20 @@ fn parse_header(
     })
 }
 
-/// Unwrap the DEK and decrypt. Returns the plaintext, the DEK
-/// (retained zeroizing by the store for later saves), and the
-/// generation.
+/// Result of unwrapping and decrypting a jar blob. The DEK is
+/// retained zeroizing by the store for later saves.
+struct DecryptedBlob {
+    plaintext: Zeroizing<Vec<u8>>,
+    dek: Zeroizing<[u8; KEY_LEN]>,
+    generation: u64,
+}
+
 fn decrypt_blob(
     bytes: &[u8],
     profile: ProfileId,
     partition: DurablePartitionId,
     kek: &[u8; KEY_LEN],
-) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<[u8; KEY_LEN]>, u64), JarStoreError> {
+) -> Result<DecryptedBlob, JarStoreError> {
     let header = parse_header(bytes, profile, partition)?;
     let dek_plain = aead_decrypt(
         kek,
@@ -675,7 +693,11 @@ fn decrypt_blob(
     aad.extend_from_slice(DATA_AAD_DOMAIN);
     aad.extend_from_slice(&bytes[..HEADER_LEN]);
     let plaintext = aead_decrypt(&dek, &header.data_nonce, &bytes[HEADER_LEN..], &aad)?;
-    Ok((plaintext, dek, header.generation))
+    Ok(DecryptedBlob {
+        plaintext,
+        dek,
+        generation: header.generation,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,10 +1154,15 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
             return Err(JarStoreError::KeyringUnavailable);
         }
         let kek = self.fetch_kek()?;
-        let (plaintext, dek, generation) = decrypt_blob(&bytes, self.profile, partition, &kek)?;
-        let jar = decode_jar(&plaintext)?;
-        self.states
-            .insert(partition, PartitionState { dek, generation });
+        let decrypted = decrypt_blob(&bytes, self.profile, partition, &kek)?;
+        let jar = decode_jar(&decrypted.plaintext)?;
+        self.states.insert(
+            partition,
+            PartitionState {
+                dek: decrypted.dek,
+                generation: decrypted.generation,
+            },
+        );
         self.loaded_or_created.insert(partition);
         Ok(Some(jar))
     }
@@ -1175,16 +1202,18 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
             // First persistent save for this partition: fresh DEK.
             None => (Zeroizing::new(random_bytes::<KEY_LEN>()?), 1),
         };
-        let blob = encrypt_blob(
-            self.profile,
+        let wrap_nonce = random_bytes::<NONCE_LEN>()?;
+        let data_nonce = random_bytes::<NONCE_LEN>()?;
+        let blob = encrypt_blob(&BlobParams {
+            profile: self.profile,
             partition,
             generation,
-            &kek,
-            &dek,
-            &random_bytes::<NONCE_LEN>()?,
-            &random_bytes::<NONCE_LEN>()?,
-            &plaintext,
-        )?;
+            kek: &kek,
+            dek: &dek,
+            wrap_nonce: &wrap_nonce,
+            data_nonce: &data_nonce,
+            plaintext: &plaintext,
+        })?;
         // Re-check revocation immediately before the rename
         // (under the same profile lock): a tombstone that
         // appeared since the save began must win.
@@ -1462,27 +1491,26 @@ mod tests {
             to_hex(&plaintext),
             "01000000000000000100070073657373696f6e09006b61742d76616c75650c006578616d706c652e7465737401002f07010000000000000000000100000000000000"
         );
-        let blob = encrypt_blob(
+        let blob = encrypt_blob(&BlobParams {
             profile,
             partition,
-            1,
-            &kek,
-            &dek,
-            &wrap_nonce,
-            &data_nonce,
-            &plaintext,
-        )
+            generation: 1,
+            kek: &kek,
+            dek: &dek,
+            wrap_nonce: &wrap_nonce,
+            data_nonce: &data_nonce,
+            plaintext: &plaintext,
+        })
         .unwrap();
         assert_eq!(
             to_hex(&blob),
             "4149424a4152310001010100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0100000000000000606162636465666768696a6b6c6d6e6f7071727374757677a8660265c134dd86e248df445eec61d627bdfe463db08f31387b63a166c8dcd83f886779778a00b9f78e3ddda9db843e78797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f52000000da2d55ed04b60ebf565e679685dd99fdea7a964e0954522e23ddeb59024595d067a54a8806d473dd15e81dfd5bb18a684ceb89a69930ae72fda8c06a7463b0118c27c737c6d7f925ccfb21229af62f67910b"
         );
-        let (roundtrip, unwrapped, generation) =
-            decrypt_blob(&blob, profile, partition, &kek).unwrap();
-        assert_eq!(&*roundtrip, &*plaintext);
-        assert_eq!(&*unwrapped, &dek);
-        assert_eq!(generation, 1);
-        let mut decoded = decode_jar(&roundtrip).unwrap();
+        let decrypted = decrypt_blob(&blob, profile, partition, &kek).unwrap();
+        assert_eq!(&*decrypted.plaintext, &*plaintext);
+        assert_eq!(&*decrypted.dek, &dek);
+        assert_eq!(decrypted.generation, 1);
+        let mut decoded = decode_jar(&decrypted.plaintext).unwrap();
         assert_eq!(
             header_of(&mut decoded).as_deref(),
             Some("session=kat-value")
