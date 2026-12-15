@@ -6203,6 +6203,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&shm_dir);
     }
 
+    #[tokio::test]
+    async fn renderer_container_scroll_shrink_then_regrow_keeps_clamped_offset() {
+        // #85: scroll, shrink content (offset clamps),
+        // regrow without scrolling — the clamped offset
+        // is retained, never the stale pre-shrink value.
+        let (mut state, _stream, shm_dir) = state_with_html(
+            "scroll_shrink_regrow",
+            "<div aria-label=\"Feed\" style=\"width:200px;height:50px;overflow:auto\">\
+             <div id=\"inner\" style=\"height:200px\"></div></div>",
+        )
+        .await;
+        let container = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.is_scroll_container())
+            .and_then(|b| b.agent_id)
+            .expect("scroll container");
+        state.container_scroll.insert(container, (0.0, 120.0));
+        state.relayout_and_commit();
+        assert_eq!(
+            state.container_scroll.get(&container),
+            Some(&(0.0, 120.0)),
+            "offset within extent is kept"
+        );
+        // Shrink: max offset drops well below 120.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "document.getElementById('inner').setAttribute('style', 'height:80px');",
+            )
+            .expect("shrink script");
+        state.relayout_and_commit();
+        let clamped = state
+            .container_scroll
+            .get(&container)
+            .copied()
+            .expect("stored after shrink");
+        assert!(
+            clamped.1 > 0.0 && clamped.1 < 120.0,
+            "clamped on shrink: {clamped:?}"
+        );
+        // Regrow without any scroll action.
+        state
+            .js
+            .eval_script(
+                &mut state.doc,
+                "document.getElementById('inner').setAttribute('style', 'height:200px');",
+            )
+            .expect("regrow script");
+        state.relayout_and_commit();
+        assert_eq!(
+            state.container_scroll.get(&container),
+            Some(&clamped),
+            "regrow keeps clamped offset, no jump back to stale 120"
+        );
+        let painted = state
+            .layout_tree
+            .boxes
+            .iter()
+            .find(|b| b.agent_id == Some(container) && b.is_scroll_container())
+            .map(|b| b.clamped_scroll_offset())
+            .expect("container box");
+        assert_eq!(painted, clamped, "painted offset matches stored");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
     async fn press(
         state: &mut RendererState,
         stream: &mut TcpStream,

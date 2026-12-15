@@ -20,6 +20,12 @@ move to a release section when merged via PR.
   chosen duplicate. Value-addressed selection and
   programmatic value writes select the first matching
   enabled option.
+- Overflow container scroll offset no longer jumps back
+  to a stale value after content shrinks and regrows
+  (#85): the clamped offset persisted on commit (Dot #89
+  loop 2) is now covered by an exact shrink-then-regrow
+  regression proving the clamped position is retained
+  in both the stored map and the painted box.
 
 ### Added
 
