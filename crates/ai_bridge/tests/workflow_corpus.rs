@@ -39,7 +39,7 @@ use ai_bridge::corpus::{
 /// Manifest version. Bump on any case added/removed or
 /// any expected-outcome change; `docs/workflow-corpus.md`
 /// must carry the same version (asserted below).
-const WORKFLOW_CORPUS_VERSION: u32 = 5;
+const WORKFLOW_CORPUS_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -266,7 +266,7 @@ fn baseline_number(baseline: &str, key: &str) -> usize {
 fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
     // Version pins: a wire-visible #139 fixture change or
     // a manifest change must be reviewed together.
-    assert_eq!(WORKFLOW_CORPUS_VERSION, 5);
+    assert_eq!(WORKFLOW_CORPUS_VERSION, 6);
     assert_eq!(
         test_fixture::FIXTURE_VERSION,
         2,
