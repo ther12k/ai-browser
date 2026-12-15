@@ -452,19 +452,22 @@ impl CapabilityEngine {
         CapabilityDecision::Allow
     }
 
-    /// Read preflight shared by enumeration and
-    /// observation (#149): grant exists, not revoked,
-    /// current generation, not expired, bound to this
-    /// live session, `Read` granted, and — when a tab
-    /// is named — tab in grant scope and still owned.
+    /// Preflight shared by reads (#149) and actions
+    /// (#150): grant exists, not revoked, current
+    /// generation, not expired, bound to this live
+    /// session, `action` granted, and — when a tab is
+    /// named — tab in grant scope and still owned.
     /// Origin is deliberately not checked here: it is
-    /// bound to the snapshot and checked in
-    /// [`Self::authorize`] before any output.
-    fn read_preflight_decision(
+    /// bound to the live snapshot / target and checked
+    /// in [`Self::authorize`] before any output or
+    /// dispatch, so a denied preflight never invokes
+    /// a shell source at all.
+    fn preflight_decision(
         &self,
         registry: &IdentityRegistry,
         capability: CapabilityId,
         session: SessionId,
+        action: CapabilityAction,
         tab: Option<TabId>,
         now_unix: u64,
     ) -> CapabilityDecision {
@@ -483,7 +486,7 @@ impl CapabilityEngine {
         if session != grant.session || !registry.session_belongs_to(session, grant.agent) {
             return CapabilityDecision::Deny(DenyReason::SessionMismatch);
         }
-        if !grant.actions.contains(&CapabilityAction::Read) {
+        if !grant.actions.contains(&action) {
             return CapabilityDecision::Deny(DenyReason::ActionNotGranted);
         }
         if let Some(tab) = tab {
@@ -491,7 +494,7 @@ impl CapabilityEngine {
                 TabScope::OwnedTabs => true,
                 TabScope::Tabs(tabs) => tabs.contains(&tab),
             };
-            if !in_scope || !registry.authorize_tab_op(session, tab, TabOp::Read) {
+            if !in_scope || !registry.authorize_tab_op(session, tab, action.tab_op()) {
                 return CapabilityDecision::Deny(DenyReason::TabOutOfScope);
             }
         }
@@ -514,9 +517,39 @@ impl CapabilityEngine {
         tab: TabId,
         now_unix: u64,
     ) -> CapabilityDecision {
-        let decision =
-            self.read_preflight_decision(registry, capability, session, Some(tab), now_unix);
+        let decision = self.preflight_decision(
+            registry,
+            capability,
+            session,
+            CapabilityAction::Read,
+            Some(tab),
+            now_unix,
+        );
         self.record_audit(CapabilityAction::Read, decision);
+        decision
+    }
+
+    /// Preflight one tab action before any page data
+    /// is requested or anything is dispatched (#150):
+    /// a denied, revoked, expired, stale-generation,
+    /// out-of-scope, or ungranted-action grant must
+    /// not invoke the shell snapshot/action source.
+    /// `RequireConfirmation` is returned, not resolved:
+    /// the caller must obtain operation-bound human
+    /// confirmation and re-authorize with
+    /// `human_confirmed: true` before dispatch.
+    pub fn authorize_action_preflight(
+        &mut self,
+        registry: &IdentityRegistry,
+        capability: CapabilityId,
+        session: SessionId,
+        tab: TabId,
+        action: CapabilityAction,
+        now_unix: u64,
+    ) -> CapabilityDecision {
+        let decision =
+            self.preflight_decision(registry, capability, session, action, Some(tab), now_unix);
+        self.record_audit(action, decision);
         decision
     }
 
@@ -525,21 +558,30 @@ impl CapabilityEngine {
     /// allows, else the owned tabs restricted to the
     /// grant's tab scope — an explicit tab grant
     /// enumerates only its scoped tabs, never the
-    /// session's whole tab set.
+    /// session's whole tab set. Owned tabs are
+    /// derived from the registry here (#182 P3),
+    /// never caller-supplied.
     pub fn authorize_session_read_tabs(
         &mut self,
         registry: &IdentityRegistry,
         capability: CapabilityId,
         session: SessionId,
-        owned_tabs: Vec<TabId>,
         now_unix: u64,
     ) -> Option<Vec<TabId>> {
-        let decision = self.read_preflight_decision(registry, capability, session, None, now_unix);
+        let decision = self.preflight_decision(
+            registry,
+            capability,
+            session,
+            CapabilityAction::Read,
+            None,
+            now_unix,
+        );
         self.record_audit(CapabilityAction::Read, decision);
         if decision != CapabilityDecision::Allow {
             return None;
         }
         let grant = self.grants.get(&capability)?;
+        let owned_tabs = registry.owned_tabs(session);
         Some(match &grant.tab_scope {
             TabScope::OwnedTabs => owned_tabs,
             TabScope::Tabs(scoped) => owned_tabs

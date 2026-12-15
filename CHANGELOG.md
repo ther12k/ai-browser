@@ -7,6 +7,33 @@ move to a release section when merged via PR.
 
 ### Added
 
+- MCP actions capability-scoped (ADR-0108, #150):
+  `page.navigate`/`page.click`/`page.type`/
+  `page.submit` join the read-only MCP tools on the
+  renamed `McpServer` (shell-bound session +
+  capability + PolicyEngine; identity/confirmation
+  parameters rejected). Every action is bound to the
+  observed DOM+layout epoch pair and passes tab
+  ownership + capability preflight before any shell
+  source is invoked, epoch/content freshness,
+  effect-based capability authorization (form-control
+  click also needs `Submit`, link click also needs
+  `Navigate`), and PolicyEngine evaluation; denied
+  actions are generic, indistinguishable, and zero
+  side-effect. Confirmation-required operations
+  (human-confirmation grants, submit always,
+  high-impact/cross-origin/sensitive risk) run only
+  after shell confirmer approval of the exact
+  operation (deny-all default, single-use, hard-deny
+  never confirmable; every material destination shown
+  with its kind and complete origin), with
+  identical-snapshot and fresh-clock expiry
+  revalidation immediately before dispatch (no
+  trusted clock = fail closed). Session
+  create/destroy remain shell-only explicit grant (no
+  MCP tool); disconnect is guaranteed on stdio
+  EOF/error/drop. Synthetic source only; G-REAL HOLD.
+
 - MCP read-only (ADR-0107, #149): local stdio
   JSON-RPC server bound by the shell to one live
   session + capability (identity never from tool
