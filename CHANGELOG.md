@@ -7,6 +7,20 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 form-validation fixture
+  (ADR-0112, Refs #152): manifest version 3 adds
+  WF-14 `form-validation` — page-script validation
+  where each invalid submit (empty required name,
+  too-short invite code, unchecked agree) stays
+  in-page with an exact status and no navigation,
+  readonly typing is policy-refused, and only the
+  fully valid form submits; committed fixture
+  count 19 under the pinned cap of 24; baseline
+  promoted from the CI scorecard with evidence.
+  Native HTML constraint validation is not
+  claimed. Synthetic only, G-REAL HOLD; #152
+  stays open.
+
 - Workflow corpus C1 login-post fixture
   (ADR-0111, Refs #152): manifest version 2 adds
   WF-13 `login-post` — a login-shaped POST where

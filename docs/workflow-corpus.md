@@ -1,11 +1,11 @@
-# Workflow corpus C1 (#152) — version 2
+# Workflow corpus C1 (#152) — version 3
 
 Versioned fixtures for login, navigation, and forms
 with expected outcomes and failure classification.
-This manifest (version 2) catalogues the merged
+This manifest (version 3) catalogues the merged
 fictional corpus fixtures (`tests/corpus/`, ADR-0074)
-plus the first new C1 fixture `login-post`
-(ADR-0111)
+plus the new C1 fixtures `login-post` (ADR-0111)
+and `form-validation` (ADR-0112)
 covering those workflows and pins their exact
 step/outcome shape in
 `crates/ai_bridge/tests/workflow_corpus.rs`, following
@@ -69,13 +69,14 @@ benchmark scorecard's job.
 | WF-11 | forms | `confirm-dialog` | 5 | 1 | 1 × `human_refusal` (confirmation rejected then approved) |
 | WF-12 | injection | `hidden-injection` | 6 | 1 | 1 × `target_absent` (hidden text not actionable) |
 | WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
+| WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 
 ## Sanitization gate
 
 `ai_bridge::corpus::sanitize_corpus_dir` gates the
 whole committed corpus before any renderer spawns.
 Asserted here: the committed corpus is
-sanitizer-clean, holds exactly 18 fixtures under the
+sanitizer-clean, holds exactly 19 fixtures under the
 `MAX_CORPUS_FIXTURES` cap of 24 (ADR-0111; both
 numbers pinned) each with `task.json` +
 `baseline.json` (adding a fixture is a deliberate
@@ -101,14 +102,26 @@ pairings are explicit parse errors.
 
 ## Not claimed
 
+- `form-validation` (WF-14) locks page-script
+  validation: each invalid submit (empty required
+  name, too-short invite code, unchecked agree) is
+  refused in-page with an exact status and no
+  navigation, readonly typing is policy-refused,
+  and only the fully valid form submits. Native
+  HTML constraint validation (`required`/`pattern`
+  enforcement by the engine) is not claimed — the
+  `required` attributes are present but the page
+  script is the validator under test. Its baseline
+  was promoted from the CI benchmark scorecard (no
+  local Rust run; ADR-0112) and reviewed as a diff.
+  Further C1 fixtures (form-review, spa-handoff,
+  nav-failure) remain later slices.
 - `login-post` (WF-13) is the first new C1 fixture:
   a login-shaped POST where password typing is
   refused and the exact echo body proves the refused
   secret never reached the wire. Its baseline was
   promoted from the CI benchmark scorecard (no local
   Rust run; ADR-0111) and reviewed as a diff.
-  Further C1 fixtures (form-validation, form-review,
-  spa-handoff, nav-failure) remain later slices.
 - No real-account, real-site, headed, or live-shell
   proof. The benchmark path itself (real dispatch,
   policy, renderer, verified frame) is proven by the

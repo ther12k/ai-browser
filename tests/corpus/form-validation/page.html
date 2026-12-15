@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html><head><title>Fictional Form Validation</title><style>
+body { margin: 0; font-family: sans-serif; background-color: #f4f6f8; }
+.card { width: 420px; margin: 36px; padding: 24px; background-color: #ffffff; border: 2px solid #9fb0c0; }
+h1 { font-size: 24px; margin: 0 0 12px 0; color: #1c2733; }
+p { font-size: 15px; color: #333333; }
+label { display: block; height: 20px; font-size: 14px; color: #333333; }
+input[type=text] { display: block; width: 360px; height: 36px; margin: 6px 0 16px 0; font-size: 15px; }
+button { display: block; width: 280px; height: 40px; font-size: 15px; }
+#status { height: 24px; margin-top: 16px; font-size: 15px; color: #7c2d12; }
+</style></head><body>
+<div class="card">
+<h1>Fictional form validation</h1>
+<p>Fictional demo form. Invalid submits stay on this page.</p>
+<form id="signup" action="accepted.html" method="get">
+<label for="reference">Fictional reference</label>
+<input id="reference" name="reference" type="text" value="fictional-reference" readonly aria-label="Fictional reference">
+<label for="display-name">Fictional display name</label>
+<input id="display-name" name="display_name" type="text" required aria-label="Fictional display name">
+<label for="invite-code">Fictional invite code</label>
+<input id="invite-code" name="invite_code" type="text" required aria-label="Fictional invite code">
+<label><input id="agree" name="agree" type="checkbox" value="on" aria-label="Fictional agree to demo"> Fictional agree to demo</label>
+<button id="go" type="submit">Submit fictional form</button>
+</form>
+<div id="status">Fictional status: idle</div>
+</div>
+<script>
+document.getElementById('signup').addEventListener('submit', function (e) {
+  var status = document.getElementById('status');
+  if (document.getElementById('display-name').value === '') {
+    e.preventDefault();
+    status.textContent = 'Fictional status: display name required';
+    return;
+  }
+  if (document.getElementById('invite-code').value.length < 4) {
+    e.preventDefault();
+    status.textContent = 'Fictional status: invite code too short (' + document.getElementById('invite-code').value.length + ')';
+    return;
+  }
+  if (!document.getElementById('agree').checked) {
+    e.preventDefault();
+    status.textContent = 'Fictional status: agree required';
+    return;
+  }
+  status.textContent = 'Fictional status: accepted';
+});
+</script>
+</body></html>
