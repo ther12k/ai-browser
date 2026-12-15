@@ -2075,13 +2075,6 @@ pub fn latency_budget_failures(
 /// vacuously perfect: it scores 0 with the sentinel, so
 /// a baseline that lost its boxes can never pass
 /// (Dot #90 loop 1 P2-02).
-/// Snapshot nodes carry no value for an empty input, so an
-/// empty `value_equals` expectation matches a missing value;
-/// a non-empty expectation still requires the exact value.
-fn node_value_matches(actual: Option<&str>, want: &str) -> bool {
-    actual.unwrap_or("") == want
-}
-
 pub fn layout_box_accuracy(actual: &[ExpectedBox], expected: &[ExpectedBox]) -> (f64, f64) {
     if expected.is_empty() {
         return (0.0, 4096.0);
