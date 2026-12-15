@@ -354,6 +354,61 @@ fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
     assert_eq!(failure_class(ExpectedOutcome::Ok), "success");
 }
 
+/// Parse a docs refusal cell (`1 × `policy_refusal`
+/// (note), 2 × `renderer_refusal``) into a sorted
+/// (class, count) set. Malformed entries and duplicate
+/// classes are errors; annotations after the class are
+/// ignored, counts are parsed whole (`11` never
+/// satisfies `1`).
+fn parse_refusal_cell(cell: &str) -> Result<Vec<(String, usize)>, String> {
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    for entry in cell.split(',') {
+        let entry = entry.trim();
+        let (count, rest) = entry
+            .split_once('×')
+            .ok_or_else(|| format!("entry {entry:?} missing count"))?;
+        let count: usize = count
+            .trim()
+            .parse()
+            .map_err(|_| format!("entry {entry:?} count is not a number"))?;
+        let rest = rest.trim();
+        let class = rest
+            .strip_prefix('`')
+            .and_then(|r| r.split_once('`'))
+            .map(|(class, _)| class)
+            .ok_or_else(|| format!("entry {entry:?} missing backticked class"))?;
+        if entries.iter().any(|(c, _)| c == class) {
+            return Err(format!("duplicate refusal class {class}"));
+        }
+        entries.push((class.to_string(), count));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+#[test]
+fn workflow_corpus_refusal_cell_parser_is_exact() {
+    assert_eq!(
+        parse_refusal_cell("1 × `policy_refusal` (password typing)"),
+        Ok(vec![("policy_refusal".to_string(), 1)])
+    );
+    // Wrong multi-digit count parses as itself, never
+    // as the expected single digit.
+    assert_eq!(
+        parse_refusal_cell("11 × `policy_refusal`"),
+        Ok(vec![("policy_refusal".to_string(), 11)])
+    );
+    assert_ne!(
+        parse_refusal_cell("11 × `policy_refusal`"),
+        Ok(vec![("policy_refusal".to_string(), 1)])
+    );
+    // Duplicates and malformed entries refuse.
+    assert!(parse_refusal_cell("1 × `policy_refusal`, 1 × `policy_refusal`").is_err());
+    assert!(parse_refusal_cell("policy_refusal").is_err());
+    assert!(parse_refusal_cell("x × `policy_refusal`").is_err());
+    assert!(parse_refusal_cell("1 × policy_refusal").is_err());
+}
+
 #[test]
 fn workflow_corpus_docs_manifest_is_in_sync() {
     let docs = std::fs::read_to_string(repo_root().join("docs/workflow-corpus.md"))
@@ -398,29 +453,18 @@ fn workflow_corpus_docs_manifest_is_in_sync() {
             case.id
         );
         assert_eq!(cells[5], case.ok_actions.to_string(), "{} docs ok", case.id);
-        for outcome in [
-            PolicyDenied,
-            ConfirmationRejected,
-            RendererRejected,
-            NavigationFailed,
-            NodeAbsent,
-        ] {
-            let class = failure_class(outcome);
-            match case.refusals.iter().find(|(o, _)| *o == outcome) {
-                Some((_, count)) => assert!(
-                    cells[6].contains(&format!("{count} × `{class}`")),
-                    "{} docs refusals must carry {count} × {class}: {}",
-                    case.id,
-                    cells[6]
-                ),
-                None => assert!(
-                    !cells[6].contains(class),
-                    "{} docs refusals must not claim {class}: {}",
-                    case.id,
-                    cells[6]
-                ),
-            }
-        }
+        // Complete refusal set, parsed entry by entry
+        // (Dot #187 loop 2 P2): substring matching would
+        // let `11 ×` satisfy `1 ×` and duplicates pass.
+        let documented = parse_refusal_cell(cells[6])
+            .unwrap_or_else(|e| panic!("{} docs refusals malformed: {e}", case.id));
+        let mut expected: Vec<(String, usize)> = case
+            .refusals
+            .iter()
+            .map(|(outcome, count)| (failure_class(*outcome).to_string(), *count))
+            .collect();
+        expected.sort();
+        assert_eq!(documented, expected, "{} docs refusal set", case.id);
     }
     for outcome in [
         PolicyDenied,
