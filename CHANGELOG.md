@@ -5,6 +5,15 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+
+- GET/POST form serialization no longer drops named fields
+  marked only `aria-disabled="true"` (#91): entry-list
+  construction now uses HTML-disabled (own `disabled` /
+  `fieldset[disabled]`) while interaction refusal keeps
+  treating `aria-disabled` as disabled. Password exclusion
+  unchanged.
+
 ### Added
 
 - Deterministic two-account HTTPS fixture (ADR-0099, #139): new

@@ -907,22 +907,40 @@ impl Document {
     /// stay enabled (per fieldset: an outer disabled
     /// fieldset still disables them). This is the one
     /// definition layout snapshot/actionability, policy
-    /// (via the snapshot), the renderer, and form
-    /// serialization all share; the ancestor walk is
-    /// bounded by the arena size so a corrupted parent
-    /// cycle terminates.
+    /// (via the snapshot), and the renderer share; form
+    /// serialization uses the narrower
+    /// [`Document::is_html_disabled`] (#91). The ancestor
+    /// walk is bounded by the arena size so a corrupted
+    /// parent cycle terminates.
     pub fn is_disabled(&self, id: DomNodeId) -> bool {
+        let aria_disabled = matches!(
+            self.nodes.get(id.0).map(|n| &n.kind),
+            Some(NodeKind::Element { attrs, .. })
+                if attrs
+                    .get("aria-disabled")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        );
+        aria_disabled || self.is_html_disabled(id)
+    }
+
+    /// HTML-disabled state for form entry-list
+    /// construction (#91): the element's own `disabled`
+    /// attribute, or — for form controls — a
+    /// `fieldset[disabled]` ancestor (first-`legend`
+    /// exception as in [`Document::is_disabled`]).
+    /// `aria-disabled` alone does NOT make a control
+    /// unsuccessful: it is an accessibility state, so an
+    /// aria-disabled-only named field still submits,
+    /// while interaction stays refused via
+    /// [`Document::is_disabled`].
+    pub fn is_html_disabled(&self, id: DomNodeId) -> bool {
         let Some(node) = self.nodes.get(id.0) else {
             return false;
         };
         let NodeKind::Element { tag, attrs } = &node.kind else {
             return false;
         };
-        if attrs.contains_key("disabled")
-            || attrs
-                .get("aria-disabled")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        {
+        if attrs.contains_key("disabled") {
             return true;
         }
         if !matches!(tag.as_str(), "button" | "input" | "textarea" | "select") {
@@ -1302,7 +1320,8 @@ impl Document {
     /// order (Dot #105 loop3 P2 — ONE shared collector
     /// for submission and authorization fingerprinting).
     /// Rules: descendant input/textarea/select with a
-    /// non-empty name; disabled (incl. fieldset) and
+    /// non-empty name; HTML-disabled (incl. fieldset,
+    /// but NOT `aria-disabled` alone, #91) and
     /// unchecked checkbox/radio excluded; password
     /// inputs NEVER included (any case spelling);
     /// select submits its derived value and contributes
@@ -1366,7 +1385,7 @@ impl Document {
                         && !unchecked_toggle
                         && !no_enabled_option
                         && !inactive_button
-                        && !self.is_disabled(id)
+                        && !self.is_html_disabled(id)
                     {
                         if let Some(name) = attrs.get("name").filter(|n| !n.is_empty()) {
                             let value = if tag == "select" {

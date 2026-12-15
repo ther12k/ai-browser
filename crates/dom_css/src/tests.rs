@@ -2303,6 +2303,41 @@ fn form_data_entries_shared_collector_textarea_and_select_empty() {
 }
 
 #[test]
+fn form_data_entries_aria_disabled_only_field_still_submits() {
+    // #91: aria-disabled is an accessibility state, not
+    // HTML-disabled — the field stays unsuccessful only
+    // under native `disabled` / `fieldset[disabled]`,
+    // while interaction refusal (is_disabled) is kept.
+    let doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<html><body><form id=\"f\" action=\"/go\">\
+         <input id=\"aria\" name=\"ref\" value=\"R1\" aria-disabled=\"true\">\
+         <input name=\"native\" value=\"N\" disabled>\
+         <fieldset disabled><input name=\"fs\" value=\"F\">\
+         <legend><input name=\"legend\" value=\"L\"></legend></fieldset>\
+         <input type=\"password\" name=\"pw\" value=\"secret\" aria-disabled=\"true\">\
+         </form></body></html>",
+    );
+    let form = doc.get_element_by_id("f").expect("form");
+    let entries: Vec<(String, String)> = doc
+        .form_data_entries(form)
+        .into_iter()
+        .map(|e| (e.name, e.value))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("ref".to_string(), "R1".to_string()),
+            ("legend".to_string(), "L".to_string()),
+        ],
+        "aria-only submits; native/fieldset/password excluded"
+    );
+    let aria = doc.get_element_by_id("aria").expect("aria field");
+    assert!(doc.is_disabled(aria), "interaction still refused");
+    assert!(!doc.is_html_disabled(aria), "not HTML-disabled");
+}
+
+#[test]
 fn form_submission_url_appends_encoded_fields_before_fragment() {
     // Dot #107 loop1 P2: policy must measure the final
     // encoded query, fields included — one shared
