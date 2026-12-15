@@ -3,8 +3,8 @@
 //! merged Fase 2 primitives — two-account HTTPS
 //! fixture (#139), identity (#144), tab groups
 //! (#145), partitions (#146), encrypted jars (#147,
-//! fake keyring), capability engine (#148), MCP read
-//! + actions (#149/#150) over one shared shell
+//! fake keyring), capability engine (#148), and MCP
+//! read/actions (#149/#150) over one shared shell
 //! registry/engine — under exact assertions and a
 //! server-side ledger oracle.
 //!
