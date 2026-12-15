@@ -7,6 +7,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Session/storage partition (ADR-0104, #146): partitioned
+  owner-side cookie jars (mandatory partition key, no global
+  fallback), session-scoped origin storage + cache keyed by
+  partition, two logins same origin with zero leakage in tests.
+
 - Tab ownership registry + groups (ADR-0103, #145): every tab op
   (read/control/close/takeover) validates owner + live session,
   cross-agent always denied, no transfer path; issuer-bound
