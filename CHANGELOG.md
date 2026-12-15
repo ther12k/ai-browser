@@ -7,6 +7,28 @@ move to a release section when merged via PR.
 
 ### Added
 
+- MCP read-only (ADR-0107, #149): local stdio
+  JSON-RPC server bound by the shell to one live
+  session + capability (identity never from tool
+  parameters; identity-shaped arguments rejected).
+  Exactly two read-only tools — `tabs.list`
+  (owned tabs restricted to grant tab scope,
+  capability-live gated, no cross-agent
+  enumeration) and `page.observe`
+  (ownership + capability preflight before the
+  snapshot source is asked,
+  capability `Read` against the snapshot origin,
+  stale content denied, output only NonceFramer-
+  framed with password values redacted and URL
+  userinfo stripped). `cookies.export`,
+  `credentials.read`, `javascript.eval`, and unknown
+  tools deny generically; foreign/missing tab and
+  revoked/expired/out-of-origin capability are
+  indistinguishable. Shell-supplied time,
+  human-confirmation grants never allow read-only,
+  disconnect revokes session grants (teardown).
+  Synthetic source only; actions #150, G-REAL HOLD.
+
 - Capability engine (ADR-0106, #148): shell-issued
   scoped grants {agent, session, tab scope, canonical
   origins, actions, expiry (≤24h, exclusive), approval

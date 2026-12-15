@@ -5,6 +5,7 @@ pub mod corpus;
 pub mod dispatch;
 pub mod framing;
 pub mod identity;
+pub mod mcp;
 pub mod partition;
 pub mod policy;
 pub mod provider;
