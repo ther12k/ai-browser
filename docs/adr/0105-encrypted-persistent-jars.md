@@ -147,11 +147,17 @@ Order, under the exclusive profile lock:
    generation (no secrets), so it can be written even when
    the keyring is unavailable during logout. A forged
    tombstone can only deny service (fail-closed), never
-   resurrect or read data; durable ids are never reused, so
-   tombstones are permanent for that id.
+   resurrect, read, or destroy data; durable ids are never
+   reused, so tombstones are permanent for that id.
 3. Jar file deleted + directory fsync. Failure here leaves an
    orphan ciphertext that load still refuses via the
-   tombstone; it is swept on a later revoke/open attempt.
+   tombstone; it is swept on a later revoke/open attempt only
+   after the tombstone's metadata validates (non-symlink
+   regular file, owner == effective UID, mode 0600). A matching
+   `.revoked` name alone never deletes ciphertext: an unsafe
+   tombstone (symlink, non-regular, wrong mode/owner) refuses
+   the sweep and load/save with `UnsafePath`, preserving both
+   the tombstone and the jar for deliberate recovery.
 4. Success is reported only after step 2 is durable. If step
    2 fails, revocation is reported failed (in-memory state is
    still cleared) and must be retried — never reported as

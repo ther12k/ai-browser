@@ -18,7 +18,10 @@ move to a release section when merged via PR.
   revocation incl. keyring-down offline logout, 0700/0600 +
   O_NOFOLLOW + flock + atomic rename filesystem discipline
   (existing jar/tombstone destination owner/type/mode checked
-  before replacement; post-rename directory-sync failure
+  before replacement; startup sweep deletes orphan ciphertext
+  only next to a metadata-validated tombstone, an unsafe
+  tombstone preserves both files and fails load/save closed;
+  post-rename directory-sync failure
   reported as `DurabilityUncertain`, distinct from pre-rename
   `WriteFailed`).
   Synthetic only; shell wiring deferred (#148/#151), G-REAL
