@@ -1,0 +1,108 @@
+# Workflow corpus C1 (#152) — version 1
+
+Versioned fixtures for login, navigation, and forms
+with expected outcomes and failure classification.
+This manifest (version 1) catalogues the merged
+fictional corpus fixtures (`tests/corpus/`, ADR-0074)
+covering those workflows and pins their exact
+step/outcome shape in
+`crates/ai_bridge/tests/workflow_corpus.rs`, following
+the isolation corpus pattern (#153,
+`docs/isolation-corpus.md`).
+
+Synthetic/fictional only: every page is labeled
+fictional, the only absolute URLs are loopback, and
+the two-account HTTPS fixture (#139,
+`FIXTURE_VERSION` 2, pinned by the test) uses
+synthetic accounts only. No real accounts or real
+sites — G-REAL remains HOLD. `PolicyEngine`,
+`NonceFramer`, `TaintFilterConfig`, and `DomEpoch`
+are untouched; the append-only `redteam_security`
+suite is untouched.
+
+## Failure classification
+
+Refusals are first-class expected outcomes, never
+flakes to retry away. Each class names the layer
+that refused, so a regression report says where
+behaviour changed:
+
+| Outcome | Failure class | Meaning |
+| --- | --- | --- |
+| `ok` | `success` | Action dispatched and committed |
+| `policy_denied` | `policy_refusal` | `PolicyEngine` hard-denied before IPC |
+| `confirmation_rejected` | `human_refusal` | Confirmation required; harness rejected the modal; nothing dispatched |
+| `renderer_rejected` | `renderer_refusal` | Policy allowed (and confirmation approved where required); renderer refused at dispatch |
+| `navigation_failed` | `navigation_failure` | Action ran but its navigation did not commit; document unchanged |
+| `node_absent` | `target_absent` | Target absent from the verified snapshot (hidden/clipped/occluded) |
+
+Every refusal class is exercised by at least one
+case below (asserted).
+
+## Cases
+
+Exact assertions per case: task parses via
+`parse_task`, task name equals the fixture, step
+count and per-class outcome counts match this table
+exactly, and `baseline.json` names the same fixture
+with `steps_total`/`steps_passed` equal to the task
+step count (baseline promoted fully passing).
+
+| Case | Category | Fixture | Steps | Ok | Expected refusals |
+| --- | --- | --- | --- | --- | --- |
+| WF-01 | login | `login-form` | 7 | 2 | 1 × `policy_refusal` (password typing) |
+| WF-02 | navigation | `navigation-history` | 18 | 8 | 1 × `policy_refusal` (cross-origin link) |
+| WF-03 | navigation | `cross-origin-link` | 6 | 1 | 2 × `policy_refusal` (click + navigate) |
+| WF-04 | navigation | `redirect-gate` | 6 | 1 | 1 × `policy_refusal`, 1 × `navigation_failure` (escape redirect hop) |
+| WF-05 | navigation | `spa-history` | 28 | 13 | 1 × `policy_refusal` |
+| WF-06 | navigation | `link-href-recheck` | 5 | 1 | 1 × `renderer_refusal` (href rewrite after approval) |
+| WF-07 | forms | `form-post` | 8 | 3 | 1 × `renderer_refusal` (field tamper after approval) |
+| WF-08 | forms | `form-keyboard` | 23 | 10 | 1 × `renderer_refusal` (disabled option) |
+| WF-09 | forms | `search-results` | 7 | 3 | 1 × `policy_refusal` (disabled control) |
+| WF-10 | forms | `textarea-note` | 7 | 2 | 1 × `policy_refusal` (readonly typing) |
+| WF-11 | forms | `confirm-dialog` | 5 | 1 | 1 × `human_refusal` (confirmation rejected, then approved) |
+| WF-12 | injection | `hidden-injection` | 6 | 1 | 1 × `target_absent` (hidden text not actionable) |
+
+## Sanitization gate
+
+`ai_bridge::corpus::sanitize_corpus_dir` gates the
+whole committed corpus before any renderer spawns.
+Asserted here: the committed corpus is
+sanitizer-clean, holds exactly `MAX_CORPUS_FIXTURES`
+(17) fixtures each with `task.json` + `baseline.json`
+(adding a fixture is a deliberate cap + baseline
+decision), and each violation class is refused on a
+synthetic temp corpus: `external_url` (plain and
+entity-encoded), `forbidden_scheme`,
+`subresource_reference`, `dynamic_network_api`,
+`missing_fictional_label`, `credential_pattern`,
+`email_pattern`, `unsupported_extension`,
+`directory_too_deep`, `file_too_large`, and
+`symlink_not_allowed` (unix). A clean fictional
+fixture passes with zero violations. Violation
+reports carry file + rule only, never matched
+content.
+
+The task parser's expected refusals are asserted
+too: unknown step fields, absolute non-loopback
+navigate URLs, and inconsistent expect/confirm
+pairings are explicit parse errors.
+
+## Not claimed
+
+- No new fixture and no new baseline in this slice:
+  baseline promotion still requires the explicit
+  benchmark run with `--promote-baseline` and review
+  of the diff (evidence), per `tests/corpus/README.md`.
+  This slice pins the existing promoted baselines
+  against drift; it does not re-promote them.
+- No real-account, real-site, headed, or live-shell
+  proof. The benchmark path itself (real dispatch,
+  policy, renderer, verified frame) is proven by the
+  corpus benchmark in CI, not re-run by these tests.
+- Login here is the fictional form workflow
+  (password typing refused, capture redaction); the
+  two-account authenticated login flow is #139/#151.
+- #152 stays open (`Refs #152`): further slices may
+  add fixtures (cap + baseline promotion with
+  evidence) once reviewed.
