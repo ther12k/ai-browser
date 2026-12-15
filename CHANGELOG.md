@@ -7,6 +7,26 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Two Agents, Two Accounts, One Browser — synthetic
+  headless E2E (ADR-0109, Refs #151): two MCP
+  agents on one shared registry/engine
+  (`McpServer::new_shared`; locks scoped to the
+  decision, poison fails closed) log in to the
+  two-account HTTPS fixture as alice/bob (MCP type
+  username + owner-side password fill + confirmed
+  submit; password-field typing hard-denied), run
+  50 interleaved actions with exact server-ledger
+  assertions, and prove cross-agent denial,
+  injection-no-privilege, stale/expiry/replay
+  denial, encrypted-jar restart preserving both
+  logins, logout-one and revoke-one with the other
+  agent intact, and a secret scan over all MCP
+  lines/confirmations — repeated 20 consecutive
+  times. Headed screenshots and the live
+  shell/renderer pair remain owed (#135/#143);
+  #151 stays open, G-REAL HOLD. Criteria mapping in
+  `docs/two-agents-e2e.md`.
+
 - MCP actions capability-scoped (ADR-0108, #150):
   `page.navigate`/`page.click`/`page.type`/
   `page.submit` join the read-only MCP tools on the

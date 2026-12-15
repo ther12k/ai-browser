@@ -79,8 +79,40 @@
 //! observe output and pre-dispatch expiry): the client
 //! never supplies the clock its capability expiry is
 //! judged against, and missing fresh time fails closed.
+//!
+//! One shell, many connections (#151): the identity
+//! registry and capability engine are shared shell
+//! state (`Arc<Mutex<..>>`, [`McpServer::new_shared`]),
+//! so two agents connected to the same browser are
+//! authorized against the same tabs, sessions, and
+//! grants — revoking or disconnecting one connection
+//! is visible to every subsequent authorization
+//! check on the other, and neither can reach the
+//! other's tab through a stale private copy. Locks
+//! are held only for the authorization decision
+//! itself, never across a shell source or confirmer
+//! call; a poisoned lock fails closed (generic
+//! denial) rather than authorizing against possibly
+//! torn state. The shell must not hold a
+//! registry/engine guard across a `handle_line` call
+//! or across connection teardown (`disconnect` /
+//! drop), which acquires the same mutexes.
+//!
+//! Revocation ordering contract: final authorization
+//! and source dispatch are separate steps, so an
+//! action that has passed its final authorization
+//! may still dispatch if a revocation lands after
+//! that check. This slice therefore requires the
+//! shell to serialize lifecycle operations (revoke /
+//! disconnect / retire) with dispatch admission —
+//! the proven case is the serialized one. Before
+//! concurrent/live wiring claims immediate
+//! revocation, it must define a single trusted
+//! dispatch admission point ordered with revocation
+//! (without holding these locks through callbacks).
 
 use std::io::{self, BufRead, Read, Write};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ipc_proto::messages::{AgentAction, MouseButton};
 use ipc_proto::types::{AgentNodeId, ObservedSnapshot, SnapshotEpochs, TabId};
@@ -194,9 +226,13 @@ type Clock = Box<dyn FnMut() -> u64>;
 /// One authenticated MCP connection: exactly one
 /// session and one capability, both shell-issued,
 /// plus the shell's policy engine for this session.
+/// The registry and capability engine are the shell's
+/// shared state (see module docs): every connection
+/// of one browser authorizes against the same tabs,
+/// sessions, and grants.
 pub struct McpServer<S: McpObserveSource + McpActionSource> {
-    registry: IdentityRegistry,
-    engine: CapabilityEngine,
+    registry: Arc<Mutex<IdentityRegistry>>,
+    engine: Arc<Mutex<CapabilityEngine>>,
     policy: PolicyEngine,
     session: SessionId,
     capability: CapabilityId,
@@ -207,14 +243,17 @@ pub struct McpServer<S: McpObserveSource + McpActionSource> {
 }
 
 impl<S: McpObserveSource + McpActionSource> McpServer<S> {
-    /// Bind a connection. Fails closed (`None`) if the
-    /// session is not live; capability liveness is
-    /// rechecked against shell time on every call.
-    /// Confirmation defaults to deny-all. Until the
-    /// shell installs a trusted revalidation clock
-    /// (`set_clock` / `serve_stdio`), `page.observe`
-    /// and every action fail closed — request-start
-    /// time is never reused as fresh time.
+    /// Bind a connection over shell-owned registry and
+    /// engine values (single-connection shell; the
+    /// values are wrapped as shared state). Fails
+    /// closed (`None`) if the session is not live;
+    /// capability liveness is rechecked against shell
+    /// time on every call. Confirmation defaults to
+    /// deny-all. Until the shell installs a trusted
+    /// revalidation clock (`set_clock` /
+    /// `serve_stdio`), `page.observe` and every action
+    /// fail closed — request-start time is never
+    /// reused as fresh time.
     pub fn new(
         registry: IdentityRegistry,
         engine: CapabilityEngine,
@@ -223,7 +262,33 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         capability: CapabilityId,
         source: S,
     ) -> Option<Self> {
-        registry.session_agent(session)?;
+        Self::new_shared(
+            Arc::new(Mutex::new(registry)),
+            Arc::new(Mutex::new(engine)),
+            policy,
+            session,
+            capability,
+            source,
+        )
+    }
+
+    /// Bind one connection of a multi-agent shell
+    /// (#151): the registry and capability engine are
+    /// shared with the shell's other connections, so
+    /// tab ownership, session liveness, and grant
+    /// revocation are one consistent state, never a
+    /// per-connection copy. Fails closed (`None`) if
+    /// the session is not live or the registry lock is
+    /// poisoned.
+    pub fn new_shared(
+        registry: Arc<Mutex<IdentityRegistry>>,
+        engine: Arc<Mutex<CapabilityEngine>>,
+        policy: PolicyEngine,
+        session: SessionId,
+        capability: CapabilityId,
+        source: S,
+    ) -> Option<Self> {
+        registry.lock().ok()?.session_agent(session)?;
         Some(Self {
             registry,
             engine,
@@ -235,6 +300,69 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             clock: None,
             initialized: false,
         })
+    }
+
+    /// Shared-state guards. `None` (poisoned lock)
+    /// fails closed at every call site: no
+    /// authorization is ever decided against state a
+    /// panicking holder may have torn. Guards are
+    /// scoped to one decision and never held across a
+    /// source or confirmer call. When both are held,
+    /// the engine guard is taken before the registry
+    /// guard (one lock order everywhere).
+    fn registry_guard(&self) -> Option<MutexGuard<'_, IdentityRegistry>> {
+        self.registry.lock().ok()
+    }
+
+    fn engine_guard(&self) -> Option<MutexGuard<'_, CapabilityEngine>> {
+        self.engine.lock().ok()
+    }
+
+    fn tab_op_allowed(&self, tab: TabId, op: TabOp) -> bool {
+        self.registry_guard()
+            .is_some_and(|registry| registry.authorize_tab_op(self.session, tab, op))
+    }
+
+    fn session_read_tabs(&self, now_unix: u64) -> Option<Vec<TabId>> {
+        let mut engine = self.engine_guard()?;
+        let registry = self.registry_guard()?;
+        engine.authorize_session_read_tabs(&registry, self.capability, self.session, now_unix)
+    }
+
+    fn read_preflight(&self, tab: TabId, now_unix: u64) -> Option<CapabilityDecision> {
+        let mut engine = self.engine_guard()?;
+        let registry = self.registry_guard()?;
+        Some(engine.authorize_read_preflight(
+            &registry,
+            self.capability,
+            self.session,
+            tab,
+            now_unix,
+        ))
+    }
+
+    fn action_preflight(
+        &self,
+        action: CapabilityAction,
+        tab: TabId,
+        now_unix: u64,
+    ) -> Option<CapabilityDecision> {
+        let mut engine = self.engine_guard()?;
+        let registry = self.registry_guard()?;
+        Some(engine.authorize_action_preflight(
+            &registry,
+            self.capability,
+            self.session,
+            tab,
+            action,
+            now_unix,
+        ))
+    }
+
+    fn authorize_capability(&self, request: CapabilityRequest<'_>) -> Option<CapabilityDecision> {
+        let mut engine = self.engine_guard()?;
+        let registry = self.registry_guard()?;
+        Some(engine.authorize(&registry, self.capability, request))
     }
 
     /// Shell-only: install the human confirmation
@@ -269,13 +397,18 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
     /// Shell-only access to the trusted registry /
     /// engine / policy (issue tabs, revoke grants,
     /// reset the policy turn budget). Never reachable
-    /// from MCP tool parameters.
-    pub fn registry_mut(&mut self) -> &mut IdentityRegistry {
-        &mut self.registry
+    /// from MCP tool parameters. The registry/engine
+    /// guards are the shared shell state: mutations
+    /// are visible to every connection at once.
+    /// `None` means the lock is poisoned (fail
+    /// closed). Never hold a guard across a
+    /// `handle_line` call.
+    pub fn registry_mut(&mut self) -> Option<MutexGuard<'_, IdentityRegistry>> {
+        self.registry_guard()
     }
 
-    pub fn engine_mut(&mut self) -> &mut CapabilityEngine {
-        &mut self.engine
+    pub fn engine_mut(&mut self) -> Option<MutexGuard<'_, CapabilityEngine>> {
+        self.engine_guard()
     }
 
     pub fn policy_mut(&mut self) -> &mut PolicyEngine {
@@ -295,8 +428,18 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
     /// denies. Idempotent; also run on stdio
     /// EOF/error and on drop.
     pub fn disconnect(&mut self) -> usize {
-        let revoked = self.engine.revoke_session(self.session);
-        self.registry.disconnect(self.session);
+        // Poisoned locks fail closed without panicking
+        // (this also runs from `Drop`): a poisoned
+        // engine/registry authorizes nothing further
+        // on any connection, so no grant can outlive
+        // the teardown through another path.
+        let revoked = self
+            .engine_guard()
+            .map(|mut engine| engine.revoke_session(self.session))
+            .unwrap_or(0);
+        if let Some(mut registry) = self.registry_guard() {
+            registry.disconnect(self.session);
+        }
         self.initialized = false;
         revoked
     }
@@ -426,12 +569,7 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // Enumeration is restricted to the grant's tab
         // scope, not the session's whole tab set;
         // owned tabs are derived inside the engine.
-        let Some(readable) = self.engine.authorize_session_read_tabs(
-            &self.registry,
-            self.capability,
-            self.session,
-            now_unix,
-        ) else {
+        let Some(readable) = self.session_read_tabs(now_unix) else {
             return result_response(id, tool_error());
         };
         let tabs: Vec<Value> = readable
@@ -458,10 +596,7 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // grant. Only the snapshot-bound origin check
         // waits until after the snapshot exists,
         // before output.
-        if !self
-            .registry
-            .authorize_tab_op(self.session, tab, TabOp::Read)
-        {
+        if !self.tab_op_allowed(tab, TabOp::Read) {
             return result_response(id, tool_error());
         }
         // No trusted revalidation clock: fail closed
@@ -469,14 +604,7 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         if self.clock.is_none() {
             return result_response(id, tool_error());
         }
-        let preflight = self.engine.authorize_read_preflight(
-            &self.registry,
-            self.capability,
-            self.session,
-            tab,
-            now_unix,
-        );
-        if preflight != CapabilityDecision::Allow {
+        if self.read_preflight(tab, now_unix) != Some(CapabilityDecision::Allow) {
             return result_response(id, tool_error());
         }
         let Some(observed) = self.source.observe(tab) else {
@@ -494,19 +622,15 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         let Some(fresh) = self.fresh_now(now_unix) else {
             return result_response(id, tool_error());
         };
-        let decision = self.engine.authorize(
-            &self.registry,
-            self.capability,
-            CapabilityRequest {
-                session: self.session,
-                tab,
-                action: CapabilityAction::Read,
-                target: &observed.snapshot.url,
-                now_unix: fresh,
-                human_confirmed: false,
-            },
-        );
-        if decision != CapabilityDecision::Allow {
+        let decision = self.authorize_capability(CapabilityRequest {
+            session: self.session,
+            tab,
+            action: CapabilityAction::Read,
+            target: &observed.snapshot.url,
+            now_unix: fresh,
+            human_confirmed: false,
+        });
+        if decision != Some(CapabilityDecision::Allow) {
             return result_response(id, tool_error());
         }
         let framed =
@@ -544,18 +668,16 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             ParsedAction::Navigate { url } => url.as_str(),
             _ => observed.snapshot.url.as_str(),
         };
-        let mut decision = self.engine.authorize(
-            &self.registry,
-            self.capability,
-            CapabilityRequest {
-                session: self.session,
-                tab,
-                action: action.capability_action(),
-                target: main_target,
-                now_unix,
-                human_confirmed,
-            },
-        );
+        // A poisoned shared-state lock is a semantic
+        // denial (`None`): fail closed, zero dispatch.
+        let mut decision = self.authorize_capability(CapabilityRequest {
+            session: self.session,
+            tab,
+            action: action.capability_action(),
+            target: main_target,
+            now_unix,
+            human_confirmed,
+        })?;
         if matches!(decision, CapabilityDecision::Deny(_)) {
             return Some((decision, effects));
         }
@@ -563,18 +685,14 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // what the action actually does, not only the
         // tool name it arrived under.
         for (effect_action, resolved) in &effects {
-            let effect_decision = self.engine.authorize(
-                &self.registry,
-                self.capability,
-                CapabilityRequest {
-                    session: self.session,
-                    tab,
-                    action: *effect_action,
-                    target: resolved,
-                    now_unix,
-                    human_confirmed,
-                },
-            );
+            let effect_decision = self.authorize_capability(CapabilityRequest {
+                session: self.session,
+                tab,
+                action: *effect_action,
+                target: resolved,
+                now_unix,
+                human_confirmed,
+            })?;
             match effect_decision {
                 CapabilityDecision::Deny(_) => return Some((effect_decision, effects)),
                 CapabilityDecision::RequireConfirmation => {
@@ -635,10 +753,7 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
         // shell source. RequireConfirmation proceeds
         // to evaluation but never to dispatch without
         // the shell confirmer (below).
-        if !self
-            .registry
-            .authorize_tab_op(self.session, tab, TabOp::Control)
-        {
+        if !self.tab_op_allowed(tab, TabOp::Control) {
             // Terminal denial audit (#183 Astra P3):
             // every action outcome is accounted, even
             // before capability preflight runs.
@@ -656,15 +771,15 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
                 .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
             return result_response(id, tool_error());
         }
-        let preflight = self.engine.authorize_action_preflight(
-            &self.registry,
-            self.capability,
-            self.session,
-            tab,
-            action.capability_action(),
-            now_unix,
-        );
-        if matches!(preflight, CapabilityDecision::Deny(_)) {
+        let preflight = self.action_preflight(action.capability_action(), tab, now_unix);
+        if matches!(preflight, Some(CapabilityDecision::Deny(_))) {
+            return result_response(id, tool_error());
+        }
+        if preflight.is_none() {
+            // Poisoned shared-state lock: terminal
+            // denial audit, zero source invocation.
+            self.policy
+                .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
             return result_response(id, tool_error());
         }
         let Some(observed) = self.source.observe(tab) else {
@@ -1809,7 +1924,11 @@ mod tests {
     fn mcp_revoked_or_expired_capability_denies_list_and_observe() {
         let mut fx = fixture(ApprovalMode::AutoAllow);
         initialize(&mut fx.server);
-        assert!(fx.server.engine_mut().revoke(fx.capability));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke(fx.capability));
         assert_eq!(
             call(&mut fx.server, "tabs.list", json!({}))["result"]["isError"],
             true
@@ -1855,7 +1974,11 @@ mod tests {
         // Stale generation (#182 P3 assert).
         let mut fx = fixture(ApprovalMode::AutoAllow);
         initialize(&mut fx.server);
-        assert!(fx.server.engine_mut().revoke_agent_generation(fx.agent));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke_agent_generation(fx.agent));
         assert_eq!(
             call(
                 &mut fx.server,
@@ -2128,7 +2251,7 @@ mod tests {
         );
         // Audit: capability allows + policy auto-allows
         // are recorded, redacted.
-        let capability_audit = fx.server.engine_mut().audit_records();
+        let capability_audit = fx.server.engine_mut().expect("engine lock").audit_records();
         assert!(capability_audit
             .iter()
             .any(|record| record.action_kind == "navigate"
@@ -2268,7 +2391,11 @@ mod tests {
         let mut fx = fixture_actions();
         let _own_tab = fx.own_tab;
         let _foreign_tab = fx.foreign_tab;
-        assert!(fx.server.engine_mut().revoke(fx.capability));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke(fx.capability));
         denied(&mut fx, "page.click", with_node(action_args(_own_tab), 1));
         assert!(fx.server.source_mut().observe_calls.is_empty());
 
@@ -2292,7 +2419,11 @@ mod tests {
         let mut fx = fixture_actions();
         let _own_tab = fx.own_tab;
         let _foreign_tab = fx.foreign_tab;
-        assert!(fx.server.engine_mut().revoke_agent_generation(fx.agent));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke_agent_generation(fx.agent));
         denied(&mut fx, "page.click", with_node(action_args(_own_tab), 1));
         assert!(fx.server.source_mut().observe_calls.is_empty());
 
@@ -3119,5 +3250,153 @@ mod tests {
         assert_eq!(lines[1]["error"]["code"], -32700);
         assert_eq!(lines[2]["id"], 7);
         assert_eq!(lines[2]["result"], json!({}));
+    }
+
+    #[test]
+    fn mcp_shared_shell_state_two_connections_one_registry() {
+        // #151 seam: two connections, one registry +
+        // one capability engine. Cross-tab access is
+        // denied against the shared state, and
+        // revoking/disconnecting one agent is visible
+        // to its connection immediately while the
+        // other agent stays fully intact.
+        let registry = Arc::new(Mutex::new(IdentityRegistry::new().expect("registry")));
+        let engine = Arc::new(Mutex::new(CapabilityEngine::new().expect("engine")));
+        let (agent_a, session_a, tab_a, agent_b, session_b, tab_b) = {
+            let mut registry = registry.lock().expect("registry lock");
+            let (agent_a, _) = registry.register_agent().expect("agent a");
+            let (agent_b, _) = registry.register_agent().expect("agent b");
+            let session_a = registry.connect(agent_a).expect("session a");
+            let session_b = registry.connect(agent_b).expect("session b");
+            let tab_a = registry.issue_tab(agent_a).expect("tab a");
+            let tab_b = registry.issue_tab(agent_b).expect("tab b");
+            (agent_a, session_a, tab_a, agent_b, session_b, tab_b)
+        };
+        let issue = |agent, session, tab| {
+            // One lock order everywhere: engine, then
+            // registry (matching McpServer).
+            let mut engine = engine.lock().expect("engine lock");
+            let registry = registry.lock().expect("registry lock");
+            engine
+                .issue(
+                    &registry,
+                    CapabilitySpec {
+                        agent,
+                        session,
+                        tab_scope: TabScope::Tabs(vec![tab]),
+                        origins: vec!["https://example.test".to_string()],
+                        actions: vec![CapabilityAction::Read],
+                        expires_at_unix: NOW + 3600,
+                        approval: ApprovalMode::AutoAllow,
+                    },
+                    NOW,
+                )
+                .expect("capability")
+        };
+        let capability_a = issue(agent_a, session_a, tab_a);
+        let capability_b = issue(agent_b, session_b, tab_b);
+        let source = |own: TabId, foreign: TabId| {
+            let mut source = SyntheticSource {
+                perform_result: true,
+                ..SyntheticSource::default()
+            };
+            source
+                .pages
+                .insert(own, snapshot("https://example.test/own"));
+            source
+                .pages
+                .insert(foreign, snapshot("https://example.test/foreign"));
+            source
+        };
+        let mut server_a = McpServer::new_shared(
+            Arc::clone(&registry),
+            Arc::clone(&engine),
+            PolicyEngine::new(SessionPolicy::default()),
+            session_a,
+            capability_a,
+            source(tab_a, tab_b),
+        )
+        .expect("server a");
+        let mut server_b = McpServer::new_shared(
+            Arc::clone(&registry),
+            Arc::clone(&engine),
+            PolicyEngine::new(SessionPolicy::default()),
+            session_b,
+            capability_b,
+            source(tab_b, tab_a),
+        )
+        .expect("server b");
+        server_a.set_clock(|| NOW);
+        server_b.set_clock(|| NOW);
+        initialize(&mut server_a);
+        initialize(&mut server_b);
+        // Each connection lists exactly its own tab.
+        assert_eq!(
+            call(&mut server_a, "tabs.list", json!({}))["result"]["structuredContent"],
+            json!({ "tabs": [{ "tab_id": tab_a.0 }] })
+        );
+        assert_eq!(
+            call(&mut server_b, "tabs.list", json!({}))["result"]["structuredContent"],
+            json!({ "tabs": [{ "tab_id": tab_b.0 }] })
+        );
+        // Cross-observe denied both ways, source never
+        // asked about the foreign tab.
+        for (server, foreign) in [(&mut server_a, tab_b), (&mut server_b, tab_a)] {
+            let response = call(server, "page.observe", json!({ "tab_id": foreign.0 }));
+            assert_eq!(response["result"]["isError"], true);
+            assert!(server.source_mut().observe_calls.is_empty());
+        }
+        // Revoking agent A's generation through the
+        // shared engine kills A's read at once; B is
+        // untouched.
+        assert!(engine
+            .lock()
+            .expect("engine lock")
+            .revoke_agent_generation(agent_a));
+        let denied = call(&mut server_a, "page.observe", json!({ "tab_id": tab_a.0 }));
+        assert_eq!(denied["result"]["isError"], true);
+        let allowed = call(&mut server_b, "page.observe", json!({ "tab_id": tab_b.0 }));
+        assert_eq!(allowed["result"]["isError"], false);
+        // Disconnecting A (session + grants) likewise
+        // leaves B fully intact.
+        server_a.disconnect();
+        let allowed = call(&mut server_b, "tabs.list", json!({}));
+        assert_eq!(
+            allowed["result"]["structuredContent"],
+            json!({ "tabs": [{ "tab_id": tab_b.0 }] })
+        );
+        assert_eq!(
+            registry
+                .lock()
+                .expect("registry lock")
+                .session_agent(session_b),
+            Some(agent_b)
+        );
+        // Poisoned shared state fails closed: generic
+        // denial, source never asked, teardown does
+        // not panic.
+        let observe_calls_before = server_b.source_mut().observe_calls.len();
+        let poisoned = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("engine lock");
+            panic!("poison the engine lock");
+        })
+        .join();
+        let denied = call(&mut server_b, "page.observe", json!({ "tab_id": tab_b.0 }));
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            server_b.source_mut().observe_calls.len(),
+            observe_calls_before
+        );
+        let denied = call(&mut server_b, "tabs.list", json!({}));
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(server_b.disconnect(), 0);
+        assert_eq!(
+            registry
+                .lock()
+                .expect("registry lock")
+                .session_agent(session_b),
+            None
+        );
     }
 }

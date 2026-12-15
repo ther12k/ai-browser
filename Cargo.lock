@@ -78,16 +78,19 @@ dependencies = [
  "dom_css",
  "ipc_proto",
  "layout",
+ "owner_net",
  "png",
  "postcard",
  "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",
+ "test_fixture",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

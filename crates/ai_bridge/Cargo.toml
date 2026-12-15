@@ -25,6 +25,13 @@ compositor.workspace = true
 postcard.workspace = true
 layout.workspace = true
 dom_css.workspace = true
+# Two-agents milestone E2E (#151): owner-side jars +
+# encrypted store and the two-account HTTPS fixture.
+# Dev-only: ai_bridge production code must never link
+# owner_net custody or the fixture.
+owner_net = { path = "../owner_net" }
+test_fixture = { path = "../test_fixture" }
+zeroize = "1"
 
 # tests/redteam_security.rs is append-only (sha-pinned); its
 # one field_reassign_with_default site cannot be rewritten
