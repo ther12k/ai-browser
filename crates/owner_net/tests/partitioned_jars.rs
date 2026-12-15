@@ -1,16 +1,17 @@
 //! #146: two partitions, same origin, different logins
 //! simultaneously; zero cross-partition leakage.
 
-use owner_net::{PartitionKey, PartitionedCookieJars, RequestContext};
+use owner_net::{PartitionedCookieJars, RequestContext};
 use url::Url;
 
 #[test]
 fn partitioned_jars_same_origin_different_logins_no_leakage() {
-    let mut jars = PartitionedCookieJars::new();
-    let alice = PartitionKey::new(1, 1);
-    let bob = PartitionKey::new(1, 2);
-    // Same numeric value, different issuer = different partition.
-    let other_issuer = PartitionKey::new(2, 1);
+    let mut jars = PartitionedCookieJars::new().expect("jars");
+    let alice = jars.register_partition().expect("alice");
+    let bob = jars.register_partition().expect("bob");
+    // Handle from another registry instance never matches.
+    let mut other = PartitionedCookieJars::new().expect("other");
+    let other_issuer = other.register_partition().expect("other handle");
     let origin = Url::parse("https://example.test/dashboard").unwrap();
     assert!(jars.store_set_cookie(
         alice,

@@ -14,12 +14,12 @@ zero cross-session leakage in negative tests.
 ## Decision
 
 - Cookies (owner-side, ADR-0100 custody):
-  `owner_net::PartitionedCookieJars`, one jar per
-  `PartitionKey(issuer, value)` — the shell maps its
-  issuer-bound `PartitionId` (ADR-0102) to the key. Every API
-  takes the key; there is no default/global jar. Unknown
-  partition reads return nothing. `clear_partition` is
-  teardown for exactly one partition.
+  `owner_net::PartitionedCookieJars`, one jar per opaque
+  `PartitionHandle` minted only by the jars registry
+  (shell-trusted registration binds handle to the
+  registry-issued partition; private fields, no numeric
+  constructor). Every API takes the handle; no
+  default/global jar. Foreign handles read nothing.
 - Origin storage + cache: `ai_bridge::partition::
   PartitionedStorage`, keyed `(PartitionId, origin)` /
   `(PartitionId, url)`, reachable only via a live session;
@@ -27,12 +27,16 @@ zero cross-session leakage in negative tests.
   by the caller. Dead session reads/writes are denied.
   Reconnect (new session, same partition) sees the
   partition's data; another agent never does. Entries are
-  bounded (1024/origin, 64KiB/entry).
-- Negative E2E-style tests: same origin, two partitions,
-  different `session` cookie logins simultaneously, unknown
-  partition empty, teardown isolation; storage/cache
-  cross-session leakage, remove isolation, dead-session
-  denial, reconnect continuity.
+  bounded per entry (64KiB), per origin (1024), and in
+  aggregate per partition (1MiB retained incl.
+  origin/key/URL bytes, 4096 entries) with explicit usage
+  accounting. Origins/URLs are canonicalized via the URL
+  parser (http(s) only); raw strings establish nothing.
+- Negative tests (synthetic map isolation, not live
+  logins): same origin, two partitions, different
+  `session` cookie values simultaneously, foreign handle
+  empty, teardown isolation; storage/cache leakage,
+  budget/canonical-origin, dead-session denial.
 
 ## Consequences / not claimed
 
