@@ -87,17 +87,23 @@ pub struct IdentityRegistry {
     tabs: HashMap<TabId, AgentId>,
 }
 
-impl Default for IdentityRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl IdentityRegistry {
-    pub fn new() -> Self {
+    /// Checked construction: issuer exhaustion is an
+    /// explicit `None`, never a wrapped/reused issuer.
+    pub fn new() -> Option<Self> {
         static NEXT_ISSUER: AtomicU64 = AtomicU64::new(0);
-        Self {
-            issuer: NEXT_ISSUER.fetch_add(1, Ordering::Relaxed) + 1,
+        Self::with_issuer_counter(&NEXT_ISSUER)
+    }
+
+    fn with_issuer_counter(counter: &AtomicU64) -> Option<Self> {
+        let issuer = counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                prev.checked_add(1)
+            })
+            .ok()?
+            + 1;
+        Some(Self {
+            issuer,
             next_agent: 0,
             next_session: 0,
             next_partition: 0,
@@ -105,7 +111,7 @@ impl IdentityRegistry {
             agents: HashMap::new(),
             sessions: HashMap::new(),
             tabs: HashMap::new(),
-        }
+        })
     }
 
     /// Checked mint: counter exhaustion fails closed
@@ -220,7 +226,7 @@ mod tests {
 
     #[test]
     fn identity_ids_are_distinct_and_never_reused() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         let (a1, p1) = reg.register_agent().expect("register");
         let (a2, p2) = reg.register_agent().expect("register");
         assert_ne!(a1, a2);
@@ -236,7 +242,7 @@ mod tests {
 
     #[test]
     fn identity_reconnect_mints_new_session_old_has_no_authority() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         let (agent, partition) = reg.register_agent().expect("register");
         let s1 = reg.connect(agent).expect("connect");
         assert!(reg.session_belongs_to(s1, agent));
@@ -253,7 +259,7 @@ mod tests {
 
     #[test]
     fn identity_session_cannot_authorize_another_agent() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         let (a1, _) = reg.register_agent().expect("register");
         let (a2, _) = reg.register_agent().expect("register");
         let s1 = reg.connect(a1).expect("connect");
@@ -263,7 +269,7 @@ mod tests {
 
     #[test]
     fn identity_tab_bound_to_owner_until_close() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         let (a1, _) = reg.register_agent().expect("register");
         let (a2, _) = reg.register_agent().expect("register");
         let tab = reg.issue_tab(a1).expect("tab");
@@ -278,7 +284,7 @@ mod tests {
 
     #[test]
     fn identity_retire_revokes_sessions_and_tabs_partition_remains() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         let (agent, partition) = reg.register_agent().expect("register");
         let session = reg.connect(agent).expect("connect");
         let tab = reg.issue_tab(agent).expect("tab");
@@ -295,8 +301,8 @@ mod tests {
     }
     #[test]
     fn identity_ids_from_other_registry_never_authorize() {
-        let mut reg_a = IdentityRegistry::new();
-        let mut reg_b = IdentityRegistry::new();
+        let mut reg_a = IdentityRegistry::new().expect("registry");
+        let mut reg_b = IdentityRegistry::new().expect("registry");
         let (agent_a, _) = reg_a.register_agent().expect("register a");
         let (agent_b, _) = reg_b.register_agent().expect("register b");
         // Same numeric value, different issuer.
@@ -311,7 +317,7 @@ mod tests {
 
     #[test]
     fn identity_counter_exhaustion_fails_closed() {
-        let mut reg = IdentityRegistry::new();
+        let mut reg = IdentityRegistry::new().expect("registry");
         reg.next_agent = u64::MAX;
         assert_eq!(reg.register_agent(), None);
         let (agent, _) = {
@@ -322,5 +328,13 @@ mod tests {
         assert_eq!(reg.connect(agent), None);
         reg.next_tab = u64::MAX;
         assert_eq!(reg.issue_tab(agent), None);
+    }
+    #[test]
+    fn identity_issuer_exhaustion_fails_closed_without_mutation() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let reg = IdentityRegistry::with_issuer_counter(&counter).expect("last issuer");
+        assert_eq!(reg.issuer, u64::MAX);
+        assert!(IdentityRegistry::with_issuer_counter(&counter).is_none());
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 }
