@@ -1815,7 +1815,7 @@ impl SemanticExtractor {
                 (
                     SemanticRole::TextInput { .. } | SemanticRole::TextArea | SemanticRole::Select,
                     raw,
-                ) if raw.as_deref().map_or(true, str::is_empty) => {
+                ) if raw.as_deref().is_none_or(str::is_empty) => {
                     check_visual_honesty(&b.style, bounds, occlusion.visibility, &self.taint_cfg)
                         .ok()
                         .map(|()| TaintedText::from_untrusted(String::new()))
