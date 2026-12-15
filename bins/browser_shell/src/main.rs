@@ -31,6 +31,7 @@ use compositor::{SOM_OVERLAY_WGSL, VIEWPORT_WGSL};
 use compositor_pass::ViewportRenderArgs;
 use ipc_proto::messages::{MouseButton, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, ShmFrameDescriptor, TabId, TaintedText};
+use owner_net::OwnerFetchClient;
 use panel_state::{PanelUiAction, TabSidePanelState};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -420,6 +421,12 @@ struct BrowserShellApp {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     shm_dir: PathBuf,
     pending_frame: Option<ShmFrameDescriptor>,
+    /// Owner-side credentialed fetch + cookie jar (#141,
+    /// ADR-0095/0100). Custody lives here in the shell process;
+    /// the renderer never links `owner_net`. Navigation routing
+    /// through this client is gated on #136/#146; until then the
+    /// renderer fetch path stays credential-free.
+    owner_fetch: Option<OwnerFetchClient>,
 }
 
 impl BrowserShellApp {
@@ -446,6 +453,7 @@ impl BrowserShellApp {
             shutdown_tx,
             shm_dir,
             pending_frame: None,
+            owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
         }
     }
 
@@ -481,6 +489,12 @@ impl BrowserShellApp {
     /// `Arc<ModelRouter>` built by `router_from_env()`. If the bridge is
     /// gone the request is dropped with a log line; the panel stays Idle.
     fn start_subagent(&mut self, goal: String, start_url: Option<String>) {
+        // Custody stays owner-side: log presence/count only,
+        // never cookie names or values.
+        tracing::debug!(
+            owner_jar_cookies = self.owner_fetch.as_ref().map_or(0, |c| c.jar().len()),
+            "owner-side cookie jar present in shell"
+        );
         let (handoff_tx, handoff_rx) = watch::channel(HandoffState::Running);
         self.panel_state.attach_handoff_channel(handoff_tx);
         let req = SubagentRequest {

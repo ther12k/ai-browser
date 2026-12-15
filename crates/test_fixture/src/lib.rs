@@ -26,7 +26,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 /// Fixture version; bump on any wire-visible change so E2E evidence
 /// can name the exact fixture it ran against.
-pub const FIXTURE_VERSION: u32 = 1;
+pub const FIXTURE_VERSION: u32 = 2;
 
 pub const ALICE_USER: &str = "alice@example.test";
 pub const ALICE_PASSWORD: &str = "alice-synthetic-password";
@@ -75,6 +75,8 @@ pub struct RequestRecord {
     /// A `session` cookie pair was present. Never the value.
     pub session_cookie_present: bool,
     pub session: SessionPresentation,
+    /// An Authorization header was present. Never the value.
+    pub authorization_present: bool,
 }
 
 struct Session {
@@ -258,6 +260,10 @@ fn handle(mut stream: TcpStream, config: Arc<rustls::ServerConfig>, state: Arc<M
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
         .map(|(_, v)| v.trim().to_string());
+    let authorization_present = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
     let session_id = cookie.as_deref().and_then(|c| {
         c.split(';')
             .filter_map(|p| p.trim().split_once('='))
@@ -284,6 +290,7 @@ fn handle(mut stream: TcpStream, config: Arc<rustls::ServerConfig>, state: Arc<M
             cookie_present: cookie.is_some(),
             session_cookie_present: session_id.is_some(),
             session,
+            authorization_present,
         });
         route(
             &method,
@@ -404,6 +411,16 @@ fn route(
                         "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0".into(),
                     ),
                 ],
+                String::new(),
+            )
+        }
+        ("GET", p) if p.starts_with("/redirect?to=") => {
+            // Synthetic cross-origin redirect for #141 stripping
+            // proofs. Target is percent-decoded; fixture-only.
+            let target = percent_decode(&p["/redirect?to=".len()..]);
+            (
+                "302 Found".into(),
+                vec![("Location".into(), target)],
                 String::new(),
             )
         }

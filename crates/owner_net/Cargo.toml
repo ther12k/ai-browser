@@ -1,0 +1,17 @@
+[package]
+name = "owner_net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Owner-side cookie jar and credentialed fetch (browser_shell only; never linked into tab_renderer)"
+
+[dependencies]
+reqwest.workspace = true
+thiserror.workspace = true
+url.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+test_fixture = { path = "../test_fixture" }
+tokio.workspace = true

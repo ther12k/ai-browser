@@ -389,6 +389,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "ipc_proto",
+ "owner_net",
  "serde_json",
  "tokio",
  "tracing",
@@ -2433,6 +2434,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "owner_net"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "test_fixture",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]
