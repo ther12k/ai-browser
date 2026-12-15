@@ -1281,6 +1281,16 @@ pub fn validate_registry(fixtures_dir: &Path) -> Result<(), String> {
     if cases.len() != crate::GOLDEN_CASES.len() {
         return Err("golden case registry has duplicate names".to_string());
     }
+    // Reverse coverage: a fixture file no case
+    // references is an orphan, not silent dead weight.
+    let sources: BTreeSet<&str> = crate::GOLDEN_CASES.iter().map(|c| c.source).collect();
+    for stem in &golden {
+        if !sources.contains(stem.as_str()) {
+            return Err(format!(
+                "golden fixture file {stem:?} is not referenced by any golden case"
+            ));
+        }
+    }
     for case in crate::GOLDEN_CASES {
         if !golden.contains(case.source) {
             return Err(format!(
@@ -1411,6 +1421,26 @@ pub fn oracle_exclusion(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, reason)| *reason)
+}
+
+/// Current skip scorecard for an excluded case (#81):
+/// verdict `skipped` with the exclusion reason recorded
+/// on the fixture card, so a consumer never reads a
+/// missing or stale artifact.
+pub fn oracle_excluded_outcome(name: &str) -> Option<OracleOutcome> {
+    let reason = oracle_exclusion(name)?;
+    let case = crate::golden_case_by_name(name)?;
+    let spec = OracleFixture {
+        name: case.name,
+        viewport_width: case.viewport_width,
+        viewport_height: case.viewport_height,
+    };
+    let mut card = error_scorecard(&spec, 0, reason.to_string());
+    card.verdict = "skipped".to_string();
+    Some(OracleOutcome::Skipped {
+        reason: format!("excluded: {reason}"),
+        summary: summarize("skipped", 1, vec![card]),
+    })
 }
 
 #[cfg(test)]
@@ -1671,7 +1701,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("oracle")).expect("mkdir");
         std::fs::write(dir.join("unregistered_new.html"), "<html></html>").expect("write");
         let err = validate_registry(&dir).expect_err("incomplete registry must fail");
-        assert!(err.contains("no fixture file"), "{err}");
+        assert!(err.contains("not referenced by any golden case"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

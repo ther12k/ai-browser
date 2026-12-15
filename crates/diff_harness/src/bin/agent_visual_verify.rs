@@ -249,10 +249,21 @@ fn main() {
     // An explicitly excluded case (#81 narrow viewport
     // below Chromium's minimum) is SKIPPED with its
     // reason, never PASS and never a silent omission.
-    let oracle_ok = match diff_harness::oracle::oracle_exclusion(&fixture) {
-        Some(reason) => {
-            println!("chromium oracle: SKIPPED (excluded: {reason})");
-            GateVerdict::Skipped
+    let oracle_ok = match diff_harness::oracle::oracle_excluded_outcome(&fixture) {
+        Some(outcome) => {
+            print_outcome(&outcome);
+            let written = write_scorecard(&scorecard_out, &outcome);
+            if oracle_required() {
+                // Required + excluded fails closed: an
+                // excluded case can never satisfy a
+                // required oracle gate.
+                println!("chromium oracle: required but fixture is excluded");
+                GateVerdict::Fail
+            } else if written {
+                GateVerdict::Skipped
+            } else {
+                GateVerdict::Fail
+            }
         }
         None => oracle_gate(&fixtures_dir, Some(&[fixture.as_str()]), &scorecard_out),
     };
