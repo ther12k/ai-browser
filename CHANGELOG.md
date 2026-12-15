@@ -5,6 +5,18 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- Owner-side cookie jar and credentialed fetch (ADR-0100, #141):
+  new `owner_net` crate linked only into `browser_shell` —
+  RFC 6265bis-subset jar (domain/path/Secure/HttpOnly/SameSite/
+  expiry/prefix hardening, redacted Debug, no value enumeration),
+  per-hop attachment with cross-origin/downgrade stripping of
+  Cookie+Authorization, credential-free subresources, logout
+  deletion. Fixture v2 ledger records authorization presence and
+  a synthetic redirect route. Synthetic only; renderer stays
+  credential-free, #136/G-REAL remain open/blocked.
+
 ### Fixed
 
 - GET/POST form serialization no longer drops named fields

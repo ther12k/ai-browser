@@ -10,6 +10,7 @@ members = [
     "crates/ai_bridge",
     "crates/diff_harness",
     "crates/test_fixture",
+    "crates/owner_net",
     "bins/browser_shell",
     "bins/tab_renderer",
 ]
