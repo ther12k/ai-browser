@@ -688,3 +688,105 @@ impl OwnerFetchClient {
         }
     }
 }
+
+/// Opaque partition handle for cookie-jar isolation
+/// (#146). Minted only by [`PartitionedCookieJars`]
+/// (shell-trusted registration binds it to the
+/// registry-issued partition identity); private fields,
+/// no numeric constructor, so a caller cannot forge or
+/// guess another partition's handle. Numeric addressing
+/// stays private to storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartitionHandle {
+    issuer: u64,
+    value: u64,
+}
+
+/// One cookie jar per partition (#146). Two partitions
+/// can hold different logins for the same origin
+/// simultaneously; a cookie stored under one handle is
+/// never visible under another. Every API takes the
+/// handle — there is no global/default jar fallback.
+/// No `Default`: construction must allocate a unique
+/// issuer through checked initialization.
+pub struct PartitionedCookieJars {
+    issuer: u64,
+    next: u64,
+    jars: std::collections::HashMap<PartitionHandle, CookieJar>,
+}
+
+impl std::fmt::Debug for PartitionedCookieJars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionedCookieJars")
+            .field("partitions", &self.jars.len())
+            .finish()
+    }
+}
+
+impl PartitionedCookieJars {
+    pub fn new() -> Option<Self> {
+        static NEXT_ISSUER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let issuer = NEXT_ISSUER
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |prev| prev.checked_add(1),
+            )
+            .ok()?
+            + 1;
+        Some(Self {
+            issuer,
+            next: 0,
+            jars: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Shell-trusted registration: mint a handle and
+    /// create its empty jar. Checked mint, exhaustion
+    /// fails closed.
+    pub fn register_partition(&mut self) -> Option<PartitionHandle> {
+        self.next = self.next.checked_add(1)?;
+        let handle = PartitionHandle {
+            issuer: self.issuer,
+            value: self.next,
+        };
+        self.jars.insert(handle, CookieJar::new());
+        Some(handle)
+    }
+
+    pub fn partition_count(&self) -> usize {
+        self.jars.len()
+    }
+
+    pub fn store_set_cookie(
+        &mut self,
+        partition: PartitionHandle,
+        url: &Url,
+        header: &str,
+    ) -> bool {
+        match self.jars.get_mut(&partition) {
+            Some(jar) => jar.store_set_cookie(url, header),
+            None => false,
+        }
+    }
+
+    pub fn cookie_header(
+        &mut self,
+        partition: PartitionHandle,
+        url: &Url,
+        context: RequestContext,
+    ) -> Option<String> {
+        self.jars.get_mut(&partition)?.cookie_header(url, context)
+    }
+
+    pub fn has_cookie(&self, partition: PartitionHandle, host: &str, name: &str) -> bool {
+        self.jars
+            .get(&partition)
+            .is_some_and(|jar| jar.has_cookie(host, name))
+    }
+
+    /// Partition teardown: drop only that partition's jar.
+    pub fn clear_partition(&mut self, partition: PartitionHandle) -> bool {
+        self.jars.remove(&partition).is_some()
+    }
+}
