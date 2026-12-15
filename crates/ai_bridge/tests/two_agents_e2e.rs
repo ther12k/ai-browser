@@ -349,11 +349,9 @@ impl OwnerWorker {
                         drop(store);
                         store = EncryptedJarStore::open(&dir, profile, backend.clone())
                             .expect("reopen store");
-                        let _ = reply.send(
-                            store.load(who.durable()).map(|jar| {
-                                jar.is_some_and(|jar| jar.has_cookie("localhost", "session"))
-                            }),
-                        );
+                        let _ = reply.send(store.load(who.durable()).map(|jar| {
+                            jar.is_some_and(|jar| jar.has_cookie("localhost", "session"))
+                        }));
                     }
                     OwnerCmd::Shutdown => break,
                 }
@@ -2046,7 +2044,10 @@ fn run_scenario(iteration: usize) {
         owner_reopen(&shell.core.worker.sender(), Who::Alice),
         Err(JarStoreError::Revoked)
     );
-    assert_eq!(owner_reopen(&shell.core.worker.sender(), Who::Bob), Ok(true));
+    assert_eq!(
+        owner_reopen(&shell.core.worker.sender(), Who::Bob),
+        Ok(true)
+    );
     assert_eq!(
         owner_save(&shell.core.worker.sender(), Who::Alice),
         Err(JarStoreError::Revoked)
@@ -2085,7 +2086,11 @@ fn run_scenario(iteration: usize) {
             .map(|(_, len)| *len)
             .collect();
         assert_eq!(lens.len(), 2);
-        assert!(lens[0] > 0 && lens[1] > lens[0] && lines > lens[1], "{}", who.label());
+        assert!(
+            lens[0] > 0 && lens[1] > lens[0] && lines > lens[1],
+            "{}",
+            who.label()
+        );
         let typed_user = format!("\"text\":\"{}\"", who.user());
         let typed_note = format!("\"text\":\"{}-note-4\"", who.label());
         for (index, marker) in [
