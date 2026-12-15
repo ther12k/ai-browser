@@ -195,9 +195,9 @@ fn step_outcome(step: &CorpusStep) -> Option<ExpectedOutcome> {
         | CorpusStep::SelectOption { expect, .. }
         | CorpusStep::PressKey { expect, .. }
         | CorpusStep::History { expect, .. } => Some(expect.outcome),
-        CorpusStep::Observe { .. }
-        | CorpusStep::ExpectNode { .. }
-        | CorpusStep::Capture { .. } => None,
+        CorpusStep::Observe { .. } | CorpusStep::ExpectNode { .. } | CorpusStep::Capture { .. } => {
+            None
+        }
     }
 }
 
@@ -264,7 +264,11 @@ fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
                 None => {}
             }
         }
-        assert_eq!(ok, case.ok_actions, "{} {} ok actions", case.id, case.fixture);
+        assert_eq!(
+            ok, case.ok_actions,
+            "{} {} ok actions",
+            case.id, case.fixture
+        );
         assert_eq!(
             refusals.len(),
             case.refusals.len(),
