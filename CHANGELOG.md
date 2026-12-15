@@ -11,7 +11,9 @@ move to a release section when merged via PR.
   (read/control/close/takeover) validates owner + live session,
   cross-agent always denied, no transfer path; issuer-bound
   `TabGroupId`, groups are UI-only and grant no access,
-  deterministic minimal-UI group listing.
+  deterministic session-scoped group listing. Registry
+  provides the checks; existing dispatch paths do not enforce
+  them yet (#148-#150 wiring).
 
 - Agent identity primitives (ADR-0102, #144): shell-issued opaque
   `AgentId`/`SessionId`/`PartitionId` (private fields, no

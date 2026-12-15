@@ -16,6 +16,13 @@
 //!   carries no authority once disconnected, and a new
 //!   session grants no authority by itself — authority
 //!   is checked against the live registry every time.
+//! The registry itself is a trusted shell-only
+//! interface: lifecycle mutators (`register_agent`,
+//! `connect`, `issue_tab`, `retire_agent`) are called
+//! by the shell, never exposed to agents. Agent-facing
+//! operations are the session-scoped checks
+//! (`authorize_tab_op`, `close_tab_authorized`,
+//! group create/assign/list).
 //! - [`TabId`] (ipc_proto) is bound to exactly one
 //!   agent/partition at issue and unbound on close;
 //!   tab ownership groups are #145.
@@ -234,7 +241,7 @@ impl IdentityRegistry {
         self.tabs.get(&tab).copied()
     }
 
-    pub fn close_tab(&mut self, tab: TabId) -> Option<AgentId> {
+    fn close_tab(&mut self, tab: TabId) -> Option<AgentId> {
         self.tab_group.remove(&tab);
         self.tabs.remove(&tab)
     }
@@ -275,17 +282,17 @@ impl IdentityRegistry {
         label: impl Into<String>,
     ) -> Option<TabGroupId> {
         let owner = self.session_agent(session)?;
+        let label = label.into();
+        // Bounded plain-text label: no control chars,
+        // max 64 chars; renderers must treat as text.
+        if label.is_empty() || label.chars().count() > 64 || label.chars().any(|c| c.is_control()) {
+            return None;
+        }
         let group = TabGroupId {
             issuer: self.issuer,
             value: Self::mint(&mut self.next_group)?,
         };
-        self.groups.insert(
-            group,
-            TabGroupRecord {
-                owner,
-                label: label.into(),
-            },
-        );
+        self.groups.insert(group, TabGroupRecord { owner, label });
         Some(group)
     }
 
@@ -313,7 +320,10 @@ impl IdentityRegistry {
     /// their tabs, plus ungrouped tabs under `None`
     /// via [`Self::ungrouped_tabs`]. Sorted by ID for
     /// deterministic rendering.
-    pub fn tab_groups_of(&self, agent: AgentId) -> Vec<TabGroupView> {
+    pub fn tab_groups_of(&self, session: SessionId) -> Vec<TabGroupView> {
+        let Some(agent) = self.session_agent(session) else {
+            return Vec::new();
+        };
         let mut views: Vec<TabGroupView> = self
             .groups
             .iter()
@@ -337,7 +347,10 @@ impl IdentityRegistry {
         views
     }
 
-    pub fn ungrouped_tabs(&self, agent: AgentId) -> Vec<TabId> {
+    pub fn ungrouped_tabs(&self, session: SessionId) -> Vec<TabId> {
+        let Some(agent) = self.session_agent(session) else {
+            return Vec::new();
+        };
         let mut tabs: Vec<TabId> = self
             .tabs
             .iter()
@@ -529,15 +542,28 @@ mod tests {
         assert!(!reg.assign_tab_to_group(s2, foreign, group));
         assert!(!reg.assign_tab_to_group(s2, t1, group));
         assert!(!reg.authorize_tab_op(s2, t1, TabOp::Read));
-        let views = reg.tab_groups_of(a1);
+        let views = reg.tab_groups_of(s1);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].label, "work");
         assert_eq!(views[0].tabs, vec![t1]);
-        assert_eq!(reg.ungrouped_tabs(a1), vec![t2]);
-        assert!(reg.tab_groups_of(a2).is_empty());
+        assert_eq!(reg.ungrouped_tabs(s1), vec![t2]);
+        assert!(reg.tab_groups_of(s2).is_empty());
         // Retire removes groups and bindings.
         assert!(reg.retire_agent(a1));
-        assert!(reg.tab_groups_of(a1).is_empty());
-        assert!(reg.ungrouped_tabs(a1).is_empty());
+        assert!(reg.tab_groups_of(s1).is_empty());
+        assert!(reg.ungrouped_tabs(s1).is_empty());
+    }
+    #[test]
+    fn tab_group_label_bounded_and_views_session_scoped() {
+        let mut reg = IdentityRegistry::new().expect("registry");
+        let (a1, _) = reg.register_agent().expect("a1");
+        let s1 = reg.connect(a1).expect("s1");
+        assert!(reg.create_tab_group(s1, "").is_none());
+        assert!(reg.create_tab_group(s1, "x".repeat(65)).is_none());
+        assert!(reg.create_tab_group(s1, "bad\nlabel").is_none());
+        assert!(reg.create_tab_group(s1, "ok").is_some());
+        reg.disconnect(s1);
+        assert!(reg.tab_groups_of(s1).is_empty());
+        assert!(reg.ungrouped_tabs(s1).is_empty());
     }
 }
