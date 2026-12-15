@@ -188,8 +188,8 @@ const CASES: &[Case] = &[
         id: "WF-16",
         fixture: "spa-handoff",
         category: Category::Navigation,
-        steps_total: 17,
-        ok_actions: 8,
+        steps_total: 19,
+        ok_actions: 9,
         refusals: &[(PolicyDenied, 1)],
     },
 ];

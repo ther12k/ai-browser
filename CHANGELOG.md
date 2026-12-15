@@ -9,14 +9,17 @@ move to a release section when merged via PR.
 
 - Workflow corpus C1 spa-handoff fixture
   (ADR-0114, Refs #152): manifest version 5 adds
-  WF-16 `spa-handoff` — a typed draft is handed
+  WF-16 `spa-handoff` — an empty draft stays
+  in-page with no push, a typed draft is handed
   to a `pushState` route through history state
-  and rendered exactly there, history back
-  restores the exact draft, forward re-renders
+  and rendered exactly there with the input
+  cleared, history back restores the exact draft
+  from the draft entry state, forward re-renders
   the handoff from state, and an edited draft
   hands off the distinct updated value with the
   old handoff asserted absent; readonly typing
-  is policy-refused; committed fixture count 21
+  is policy-refused and the rendered reference
+  proves no mutation; committed fixture count 21
   under the pinned cap of 24; baseline promoted
   from the CI scorecard with evidence.
   Same-document page script plus history state

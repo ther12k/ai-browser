@@ -23,17 +23,33 @@ a { display: block; width: 280px; height: 40px; margin-top: 10px; font-size: 15p
 </div>
 <script>
 var status = document.getElementById('status');
+var nameInput = document.getElementById('display-name');
+function reference() {
+  return document.getElementById('reference').value;
+}
+function renderHandoff(name) {
+  nameInput.value = '';
+  status.textContent = 'Fictional handoff: ' + name + ' / ' + reference();
+}
 document.getElementById('handoff-button').addEventListener('click', function () {
-  var name = document.getElementById('display-name').value;
+  var name = nameInput.value;
+  if (name === '') {
+    status.textContent = 'Fictional status: draft required';
+    return;
+  }
+  history.replaceState({route: 'draft', name: name}, '', 'page.html');
   history.pushState({route: 'handoff', name: name}, '', 'handoff');
-  status.textContent = 'Fictional handoff: ' + name;
+  renderHandoff(history.state.name);
 });
 window.addEventListener('popstate', function (e) {
   if (e.state && e.state.route === 'handoff') {
-    status.textContent = 'Fictional handoff: ' + e.state.name;
+    renderHandoff(e.state.name);
+  } else if (e.state && e.state.route === 'draft') {
+    nameInput.value = e.state.name;
+    status.textContent = 'Fictional draft restored: ' + e.state.name +
+      ' / ' + reference();
   } else {
-    status.textContent = 'Fictional draft restored: ' +
-      document.getElementById('display-name').value;
+    status.textContent = 'Fictional status: draft idle';
   }
 });
 </script>
