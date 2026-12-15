@@ -7,6 +7,10 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Failure-recovery proofs (ADR-0101, #142): Tier3 two real tabs —
+  killing tab A during a pending navigation fails it fast and
+  leaves tab B document/epoch intact with stale actions still
+  rejected; Tier2 malformed IPC disconnects only that tab.
 - Owner-side cookie jar and credentialed fetch (ADR-0100, #141):
   new `owner_net` crate linked only into `browser_shell` —
   RFC 6265bis-subset jar (domain/path/Secure/HttpOnly/SameSite/

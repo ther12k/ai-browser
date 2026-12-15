@@ -231,6 +231,21 @@ pub async fn spawn_renderer_with_push(
     mpsc::Receiver<ModalPrompt>,
     PathBuf,
 ) {
+    spawn_renderer_tab(shm_suffix, 1).await
+}
+
+/// Spawn a renderer bound to a specific tab id (#142 multi-tab
+/// recovery proofs need two live tabs at once).
+pub async fn spawn_renderer_tab(
+    shm_suffix: &str,
+    tab_id: u64,
+) -> (
+    tokio::process::Child,
+    GatedTabClient,
+    mpsc::Receiver<RendererToShell>,
+    mpsc::Receiver<ModalPrompt>,
+    PathBuf,
+) {
     let shm_dir = std::env::temp_dir().join(format!(
         "ai_browser_test_shm_{shm_suffix}_{}",
         std::process::id()
@@ -247,7 +262,7 @@ pub async fn spawn_renderer_with_push(
     ai_bridge::sandbox::configure_renderer_command(
         &mut command,
         &addr.to_string(),
-        1,
+        tab_id,
         &shm_dir,
         None,
         // Tier3 fixture servers bind ephemeral loopback ports;
@@ -267,7 +282,7 @@ pub async fn spawn_renderer_with_push(
 
     let (modal_tx, modal_rx) = mpsc::channel::<ModalPrompt>(8);
     let (push_tx, push_rx) = mpsc::channel::<RendererToShell>(64);
-    let client = GatedTabClient::new(stream, TabId(1), modal_tx, Some(push_tx))
+    let client = GatedTabClient::new(stream, TabId(tab_id), modal_tx, Some(push_tx))
         .with_shm_dir(shm_dir.clone());
     (child, client, push_rx, modal_rx, shm_dir)
 }
