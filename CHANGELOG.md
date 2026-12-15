@@ -19,8 +19,10 @@ move to a release section when merged via PR.
   O_NOFOLLOW + flock + atomic rename filesystem discipline
   (existing jar/tombstone destination owner/type/mode checked
   before replacement; startup sweep deletes orphan ciphertext
-  only next to a metadata-validated tombstone, an unsafe
-  tombstone preserves both files and fails load/save closed;
+  only next to a tombstone validated as evidence (metadata +
+  exact 40-byte record naming this profile/partition), an
+  unsafe or malformed tombstone preserves both files and
+  fails load/save closed;
   post-rename directory-sync failure
   reported as `DurabilityUncertain`, distinct from pre-rename
   `WriteFailed`).

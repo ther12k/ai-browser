@@ -143,21 +143,28 @@ Order, under the exclusive profile lock:
    stale handle) fails. Generation is bumped in memory.
 2. Durable tombstone: `<partition_hex>.revoked` written
    same-directory temp + fsync + rename + directory fsync.
-   Tombstone content is only profile_id, partition_id,
-   generation (no secrets), so it can be written even when
-   the keyring is unavailable during logout. A forged
-   tombstone can only deny service (fail-closed), never
-   resurrect, read, or destroy data; durable ids are never
-   reused, so tombstones are permanent for that id.
+   Tombstone content is exactly profile_id || partition_id ||
+   generation (40 bytes, generation >= 1, no secrets), so it
+   can be written even when the keyring is unavailable during
+   logout. A damaged or unrelated marker can only deny service
+   (fail-closed), never resurrect, read, or destroy data;
+   durable ids are never reused, so tombstones are permanent
+   for that id. (A well-formed record forged by a writer with
+   the same OS identity is indistinguishable from a real
+   revocation; that is outside this check's claim.)
 3. Jar file deleted + directory fsync. Failure here leaves an
    orphan ciphertext that load still refuses via the
    tombstone; it is swept on a later revoke/open attempt only
-   after the tombstone's metadata validates (non-symlink
-   regular file, owner == effective UID, mode 0600). A matching
-   `.revoked` name alone never deletes ciphertext: an unsafe
-   tombstone (symlink, non-regular, wrong mode/owner) refuses
-   the sweep and load/save with `UnsafePath`, preserving both
-   the tombstone and the jar for deliberate recovery.
+   after the tombstone validates as evidence: metadata
+   (non-symlink regular file, owner == effective UID, mode
+   0600) and the exact record shape naming this profile and
+   the partition in its filename. A matching `.revoked` name
+   or ordinary metadata alone never deletes ciphertext: an
+   unsafe, malformed, or mismatched tombstone (symlink,
+   non-regular, wrong mode/owner, wrong length, another
+   profile/partition, zero generation) refuses the sweep and
+   load/save with `UnsafePath`, preserving both the tombstone
+   and the jar for deliberate recovery.
 4. Success is reported only after step 2 is durable. If step
    2 fails, revocation is reported failed (in-memory state is
    still cleared) and must be retried — never reported as
