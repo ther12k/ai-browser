@@ -1,0 +1,34 @@
+{
+  "actions": 4,
+  "epoch_end": 6,
+  "epoch_start": 2,
+  "expected_boxes": [
+    {
+      "height": 20.0,
+      "name": "Fictional recovery done",
+      "role": "heading",
+      "width": 800.0,
+      "x": 0.0,
+      "y": 0.0
+    },
+    {
+      "height": 20.0,
+      "name": "Fictional navigation recovered.",
+      "role": "text",
+      "width": 800.0,
+      "x": 0.0,
+      "y": 20.0
+    }
+  ],
+  "final_frame_verified": true,
+  "fixture": "nav-failure",
+  "frame_sha256": "a063f1c625933095e4388500547b51201c21d08c40599898db09055d791ed4aa",
+  "initial_frame_sha256": "379625ead7ddd50eda998add7488b1fa44eb62c2b621fb5a38267550c4eeb4c9",
+  "initial_to_final_png_change_percent": 72.4833,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "redactions": 0,
+  "steps_passed": 11,
+  "steps_total": 11,
+  "taint_flags": []
+}

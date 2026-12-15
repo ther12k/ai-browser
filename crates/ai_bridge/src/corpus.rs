@@ -62,7 +62,7 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 21 (ADR-0114; ADR-0111
+/// committed corpus holds 22 (ADR-0115; ADR-0111
 /// raised the cap 17 -> 24 deliberately for the C1
 /// workflow slices);
 /// the runner allows headroom for the remaining C1
@@ -1032,7 +1032,10 @@ pub fn sanitize_corpus_dir(corpus_dir: &Path) -> Vec<SanitizerViolation> {
         // Location) are scanned like any other text
         // below, so an external hop target still
         // trips the external-url gate.
-        if !matches!(extension.as_str(), "html" | "json" | "md" | "redirect") {
+        if !matches!(
+            extension.as_str(),
+            "html" | "json" | "md" | "redirect" | "fail"
+        ) {
             violations.push(violation(&relative, "unsupported_extension"));
             continue;
         }
@@ -1587,7 +1590,7 @@ fn passes_luhn(digits: &[u32]) -> bool {
 }
 
 // ---------------------------------------------------------------------
-// Loopback fixture server (one fixture directory, GET .html only)
+// Loopback fixture server (one fixture directory)
 // ---------------------------------------------------------------------
 
 /// Resolve a request target to a file inside the fixture
@@ -1608,11 +1611,12 @@ pub fn resolve_fixture_path(fixture_dir: &Path, target: &str) -> Option<PathBuf>
         return None;
     }
     let candidate = Path::new(relative);
-    // ADR-0084: `.redirect` files answer 302 (see
+    // ADR-0084: `.redirect` files answer 302 and
+    // ADR-0115 `.fail` files drop the connection (see
     // serve_fixture_dir); everything else stays html.
     if candidate
         .extension()
-        .is_none_or(|ext| ext != "html" && ext != "redirect")
+        .is_none_or(|ext| ext != "html" && ext != "redirect" && ext != "fail")
     {
         return None;
     }
@@ -1659,11 +1663,14 @@ impl Drop for FixtureServer {
 }
 
 /// Serve one fixture directory on an ephemeral loopback
-/// port. GET serves `.html` files inside the directory;
+/// port. GET serves `.html` files inside the directory
+/// and answers 302 for `*.redirect` files (ADR-0084);
 /// POST to an `.html` path answers an echo page naming
 /// the exact request body and content type received
-/// (ADR-0085, so a fixture proves what was sent), and
-/// POST to a `*.redirect` path answers 303. Everything
+/// (ADR-0085, so a fixture proves what was sent), POST
+/// to a `*.redirect` path answers 303, and GET/POST to
+/// a `*.fail` path drops the connection with no
+/// response (ADR-0115). Everything
 /// is size-capped and request-count-capped; every
 /// refusal is a bare status line with no path echo.
 /// This is deliberately not a general file server.
@@ -1744,6 +1751,19 @@ async fn serve_fixture_dir(fixture_dir: PathBuf) -> Result<FixtureServer, String
                     .unwrap_or_default();
                 let method = method.as_str();
                 let target = target.as_str();
+                // ADR-0115: a `*.fail` fixture file is a
+                // fixture-owned failure boundary: the
+                // server drops the connection with no
+                // response, so navigation failure is
+                // deterministic and never depends on a
+                // fixed host port being dead.
+                if (method == "GET" || method == "POST")
+                    && resolve_fixture_path(&dir, target)
+                        .is_some_and(|path| path.extension().is_some_and(|e| e == "fail"))
+                {
+                    let _ = socket.shutdown().await;
+                    return;
+                }
                 // ADR-0084: a `*.redirect` fixture file
                 // whose first line is a Location target
                 // answers 302, so corpus fixtures can

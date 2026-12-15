@@ -7,6 +7,19 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 nav-failure fixture
+  (ADR-0115, Refs #152): manifest version 6 adds
+  WF-17 `nav-failure` — a typed draft survives a
+  dead-destination link navigation and form POST,
+  both `navigation_failed` with do-not-retry /
+  completion-unknown warnings and the draft value
+  asserted unchanged, then a recovery link lands
+  on the done page; committed fixture count 22
+  under the pinned cap of 24; baseline promoted
+  from the CI scorecard with evidence.
+  Loopback failure boundary only; no real server
+  processing claimed.
+
 - Workflow corpus C1 spa-handoff fixture
   (ADR-0114, Refs #152): manifest version 5 adds
   WF-16 `spa-handoff` — an empty draft shows
