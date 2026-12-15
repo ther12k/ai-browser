@@ -601,16 +601,15 @@ pub fn compare_semantics(
                     );
                 }
             }
-            "password" => {
-                if s.value_present != c.value_present {
-                    push(
-                        &s.oracle_id,
-                        "value_present",
-                        s.value_present.to_string(),
-                        c.value_present.to_string(),
-                    );
-                }
+            "password" if s.value_present != c.value_present => {
+                push(
+                    &s.oracle_id,
+                    "value_present",
+                    s.value_present.to_string(),
+                    c.value_present.to_string(),
+                );
             }
+            "password" => {}
             _ => {}
         }
         if s.checked != c.checked {
