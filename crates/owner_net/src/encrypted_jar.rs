@@ -91,14 +91,28 @@ pub enum JarStoreError {
     /// Truncated, oversized, or structurally malformed jar.
     #[error("malformed jar")]
     MalformedJar,
-    /// Unsafe directory or file (symlink, wrong mode, or
-    /// non-regular). Persistent mode is refused.
+    /// Unsafe directory or file (symlink, wrong mode, wrong
+    /// owner, or non-regular). Persistent mode is refused.
     #[error("unsafe profile path")]
     UnsafePath,
-    /// A write failed (including oversized plaintext). The last
-    /// valid file is preserved.
+    /// A write failed before the rename (including oversized
+    /// plaintext). The destination is unchanged and the last
+    /// valid file is preserved; cached state still describes it,
+    /// so a retry reuses the same next generation.
     #[error("jar write failed")]
     WriteFailed,
+    /// The rename (or unlink) already took effect in the live
+    /// filesystem, but the directory sync afterwards failed, so
+    /// crash durability of the new state is uncertain: after a
+    /// crash the previous file may reappear. This is distinct
+    /// from `WriteFailed`, where the destination never changed.
+    /// The store has already reconciled its cached state to the
+    /// new file (adopted generation/DEK, or in-memory
+    /// revocation), so a retry is safe and never reuses the
+    /// landed generation; a successful retry's directory sync
+    /// also covers the earlier rename.
+    #[error("jar replaced but directory sync failed; durability uncertain")]
+    DurabilityUncertain,
     /// Ephemeral mode must not overwrite an existing jar.
     #[error("ephemeral save would overwrite an existing jar")]
     EphemeralOverwriteRefused,
@@ -702,7 +716,8 @@ fn decrypt_blob(
 
 // ---------------------------------------------------------------------------
 // Filesystem discipline (ADR-0105 B5): 0700 directory, 0600 files,
-// O_NOFOLLOW, same-directory temp + fsync + rename + directory fsync.
+// owner == effective UID on every opened object, O_NOFOLLOW,
+// same-directory temp + fsync + rename + directory fsync.
 // Filenames derive only from validated hex ids.
 // ---------------------------------------------------------------------------
 
@@ -737,23 +752,75 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o777
 }
 
-fn validate_existing_dir(dir: &Path) -> Result<(), JarStoreError> {
+/// Expected owner of every profile object. On Unix this is the
+/// process effective UID; the value is injectable (crate-private
+/// open path) so ownership-mismatch refusal is testable without
+/// a second user. Non-Unix v1 has no UID concept (and no
+/// persistent mode), so the check is vacuous there.
+#[cfg(unix)]
+type Uid = u32;
+#[cfg(not(unix))]
+type Uid = ();
+
+fn effective_uid() -> Uid {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = ();
+    uid
+}
+
+/// Refuse an object not owned by the expected effective UID.
+/// Called on the opened object (fstat) wherever one is opened,
+/// before any read, write, lock, or cleanup of it.
+fn check_owner(metadata: &std::fs::Metadata, expected_uid: Uid) -> Result<(), JarStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != expected_uid {
+            return Err(JarStoreError::UnsafePath);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (metadata, expected_uid);
+    Ok(())
+}
+
+fn validate_existing_dir(dir: &Path, expected_uid: Uid) -> Result<(), JarStoreError> {
     let metadata = std::fs::symlink_metadata(dir).map_err(|_| JarStoreError::UnsafePath)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(JarStoreError::UnsafePath);
     }
-    // Tighten-or-refuse: refuse, never silently chmod a foreign
-    // directory.
+    // Tighten-or-refuse: refuse, never silently chmod or chown a
+    // foreign directory.
+    check_owner(&metadata, expected_uid)?;
     #[cfg(unix)]
-    if mode_of(&metadata) != 0o700 {
-        return Err(JarStoreError::UnsafePath);
+    {
+        if mode_of(&metadata) != 0o700 {
+            return Err(JarStoreError::UnsafePath);
+        }
+        // Re-validate the opened object itself (O_NOFOLLOW +
+        // O_DIRECTORY), so the owner/mode decision binds to the
+        // directory we are about to use, not only to the path.
+        use std::os::unix::fs::OpenOptionsExt;
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|_| JarStoreError::UnsafePath)?;
+        let opened = opened.metadata().map_err(|_| JarStoreError::UnsafePath)?;
+        if !opened.is_dir() || mode_of(&opened) != 0o700 {
+            return Err(JarStoreError::UnsafePath);
+        }
+        check_owner(&opened, expected_uid)?;
     }
     Ok(())
 }
 
-fn ensure_dir(dir: &Path) -> Result<(), JarStoreError> {
+fn ensure_dir(dir: &Path, expected_uid: Uid) -> Result<(), JarStoreError> {
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => return validate_existing_dir(dir),
+        Ok(_) => return validate_existing_dir(dir, expected_uid),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(JarStoreError::UnsafePath),
     }
@@ -776,11 +843,13 @@ fn ensure_dir(dir: &Path) -> Result<(), JarStoreError> {
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
                     .map_err(|_| JarStoreError::WriteFailed)?;
             }
-            validate_existing_dir(dir)
+            validate_existing_dir(dir, expected_uid)
         }
         // Lost a creation race: validate as a foreign directory,
         // never chmod it.
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => validate_existing_dir(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_existing_dir(dir, expected_uid)
+        }
         Err(_) => Err(JarStoreError::WriteFailed),
     }
 }
@@ -797,9 +866,14 @@ fn sync_dir(dir: &Path) -> Result<(), JarStoreError> {
     Ok(())
 }
 
+/// Directory-sync boundary, injectable on the store so tests can
+/// fault-inject exactly at the post-rename sync. Production is
+/// always `sync_dir`.
+type DirSyncFn = fn(&Path) -> Result<(), JarStoreError>;
+
 /// Open (creating if needed) the profile lock file and take the
 /// exclusive non-blocking `flock` for the store lifetime.
-fn acquire_lock(dir: &Path) -> Result<File, JarStoreError> {
+fn acquire_lock(dir: &Path, expected_uid: Uid) -> Result<File, JarStoreError> {
     let path = dir.join(LOCK_FILE_NAME);
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
@@ -829,6 +903,9 @@ fn acquire_lock(dir: &Path) -> Result<File, JarStoreError> {
     if !metadata.is_file() {
         return Err(JarStoreError::UnsafePath);
     }
+    // Owner of the opened lock object, before chmod or flock: a
+    // foreign-owned lock file is never locked or written.
+    check_owner(&metadata, expected_uid)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -857,7 +934,7 @@ fn acquire_lock(dir: &Path) -> Result<File, JarStoreError> {
 /// Read a jar file safely. `Ok(None)` = absent. Symlink,
 /// non-regular, or wrong-mode files refuse; oversized files are
 /// rejected from metadata before reading and again after.
-fn read_jar_file(path: &Path) -> Result<Option<Vec<u8>>, JarStoreError> {
+fn read_jar_file(path: &Path, expected_uid: Uid) -> Result<Option<Vec<u8>>, JarStoreError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -866,6 +943,7 @@ fn read_jar_file(path: &Path) -> Result<Option<Vec<u8>>, JarStoreError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(JarStoreError::UnsafePath);
     }
+    check_owner(&metadata, expected_uid)?;
     #[cfg(unix)]
     if mode_of(&metadata) != 0o600 {
         return Err(JarStoreError::UnsafePath);
@@ -885,9 +963,19 @@ fn read_jar_file(path: &Path) -> Result<Option<Vec<u8>>, JarStoreError> {
     if !opened.is_file() || opened.len() > MAX_FILE_BYTES {
         return Err(JarStoreError::MalformedJar);
     }
+    // Owner/mode of the opened object, before reading any byte;
+    // dev+ino must match the path check, so a swap between the
+    // two cannot substitute a different file.
+    check_owner(&opened, expected_uid)?;
     #[cfg(unix)]
-    if mode_of(&opened) != 0o600 {
-        return Err(JarStoreError::UnsafePath);
+    {
+        use std::os::unix::fs::MetadataExt;
+        if mode_of(&opened) != 0o600
+            || opened.dev() != metadata.dev()
+            || opened.ino() != metadata.ino()
+        {
+            return Err(JarStoreError::UnsafePath);
+        }
     }
     let mut bytes = Vec::with_capacity(opened.len() as usize);
     file.take(MAX_FILE_BYTES + 1)
@@ -907,7 +995,22 @@ fn file_exists(path: &Path) -> bool {
 /// write all, fsync file, rename over target, fsync directory.
 /// Plaintext is never written to any temp file; callers pass
 /// ciphertext or tombstone bytes only.
-fn atomic_write(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), JarStoreError> {
+///
+/// Failure phase is part of the contract: anything before the
+/// rename is `WriteFailed` (destination unchanged, temp
+/// removed); a directory-sync failure after the rename is
+/// `DurabilityUncertain` (destination already replaced in the
+/// live filesystem, only crash durability in doubt). Callers
+/// reconcile cached state on the latter, never on the former.
+fn atomic_write(
+    dir: &Path,
+    final_name: &str,
+    bytes: &[u8],
+    expected_uid: Uid,
+    sync: DirSyncFn,
+) -> Result<(), JarStoreError> {
+    // Owner/mode of the directory before creating anything in it.
+    validate_existing_dir(dir, expected_uid)?;
     let stem = final_name
         .strip_suffix(".jar")
         .or_else(|| final_name.strip_suffix(".revoked"))
@@ -928,6 +1031,21 @@ fn atomic_write(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), JarSto
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Err(JarStoreError::WriteFailed),
         };
+        // Owner of the opened temp object before writing to it.
+        // (We created it O_EXCL, so a mismatch means the expected
+        // UID is not ours; refuse rather than write.)
+        let temp_metadata = match file.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(JarStoreError::WriteFailed);
+            }
+        };
+        if let Err(err) = check_owner(&temp_metadata, expected_uid) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        let mut renamed = false;
         let write_result = (|| -> Result<(), JarStoreError> {
             #[cfg(unix)]
             {
@@ -941,15 +1059,21 @@ fn atomic_write(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), JarSto
             drop(file);
             std::fs::rename(&temp_path, dir.join(final_name))
                 .map_err(|_| JarStoreError::WriteFailed)?;
-            sync_dir(dir)
+            renamed = true;
+            // Post-rename: the destination has changed. A sync
+            // failure here must not be reported as if the old
+            // file were still in place.
+            sync(dir).map_err(|_| JarStoreError::DurabilityUncertain)
         })();
         match write_result {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
+                if !renamed {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
                 last_err = err;
                 // Only temp-name collisions retry; other failures
-                // preserve the last valid file and report.
+                // report with their phase (see above).
                 return Err(last_err);
             }
         }
@@ -957,9 +1081,30 @@ fn atomic_write(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), JarSto
     Err(last_err)
 }
 
-fn delete_file(dir: &Path, name: &str) -> Result<(), JarStoreError> {
-    match std::fs::remove_file(dir.join(name)) {
-        Ok(()) => sync_dir(dir),
+fn delete_file(
+    dir: &Path,
+    name: &str,
+    expected_uid: Uid,
+    sync: DirSyncFn,
+) -> Result<(), JarStoreError> {
+    let path = dir.join(name);
+    // Owner/type of the unlink target before cleanup: a foreign
+    // or non-regular object is never deleted by us. An owned
+    // symlink may be unlinked (unlink never follows it).
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_file() && !metadata.file_type().is_symlink() {
+                return Err(JarStoreError::UnsafePath);
+            }
+            check_owner(&metadata, expected_uid)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(JarStoreError::UnsafePath),
+    }
+    match std::fs::remove_file(&path) {
+        // Unlink already visible; sync failure is the same
+        // post-change durability uncertainty as after a rename.
+        Ok(()) => sync(dir).map_err(|_| JarStoreError::DurabilityUncertain),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(JarStoreError::WriteFailed),
     }
@@ -973,24 +1118,44 @@ struct DirEvidence {
 /// Sweep stray temps and orphan ciphertext left by interrupted
 /// revocation (tombstone present, jar still present), then report
 /// what evidence remains. Runs under the profile lock.
-fn sweep_and_scan(dir: &Path) -> Result<DirEvidence, JarStoreError> {
+fn sweep_and_scan(dir: &Path, expected_uid: Uid) -> Result<DirEvidence, JarStoreError> {
+    // Directory owner/mode before scanning or cleaning anything.
+    validate_existing_dir(dir, expected_uid)?;
     let entries = std::fs::read_dir(dir).map_err(|_| JarStoreError::UnsafePath)?;
     let mut jars: HashSet<String> = HashSet::new();
     let mut tombstones: HashSet<String> = HashSet::new();
+    let mut temps: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|_| JarStoreError::UnsafePath)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_temp_file_name(&name) {
-            let _ = std::fs::remove_file(entry.path());
+            temps.push(entry.path());
         } else if is_id_file_name(&name, ".jar") {
             jars.insert(name.trim_end_matches(".jar").to_string());
         } else if is_id_file_name(&name, ".revoked") {
             tombstones.insert(name.trim_end_matches(".revoked").to_string());
         }
     }
+    // Validate every cleanup candidate (stray temps and orphan
+    // ciphertext next to a tombstone) before deleting any of
+    // them: a foreign-owned or non-regular candidate refuses
+    // the whole sweep with nothing removed. (An owned symlink
+    // may be unlinked; unlink never follows it.)
+    let orphans: Vec<PathBuf> = jars
+        .intersection(&tombstones)
+        .map(|stem| dir.join(format!("{stem}.jar")))
+        .collect();
+    for candidate in temps.iter().chain(orphans.iter()) {
+        let metadata =
+            std::fs::symlink_metadata(candidate).map_err(|_| JarStoreError::UnsafePath)?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Err(JarStoreError::UnsafePath);
+        }
+        check_owner(&metadata, expected_uid)?;
+    }
     let mut swept = false;
-    for stem in jars.intersection(&tombstones) {
-        if std::fs::remove_file(dir.join(format!("{stem}.jar"))).is_ok() {
+    for candidate in temps.iter().chain(orphans.iter()) {
+        if std::fs::remove_file(candidate).is_ok() {
             swept = true;
         }
     }
@@ -1021,6 +1186,11 @@ pub struct EncryptedJarStore<B: KeyringBackend> {
     profile: ProfileId,
     backend: B,
     mode: StoreMode,
+    /// Expected owner (effective UID) enforced on the directory,
+    /// lock, jar, temp, and cleanup targets.
+    expected_uid: Uid,
+    /// Directory-sync boundary (production: `sync_dir`).
+    dir_sync: DirSyncFn,
     _lock: File,
     revoked: HashSet<DurablePartitionId>,
     states: HashMap<DurablePartitionId, PartitionState>,
@@ -1052,9 +1222,21 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
     ///   With no jar present: explicit ephemeral.
     /// - Backend error or malformed KEK: refuse.
     pub fn open(dir: &Path, profile: ProfileId, backend: B) -> Result<Self, JarStoreError> {
-        ensure_dir(dir)?;
-        let lock = acquire_lock(dir)?;
-        let evidence = sweep_and_scan(dir)?;
+        Self::open_with_expected_uid(dir, profile, backend, effective_uid())
+    }
+
+    /// `open` with an injectable expected owner UID, so
+    /// ownership-mismatch refusal is testable without a second
+    /// user. Production always passes the effective UID.
+    fn open_with_expected_uid(
+        dir: &Path,
+        profile: ProfileId,
+        backend: B,
+        expected_uid: Uid,
+    ) -> Result<Self, JarStoreError> {
+        ensure_dir(dir, expected_uid)?;
+        let lock = acquire_lock(dir, expected_uid)?;
+        let evidence = sweep_and_scan(dir, expected_uid)?;
         let account = profile.to_hex();
         let mode = match backend.get_secret(KEK_SERVICE, &account) {
             Ok(Some(kek)) => {
@@ -1089,6 +1271,8 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
             profile,
             backend,
             mode,
+            expected_uid,
+            dir_sync: sync_dir,
             _lock: lock,
             revoked: HashSet::new(),
             states: HashMap::new(),
@@ -1138,11 +1322,12 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         &mut self,
         partition: DurablePartitionId,
     ) -> Result<Option<CookieJar>, JarStoreError> {
+        validate_existing_dir(&self.dir, self.expected_uid)?;
         if self.is_revoked(partition) {
             return Err(JarStoreError::Revoked);
         }
         let path = self.dir.join(jar_file_name(partition));
-        let Some(bytes) = read_jar_file(&path)? else {
+        let Some(bytes) = read_jar_file(&path, self.expected_uid)? else {
             // Jar vanished (or never existed): forget any stale
             // state so a later save cannot resurrect it under the
             // old DEK/generation.
@@ -1170,12 +1355,17 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
     /// Persist a partition's jar, or report an ephemeral no-op.
     /// Ephemeral mode refuses if a jar file exists; persistent
     /// mode refuses to overwrite a jar this store did not load or
-    /// create. Write failure preserves the last valid file.
+    /// create. A pre-rename write failure preserves the last
+    /// valid file and the cached generation; a post-rename
+    /// directory-sync failure is `DurabilityUncertain` and the
+    /// cached state is reconciled to the landed generation
+    /// before it is reported, so retrying is safe.
     pub fn save(
         &mut self,
         partition: DurablePartitionId,
         jar: &CookieJar,
     ) -> Result<SaveOutcome, JarStoreError> {
+        validate_existing_dir(&self.dir, self.expected_uid)?;
         if self.is_revoked(partition) {
             return Err(JarStoreError::Revoked);
         }
@@ -1220,18 +1410,47 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         if self.is_revoked(partition) {
             return Err(JarStoreError::Revoked);
         }
-        atomic_write(&self.dir, &jar_file_name(partition), &blob)?;
-        self.states
-            .insert(partition, PartitionState { dek, generation });
-        self.loaded_or_created.insert(partition);
-        Ok(SaveOutcome::Persisted)
+        match atomic_write(
+            &self.dir,
+            &jar_file_name(partition),
+            &blob,
+            self.expected_uid,
+            self.dir_sync,
+        ) {
+            Ok(()) => {
+                self.states
+                    .insert(partition, PartitionState { dek, generation });
+                self.loaded_or_created.insert(partition);
+                Ok(SaveOutcome::Persisted)
+            }
+            Err(JarStoreError::DurabilityUncertain) => {
+                // The rename landed: the destination already holds
+                // this generation in the live filesystem, only its
+                // crash durability is in doubt. Reconcile the
+                // cached state to the landed file before reporting,
+                // so a retry writes generation+1 (and its directory
+                // sync also covers this rename) instead of reusing
+                // the landed generation or refusing as not-loaded.
+                // If a crash reverts the file, the next load
+                // reconciles from disk as usual.
+                self.states
+                    .insert(partition, PartitionState { dek, generation });
+                self.loaded_or_created.insert(partition);
+                Err(JarStoreError::DurabilityUncertain)
+            }
+            // Pre-rename failure: destination unchanged, cached
+            // previous generation retained for the retry.
+            Err(err) => Err(err),
+        }
     }
 
     /// Crash-safe revocation (ADR-0105 B4): in-memory invalidation
     /// first, then a durable tombstone (temp + fsync + rename +
     /// directory fsync), then jar deletion. Success is reported
-    /// only after the tombstone is durable; jar-deletion failure
-    /// leaves orphan ciphertext that load still refuses via the
+    /// only after the tombstone is durable; if the tombstone
+    /// rename landed but its directory sync failed, the jar is
+    /// still deleted and `DurabilityUncertain` is reported.
+    /// Jar-deletion failure leaves orphan ciphertext that load still refuses via the
     /// tombstone and that a later open/revoke sweeps. Needs no
     /// keyring access, so logout works with the keyring down.
     pub fn revoke(&mut self, partition: DurablePartitionId) -> Result<(), JarStoreError> {
@@ -1247,10 +1466,30 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         tombstone.extend_from_slice(&self.profile.0);
         tombstone.extend_from_slice(&partition.0);
         tombstone.extend_from_slice(&generation.to_le_bytes());
-        atomic_write(&self.dir, &tombstone_file_name(partition), &tombstone)?;
-        // 3. Delete the jar (the only wrapped-DEK copy).
-        let _ = delete_file(&self.dir, &jar_file_name(partition));
-        Ok(())
+        let tombstone_result = atomic_write(
+            &self.dir,
+            &tombstone_file_name(partition),
+            &tombstone,
+            self.expected_uid,
+            self.dir_sync,
+        );
+        // 3. Delete the jar (the only wrapped-DEK copy) whenever
+        // the tombstone rename landed, including when only its
+        // directory sync failed: in-memory state is already
+        // revoked and the tombstone is visible, so proceeding is
+        // the consistent state; the uncertainty is still reported.
+        if matches!(
+            tombstone_result,
+            Ok(()) | Err(JarStoreError::DurabilityUncertain)
+        ) {
+            let _ = delete_file(
+                &self.dir,
+                &jar_file_name(partition),
+                self.expected_uid,
+                self.dir_sync,
+            );
+        }
+        tombstone_result
     }
 
     fn next_tombstone_generation(&self, partition: DurablePartitionId) -> u64 {
@@ -1260,7 +1499,9 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         // Best effort from the (unauthenticated) header: the
         // generation in a tombstone is informational; load
         // refusal never depends on it.
-        if let Ok(Some(bytes)) = read_jar_file(&self.dir.join(jar_file_name(partition))) {
+        if let Ok(Some(bytes)) =
+            read_jar_file(&self.dir.join(jar_file_name(partition)), self.expected_uid)
+        {
             if let Ok(header) = parse_header(&bytes, self.profile, partition) {
                 return header.generation.saturating_add(1).max(1);
             }
@@ -1272,7 +1513,7 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
     /// jar or tombstone remains: the KEK is deleted last, after
     /// all ciphertext is gone, or it would orphan data.
     pub fn delete_profile_key(&mut self) -> Result<(), JarStoreError> {
-        let evidence = sweep_and_scan(&self.dir)?;
+        let evidence = sweep_and_scan(&self.dir, self.expected_uid)?;
         if evidence.has_jar || evidence.has_tombstone {
             return Err(JarStoreError::ProfileNotEmpty);
         }
@@ -1290,10 +1531,19 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         profile: ProfileId,
         partition: DurablePartitionId,
     ) -> Result<(), JarStoreError> {
-        ensure_dir(dir)?;
-        let _lock = acquire_lock(dir)?;
-        let _ = sweep_and_scan(dir)?;
-        let generation = match read_jar_file(&dir.join(jar_file_name(partition))) {
+        Self::revoke_offline_with_expected_uid(dir, profile, partition, effective_uid())
+    }
+
+    fn revoke_offline_with_expected_uid(
+        dir: &Path,
+        profile: ProfileId,
+        partition: DurablePartitionId,
+        expected_uid: Uid,
+    ) -> Result<(), JarStoreError> {
+        ensure_dir(dir, expected_uid)?;
+        let _lock = acquire_lock(dir, expected_uid)?;
+        let _ = sweep_and_scan(dir, expected_uid)?;
+        let generation = match read_jar_file(&dir.join(jar_file_name(partition)), expected_uid) {
             Ok(Some(bytes)) => parse_header(&bytes, profile, partition)
                 .map(|header| header.generation.saturating_add(1).max(1))
                 .unwrap_or(1),
@@ -1303,9 +1553,20 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
         tombstone.extend_from_slice(&profile.0);
         tombstone.extend_from_slice(&partition.0);
         tombstone.extend_from_slice(&generation.to_le_bytes());
-        atomic_write(dir, &tombstone_file_name(partition), &tombstone)?;
-        let _ = delete_file(dir, &jar_file_name(partition));
-        Ok(())
+        let tombstone_result = atomic_write(
+            dir,
+            &tombstone_file_name(partition),
+            &tombstone,
+            expected_uid,
+            sync_dir,
+        );
+        if matches!(
+            tombstone_result,
+            Ok(()) | Err(JarStoreError::DurabilityUncertain)
+        ) {
+            let _ = delete_file(dir, &jar_file_name(partition), expected_uid, sync_dir);
+        }
+        tombstone_result
     }
 }
 
@@ -2190,6 +2451,232 @@ mod tests {
                 JarStoreError::UnsafePath
             );
         }
+    }
+
+    thread_local! {
+        /// Arms the next injected directory sync to fail once.
+        static FAIL_NEXT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn fail_next_dir_sync(_dir: &Path) -> Result<(), JarStoreError> {
+        FAIL_NEXT_DIR_SYNC.with(|flag| {
+            if flag.replace(false) {
+                Err(JarStoreError::WriteFailed)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn arm_dir_sync_failure() {
+        FAIL_NEXT_DIR_SYNC.with(|flag| flag.set(true));
+    }
+
+    #[test]
+    fn atomic_write_distinguishes_pre_and_post_rename_failure() {
+        let dir = TestDir::new();
+        ensure_dir(dir.path(), effective_uid()).unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let final_name = jar_file_name(partition);
+        // Pre-rename failure: rename onto an existing directory
+        // fails, destination untouched, temp removed.
+        std::fs::create_dir(dir.path().join(&final_name)).unwrap();
+        assert_eq!(
+            atomic_write(
+                dir.path(),
+                &final_name,
+                b"ciphertext",
+                effective_uid(),
+                sync_dir
+            )
+            .unwrap_err(),
+            JarStoreError::WriteFailed
+        );
+        assert!(dir.path().join(&final_name).is_dir(), "destination intact");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "temp removed after pre-rename failure"
+        );
+        std::fs::remove_dir(dir.path().join(&final_name)).unwrap();
+        // Post-rename failure: directory sync fails after the
+        // rename landed; the new bytes are already the
+        // destination and the error says so.
+        fn always_fail_sync(_dir: &Path) -> Result<(), JarStoreError> {
+            Err(JarStoreError::WriteFailed)
+        }
+        assert_eq!(
+            atomic_write(
+                dir.path(),
+                &final_name,
+                b"ciphertext",
+                effective_uid(),
+                always_fail_sync
+            )
+            .unwrap_err(),
+            JarStoreError::DurabilityUncertain
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&final_name)).unwrap(),
+            b"ciphertext",
+            "destination already replaced"
+        );
+    }
+
+    #[test]
+    fn post_rename_sync_failure_reconciles_cached_state() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let generation_of = |bytes: &[u8]| u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        store.dir_sync = fail_next_dir_sync;
+        store.save(partition, &jar_with("one")).unwrap();
+        assert_eq!(generation_of(&std::fs::read(&jar_path).unwrap()), 1);
+        // Fault-inject exactly at the post-rename directory sync.
+        arm_dir_sync_failure();
+        assert_eq!(
+            store.save(partition, &jar_with("two")).unwrap_err(),
+            JarStoreError::DurabilityUncertain
+        );
+        // The destination already holds generation 2...
+        assert_eq!(generation_of(&std::fs::read(&jar_path).unwrap()), 2);
+        // ...and the cached state was reconciled to it: a retry
+        // without reloading writes generation 3, never reusing
+        // the landed generation 2.
+        assert_eq!(
+            store.save(partition, &jar_with("three")).unwrap(),
+            SaveOutcome::Persisted
+        );
+        assert_eq!(generation_of(&std::fs::read(&jar_path).unwrap()), 3);
+        let mut loaded = store.load(partition).unwrap().expect("jar");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=three"));
+        // First save landing uncertainly: retry must not refuse
+        // as not-loaded nor restart at generation 1 over the
+        // landed file.
+        let fresh = DurablePartitionId::mint().unwrap();
+        let fresh_path = dir.path().join(jar_file_name(fresh));
+        arm_dir_sync_failure();
+        assert_eq!(
+            store.save(fresh, &jar_with("fresh-one")).unwrap_err(),
+            JarStoreError::DurabilityUncertain
+        );
+        assert_eq!(generation_of(&std::fs::read(&fresh_path).unwrap()), 1);
+        assert_eq!(
+            store.save(fresh, &jar_with("fresh-two")).unwrap(),
+            SaveOutcome::Persisted
+        );
+        assert_eq!(generation_of(&std::fs::read(&fresh_path).unwrap()), 2);
+        // Revocation whose tombstone sync fails: uncertainty is
+        // reported, but the jar is still deleted and the
+        // partition stays revoked in memory.
+        let doomed = DurablePartitionId::mint().unwrap();
+        store.save(doomed, &jar_with("doomed")).unwrap();
+        arm_dir_sync_failure();
+        assert_eq!(
+            store.revoke(doomed).unwrap_err(),
+            JarStoreError::DurabilityUncertain
+        );
+        assert!(!dir.path().join(jar_file_name(doomed)).exists());
+        assert!(dir.path().join(tombstone_file_name(doomed)).exists());
+        assert_eq!(
+            store.save(doomed, &jar_with("zombie")).unwrap_err(),
+            JarStoreError::Revoked
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_mismatch_refused_before_read_write_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let tombstone_path = dir.path().join(tombstone_file_name(partition));
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("owned")).unwrap();
+        }
+        let original = std::fs::read(&jar_path).unwrap();
+        // A stray temp that a correct open would sweep.
+        let temp_path = dir
+            .path()
+            .join(format!("{}.tmp-0123456789abcdef", partition.to_hex()));
+        std::fs::write(&temp_path, b"stray").unwrap();
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Injectable expected UID that is not the owner.
+        let wrong_uid = effective_uid().wrapping_add(1);
+        assert_ne!(wrong_uid, effective_uid());
+        // Open refuses before lock/sweep: nothing cleaned up,
+        // jar byte-identical.
+        assert_eq!(
+            EncryptedJarStore::open_with_expected_uid(dir.path(), profile, fake.clone(), wrong_uid)
+                .unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert!(temp_path.exists(), "no cleanup under wrong owner");
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        // Each opened object refuses individually: directory,
+        // lock file, jar file, offline revocation.
+        assert_eq!(
+            validate_existing_dir(dir.path(), wrong_uid).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(
+            acquire_lock(dir.path(), wrong_uid).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(
+            read_jar_file(&jar_path, wrong_uid).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(
+            EncryptedJarStore::<FakeBackend>::revoke_offline_with_expected_uid(
+                dir.path(),
+                profile,
+                partition,
+                wrong_uid
+            )
+            .unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        assert!(!tombstone_path.exists(), "no tombstone written");
+        // Correct owner: open sweeps the temp, load works.
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert!(!temp_path.exists(), "temp swept under correct owner");
+        // Mid-session mismatch: load/save refuse, jar untouched.
+        store.expected_uid = wrong_uid;
+        assert_eq!(
+            store.load(partition).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(
+            store.save(partition, &jar_with("clobber")).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        store.expected_uid = effective_uid();
+        let mut loaded = store.load(partition).unwrap().expect("jar");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=owned"));
+        // Revoke under mismatch: no tombstone, jar preserved, and
+        // in-memory revocation still fails closed afterwards.
+        store.expected_uid = wrong_uid;
+        assert_eq!(
+            store.revoke(partition).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        assert!(!tombstone_path.exists());
+        store.expected_uid = effective_uid();
+        assert_eq!(
+            store.save(partition, &jar_with("zombie")).unwrap_err(),
+            JarStoreError::Revoked
+        );
     }
 
     #[test]
