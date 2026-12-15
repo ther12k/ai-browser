@@ -1,6 +1,6 @@
 # Corpus benchmark (fictional fixtures only)
 
-Twenty fictional, offline fixtures lock the observe -> verify -> act ->
+Twenty-one fictional, offline fixtures lock the observe -> verify -> act ->
 verify loop through the real dispatch, policy, renderer, and verified
 frame path. No page here is copied from a real site; every page is
 labeled fictional, every script is inline, and the only absolute URLs
@@ -9,7 +9,7 @@ refuses the run if a fixture gains an external URL, a subresource
 reference, a credential/email/phone/card pattern, an oversized file,
 or a page without the fictional label.
 
-Fixtures: `login-form` (password typing refused), `login-post` (login-shaped POST: password typing refused, exact echo body excludes the credential field), `form-validation` (page-script validation: each invalid submit stays in-page with an exact status, readonly typing refused, only the fully valid form submits), `form-review` (confirm before review and after a post-review edit both stay in-page, re-review shows distinct updated values, final confirmation rejected once then approved), `search-results`
+Fixtures: `login-form` (password typing refused), `login-post` (login-shaped POST: password typing refused, exact echo body excludes the credential field), `form-validation` (page-script validation: each invalid submit stays in-page with an exact status, readonly typing refused, only the fully valid form submits), `form-review` (confirm before review and after a post-review edit both stay in-page, re-review shows distinct updated values, final confirmation rejected once then approved), `spa-handoff` (draft handed to a pushState route via history state, back restores the exact draft, forward re-renders the handoff, edited draft hands off distinct updated value, readonly typing refused), `search-results`
 (disabled control refused, form submit, local link), `confirm-dialog`
 (high-impact confirmation rejected, then explicitly approved),
 `scroll-list` (below-fold target absent, scroll container reveals it),
