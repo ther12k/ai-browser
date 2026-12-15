@@ -3,6 +3,7 @@ pub mod audit;
 pub mod corpus;
 pub mod dispatch;
 pub mod framing;
+pub mod identity;
 pub mod policy;
 pub mod provider;
 pub mod router;
