@@ -1479,14 +1479,12 @@ fn run_scenario(iteration: usize) {
     shell.bob.type_ok(now, 1, BOB_USER);
     shell.alice.submit_ok(now, 3);
     shell.bob.submit_ok(now, 3);
-    shell.core.assert_ledger(
-        vec![
-            anonymous("POST", "/login"),
-            valid("GET", "/dashboard", Who::Alice),
-            anonymous("POST", "/login"),
-            valid("GET", "/dashboard", Who::Bob),
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        anonymous("POST", "/login"),
+        valid("GET", "/dashboard", Who::Alice),
+        anonymous("POST", "/login"),
+        valid("GET", "/dashboard", Who::Bob),
+    ]);
     {
         // Exactly two confirmations, operation-bound,
         // with exact destinations and no secrets.
@@ -1742,12 +1740,10 @@ fn run_scenario(iteration: usize) {
     );
     assert_denied(&shell.alice.call(now, "page.navigate", replay_args));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    shell.core.assert_ledger(
-        vec![
-            valid("GET", "/dashboard", Who::Alice),
-            valid("GET", "/dashboard", Who::Bob),
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        valid("GET", "/dashboard", Who::Alice),
+        valid("GET", "/dashboard", Who::Bob),
+    ]);
     assert_eq!(
         owner_save(&shell.core.worker.sender(), Who::Alice),
         Ok(SaveOutcome::Persisted)
@@ -1796,12 +1792,10 @@ fn run_scenario(iteration: usize) {
     let now = shell.core.now();
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    shell.core.assert_ledger(
-        vec![
-            valid("GET", "/dashboard", Who::Alice),
-            valid("GET", "/dashboard", Who::Bob),
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        valid("GET", "/dashboard", Who::Alice),
+        valid("GET", "/dashboard", Who::Bob),
+    ]);
     for who in [Who::Alice, Who::Bob] {
         let view = shell.agent(who).observe_ok(now);
         assert!(view.text.contains(who.marker()), "{}", view.text);
@@ -1879,12 +1873,10 @@ fn run_scenario(iteration: usize) {
     }
     shell.core.confirmer.lock().expect("confirmer lock").approve = true;
     shell.alice.submit_ok(now, 4);
-    shell.core.assert_ledger(
-        vec![
-            valid("POST", "/logout", Who::Alice),
-            anonymous("GET", "/login")
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        valid("POST", "/logout", Who::Alice),
+        anonymous("GET", "/login"),
+    ]);
     let view = shell.alice.observe_ok(now);
     assert_eq!(view.url, format!("{base}/login"));
     assert!(!view.text.contains(ALICE_MARKER));
@@ -1898,9 +1890,10 @@ fn run_scenario(iteration: usize) {
     assert!(view.text.contains(BOB_MARKER), "{}", view.text);
     // Alice is anonymous now; Bob's login is intact.
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
-    shell.core.assert_ledger(
-        vec![anonymous("GET", "/dashboard"), anonymous("GET", "/login")]
-    );
+    shell.core.assert_ledger(vec![
+        anonymous("GET", "/dashboard"),
+        anonymous("GET", "/login"),
+    ]);
     assert_eq!(
         owner_save(&shell.core.worker.sender(), Who::Alice),
         Ok(SaveOutcome::Persisted)
@@ -1915,13 +1908,11 @@ fn run_scenario(iteration: usize) {
     let now = shell.core.now();
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    shell.core.assert_ledger(
-        vec![
-            anonymous("GET", "/dashboard"),
-            anonymous("GET", "/login"),
-            valid("GET", "/dashboard", Who::Bob),
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        anonymous("GET", "/dashboard"),
+        anonymous("GET", "/login"),
+        valid("GET", "/dashboard", Who::Bob),
+    ]);
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_MARKER), "{}", view.text);
 
@@ -1930,12 +1921,10 @@ fn run_scenario(iteration: usize) {
     // durable jar tombstone. Bob stays fully intact.
     shell.alice.type_ok(now, 1, ALICE_USER);
     shell.alice.submit_ok(now, 3);
-    shell.core.assert_ledger(
-        vec![
-            anonymous("POST", "/login"),
-            valid("GET", "/dashboard", Who::Alice),
-        ]
-    );
+    shell.core.assert_ledger(vec![
+        anonymous("POST", "/login"),
+        valid("GET", "/dashboard", Who::Alice),
+    ]);
     shell.bob.navigate_ok(now, &format!("{base}/whoami"));
     shell
         .core
@@ -1953,9 +1942,9 @@ fn run_scenario(iteration: usize) {
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_USER), "{}", view.text);
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    shell.core.assert_ledger(
-        vec![valid("GET", "/dashboard", Who::Bob)]
-    );
+    shell
+        .core
+        .assert_ledger(vec![valid("GET", "/dashboard", Who::Bob)]);
     assert_eq!(shell.core.perform_attempt_len() - attempt_from, 1);
     assert_eq!(shell.alice.server.disconnect(), 1);
     {
@@ -1989,9 +1978,9 @@ fn run_scenario(iteration: usize) {
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_MARKER), "{}", view.text);
-    shell.core.assert_ledger(
-        vec![valid("GET", "/dashboard", Who::Bob)]
-    );
+    shell
+        .core
+        .assert_ledger(vec![valid("GET", "/dashboard", Who::Bob)]);
     assert_eq!(
         shell
             .core
