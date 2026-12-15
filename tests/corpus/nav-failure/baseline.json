@@ -1,0 +1,17 @@
+{
+  "actions": 0,
+  "epoch_end": 0,
+  "epoch_start": 0,
+  "expected_boxes": [],
+  "final_frame_verified": false,
+  "fixture": "nav-failure",
+  "frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "initial_frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "initial_to_final_png_change_percent": 0.0,
+  "layout_box_accuracy_percent": 0.0,
+  "layout_box_max_delta_px": 0.0,
+  "redactions": 0,
+  "steps_passed": 11,
+  "steps_total": 11,
+  "taint_flags": []
+}

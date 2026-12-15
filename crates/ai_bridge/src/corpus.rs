@@ -62,7 +62,7 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 21 (ADR-0114; ADR-0111
+/// committed corpus holds 22 (ADR-0115; ADR-0111
 /// raised the cap 17 -> 24 deliberately for the C1
 /// workflow slices);
 /// the runner allows headroom for the remaining C1

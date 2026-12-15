@@ -192,6 +192,14 @@ const CASES: &[Case] = &[
         ok_actions: 11,
         refusals: &[(PolicyDenied, 1)],
     },
+    Case {
+        id: "WF-17",
+        fixture: "nav-failure",
+        category: Category::Navigation,
+        steps_total: 11,
+        ok_actions: 2,
+        refusals: &[(NavigationFailed, 2)],
+    },
 ];
 
 /// Failure classification for every expected outcome.
@@ -526,8 +534,8 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
         "committed corpus must be sanitizer-clean: {violations:?}"
     );
 
-    // The committed fixture count is exact (21 since
-    // ADR-0114; ADR-0111 raised the runner cap
+    // The committed fixture count is exact (22 since
+    // ADR-0115; ADR-0111 raised the runner cap
     // 17 -> 24): adding a
     // fixture is a deliberate manifest + baseline
     // decision, never a silent drop-in, and the cap
@@ -541,7 +549,7 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
     fixtures.sort();
     assert_eq!(
         fixtures.len(),
-        21,
+        22,
         "fixture set changed {fixtures:?}; review cap, manifest, and baselines together"
     );
     assert_eq!(MAX_CORPUS_FIXTURES, 24, "runner cap changed; ADR first");
