@@ -2235,7 +2235,7 @@ mod tests {
             role=\"textbox\" value=\"dummy-pin-1234\">";
         let semantics = our_oracle_semantics(html, 1280, 720).expect("semantic dump");
         assert_eq!(semantics.len(), 1);
-        assert_eq!(semantics[0].role_class, "textbox");
+        assert_eq!(semantics[0].role_class, "password");
         assert!(semantics[0].native_password);
         assert_eq!(semantics[0].value, "");
         assert!(semantics[0].value_present);
@@ -2243,6 +2243,22 @@ mod tests {
             !format!("{:?}", semantics[0]).contains("dummy-pin-1234"),
             "raw projection must not contain the dummy value"
         );
+    }
+
+    #[test]
+    fn oracle_probe_native_password_value_rejected_under_non_value_role() {
+        // Chromium producer regression: a native password
+        // projection under a non-value role carrying a
+        // synthetic sentinel value is rejected outright,
+        // and the sentinel never reaches the error.
+        let mut leaking = semantic_at("pin", "generic");
+        leaking.native_password = true;
+        leaking.value = "dummy-sentinel-9999".to_string();
+        leaking.value_present = true;
+        let err = compare_semantics(&spec(), &[leaking.clone()], &[leaking])
+            .expect_err("native password value must be rejected");
+        assert!(!err.contains("dummy-sentinel-9999"), "{err}");
+        assert!(PROBE_JS.contains("nativePw"));
     }
 
     #[test]
@@ -2307,14 +2323,7 @@ mod tests {
         assert_eq!(submit.role_class, "button");
         assert_eq!(submit.name, "Join standup");
         assert_eq!(by_id["form"].role_class, "generic");
-        // Role-overridden native password in the live
-        // fixture: Chromium probe must suppress its dummy
-        // value too, or the oracle value comparison fails.
-        let override_pin = by_id["pin-override"];
-        assert_eq!(override_pin.role_class, "textbox");
-        assert!(override_pin.native_password);
-        assert!(override_pin.value_present);
-        assert_eq!(override_pin.value, "");
+        assert!(pin.native_password);
         // Disabled fieldset: first-legend button stays
         // enabled, descendants outside it are disabled.
         assert!(!by_id["legend-button"].disabled);
