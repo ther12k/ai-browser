@@ -1,4 +1,5 @@
-//! Structural layout-box oracle vs Chromium (ADR-0071).
+//! Structural layout-box + semantic oracle vs Chromium
+//! (ADR-0071, ADR-0116).
 //!
 //! Golden baselines only prove we did not drift from
 //! ourselves. This oracle proves geometry against a real
@@ -7,6 +8,19 @@
 //! probe are matched by that id, and every side
 //! (`x`/`y`/`width`/`height`, border box, document space,
 //! scroll 0) must agree within [`ORACLE_THRESHOLD_PX`].
+//!
+//! The same probe also carries a semantic projection of
+//! each marked element (ADR-0116, Refs #154): normalized
+//! role class, accessible name, value, and
+//! checked/disabled/readonly/interactive state, compared
+//! exactly against our layout tree. Name is compared only
+//! for nameable role classes or `aria-label` elements
+//! (a generic element's name is prohibited in Chromium
+//! but is descendant text in our snapshot, so comparing
+//! it would gate on taxonomy, not behavior); password
+//! values are compared by presence only and never leave
+//! either engine. Network and security differential are
+//! not claimed here.
 //!
 //! Fail-closed rules, no silent fallback:
 //! - Chromium missing + `AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1`
@@ -38,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dom_css::Document;
-use ipc_proto::types::Rect;
+use ipc_proto::types::{Rect, SemanticRole};
 use layout::paint_order::sanitize_oracle_id;
 use layout::semantic_extractor::SemanticExtractor;
 use serde::{Deserialize, Serialize};
@@ -158,6 +172,42 @@ pub struct OracleBox {
     pub height: f32,
 }
 
+/// Semantic projection of one `data-oracle` element
+/// (ADR-0116). `role_class` is the normalized snapshot
+/// taxonomy both sides map into (`button`, `textbox`,
+/// `password`, `heading2`, `generic`, ...); it is a
+/// classification comparison, not a verbatim Chromium
+/// accessibility-tree dump. `value` is exact only for
+/// textbox/textarea/select; for password it is always
+/// empty and `value_present` carries the only compared
+/// fact, so a credential value never enters the probe
+/// JSON, the scorecard, or a CI log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OracleSemantic {
+    pub oracle_id: String,
+    pub role_class: String,
+    pub name: String,
+    pub has_aria_label: bool,
+    pub has_aria_labelledby: bool,
+    pub value: String,
+    pub value_present: bool,
+    pub checked: Option<bool>,
+    pub disabled: bool,
+    pub readonly: bool,
+    pub interactive: bool,
+}
+
+/// One exact semantic disagreement. Enum/bool fields
+/// carry both values; name/value fields carry only
+/// length + FNV-1a hash, never raw page text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SemanticMismatch {
+    pub oracle_id: String,
+    pub field: String,
+    pub ours: String,
+    pub chromium: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorstDelta {
     pub oracle_id: String,
@@ -194,6 +244,12 @@ pub struct FixtureScorecard {
     pub mean_per_side_delta_px: Option<f32>,
     pub worst: Option<WorstDelta>,
     pub excepted: Vec<ExceptedElement>,
+    /// Semantic differential (ADR-0116): marked elements
+    /// compared and exact mismatches found. A non-zero
+    /// mismatch count fails the fixture verdict.
+    pub semantic_elements: usize,
+    pub semantic_mismatch_count: usize,
+    pub semantic_mismatches: Vec<SemanticMismatch>,
     pub pixel_screenshot_bytes: Option<usize>,
     pub pixel_nonblank: Option<bool>,
     /// Pinned @font-face verified loaded in Chromium
@@ -217,6 +273,7 @@ pub struct OracleSummary {
     /// not a pooled per-side mean over all elements.
     pub mean_of_fixture_mean_per_side_delta_px: Option<f32>,
     pub excepted_count: usize,
+    pub semantic_mismatch_count: usize,
     pub verdict: String,
     pub fixtures: Vec<FixtureScorecard>,
 }
@@ -317,6 +374,285 @@ pub fn our_oracle_boxes(
     Ok(boxes)
 }
 
+fn normalize_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Our snapshot role mapped into the normalized class
+/// taxonomy the Chromium probe maps tag/type/role into.
+/// `Text`/`GenericInteractive`/`Document`/no role are
+/// `generic`: Chromium gives those elements no nameable
+/// role either, and the differential gates on behavior
+/// classes, not on our internal text-node taxonomy.
+fn role_class(role: Option<SemanticRole>) -> String {
+    match role {
+        Some(SemanticRole::Button) => "button".to_string(),
+        Some(SemanticRole::Link) => "link".to_string(),
+        Some(SemanticRole::TextInput { is_password: true }) => "password".to_string(),
+        Some(SemanticRole::TextInput { is_password: false }) => "textbox".to_string(),
+        Some(SemanticRole::TextArea) => "textarea".to_string(),
+        Some(SemanticRole::Checkbox) => "checkbox".to_string(),
+        Some(SemanticRole::Radio) => "radio".to_string(),
+        Some(SemanticRole::Select) => "select".to_string(),
+        Some(SemanticRole::Heading { level }) => format!("heading{level}"),
+        Some(SemanticRole::Navigation) => "navigation".to_string(),
+        Some(SemanticRole::Dialog) => "dialog".to_string(),
+        Some(SemanticRole::Image) => "image".to_string(),
+        Some(SemanticRole::Canvas) => "canvas".to_string(),
+        Some(
+            SemanticRole::Document
+            | SemanticRole::Text
+            | SemanticRole::GenericInteractive,
+        )
+        | None => "generic".to_string(),
+    }
+}
+
+/// Our semantic dump: the same layout tree the geometry
+/// dump reads, projected per `data-oracle` element.
+/// Password values are reduced to presence here, at the
+/// source, so the value itself cannot ride into a
+/// comparison, scorecard, or log.
+pub fn our_oracle_semantics(
+    html: &str,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Result<Vec<OracleSemantic>, String> {
+    let doc = Document::parse_simple_html("https://fixture.test/", html);
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport_width as f32,
+        height: viewport_height as f32,
+    };
+    let tree = SemanticExtractor::layout_document(&doc, viewport);
+    let mut marked: Vec<(usize, OracleSemantic)> = tree
+        .boxes
+        .iter()
+        .filter_map(|b| {
+            b.oracle_id.as_ref().map(|id| {
+                let class = role_class(b.role);
+                let raw_value = b.raw_value.clone().unwrap_or_default();
+                let (value, value_present) = match class.as_str() {
+                    "password" => (String::new(), !raw_value.is_empty()),
+                    "textbox" | "textarea" | "select" => {
+                        let present = !raw_value.is_empty();
+                        (raw_value, present)
+                    }
+                    _ => (String::new(), false),
+                };
+                (
+                    b.doc_order,
+                    OracleSemantic {
+                        oracle_id: id.clone(),
+                        role_class: class,
+                        name: normalize_ws(&b.raw_name),
+                        has_aria_label: b.dom_node_id.is_some_and(|id| {
+                            doc.get_attribute(id, "aria-label")
+                                .is_some_and(|v| !normalize_ws(&v).is_empty())
+                        }),
+                        has_aria_labelledby: b.dom_node_id.is_some_and(|id| {
+                            doc.get_attribute(id, "aria-labelledby")
+                                .is_some_and(|v| !normalize_ws(&v).is_empty())
+                        }),
+                        value,
+                        value_present,
+                        checked: b.checked,
+                        disabled: b.disabled,
+                        readonly: b.readonly,
+                        interactive: b.interactive,
+                    },
+                )
+            })
+        })
+        .collect();
+    marked.sort_by_key(|(doc_order, _)| *doc_order);
+    let semantics: Vec<OracleSemantic> = marked.into_iter().map(|(_, s)| s).collect();
+    if semantics.is_empty() {
+        return Err("fixture has no data-oracle elements in our semantic dump".to_string());
+    }
+    validate_semantics(&semantics, "ours")?;
+    Ok(semantics)
+}
+
+fn validate_semantics(semantics: &[OracleSemantic], side: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for s in semantics {
+        if sanitize_oracle_id(&s.oracle_id).as_deref() != Some(s.oracle_id.as_str()) {
+            return Err(format!(
+                "{side} oracle id {:?} is not a sanitized id",
+                s.oracle_id
+            ));
+        }
+        if !seen.insert(s.oracle_id.clone()) {
+            return Err(format!("{side} oracle id {:?} is duplicated", s.oracle_id));
+        }
+        if s.role_class.is_empty()
+            || !s
+                .role_class
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "{side} oracle element {:?} has an invalid role class",
+                s.oracle_id
+            ));
+        }
+        // A password value must never be present in a
+        // semantic projection, from either engine.
+        if s.role_class == "password" && !s.value.is_empty() {
+            return Err(format!(
+                "{side} oracle element {:?} carries a password value",
+                s.oracle_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Short non-reversible fingerprint for name/value
+/// mismatch diagnostics: length + FNV-1a hash, so a
+/// failing gate is debuggable without page text.
+fn text_fingerprint(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("len={} fnv1a={hash:016x}", raw.chars().count())
+}
+
+/// Exact semantic comparison for one fixture. Set
+/// mismatch is an error; field disagreement is a
+/// mismatch entry (the caller fails the verdict).
+/// Name is compared only for nameable classes or
+/// `aria-label` elements; value exactly for
+/// textbox/textarea/select and by presence for password.
+pub fn compare_semantics(
+    spec: &OracleFixture,
+    ours: &[OracleSemantic],
+    chromium: &[OracleSemantic],
+) -> Result<Vec<SemanticMismatch>, String> {
+    validate_semantics(ours, "ours")?;
+    validate_semantics(chromium, "chromium")?;
+    if ours.is_empty() {
+        return Err(format!(
+            "{}: no data-oracle elements to compare semantically",
+            spec.name
+        ));
+    }
+    let chromium_by_id: BTreeMap<&str, &OracleSemantic> =
+        chromium.iter().map(|s| (s.oracle_id.as_str(), s)).collect();
+    let our_ids: BTreeSet<&str> = ours.iter().map(|s| s.oracle_id.as_str()).collect();
+    for s in ours {
+        if !chromium_by_id.contains_key(s.oracle_id.as_str()) {
+            return Err(format!(
+                "{}: element {:?} missing from chromium semantic dump",
+                spec.name, s.oracle_id
+            ));
+        }
+    }
+    for s in chromium {
+        if !our_ids.contains(s.oracle_id.as_str()) {
+            return Err(format!(
+                "{}: element {:?} missing from our semantic dump",
+                spec.name, s.oracle_id
+            ));
+        }
+    }
+
+    let mut mismatches = Vec::new();
+    let mut push = |id: &str, field: &str, ours: String, chromium: String| {
+        mismatches.push(SemanticMismatch {
+            oracle_id: id.to_string(),
+            field: field.to_string(),
+            ours,
+            chromium,
+        });
+    };
+    for s in ours {
+        let c = chromium_by_id[s.oracle_id.as_str()];
+        if s.role_class != c.role_class {
+            push(
+                &s.oracle_id,
+                "role_class",
+                s.role_class.clone(),
+                c.role_class.clone(),
+            );
+        }
+        let nameable = s.role_class != "generic"
+            || c.role_class != "generic"
+            || s.has_aria_label
+            || c.has_aria_label
+            || s.has_aria_labelledby
+            || c.has_aria_labelledby;
+        if nameable && s.name != c.name {
+            push(
+                &s.oracle_id,
+                "name",
+                text_fingerprint(&s.name),
+                text_fingerprint(&c.name),
+            );
+        }
+        match s.role_class.as_str() {
+            "textbox" | "textarea" | "select" => {
+                if s.value != c.value {
+                    push(
+                        &s.oracle_id,
+                        "value",
+                        text_fingerprint(&s.value),
+                        text_fingerprint(&c.value),
+                    );
+                }
+            }
+            "password" => {
+                if s.value_present != c.value_present {
+                    push(
+                        &s.oracle_id,
+                        "value_present",
+                        s.value_present.to_string(),
+                        c.value_present.to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if s.checked != c.checked {
+            push(
+                &s.oracle_id,
+                "checked",
+                format!("{:?}", s.checked),
+                format!("{:?}", c.checked),
+            );
+        }
+        if s.disabled != c.disabled {
+            push(
+                &s.oracle_id,
+                "disabled",
+                s.disabled.to_string(),
+                c.disabled.to_string(),
+            );
+        }
+        if s.readonly != c.readonly {
+            push(
+                &s.oracle_id,
+                "readonly",
+                s.readonly.to_string(),
+                c.readonly.to_string(),
+            );
+        }
+        if s.interactive != c.interactive {
+            push(
+                &s.oracle_id,
+                "interactive",
+                s.interactive.to_string(),
+                c.interactive.to_string(),
+            );
+        }
+    }
+    Ok(mismatches)
+}
+
 /// Probe script injected into the temporary Chromium copy
 /// only. It measures first, then appends the JSON block,
 /// so the probe element itself cannot shift geometry.
@@ -344,12 +680,66 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
     // `fonts.check`; any failure reports
     // `font_verified:false` and Rust fail-closes for
     // fixtures declaring @font-face.
+    // Semantic projection (ADR-0116): role class, name,
+    // value, and state per marked element, mapped into
+    // the same normalized taxonomy as our dump. Password
+    // values are reduced to presence in the page, before
+    // serialization, so the value never reaches the DOM
+    // dump, scorecard, or log.
     let script =
-        "<script>(function(){function measure(verified){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
+        "<script>(function(){function norm(s){return (s||'').split(/\\s+/).filter(function(p){return p;}).join(' ');}\
+         function roleClass(el){var role=el.getAttribute('role');\
+         if(role){var t=norm(role).split(' ')[0].toLowerCase();if(t){return t;}}\
+         var tag=el.tagName.toLowerCase();\
+         if(tag==='button'){return 'button';}\
+         if(tag==='a'){return el.hasAttribute('href')?'link':'generic';}\
+         if(tag==='input'){var ty=(el.getAttribute('type')||'text').toLowerCase();\
+         if(ty==='password'){return 'password';}\
+         if(ty==='checkbox'){return 'checkbox';}\
+         if(ty==='radio'){return 'radio';}\
+         if(ty==='submit'||ty==='button'||ty==='reset'||ty==='image'){return 'button';}\
+         if(ty==='hidden'){return 'generic';}\
+         return 'textbox';}\
+         if(tag==='textarea'){return 'textarea';}\
+         if(tag==='select'){return 'select';}\
+         if(tag==='dialog'){return 'dialog';}\
+         if(tag==='nav'){return 'navigation';}\
+         if(tag==='img'){return 'image';}\
+         if(tag==='canvas'){return 'canvas';}\
+         if(/^h[1-6]$/.test(tag)){return 'heading'+tag.charAt(1);}\
+         return 'generic';}\
+         function accName(el){var lb=el.getAttribute('aria-labelledby');\
+         if(lb){var parts=[];var ids=lb.split(/\\s+/);\
+         for(var i=0;i<ids.length&&i<16;i++){var t=document.getElementById(ids[i]);\
+         if(t&&t!==el){var tx=norm(t.getAttribute('aria-label'))||norm(t.textContent);\
+         if(tx){parts.push(tx);}}}\
+         if(parts.length){return parts.join(' ');}}\
+         var al=norm(el.getAttribute('aria-label'));if(al){return al;}\
+         if(el.labels&&el.labels.length){var lp=[];\
+         for(var j=0;j<el.labels.length;j++){var lt=norm(el.labels[j].textContent);\
+         if(lt){lp.push(lt);}}\
+         if(lp.length){return lp.join(' ');}}\
+         var tag=el.tagName.toLowerCase();\
+         var ty=(el.getAttribute('type')||'').toLowerCase();\
+         if(tag==='img'||(tag==='input'&&ty==='image')){var alt=norm(el.getAttribute('alt'));\
+         if(alt){return alt;}}\
+         if(tag==='input'&&(ty==='submit'||ty==='reset'||ty==='button')){\
+         var v=norm(el.getAttribute('value'));if(v){return v;}}\
+         if(tag!=='input'&&tag!=='select'&&tag!=='textarea'){return norm(el.textContent);}\
+         return '';}\
+         function measure(verified){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
          for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect();\
+         var rc=roleClass(el);var val='';var present=false;\
+         if(rc==='password'){present=!!el.value;}\
+         else if(rc==='textbox'||rc==='textarea'||rc==='select'){val=el.value||'';present=!!val;}\
          boxes.push({oracle_id:el.getAttribute('data-oracle'),\
          x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
-         offset_width:el.offsetWidth,offset_height:el.offsetHeight});}\
+         offset_width:el.offsetWidth,offset_height:el.offsetHeight,\
+         role_class:rc,name:accName(el),has_aria_label:!!norm(el.getAttribute('aria-label')),has_aria_labelledby:!!norm(el.getAttribute('aria-labelledby')),\
+         value:val,value_present:present,\
+         checked:(rc==='checkbox'||rc==='radio')?(el.getAttribute('aria-checked')!==null?el.getAttribute('aria-checked')==='true':!!el.checked):null,\
+         disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',readonly:!!el.readOnly||el.getAttribute('aria-readonly')==='true',\
+         interactive:['button','link','textbox','password','checkbox','radio','select','textarea'].indexOf(rc)>=0});}\
          var out={viewport_width:window.innerWidth,viewport_height:window.innerHeight,font_verified:verified,boxes:boxes};\
          var pre=document.createElement('pre');\
          pre.textContent='__AI_BROWSER_ORACLE_JSON_'+'BEGIN__'+JSON.stringify(out)\
@@ -393,6 +783,7 @@ pub struct ChromiumDump {
     /// Pinned @font-face actually loaded (see probe).
     pub font_verified: bool,
     pub boxes: Vec<OracleBox>,
+    pub semantics: Vec<OracleSemantic>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -413,6 +804,20 @@ struct ChromiumBox {
     height: f32,
     offset_width: f32,
     offset_height: f32,
+    // Semantic projection (ADR-0116): required fields,
+    // so a probe that stops reporting semantics is a
+    // malformed-probe error, never a silent geometry-only
+    // pass.
+    role_class: String,
+    name: String,
+    has_aria_label: bool,
+    has_aria_labelledby: bool,
+    value: String,
+    value_present: bool,
+    checked: Option<bool>,
+    disabled: bool,
+    readonly: bool,
+    interactive: bool,
 }
 
 /// Parse the probe JSON block out of `--dump-dom` output.
@@ -437,6 +842,7 @@ pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
         return Err("chromium oracle probe reported no data-oracle elements".to_string());
     }
     let mut boxes = Vec::with_capacity(probe.boxes.len());
+    let mut semantics = Vec::with_capacity(probe.boxes.len());
     for b in probe.boxes {
         // offsetWidth/Height are the rounded border box;
         // disagreement beyond rounding means transforms or
@@ -447,6 +853,19 @@ pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
                 b.oracle_id, b.offset_width, b.offset_height, b.width, b.height
             ));
         }
+        semantics.push(OracleSemantic {
+            oracle_id: b.oracle_id.clone(),
+            role_class: b.role_class,
+            name: normalize_ws(&b.name),
+            has_aria_label: b.has_aria_label,
+            has_aria_labelledby: b.has_aria_labelledby,
+            value: b.value,
+            value_present: b.value_present,
+            checked: b.checked,
+            disabled: b.disabled,
+            readonly: b.readonly,
+            interactive: b.interactive,
+        });
         boxes.push(OracleBox {
             oracle_id: b.oracle_id,
             x: b.x,
@@ -456,11 +875,13 @@ pub fn parse_chromium_probe(dom: &str) -> Result<ChromiumDump, String> {
         });
     }
     validate_boxes(&boxes, "chromium")?;
+    validate_semantics(&semantics, "chromium")?;
     Ok(ChromiumDump {
         viewport_width: probe.viewport_width,
         viewport_height: probe.viewport_height,
         font_verified: probe.font_verified,
         boxes,
+        semantics,
     })
 }
 
@@ -615,6 +1036,9 @@ pub fn compare_fixture(
         mean_per_side_delta_px: Some(delta_sum / (4 * ours.len()) as f32),
         worst,
         excepted,
+        semantic_elements: 0,
+        semantic_mismatch_count: 0,
+        semantic_mismatches: Vec::new(),
         pixel_screenshot_bytes: None,
         pixel_nonblank: None,
         font_verified: None,
@@ -635,6 +1059,9 @@ fn error_scorecard(spec: &OracleFixture, elements: usize, error: String) -> Fixt
         mean_per_side_delta_px: None,
         worst: None,
         excepted: Vec::new(),
+        semantic_elements: 0,
+        semantic_mismatch_count: 0,
+        semantic_mismatches: Vec::new(),
         pixel_screenshot_bytes: None,
         pixel_nonblank: None,
         font_verified: None,
@@ -659,6 +1086,7 @@ fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>
         Some(means.iter().sum::<f32>() / means.len() as f32)
     };
     let excepted_count = fixtures.iter().map(|f| f.excepted.len()).sum();
+    let semantic_mismatch_count = fixtures.iter().map(|f| f.semantic_mismatch_count).sum();
     let verdict = if oracle == "skipped" {
         "skipped"
     } else if fixtures.iter().all(|f| f.verdict == "pass") && !fixtures.is_empty() {
@@ -673,6 +1101,7 @@ fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>
         worst_case_delta_px: worst_case,
         mean_of_fixture_mean_per_side_delta_px: mean,
         excepted_count,
+        semantic_mismatch_count,
         verdict: verdict.to_string(),
         fixtures,
     }
@@ -1109,6 +1538,11 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         Ok(boxes) => boxes,
         Err(err) => return error_scorecard(spec, 0, err),
     };
+    let our_semantics =
+        match our_oracle_semantics(&html, spec.viewport_width, spec.viewport_height) {
+            Ok(semantics) => semantics,
+            Err(err) => return error_scorecard(spec, ours.len(), err),
+        };
     let elements = ours.len();
 
     // Temporary probe copy + profile + screenshot, all
@@ -1144,7 +1578,7 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         let mut window_width = spec.viewport_width;
         let mut window_height = spec.viewport_height;
         let mut attempts = 0u32;
-        let (chromium, font_verified) = loop {
+        let (chromium, chromium_semantics, font_verified) = loop {
             attempts += 1;
             let mut args = chromium_base_args(window_width, window_height, &profile_dir);
             args.push("--virtual-time-budget=10000".to_string());
@@ -1163,7 +1597,7 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
                 && dump.viewport_height == spec.viewport_height
             {
                 require_verified_font(&html, &dump)?;
-                break (dump.boxes, dump.font_verified);
+                break (dump.boxes, dump.semantics, dump.font_verified);
             }
             let next_width =
                 window_width as i64 + spec.viewport_width as i64 - dump.viewport_width as i64;
@@ -1201,6 +1635,21 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
             }
         };
         let mut card = compare_fixture(spec, &ours, &chromium, ORACLE_ALLOWLIST)?;
+        // Semantic differential (ADR-0116): exact field
+        // comparison on the same marked elements; any
+        // mismatch fails the fixture even when geometry
+        // agrees.
+        let mismatches = compare_semantics(spec, &our_semantics, &chromium_semantics)?;
+        card.semantic_elements = our_semantics.len();
+        card.semantic_mismatch_count = mismatches.len();
+        card.semantic_mismatches = mismatches;
+        if card.semantic_mismatch_count > 0 {
+            card.verdict = "fail".to_string();
+            card.error = Some(format!(
+                "semantic differential: {} exact mismatch(es) vs Chromium",
+                card.semantic_mismatch_count
+            ));
+        }
         card.font_verified = if html.contains("@font-face") {
             Some(font_verified)
         } else {
@@ -1455,6 +1904,36 @@ mod tests {
         fixture("box_sizing")
     }
 
+    /// Semantic fields every probe entry must carry
+    /// (ADR-0116); appended inside the entry object.
+    const SEMANTIC_JSON: &str = ",\"role_class\":\"generic\",\"name\":\"\",\"has_aria_label\":false,\"has_aria_labelledby\":false,\"value\":\"\",\"value_present\":false,\"checked\":null,\"disabled\":false,\"readonly\":false,\"interactive\":false";
+
+    fn semantic_at(id: &str, role_class: &str) -> OracleSemantic {
+        OracleSemantic {
+            oracle_id: id.to_string(),
+            role_class: role_class.to_string(),
+            name: String::new(),
+            has_aria_label: false,
+            has_aria_labelledby: false,
+            value: String::new(),
+            value_present: false,
+            checked: None,
+            disabled: false,
+            readonly: false,
+            interactive: matches!(
+                role_class,
+                "button"
+                    | "link"
+                    | "textbox"
+                    | "password"
+                    | "checkbox"
+                    | "radio"
+                    | "select"
+                    | "textarea"
+            ),
+        }
+    }
+
     fn box_at(id: &str, x: f32, y: f32, width: f32, height: f32) -> OracleBox {
         OracleBox {
             oracle_id: id.to_string(),
@@ -1481,11 +1960,12 @@ mod tests {
     #[test]
     fn oracle_probe_parse_extracts_marked_boxes() {
         let dom = format!(
-            "<html><body><pre>{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":1.5,\"y\":2,\"width\":100,\"height\":40,\"offset_width\":100,\"offset_height\":40}}]}}{PROBE_END}</pre></body></html>"
+            "<html><body><pre>{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":1.5,\"y\":2,\"width\":100,\"height\":40,\"offset_width\":100,\"offset_height\":40{SEMANTIC_JSON}}}]}}{PROBE_END}</pre></body></html>"
         );
         let dump = parse_chromium_probe(&dom).expect("probe parses");
         assert_eq!((dump.viewport_width, dump.viewport_height), (1280, 720));
         assert_eq!(dump.boxes, vec![box_at("a", 1.5, 2.0, 100.0, 40.0)]);
+        assert_eq!(dump.semantics, vec![semantic_at("a", "generic")]);
     }
 
     #[test]
@@ -1496,6 +1976,7 @@ mod tests {
             viewport_height: 720,
             font_verified: false,
             boxes: vec![box_at("a", 0.0, 0.0, 10.0, 10.0)],
+            semantics: vec![semantic_at("a", "generic")],
         };
         let err = require_verified_font("@font-face { font-family: x; }", &unverified)
             .expect_err("unverified pinned font must fail");
@@ -1509,7 +1990,7 @@ mod tests {
         assert!(require_verified_font("<html></html>", &unverified).is_ok());
         // Probe JSON without the field defaults unverified.
         let dom = format!(
-            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}}]}}{PROBE_END}"
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10{SEMANTIC_JSON}}}]}}{PROBE_END}"
         );
         assert!(!parse_chromium_probe(&dom).expect("parses").font_verified);
     }
@@ -1527,7 +2008,9 @@ mod tests {
 
     #[test]
     fn oracle_probe_duplicate_id_is_error() {
-        let entry = "{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}";
+        let entry = format!(
+            "{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10{SEMANTIC_JSON}}}"
+        );
         let dom = format!(
             "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{entry},{entry}]}}{PROBE_END}"
         );
@@ -1538,9 +2021,191 @@ mod tests {
     #[test]
     fn oracle_probe_offset_disagreement_is_error() {
         let dom = format!(
-            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":100,\"height\":40,\"offset_width\":80,\"offset_height\":40}}]}}{PROBE_END}"
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":100,\"height\":40,\"offset_width\":80,\"offset_height\":40{SEMANTIC_JSON}}}]}}{PROBE_END}"
         );
         assert!(parse_chromium_probe(&dom).is_err());
+    }
+
+    #[test]
+    fn oracle_probe_missing_semantic_field_is_error() {
+        // ADR-0116 fail-closed: a probe without the
+        // semantic projection must not pass as a
+        // geometry-only run.
+        let dom = format!(
+            "{PROBE_BEGIN}{{\"viewport_width\":1280,\"viewport_height\":720,\"boxes\":[{{\"oracle_id\":\"a\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"offset_width\":10,\"offset_height\":10}}]}}{PROBE_END}"
+        );
+        assert!(parse_chromium_probe(&dom).is_err());
+    }
+
+    #[test]
+    fn oracle_semantic_exact_match_passes() {
+        let mut ours = semantic_at("a", "textbox");
+        ours.name = "Display name".to_string();
+        ours.value = "Rizky".to_string();
+        ours.value_present = true;
+        let mismatches =
+            compare_semantics(&spec(), &[ours.clone()], &[ours]).expect("compare");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn oracle_semantic_mutations_are_detected() {
+        // Mutation honesty: every compared field, broken
+        // one at a time, must produce a mismatch. A
+        // substring-similar name still fails exact match.
+        let mut base = semantic_at("a", "textbox");
+        base.name = "Display name".to_string();
+        base.value = "Rizky".to_string();
+        base.value_present = true;
+        let mutations: Vec<(&str, OracleSemantic)> = vec![
+            ("role_class", semantic_at("a", "button")),
+            (
+                "name",
+                OracleSemantic {
+                    name: "Display".to_string(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "value",
+                OracleSemantic {
+                    value: "Rizkyy".to_string(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "checked",
+                OracleSemantic {
+                    checked: Some(true),
+                    ..base.clone()
+                },
+            ),
+            (
+                "disabled",
+                OracleSemantic {
+                    disabled: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "readonly",
+                OracleSemantic {
+                    readonly: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "interactive",
+                OracleSemantic {
+                    interactive: false,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (field, mutated) in mutations {
+            let mismatches = compare_semantics(&spec(), &[base.clone()], &[mutated])
+                .expect("compare");
+            assert!(
+                mismatches.iter().any(|m| m.field == field),
+                "mutation {field} not detected: {mismatches:?}"
+            );
+            // No raw page text in mismatch diagnostics.
+            for m in &mismatches {
+                assert!(!m.ours.contains("Rizky"), "{m:?}");
+                assert!(!m.chromium.contains("Rizky"), "{m:?}");
+                assert!(!m.ours.contains("Display"), "{m:?}");
+                assert!(!m.chromium.contains("Display"), "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_semantic_missing_element_either_side_is_error() {
+        let ours = vec![semantic_at("a", "generic")];
+        let chromium = vec![semantic_at("b", "generic")];
+        assert!(compare_semantics(&spec(), &ours, &chromium).is_err());
+        assert!(compare_semantics(&spec(), &chromium, &ours).is_err());
+    }
+
+    #[test]
+    fn oracle_semantic_password_presence_only_never_value() {
+        let mut ours = semantic_at("pin", "password");
+        ours.name = "PIN".to_string();
+        ours.value_present = true;
+        // Both present: no mismatch, and the value itself
+        // is never part of the projection.
+        let mismatches =
+            compare_semantics(&spec(), &[ours.clone()], &[ours.clone()]).expect("compare");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        // Presence disagreement is detected.
+        let mut absent = ours.clone();
+        absent.value_present = false;
+        let mismatches = compare_semantics(&spec(), &[ours], &[absent]).expect("compare");
+        assert!(
+            mismatches.iter().any(|m| m.field == "value_present"),
+            "{mismatches:?}"
+        );
+        // A projection carrying a password value is
+        // rejected outright, from either side.
+        let mut leaking = semantic_at("pin", "password");
+        leaking.value = "12345678".to_string();
+        leaking.value_present = true;
+        let err = compare_semantics(&spec(), &[leaking.clone()], &[leaking])
+            .expect_err("password value must be rejected");
+        assert!(!err.contains("12345678"), "{err}");
+    }
+
+    #[test]
+    fn oracle_semantic_generic_name_not_compared_unless_aria_label() {
+        // Generic name is taxonomy (descendant text vs
+        // prohibited), not behavior: excluded. With an
+        // aria-label it becomes a real name and is exact.
+        let mut ours = semantic_at("feed", "generic");
+        ours.name = "Feed item one item two".to_string();
+        let mut chromium = semantic_at("feed", "generic");
+        chromium.name = String::new();
+        let mismatches =
+            compare_semantics(&spec(), &[ours.clone()], &[chromium.clone()]).expect("compare");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        chromium.has_aria_label = true;
+        chromium.name = "Feed".to_string();
+        ours.name = "Feed".to_string();
+        let mismatches =
+            compare_semantics(&spec(), &[ours.clone()], &[chromium.clone()]).expect("compare");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        chromium.name = "Fede".to_string();
+        let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
+        assert!(
+            mismatches.iter().any(|m| m.field == "name"),
+            "{mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn oracle_our_semantic_dump_form_controls() {
+        let html = std::fs::read_to_string(
+            fixtures_dir().join("oracle").join("form_controls.html"),
+        )
+        .expect("fixture readable");
+        let semantics = our_oracle_semantics(&html, 1280, 720).expect("semantic dump");
+        let by_id: BTreeMap<&str, &OracleSemantic> = semantics
+            .iter()
+            .map(|s| (s.oracle_id.as_str(), s))
+            .collect();
+        let name = by_id["name-input"];
+        assert_eq!(name.role_class, "textbox");
+        assert_eq!(name.name, "Display name");
+        assert_eq!(name.value, "Rizky");
+        assert!(name.interactive);
+        let pin = by_id["pin-input"];
+        assert_eq!(pin.role_class, "password");
+        assert_eq!(pin.name, "PIN");
+        assert!(pin.value_present);
+        assert_eq!(pin.value, "");
+        let submit = by_id["submit"];
+        assert_eq!(submit.role_class, "button");
+        assert_eq!(submit.name, "Join standup");
+        assert_eq!(by_id["form"].role_class, "generic");
     }
 
     #[test]
