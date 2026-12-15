@@ -33,16 +33,26 @@ real display (#135/#143); G-REAL remains HOLD
   signature and wraps owned values. Every
   connection of one browser authorizes against the
   same tabs, sessions, and grants; revoking or
-  disconnecting one agent is immediately visible to
-  the other. Locks are held only for the
-  authorization decision (engine before registry,
-  one lock order), never across a shell source or
-  confirmer call, and a poisoned lock fails closed
-  with the generic denial instead of authorizing
-  against possibly torn state. `registry_mut` /
-  `engine_mut` return `Option<MutexGuard<..>>`
-  (`None` = poisoned); the shell must not hold a
-  guard across `handle_line`.
+  disconnecting one agent is visible to every
+  subsequent authorization check on the other.
+  Locks are held only for the authorization
+  decision (engine before registry, one lock
+  order), never across a shell source or confirmer
+  call, and a poisoned lock fails closed with the
+  generic denial instead of authorizing against
+  possibly torn state (covered by unit test).
+  `registry_mut` / `engine_mut` return
+  `Option<MutexGuard<..>>` (`None` = poisoned); the
+  shell must not hold a guard across `handle_line`.
+  Revocation ordering: final authorization and
+  source dispatch are separate steps, so this slice
+  requires the shell to serialize lifecycle
+  operations (revoke/disconnect/retire) with
+  dispatch admission — only the serialized case is
+  proven. Concurrent/live wiring must define a
+  single trusted dispatch admission point ordered
+  with revocation (without holding locks through
+  callbacks) before claiming immediate revocation.
 - Milestone E2E as a test-only composition
   (`crates/ai_bridge/tests/two_agents_e2e.rs`, dev
   deps `owner_net` + `test_fixture` + `zeroize`, all
@@ -72,8 +82,9 @@ real display (#135/#143); G-REAL remains HOLD
 - Live shell wiring must preserve the shared-state
   binding proven here (one registry/engine for all
   connections, lock scope/order, poison fail-closed,
-  confirmer as the real modal channel, owner-side
-  credential custody).
+  serialized lifecycle/dispatch or an ordered
+  dispatch admission point, confirmer as the real
+  modal channel, owner-side credential custody).
 - `PolicyEngine`, `NonceFramer`, `TaintFilterConfig`,
   and `DomEpoch` semantics are untouched;
   `redteam_security` is untouched. No new packages.

@@ -79,7 +79,11 @@ Revoke-one (milestone scope): generation revoke,
 disconnect, retire, and the durable jar tombstone
 kill Alice completely (load/save refuse with
 `Revoked`) while Bob navigates and observes
-throughout, with exact ledger deltas.
+throughout, with exact ledger deltas. Lifecycle
+operations are serialized with dispatch in this
+scenario; revocation racing an already-authorized
+in-flight dispatch is not claimed (ADR-0109
+ordering contract).
 
 ## Claim boundary
 
