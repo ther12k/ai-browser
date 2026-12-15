@@ -1677,6 +1677,25 @@ fn flex_shorthand_basis_first_matches_factor_first() {
     );
     let style = inline_style("flex: 3 1 40px; flex: banana 2 0");
     assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 1.0));
+    // Percentage and keyword bases also work basis-first.
+    let style = inline_style("flex: 50% 2 0");
+    assert_eq!((style.flex_grow, style.flex_shrink), (2.0, 0.0));
+    assert_eq!(
+        style.flex_basis,
+        FlexBasisValue::Dimension(DimensionSpec::Percent(0.5))
+    );
+    assert_eq!(inline_style("flex: content 2").flex_basis, FlexBasisValue::Content);
+    // Non-finite basis tokens are invalid, never a winner
+    // (shared length parser would clamp inf% / pass infpx).
+    for bad in ["flex: inf% 2 0", "flex: infpx 2 0", "flex: 2 0 infpx"] {
+        let style = inline_style(&format!("flex: 3 1 40px; {bad}"));
+        assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 1.0), "{bad}");
+        assert_eq!(
+            style.flex_basis,
+            FlexBasisValue::Dimension(DimensionSpec::Length(40.0)),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

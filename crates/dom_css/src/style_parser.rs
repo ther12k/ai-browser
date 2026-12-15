@@ -549,12 +549,30 @@ fn parse_flex_basis(value: &str) -> Option<FlexBasisValue> {
     match value {
         "auto" => Some(FlexBasisValue::Auto),
         "content" => Some(FlexBasisValue::Content),
-        _ => parse_dimension(value).map(FlexBasisValue::Dimension),
+        _ => {
+            // Reject non-finite dimensions at the flex
+            // boundary (Dot P2, PR #174): the shared
+            // length parser clamps `inf%` to a finite
+            // winner and lets `infpx` through, so check
+            // the numeric token before delegating.
+            let numeric = value
+                .strip_suffix('%')
+                .or_else(|| value.strip_suffix("rem"))
+                .or_else(|| value.strip_suffix("em"))
+                .or_else(|| value.strip_suffix("px"))
+                .unwrap_or(value);
+            if !numeric.parse::<f32>().is_ok_and(|n| n.is_finite()) {
+                return None;
+            }
+            parse_dimension(value).map(FlexBasisValue::Dimension)
+        }
     }
 }
 
-/// `flex` shorthand: `none | auto | initial |
-/// [<grow> [<shrink>]] || <basis>`. A lone grow
+/// `flex` shorthand, supported subset: `none | auto |
+/// initial | [<grow> [<shrink>]] || <basis>` where basis
+/// is auto/content/length/percentage (no calc/min/max).
+/// A lone grow
 /// factor implies `flex-basis: 0%` (CSS Flexbox §7.1.1).
 fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, FlexBasisValue)> {
     match value {
