@@ -1926,4 +1926,3 @@ mod tests {
         assert_eq!(stderr, "warn");
     }
 }
-
