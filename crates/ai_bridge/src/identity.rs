@@ -97,7 +97,7 @@ impl IdentityRegistry {
 
     fn with_issuer_counter(counter: &AtomicU64) -> Option<Self> {
         let issuer = counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
                 prev.checked_add(1)
             })
             .ok()?
