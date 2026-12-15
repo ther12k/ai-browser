@@ -1329,7 +1329,7 @@ fn sanitize_text(
         // no key=value pattern trips: refuse any
         // non-empty `value` on a password input
         // (tighten-only, ADR-0111).
-        if has_prefilled_password_value(&decoded) {
+        if has_prefilled_password_value(text) {
             violations.push(violation(file, "prefilled_password_value"));
         }
         if !lower.contains("fictional") {
@@ -1351,111 +1351,35 @@ fn sanitize_text(
     }
 }
 
-/// True when an `<input>` tag declares
-/// `type="password"` and carries a non-empty `value`
-/// attribute, scanning the entity/percent/JS-escape
-/// decoded text so encoded spellings cannot hide it.
-/// Conservative by design (Dot #188 P2): the tag end
-/// is quote-aware (a `>` inside a quoted attribute
-/// does not truncate the tag), EVERY `type`/`value`
-/// attribute occurrence is read (duplicate attributes
-/// cannot shadow the effective one), type values are
-/// trimmed like the renderer, and an unterminated
-/// tag/quote that mentions both is refused rather
-/// than guessed at. Attribute order and quote style
-/// do not matter; an empty or absent value is the
-/// only accepted shape for a credential field in a
-/// committed fixture.
-fn has_prefilled_password_value(decoded: &str) -> bool {
-    let mut rest = decoded;
-    while let Some(at) = rest.find("<input") {
-        let after_name = &rest[at + "<input".len()..];
-        // `<inputx` is a different element; a real input
-        // tag name ends at whitespace, `/`, or `>`.
-        if !after_name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '/' || c == '>')
-        {
-            rest = after_name;
-            continue;
+/// True when the renderer-aligned HTML parser
+/// (`dom_css`, html5ever WHATWG tree construction --
+/// the same parser the renderer uses) produces an
+/// `<input>` element whose effective `type` is
+/// password (ASCII case-insensitive, surrounding
+/// ASCII whitespace trimmed, matching the renderer's
+/// password classification) and whose effective
+/// `value` attribute is present and non-empty
+/// (whitespace-only counts as non-empty; the value
+/// is never trimmed). Parsing the ORIGINAL markup --
+/// not globally decoded text -- keeps character
+/// references in attribute values as data, derives
+/// tag boundaries and duplicate-attribute first-wins
+/// semantics from the tokenizer, and ignores
+/// input-shaped text in comments/scripts. An empty
+/// or absent value is the only accepted shape for a
+/// credential field in a committed fixture
+/// (Dot/Astra #188 P2, ADR-0111).
+fn has_prefilled_password_value(html: &str) -> bool {
+    let doc = dom_css::Document::parse_simple_html("about:blank", html);
+    doc.nodes.iter().any(|node| match &node.kind {
+        dom_css::NodeKind::Element { tag, attrs } if tag == "input" => {
+            let is_password = attrs
+                .get("type")
+                .is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case("password"));
+            is_password && attrs.get("value").is_some_and(|v| !v.is_empty())
         }
-        let (tag, terminated) = scan_tag(after_name);
-        let types = attr_values(tag, "type");
-        let values = attr_values(tag, "value");
-        let is_password = types.iter().any(|t| t.trim() == "password");
-        // Duplicate `type` attributes disagreeing with
-        // each other are ambiguous markup: with a
-        // non-empty value present, refuse conservatively
-        // instead of trusting first-wins parsing.
-        let ambiguous_type = types.len() > 1 && types.iter().any(|t| t.trim() != types[0].trim());
-        if (is_password || ambiguous_type) && values.iter().any(|v| !v.is_empty()) {
-            return true;
-        }
-        if !terminated && tag.contains("password") && values.iter().any(|v| !v.is_empty()) {
-            return true;
-        }
-        rest = after_name;
-    }
-    false
-}
-
-/// Return the tag body up to the first unquoted `>`
-/// and whether that terminator was found. Quoted
-/// attribute values may contain `>` without ending
-/// the tag, matching HTML tokenization.
-fn scan_tag(after_name: &str) -> (&str, bool) {
-    let mut quote: Option<char> = None;
-    for (i, c) in after_name.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '>' => return (&after_name[..i], true),
-                _ => {}
-            },
-        }
-    }
-    (after_name, false)
-}
-
-/// Read every occurrence of one attribute value from
-/// a single lowercased tag body: `name="v"`,
-/// `name='v'`, or `name=v`. The name must start at
-/// an attribute boundary so `data-type` never reads
-/// as `type`.
-fn attr_values(tag: &str, name: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut rest = tag;
-    while let Some(at) = rest.find(name) {
-        let before_ok = at == 0
-            || (!rest.as_bytes()[at - 1].is_ascii_alphanumeric()
-                && rest.as_bytes()[at - 1] != b'-'
-                && rest.as_bytes()[at - 1] != b'_');
-        let after = rest[at + name.len()..].trim_start();
-        if before_ok {
-            if let Some(after) = after.strip_prefix('=') {
-                let after = after.trim_start();
-                if let Some(quoted) = after.strip_prefix(['"', '\'']) {
-                    let quote = after.as_bytes()[0] as char;
-                    values.push(quoted.chars().take_while(|c| *c != quote).collect());
-                } else {
-                    values.push(
-                        after
-                            .chars()
-                            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
-                            .collect(),
-                    );
-                }
-            }
-        }
-        rest = &rest[at + name.len()..];
-    }
-    values
+        _ => false,
+    })
 }
 
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -4124,11 +4048,17 @@ mod tests {
             "<h1>Fictional login</h1><input type=\"password\" value=\"fictional-prefill\">",
             "<h1>Fictional login</h1><input value='fictional-prefill' type='password'>",
             "<h1>Fictional login</h1><input type = password value = fictional-prefill>",
-            // Dot #188 P2 bypass shapes: quoted `>` before
-            // the credential attributes, duplicate type
-            // shadowing, entity-encoded type, padded type.
+            // Dot/Astra #188 P2 bypass shapes, judged by
+            // the renderer parser: quoted `>` before the
+            // credential attributes, entity-encoded type
+            // and value, padded/mixed-case type, slash-
+            // bearing unquoted value, whitespace-only
+            // value, duplicate attributes (first wins).
             "<h1>Fictional login</h1><input title=\"a>b\" type=\"password\" value=\"fictional-prefill\">",
-            "<h1>Fictional login</h1><input type=\"text\" type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"password\" type=\"text\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"PASSWORD\" value=\"&#102;ictional\">",
+            "<h1>Fictional login</h1><input type=password value=/fictional-prefill>",
+            "<h1>Fictional login</h1><input type=\"password\" value=\" \">",
             "<h1>Fictional login</h1><input type=\"pass&#119;ord\" value=\"fictional-prefill\">",
             "<h1>Fictional login</h1><input type=\" password \" value=\"fictional-prefill\">",
             "<h1>Fictional login</h1><input/type=\"password\" value=\"fictional-prefill\">",
@@ -4145,6 +4075,11 @@ mod tests {
             "<h1>Fictional login</h1><input type=\"password\">",
             "<h1>Fictional login</h1><input type=\"text\" value=\"fictional-user\">",
             "<h1>Fictional login</h1><input data-type=\"password\" value=\"fictional-user\">",
+            // Input-shaped text the parser does not turn
+            // into an element, and attribute-like text
+            // inside a quoted value, are not prefills.
+            "<h1>Fictional login</h1><!-- <input type=password value=fictional> -->",
+            "<h1>Fictional login</h1><input type=\"text\" title=\"type=password value=fictional\" value=\"fictional-user\">",
         ] {
             let rules = sanitize_one("login-post/page.html", "html", page);
             assert!(

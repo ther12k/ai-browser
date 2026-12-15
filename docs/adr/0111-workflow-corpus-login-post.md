@@ -29,9 +29,11 @@ though no key=value pattern trips.
   headroom cannot grow silently.
 - Sanitizer tightened only: a non-empty `value`
   on a `type="password"` input is refused as
-  `prefilled_password_value` (any attribute order
-  or quote style; empty/absent value and
-  non-password values still pass).
+  `prefilled_password_value`, judged by the
+  renderer-aligned `dom_css`/html5ever parser on
+  the original markup (effective attributes, not a
+  text scan; empty/absent value and non-password
+  values still pass).
 - New fictional fixture `login-post` (WF-13,
   manifest version 2): 12 steps — type the
   non-secret account, password typing refused
