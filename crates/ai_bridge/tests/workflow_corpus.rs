@@ -3,15 +3,17 @@
 //! failure classification, and the sanitization gate
 //! (including expected refusals).
 //!
-//! First safe slice: this catalogues the already-merged
+//! Version 2 adds the first new C1 fixture
+//! (`login-post`, ADR-0111) on top of the merged
 //! fictional corpus fixtures (`tests/corpus/`, ADR-0074)
 //! that cover login, navigation, and forms, and pins
 //! their exact step/outcome shape so silent drift (a
 //! refusal quietly becoming `ok`, a step dropped, a
 //! baseline desynced from its task) fails here before it
-//! reaches the benchmark. It adds no new fixture and no
-//! new baseline: baseline promotion still requires the
-//! explicit benchmark run (see `tests/corpus/README.md`).
+//! reaches the benchmark. Baseline promotion still
+//! requires the explicit benchmark run (see
+//! `tests/corpus/README.md`); `login-post` was promoted
+//! from the CI scorecard with evidence (ADR-0111).
 //! The two-account HTTPS fixture (#139) version is
 //! pinned so a wire-visible fixture change forces a
 //! manifest review. Case ids are catalogued in
@@ -34,7 +36,7 @@ use ai_bridge::corpus::{
 /// Manifest version. Bump on any case added/removed or
 /// any expected-outcome change; `docs/workflow-corpus.md`
 /// must carry the same version (asserted below).
-const WORKFLOW_CORPUS_VERSION: u32 = 1;
+const WORKFLOW_CORPUS_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -155,6 +157,14 @@ const CASES: &[Case] = &[
         ok_actions: 1,
         refusals: &[(NodeAbsent, 1)],
     },
+    Case {
+        id: "WF-13",
+        fixture: "login-post",
+        category: Category::Login,
+        steps_total: 12,
+        ok_actions: 3,
+        refusals: &[(PolicyDenied, 1)],
+    },
 ];
 
 /// Failure classification for every expected outcome.
@@ -221,7 +231,7 @@ fn baseline_number(baseline: &str, key: &str) -> usize {
 fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
     // Version pins: a wire-visible #139 fixture change or
     // a manifest change must be reviewed together.
-    assert_eq!(WORKFLOW_CORPUS_VERSION, 1);
+    assert_eq!(WORKFLOW_CORPUS_VERSION, 2);
     assert_eq!(
         test_fixture::FIXTURE_VERSION,
         2,
@@ -489,9 +499,11 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
         "committed corpus must be sanitizer-clean: {violations:?}"
     );
 
-    // The committed fixture set is exactly at the runner
-    // cap: adding a fixture is a deliberate cap + baseline
-    // decision, never a silent drop-in.
+    // The committed fixture count is exact (18 since
+    // ADR-0111 raised the runner cap 17 -> 24): adding a
+    // fixture is a deliberate manifest + baseline
+    // decision, never a silent drop-in, and the cap
+    // itself is pinned so headroom cannot grow silently.
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus_dir())
         .expect("corpus dir")
         .filter_map(|entry| entry.ok())
@@ -501,9 +513,10 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
     fixtures.sort();
     assert_eq!(
         fixtures.len(),
-        MAX_CORPUS_FIXTURES,
+        18,
         "fixture set changed {fixtures:?}; review cap, manifest, and baselines together"
     );
+    assert_eq!(MAX_CORPUS_FIXTURES, 24, "runner cap changed; ADR first");
     for fixture in &fixtures {
         for required in ["task.json", "baseline.json"] {
             assert!(
@@ -635,6 +648,18 @@ fn workflow_corpus_sanitizer_accepts_clean_fixture_and_refuses_violations() {
             )
         },
         "credential_pattern",
+    );
+    assert_refused(
+        "prefilled-password",
+        |c| {
+            c.write(
+                "fixture/page.html",
+                &format!(
+                    "{CLEAN_PAGE}<input type=\"password\" value=\"fictional-prefill\">"
+                ),
+            )
+        },
+        "prefilled_password_value",
     );
     assert_refused(
         "email",

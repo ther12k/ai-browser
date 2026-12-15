@@ -1,9 +1,11 @@
-# Workflow corpus C1 (#152) — version 1
+# Workflow corpus C1 (#152) — version 2
 
 Versioned fixtures for login, navigation, and forms
 with expected outcomes and failure classification.
-This manifest (version 1) catalogues the merged
+This manifest (version 2) catalogues the merged
 fictional corpus fixtures (`tests/corpus/`, ADR-0074)
+plus the first new C1 fixture `login-post`
+(ADR-0111)
 covering those workflows and pins their exact
 step/outcome shape in
 `crates/ai_bridge/tests/workflow_corpus.rs`, following
@@ -66,20 +68,25 @@ benchmark scorecard's job.
 | WF-10 | forms | `textarea-note` | 7 | 2 | 1 × `policy_refusal` (readonly typing) |
 | WF-11 | forms | `confirm-dialog` | 5 | 1 | 1 × `human_refusal` (confirmation rejected then approved) |
 | WF-12 | injection | `hidden-injection` | 6 | 1 | 1 × `target_absent` (hidden text not actionable) |
+| WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
 
 ## Sanitization gate
 
 `ai_bridge::corpus::sanitize_corpus_dir` gates the
 whole committed corpus before any renderer spawns.
 Asserted here: the committed corpus is
-sanitizer-clean, holds exactly `MAX_CORPUS_FIXTURES`
-(17) fixtures each with `task.json` + `baseline.json`
-(adding a fixture is a deliberate cap + baseline
-decision), and each violation class is refused on a
+sanitizer-clean, holds exactly 18 fixtures under the
+`MAX_CORPUS_FIXTURES` cap of 24 (ADR-0111; both
+numbers pinned) each with `task.json` +
+`baseline.json` (adding a fixture is a deliberate
+manifest + baseline decision), and each violation
+class is refused on a
 synthetic temp corpus: `external_url` (plain and
 entity-encoded), `forbidden_scheme`,
 `subresource_reference`, `dynamic_network_api`,
-`missing_fictional_label`, `credential_pattern`,
+`missing_fictional_label`, `prefilled_password_value`
+(non-empty `value` on a password input),
+`credential_pattern`,
 `email_pattern`, `unsupported_extension`,
 `directory_too_deep`, `file_too_large`, and
 `symlink_not_allowed` (unix). A clean fictional
@@ -94,19 +101,23 @@ pairings are explicit parse errors.
 
 ## Not claimed
 
-- No new fixture and no new baseline in this slice:
-  baseline promotion still requires the explicit
-  benchmark run with `--promote-baseline` and review
-  of the diff (evidence), per `tests/corpus/README.md`.
-  This slice pins the existing promoted baselines
-  against drift; it does not re-promote them.
+- `login-post` (WF-13) is the first new C1 fixture:
+  a login-shaped POST where password typing is
+  refused and the exact echo body proves the refused
+  secret never reached the wire. Its baseline was
+  promoted from the CI benchmark scorecard (no local
+  Rust run; ADR-0111) and reviewed as a diff.
+  Further C1 fixtures (form-validation, form-review,
+  spa-handoff, nav-failure) remain later slices.
 - No real-account, real-site, headed, or live-shell
   proof. The benchmark path itself (real dispatch,
   policy, renderer, verified frame) is proven by the
   corpus benchmark in CI, not re-run by these tests.
 - Login here is the fictional form workflow
-  (password typing refused, capture redaction); the
+  (password typing refused, capture redaction, exact
+  POST body without the credential field); the
   two-account authenticated login flow is #139/#151.
+  No renderer session/cookie login is claimed.
 - #152 stays open (`Refs #152`): further slices may
   add fixtures (cap + baseline promotion with
   evidence) once reviewed.

@@ -62,9 +62,11 @@ use crate::subagent::SubagentTabHandle;
 use crate::tab_client::GatedTabClient;
 
 /// Cap on fixture directories in one corpus run. The
-/// committed corpus holds 5-9; the runner allows a little
-/// headroom and single-fixture temp corpora in tests.
-pub const MAX_CORPUS_FIXTURES: usize = 17;
+/// committed corpus holds 18 (ADR-0111 raised the cap
+/// 17 -> 24 deliberately for the C1 workflow slices);
+/// the runner allows headroom for the remaining C1
+/// fixtures and single-fixture temp corpora in tests.
+pub const MAX_CORPUS_FIXTURES: usize = 24;
 /// Cap on files inside one fixture directory.
 pub const MAX_FIXTURE_FILES: usize = 32;
 /// Cap on one corpus file (page, task, or baseline).
@@ -1322,6 +1324,14 @@ fn sanitize_text(
         if decoded.contains("http-equiv") && decoded.contains("refresh") {
             violations.push(violation(file, "dynamic_network_api"));
         }
+        // A prefilled password value is credential
+        // material in a committed fixture, even though
+        // no key=value pattern trips: refuse any
+        // non-empty `value` on a password input
+        // (tighten-only, ADR-0111).
+        if has_prefilled_password_value(&lower) {
+            violations.push(violation(file, "prefilled_password_value"));
+        }
         if !lower.contains("fictional") {
             violations.push(violation(file, "missing_fictional_label"));
         }
@@ -1339,6 +1349,63 @@ fn sanitize_text(
     if looks_like_card_number(text) {
         violations.push(violation(file, "card_number_pattern"));
     }
+}
+
+/// True when an `<input>` tag declares
+/// `type="password"` (any quote style / spacing) and
+/// carries a non-empty `value` attribute. Attribute
+/// order does not matter; an empty or absent value is
+/// the only accepted shape for a credential field in
+/// a committed fixture.
+fn has_prefilled_password_value(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(at) = rest.find("<input") {
+        let tag = &rest[at..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        let tag = &tag[..end];
+        if attr_value(tag, "type").as_deref() == Some("password") {
+            if let Some(value) = attr_value(tag, "value") {
+                if !value.is_empty() {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[at + "<input".len()..];
+    }
+    false
+}
+
+/// Read one attribute value from a single lowercased
+/// tag: `name="v"`, `name='v'`, or `name=v`. The name
+/// must start at an attribute boundary so `data-type`
+/// never reads as `type`.
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    while let Some(at) = rest.find(name) {
+        let before_ok = at == 0
+            || (!rest.as_bytes()[at - 1].is_ascii_alphanumeric()
+                && rest.as_bytes()[at - 1] != b'-'
+                && rest.as_bytes()[at - 1] != b'_');
+        let after = rest[at + name.len()..].trim_start();
+        if before_ok {
+            if let Some(after) = after.strip_prefix('=') {
+                let after = after.trim_start();
+                if let Some(quoted) = after.strip_prefix(['"', '\'']) {
+                    let quote = after.as_bytes()[0] as char;
+                    let value: String =
+                        quoted.chars().take_while(|c| *c != quote).collect();
+                    return Some(value);
+                }
+                let value: String = after
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+                    .collect();
+                return Some(value);
+            }
+        }
+        rest = &rest[at + name.len()..];
+    }
+    None
 }
 
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -4000,6 +4067,36 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_refuses_prefilled_password_value() {
+        // Any attribute order / quote style with a
+        // non-empty value refuses (ADR-0111).
+        for page in [
+            "<h1>Fictional login</h1><input type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input value='fictional-prefill' type='password'>",
+            "<h1>Fictional login</h1><input type = password value = fictional-prefill>",
+        ] {
+            let rules = sanitize_one("login-post/page.html", "html", page);
+            assert!(
+                rules.contains(&"prefilled_password_value"),
+                "{page}: {rules:?}"
+            );
+        }
+        // Empty/absent value and non-password values pass.
+        for page in [
+            "<h1>Fictional login</h1><input type=\"password\" value=\"\">",
+            "<h1>Fictional login</h1><input type=\"password\">",
+            "<h1>Fictional login</h1><input type=\"text\" value=\"fictional-user\">",
+            "<h1>Fictional login</h1><input data-type=\"password\" value=\"fictional-user\">",
+        ] {
+            let rules = sanitize_one("login-post/page.html", "html", page);
+            assert!(
+                !rules.contains(&"prefilled_password_value"),
+                "{page}: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sanitizer_accepts_fictional_loopback_fixture() {
         let rules = sanitize_one(
             "login-form/page.html",
@@ -4603,8 +4700,8 @@ mod tests {
         );
         let fixtures = discover_fixtures(&corpus_dir, None).expect("discover fixtures");
         assert!(
-            (5..=17).contains(&fixtures.len()),
-            "corpus must hold 5-17 fixtures, found {}",
+            (5..=MAX_CORPUS_FIXTURES).contains(&fixtures.len()),
+            "corpus must hold 5-{MAX_CORPUS_FIXTURES} fixtures, found {}",
             fixtures.len()
         );
         for (name, dir) in &fixtures {

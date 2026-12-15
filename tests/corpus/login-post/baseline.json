@@ -1,0 +1,42 @@
+{
+  "fixture": "login-post",
+  "steps_total": 12,
+  "steps_passed": 12,
+  "actions": 3,
+  "epoch_start": 0,
+  "epoch_end": 0,
+  "initial_frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "frame_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "initial_to_final_png_change_percent": 0.0,
+  "layout_box_accuracy_percent": 100.0,
+  "layout_box_max_delta_px": 0.0,
+  "taint_flags": [],
+  "redactions": 0,
+  "final_frame_verified": true,
+  "expected_boxes": [
+    {
+      "role": "heading",
+      "name": "Fictional POST received",
+      "x": 0.0,
+      "y": 0.0,
+      "width": 800.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional content type: application/x-www-form-urlencoded",
+      "x": 0.0,
+      "y": 20.0,
+      "width": 800.0,
+      "height": 20.0
+    },
+    {
+      "role": "text",
+      "name": "Fictional body: account=fictional-user&remember=on",
+      "x": 0.0,
+      "y": 40.0,
+      "width": 800.0,
+      "height": 20.0
+    }
+  ]
+}
