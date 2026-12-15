@@ -43,7 +43,9 @@ real display (#135/#143); G-REAL remains HOLD
   possibly torn state (covered by unit test).
   `registry_mut` / `engine_mut` return
   `Option<MutexGuard<..>>` (`None` = poisoned); the
-  shell must not hold a guard across `handle_line`.
+  shell must not hold a guard across `handle_line`
+  or across connection teardown (`disconnect` /
+  drop), which acquires the same mutexes.
   Revocation ordering: final authorization and
   source dispatch are separate steps, so this slice
   requires the shell to serialize lifecycle

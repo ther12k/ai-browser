@@ -30,19 +30,24 @@ MCP read/actions with `PolicyEngine` + `NonceFramer`
 registry/engine seam (ADR-0109). Cookie jars and the
 encrypted store live on a dedicated owner-worker
 thread; MCP dispatch returns only after the
-credentialed fetch completes, so an MCP `ok` means
-the fixture server saw the request, and the ledger
-asserts exactly what it saw (method, path, resolved
-account, session classification — never token
-values).
+credentialed fetch completes, so an MCP `ok` on a
+network-backed action means the fixture server saw
+the request (`page.type` is local and produces no
+request), and the ledger cursor asserts every
+request exactly once, in order (method, path,
+resolved account, session classification — never
+token values).
 
 Test harness (not claimed as product): the shell
 itself (agent registration, group creation,
 capability issue, confirmer, clock, turn-budget
 resets), the tab snapshot source (page state derived
-from the real fetch result; nodes mirror the fixture
-pages; the injection nodes are synthetic page
-content), and the credential fill at login submit
+from the real fetch result; dashboard identity in the
+snapshot is synthesized from fixture-response
+classification, not extracted from a rendered DOM;
+nodes mirror the fixture pages; the injection nodes
+are synthetic page content), and the credential
+fill at login submit
 (the agent types only the username through MCP; the
 shell supplies the password owner-side, bound to the
 partition's account; typing into the password field
