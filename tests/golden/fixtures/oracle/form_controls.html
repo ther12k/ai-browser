@@ -1,9 +1,15 @@
 <!DOCTYPE html><html><head><title>Form Controls</title><style>
 body { margin: 0; font-family: sans-serif; }
-form { width: 420px; height: 280px; margin: 36px; padding: 24px; background-color: #fafafa; border-radius: 10px; }
+form { width: 420px; height: 280px; margin: 36px 36px 0 36px; padding: 24px; background-color: #fafafa; border-radius: 10px; }
 label { display: block; height: 20px; font-size: 14px; color: #333333; }
 input { display: block; width: 360px; height: 36px; padding: 0; border: 0; margin: 6px 0 16px 0; font-size: 15px; }
 button { display: block; width: 180px; height: 40px; padding: 0; border: 0; font-size: 15px; }
+fieldset { border: 0; margin: 36px; padding: 0; width: 420px; }
+legend { padding: 0 0 12px 0; height: 40px; }
+fieldset .fs-legend { margin: 0; }
+fieldset .fs-inside { margin: 0; border-top: 12px solid #ffffff; }
+fieldset label { height: 20px; }
+fieldset .fs-input { margin: 6px 0 0 0; }
 </style></head><body>
 <form data-oracle="form">
 <label for="name">Display name</label>
@@ -12,4 +18,10 @@ button { display: block; width: 180px; height: 40px; padding: 0; border: 0; font
 <input data-oracle="pin-input" id="pin" type="password" value="12345678">
 <button type="submit" data-oracle="submit">Join standup</button>
 </form>
+<fieldset disabled>
+<legend><button type="button" class="fs-legend" data-oracle="legend-button">Legend action</button></legend>
+<button type="button" class="fs-inside" data-oracle="fieldset-button">Inside action</button>
+<label for="inside-name">Inside name</label>
+<input class="fs-input" data-oracle="fieldset-input" id="inside-name" type="text" value="Rizky">
+</fieldset>
 </body></html>

@@ -7,6 +7,23 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Differential oracle C3 semantic projection
+  (ADR-0116, Refs #154): the Chromium oracle probe
+  now also compares, per `data-oracle` element and
+  exactly, normalized role class, accessible name
+  (nameable classes or `aria-label`/`aria-labelledby`
+  only, flags equality-checked), value (password by
+  presence only, suppression keyed on the native
+  control type, never the value), and
+  checked/disabled (incl. fieldset-inherited)/
+  readonly/interactive state
+  against our layout tree; any mismatch fails the
+  fixture and is reported in the scorecard without
+  raw page text. Geometry threshold, empty
+  allowlist, and fail-closed SKIPPED behavior are
+  unchanged; network/security differential is not
+  claimed and #154 stays open.
+
 - Workflow corpus C1 nav-failure fixture
   (ADR-0115, Refs #152): manifest version 6 adds
   WF-17 `nav-failure` — a typed draft survives a
