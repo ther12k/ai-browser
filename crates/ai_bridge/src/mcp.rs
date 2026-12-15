@@ -722,11 +722,13 @@ impl<S: McpObserveSource + McpActionSource> McpServer<S> {
             // must be displayable before a human is asked
             // (#183 Astra P2): an undisplayable origin
             // denies instead of confirming blind.
-            let Some(destination) =
-                confirmation_destination(&action, &observed, &approved_effects)
+            let Some(destination) = confirmation_destination(&action, &observed, &approved_effects)
             else {
-                self.policy
-                    .record_audit(ApprovalSource::PolicyHardDeny, AuditOutcome::Denied, kind);
+                self.policy.record_audit(
+                    ApprovalSource::PolicyHardDeny,
+                    AuditOutcome::Denied,
+                    kind,
+                );
                 return result_response(id, tool_error());
             };
             let request = McpConfirmationRequest {
@@ -2873,11 +2875,7 @@ mod tests {
             counter.set(counter.get() + 1);
             true
         });
-        let response = call(
-            &mut fx.server,
-            "page.observe",
-            json!({ "tab_id": tab.0 }),
-        );
+        let response = call(&mut fx.server, "page.observe", json!({ "tab_id": tab.0 }));
         assert_eq!(response["result"]["isError"], true);
         let response = call(&mut fx.server, "page.click", with_node(action_args(tab), 1));
         assert_eq!(response["result"]["isError"], true);
@@ -2946,7 +2944,9 @@ mod tests {
                  navigate -> https://example.test/landing?[redacted]"
             )
         );
-        assert!(seen[0].summary.contains("submit -> https://example.test/submit"));
+        assert!(seen[0]
+            .summary
+            .contains("submit -> https://example.test/submit"));
         assert!(seen[0]
             .summary
             .contains("navigate -> https://example.test/landing"));
