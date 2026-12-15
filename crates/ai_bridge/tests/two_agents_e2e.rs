@@ -223,6 +223,13 @@ enum OwnerCmd {
     Restart {
         reply: mpsc::Sender<Result<RestartOutcome, String>>,
     },
+    /// Reopen the on-disk store alone (profile lock
+    /// released and retaken) and load one partition:
+    /// a durable tombstone must survive the reopen.
+    ReopenStore {
+        who: Who,
+        reply: mpsc::Sender<Result<bool, JarStoreError>>,
+    },
     Shutdown,
 }
 
@@ -334,6 +341,20 @@ impl OwnerWorker {
                             bob_has_session: has_session[&Who::Bob],
                         }));
                     }
+                    OwnerCmd::ReopenStore { who, reply } => {
+                        // No live client is touched: only the
+                        // store is reopened from disk, so the
+                        // answer is exactly what a fresh
+                        // process would see for the partition.
+                        drop(store);
+                        store = EncryptedJarStore::open(&dir, profile, backend.clone())
+                            .expect("reopen store");
+                        let _ = reply.send(
+                            store.load(who.durable()).map(|jar| {
+                                jar.is_some_and(|jar| jar.has_cookie("localhost", "session"))
+                            }),
+                        );
+                    }
                     OwnerCmd::Shutdown => break,
                 }
             }
@@ -400,6 +421,13 @@ fn owner_restart(tx: &mpsc::Sender<OwnerCmd>) -> RestartOutcome {
     let (reply, rx) = mpsc::channel();
     tx.send(OwnerCmd::Restart { reply }).expect("owner worker");
     rx.recv().expect("owner reply").expect("restart")
+}
+
+fn owner_reopen(tx: &mpsc::Sender<OwnerCmd>, who: Who) -> Result<bool, JarStoreError> {
+    let (reply, rx) = mpsc::channel();
+    tx.send(OwnerCmd::ReopenStore { who, reply })
+        .expect("owner worker");
+    rx.recv().expect("owner reply")
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1092,10 @@ struct Core {
     worker: OwnerWorker,
     confirmer: Arc<Mutex<ConfirmerState>>,
     transcripts: HashMap<Who, Arc<Mutex<Vec<String>>>>,
+    /// Per-agent transcript length at each restart:
+    /// the shell-lifetime log must keep growing across
+    /// generations (coverage proof for the secret scan).
+    restart_log_lens: Vec<(Who, usize)>,
     ledger_cursor: usize,
     now: Arc<AtomicU64>,
     dir: TestDir,
@@ -1250,6 +1282,7 @@ impl Shell {
                 (Who::Bob, Arc::new(Mutex::new(Vec::new()))),
             ]),
             ledger_cursor: 0,
+            restart_log_lens: Vec::new(),
             now: Arc::new(AtomicU64::new(NOW)),
             dir,
         };
@@ -1279,6 +1312,13 @@ impl Shell {
     fn restart(&mut self) -> RestartOutcome {
         let old_alice = (self.alice.session, self.alice.capability, self.alice.tab);
         let old_bob = (self.bob.session, self.bob.capability, self.bob.tab);
+        for who in [Who::Alice, Who::Bob] {
+            let len = self.core.transcripts[&who]
+                .lock()
+                .expect("transcript lock")
+                .len();
+            self.core.restart_log_lens.push((who, len));
+        }
         assert_eq!(self.alice.server.disconnect(), 1);
         assert_eq!(self.bob.server.disconnect(), 1);
         let outcome = owner_restart(&self.core.worker.sender());
@@ -1299,6 +1339,10 @@ impl Shell {
             let registry = self.core.registry.lock().expect("registry lock");
             assert!(!registry.session_belongs_to(old_alice.0, alice.agent));
             assert!(!registry.session_belongs_to(old_bob.0, bob.agent));
+            // Neither old session is live for any agent
+            // at all in the new registry.
+            assert_eq!(registry.session_agent(old_alice.0), None);
+            assert_eq!(registry.session_agent(old_bob.0), None);
             for (capability, session, tab) in [
                 (old_alice.1, alice.session, alice.tab),
                 (old_bob.1, bob.session, bob.tab),
@@ -1723,6 +1767,7 @@ fn run_scenario(iteration: usize) {
     // persist encrypted with no plaintext on disk.
     shell.alice.server.policy_mut().reset_turn_budget();
     shell.bob.server.policy_mut().reset_turn_budget();
+    let attempt_from = shell.core.perform_attempt_len();
     let view = shell.alice.observe_ok(now);
     let replay_args = json!({
         "tab_id": shell.alice.tab.0,
@@ -1738,7 +1783,12 @@ fn run_scenario(iteration: usize) {
         view.dom,
         view.layout,
     );
+    // The fresh navigate is exactly one dispatch; the
+    // stale replay is denied before dispatch, so the
+    // attempt count must not move.
+    assert_eq!(shell.core.perform_attempt_len() - attempt_from, 1);
     assert_denied(&shell.alice.call(now, "page.navigate", replay_args));
+    assert_eq!(shell.core.perform_attempt_len() - attempt_from, 1);
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
     shell.core.assert_ledger(vec![
         valid("GET", "/dashboard", Who::Alice),
@@ -1989,6 +2039,20 @@ fn run_scenario(iteration: usize) {
         alice_dashboard_before
     );
 
+    // -- Durable tombstone: reopen the store alone
+    // (lock released and retaken, as a fresh process
+    // would) — Alice still refuses, Bob still loads.
+    assert_eq!(
+        owner_reopen(&shell.core.worker.sender(), Who::Alice),
+        Err(JarStoreError::Revoked)
+    );
+    assert_eq!(owner_reopen(&shell.core.worker.sender(), Who::Bob), Ok(true));
+    assert_eq!(
+        owner_save(&shell.core.worker.sender(), Who::Alice),
+        Err(JarStoreError::Revoked)
+    );
+    assert_eq!(owner_load(&shell.core.worker.sender(), Who::Bob), Ok(true));
+
     // -- Complete ledger coverage: the cursor must
     // have accounted for every fixture request.
     shell.core.assert_ledger_complete();
@@ -1999,13 +2063,46 @@ fn run_scenario(iteration: usize) {
     // prove every observe / perform stayed on the
     // owner's tab. Diagnostics never print the needle.
     for who in [Who::Alice, Who::Bob] {
-        let log = shell.core.transcripts[&who]
-            .lock()
-            .expect("transcript lock")
-            .join("\n");
+        let transcript = Arc::clone(&shell.core.transcripts[&who]);
+        let transcript = transcript.lock().expect("transcript lock");
+        let lines = transcript.len();
+        let log = transcript.join("\n");
+        drop(transcript);
         // Coverage proof: one initialize per generation
-        // (initial + two restarts) per agent.
+        // (initial + two restarts) per agent, and the
+        // shared log strictly grew at every restart, so
+        // every generation's lines are in the scanned
+        // text: initial login, the 50 actions,
+        // cross-access, injection, replay and expiry
+        // (generation 1); first restore and logout
+        // (generation 2); revoke (generation 3).
         assert_eq!(log.matches("\"initialize\"").count(), 3);
+        let lens: Vec<usize> = shell
+            .core
+            .restart_log_lens
+            .iter()
+            .filter(|(at, _)| *at == who)
+            .map(|(_, len)| *len)
+            .collect();
+        assert_eq!(lens.len(), 2);
+        assert!(lens[0] > 0 && lens[1] > lens[0] && lines > lens[1], "{}", who.label());
+        let typed_user = format!("\"text\":\"{}\"", who.user());
+        let typed_note = format!("\"text\":\"{}-note-4\"", who.label());
+        for (index, marker) in [
+            typed_user,
+            typed_note,
+            String::from("\"tab_id\":999"),
+            String::from("https://evil.test/dashboard"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                log.contains(marker),
+                "{} MCP transcript lacks phase marker #{index}",
+                who.label()
+            );
+        }
         for (index, needle) in [
             who.password(),
             who.other().password(),
@@ -2036,6 +2133,9 @@ fn run_scenario(iteration: usize) {
                 BOB_PASSWORD,
                 ALICE_MARKER,
                 BOB_MARKER,
+                // Both account identifiers too.
+                ALICE_USER,
+                BOB_USER,
                 "sess-",
             ]
             .iter()
@@ -2050,6 +2150,15 @@ fn run_scenario(iteration: usize) {
     }
     {
         let shared = shell.core.shared.lock().expect("shared lock");
+        // Dispatch oracle, whole scenario: every
+        // `perform()` entry succeeded, so no denied
+        // action (password typing, foreign tab, injected
+        // effect, refused confirmation, stale replay)
+        // ever reached the owner and none was lost.
+        let key = |r: &PerformRecord| (r.who, r.tab, r.action, r.node);
+        let attempts: Vec<_> = shared.perform_attempts.iter().map(key).collect();
+        let dispatched: Vec<_> = shared.perform_log.iter().map(key).collect();
+        assert_eq!(attempts, dispatched, "every perform() entry succeeded");
         for (who, tab) in &shared.observe_log {
             assert_eq!(
                 (*who, *tab),
