@@ -1319,13 +1319,15 @@ fn run_scenario(iteration: usize) {
     {
         // Cross-agent tab ops and group assignment are
         // denied in both directions at the registry.
+        let principals = [
+            (shell.alice.session, shell.alice.tab, shell.bob.tab),
+            (shell.bob.session, shell.bob.tab, shell.alice.tab),
+        ];
         let registry = shell.core.registry.lock().expect("registry lock");
-        for who in [Who::Alice, Who::Bob] {
-            let own = shell.agent(who);
-            let foreign = shell.agent(who.other());
+        for (session, own_tab, foreign_tab) in principals {
             for op in ALL_OPS {
-                assert!(registry.authorize_tab_op(own.session, own.tab, op));
-                assert!(!registry.authorize_tab_op(own.session, foreign.tab, op));
+                assert!(registry.authorize_tab_op(session, own_tab, op));
+                assert!(!registry.authorize_tab_op(session, foreign_tab, op));
             }
         }
         drop(registry);
@@ -1500,7 +1502,8 @@ fn run_scenario(iteration: usize) {
         }
         assert_eq!(shell.core.ledger_delta(ledger_from), expected);
         for who in [Who::Alice, Who::Bob] {
-            let view = shell.agent(who).observe_ok(shell.core.now());
+            let now = shell.core.now();
+            let view = shell.agent(who).observe_ok(now);
             assert_eq!(view.url, format!("{base}/whoami"));
             assert!(view.text.contains(who.user()), "{}", view.text);
             assert!(!view.text.contains(who.other().user()));
