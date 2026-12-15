@@ -1644,3 +1644,57 @@ async fn subagent_falls_back_to_full_snapshot_after_reference_snapshot_trimmed()
         "the step-1 snapshot (epoch=2) must have been trimmed from the history by step 5"
     );
 }
+
+/// Tier2 #142: a peer sending malformed IPC bytes disconnects only
+/// its own client (pending RPC fails, no hang); a second tab client
+/// against a healthy mock renderer keeps working.
+#[tokio::test]
+async fn malformed_ipc_disconnects_only_that_tab() {
+    use tokio::io::AsyncWriteExt;
+    // Tab A: garbage peer.
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let addr_a = listener_a.local_addr().expect("addr A");
+    let garbage = tokio::spawn(async move {
+        let (mut stream, _) = listener_a.accept().await.expect("accept A");
+        let _ = stream.write_all(b"\xff\xff\xff\xffnot-a-frame").await;
+        let _ = stream.flush().await;
+        std::future::pending::<()>().await
+    });
+    let stream_a = TcpStream::connect(addr_a).await.expect("connect A");
+    let (modal_tx_a, _rx_a) = mpsc::channel::<ModalPrompt>(8);
+    let client_a = GatedTabClient::new(stream_a, TabId(1), modal_tx_a, None)
+        .with_rpc_timeout(Duration::from_secs(2));
+
+    // Tab B: healthy mock.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let addr_b = listener_b.local_addr().expect("addr B");
+    let server_b = tokio::spawn(mock_renderer(
+        listener_b,
+        Arc::new(Mutex::new(DomEpoch(3))),
+        true,
+        Arc::new(Mutex::new(DomEpoch(0))),
+    ));
+    let stream_b = TcpStream::connect(addr_b).await.expect("connect B");
+    let (modal_tx_b, _rx_b) = mpsc::channel::<ModalPrompt>(8);
+    let client_b = GatedTabClient::new(stream_b, TabId(1), modal_tx_b, None);
+
+    let started = Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(5), client_a.snapshot(false))
+        .await
+        .expect("malformed peer must not hang the client")
+        .expect_err("malformed peer snapshot must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "fail fast: {err}"
+    );
+    assert!(client_a.is_disconnected(), "garbage peer disconnects tab A");
+
+    assert!(!client_b.is_disconnected());
+    let snap_b = client_b.snapshot(false).await.expect("tab B snapshot");
+    assert_eq!(snap_b.epoch, DomEpoch(3));
+
+    drop(client_a);
+    drop(client_b);
+    garbage.abort();
+    server_b.abort();
+}

@@ -10139,3 +10139,111 @@ async fn page_location_assign_in_link_handler_suppresses_default_navigation() {
     server.abort();
     std::fs::remove_dir_all(shm_dir).unwrap();
 }
+
+/// Tier3 #142: killing tab A's renderer during a pending navigation
+/// fails that RPC fast, marks only A disconnected, and leaves tab B's
+/// document/epoch fully usable. A stale-epoch action on B is still
+/// rejected after A's crash.
+#[tokio::test]
+async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
+    // Slow origin: accepts, never responds (pending navigation).
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+    let slow_port = slow_listener.local_addr().expect("slow addr").port();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let slow_server = tokio::spawn(async move {
+        let mut accepted_tx = Some(accepted_tx);
+        while let Ok((socket, _)) = slow_listener.accept().await {
+            if let Some(tx) = accepted_tx.take() {
+                let _ = tx.send(());
+            }
+            // Hold the connection open without responding.
+            tokio::spawn(async move {
+                let _socket = socket;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    // Tab B page.
+    let page_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind page");
+    let page_port = page_listener.local_addr().expect("page addr").port();
+    let page_server = tokio::spawn(serve_test_page(
+        page_listener,
+        "<html><title>TabB</title><body><p>AliveB</p></body></html>".to_string(),
+    ));
+
+    let (mut child_a, client_a, _push_a, _modal_a, shm_a) =
+        spawn_renderer_tab("recovery_a", 41).await;
+    let (mut child_b, client_b, _push_b, _modal_b, shm_b) =
+        spawn_renderer_tab("recovery_b", 42).await;
+
+    let origin_b = format!("http://127.0.0.1:{page_port}");
+    let mut policy_b = PolicyEngine::new(SessionPolicy {
+        task_origin: Some(origin_b.clone()),
+        ..Default::default()
+    });
+    let snap_b = client_b
+        .navigate(&mut policy_b, &format!("{origin_b}/"))
+        .await
+        .expect("tab B navigate");
+    assert!(snap_b.title.as_untrusted_str().contains("TabB"));
+
+    // Pending navigation on A toward the slow origin.
+    let origin_a = format!("http://127.0.0.1:{slow_port}");
+    let mut policy_a = PolicyEngine::new(SessionPolicy {
+        task_origin: Some(origin_a.clone()),
+        ..Default::default()
+    });
+    let nav_a = tokio::spawn(async move {
+        client_a
+            .navigate(&mut policy_a, &format!("{origin_a}/slow"))
+            .await
+    });
+    // Deterministic: the slow server accepted A's connection, so the
+    // navigation is genuinely in flight before the kill.
+    tokio::time::timeout(Duration::from_secs(10), accepted_rx)
+        .await
+        .expect("slow accept timeout")
+        .expect("slow accept signal");
+
+    child_a.kill().await.expect("kill tab A renderer");
+    let started = Instant::now();
+    let nav_result = tokio::time::timeout(Duration::from_secs(5), nav_a)
+        .await
+        .expect("pending nav must fail, not hang")
+        .expect("nav task");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "pending nav must fail fast after crash"
+    );
+    assert!(nav_result.is_err(), "pending nav on crashed tab must fail");
+
+    // Tab B intact: same document, snapshot still answers.
+    assert!(!client_b.is_disconnected());
+    let snap_b2 = client_b.snapshot(false).await.expect("tab B snapshot");
+    assert_eq!(snap_b2.url, snap_b.url);
+    assert_eq!(snap_b2.epoch, snap_b.epoch);
+
+    // Stale action on B still rejected (epoch binding survives).
+    let stale = client_b
+        .execute_gated_action(
+            &mut policy_b,
+            ipc_proto::types::SnapshotEpochs {
+                dom: ipc_proto::types::DomEpoch(0),
+                layout: snap_b2.epochs().layout,
+            },
+            AgentAction::Click {
+                node_id: ipc_proto::types::AgentNodeId(1),
+                button: MouseButton::Left,
+            },
+        )
+        .await;
+    assert!(stale.is_err(), "stale-epoch action must be rejected");
+
+    shutdown_renderer(&client_b, &mut child_b).await;
+    let _ = child_a.wait().await;
+    slow_server.abort();
+    page_server.abort();
+    let _ = std::fs::remove_dir_all(shm_a);
+    let _ = std::fs::remove_dir_all(shm_b);
+}
