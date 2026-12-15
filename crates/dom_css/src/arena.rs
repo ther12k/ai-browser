@@ -30,6 +30,12 @@ pub struct DomNode {
     pub role: Option<SemanticRole>,
     pub value: Option<String>,
     pub checked: Option<bool>,
+    /// Selected option node for `<select>` (#109):
+    /// stable identity of the chosen option when
+    /// duplicate values exist, surviving insertion /
+    /// removal / reorder of earlier options. `None` =
+    /// derive from stored value / `selected` / first.
+    pub selected_option: Option<DomNodeId>,
     pub focused: bool,
 }
 
@@ -69,6 +75,7 @@ impl Document {
             role: Some(SemanticRole::Document),
             value: None,
             checked: None,
+            selected_option: None,
             focused: false,
         };
         Self {
@@ -137,6 +144,7 @@ impl Document {
             role,
             value,
             checked,
+            selected_option: None,
             focused: false,
         });
         id
@@ -214,6 +222,7 @@ impl Document {
             role,
             value: None,
             checked,
+            selected_option: None,
             focused: false,
         });
         id
@@ -242,6 +251,7 @@ impl Document {
             role: None,
             value: None,
             checked: None,
+            selected_option: None,
             focused: false,
         });
         id
@@ -528,6 +538,7 @@ impl Document {
             role,
             value,
             checked,
+            selected_option: None,
             focused: false,
         });
         Some(new_id)
@@ -832,6 +843,7 @@ impl Document {
             role,
             value,
             checked,
+            selected_option: None,
             focused: false,
         });
         self.nodes[parent.0].children.push(id);
@@ -860,6 +872,7 @@ impl Document {
             role,
             value: None,
             checked: None,
+            selected_option: None,
             focused: false,
         });
         self.nodes[parent.0].children.push(id);

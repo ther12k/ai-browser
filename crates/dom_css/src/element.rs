@@ -1093,13 +1093,35 @@ impl Document {
     /// counts as `""`, so writing `""` to a valueless node is a
     /// no-op). Never a panic (Task 33).
     pub fn set_node_value(&mut self, id: DomNodeId, value: String) -> bool {
-        let Some(node) = self.nodes.get_mut(id.0) else {
+        if id.0 >= self.nodes.len() {
             return false;
+        }
+        // #109: a programmatic value write on a `<select>`
+        // selects the FIRST enabled option with that value
+        // (identity reset), even when the value string is
+        // unchanged but a duplicate later option was chosen.
+        let is_select = matches!(
+            &self.nodes[id.0].kind,
+            NodeKind::Element { tag, .. } if tag == "select"
+        );
+        let new_option = if is_select {
+            self.select_option_entries(id)
+                .iter()
+                .find(|(_, v, _, d, _)| *v == value && !d)
+                .map(|(oid, _, _, _, _)| *oid)
+        } else {
+            None
         };
-        if node.value.as_deref().unwrap_or("") == value {
+        let node = &mut self.nodes[id.0];
+        let value_changed = node.value.as_deref().unwrap_or("") != value;
+        let index_changed = is_select && node.selected_option != new_option;
+        if !value_changed && !index_changed {
             return false;
         }
         node.value = Some(value);
+        if is_select {
+            node.selected_option = new_option;
+        }
         true
     }
 
@@ -1162,6 +1184,16 @@ impl Document {
     /// disabled by its own `disabled` or a disabled
     /// `<optgroup>` ancestor. Bounded walk.
     pub fn select_options(&self, id: DomNodeId) -> Vec<(String, String, bool, bool)> {
+        self.select_option_entries(id)
+            .into_iter()
+            .map(|(_, v, l, d, s)| (v, l, d, s))
+            .collect()
+    }
+
+    /// Options with their node identities (#109), one
+    /// bounded walk: `(node, value, label, disabled,
+    /// selected)`.
+    fn select_option_entries(&self, id: DomNodeId) -> Vec<(DomNodeId, String, String, bool, bool)> {
         let mut out = Vec::new();
         if id.0 >= self.nodes.len()
             || !matches!(&self.nodes[id.0].kind, NodeKind::Element { tag, .. } if tag == "select")
@@ -1186,6 +1218,7 @@ impl Document {
                     let label = self.inner_text(cur);
                     let value = attrs.get("value").cloned().unwrap_or_else(|| label.clone());
                     out.push((
+                        cur,
                         value,
                         label,
                         group_disabled || attrs.contains_key("disabled"),
@@ -1201,33 +1234,120 @@ impl Document {
         out
     }
 
-    /// Current `<select>` value (ADR-0081): the live
-    /// `value` field when it names an enabled option,
-    /// else the `selected` option, else the first
-    /// enabled option, else empty. A stale/disabled
-    /// stored value never surfaces.
-    pub fn select_value(&self, id: DomNodeId) -> String {
-        let options = self.select_options(id);
-        if let Some(stored) = self.nodes.get(id.0).and_then(|n| n.value.clone()) {
-            if options.iter().any(|(v, _, d, _)| *v == stored && !d) {
-                return stored;
+    /// Resolve the selected entry position from ONE
+    /// already-walked option list (#109): the stored
+    /// option NODE identity when that node is still an
+    /// enabled option of this select — membership +
+    /// enabled state are authoritative, its CURRENT
+    /// value is derived even if app code changed it
+    /// (survives insertion / removal / reorder of
+    /// earlier options), else —
+    /// only when that node was removed or disabled —
+    /// the first enabled option matching the stored
+    /// value, else the `selected` option, else the
+    /// first enabled option.
+    fn resolve_selected(
+        &self,
+        id: DomNodeId,
+        entries: &[(DomNodeId, String, String, bool, bool)],
+    ) -> Option<usize> {
+        let node = self.nodes.get(id.0)?;
+        if let Some(chosen) = node.selected_option {
+            if let Some(idx) = entries
+                .iter()
+                .position(|(oid, _, _, d, _)| *oid == chosen && !d)
+            {
+                return Some(idx);
             }
         }
-        options
+        if let Some(stored) = &node.value {
+            if let Some(idx) = entries.iter().position(|(_, v, _, d, _)| v == stored && !d) {
+                return Some(idx);
+            }
+        }
+        entries
             .iter()
-            .find(|(_, _, d, sel)| *sel && !d)
-            .or_else(|| options.iter().find(|(_, _, d, _)| !d))
-            .map(|(v, _, _, _)| v.clone())
+            .position(|(_, _, _, d, sel)| *sel && !d)
+            .or_else(|| entries.iter().position(|(_, _, _, d, _)| !d))
+    }
+
+    /// Position of the currently selected `<select>`
+    /// option in document order (#109); see
+    /// `resolve_selected` for the identity rules.
+    pub fn selected_option_index(&self, id: DomNodeId) -> Option<usize> {
+        let entries = self.select_option_entries(id);
+        self.resolve_selected(id, &entries)
+    }
+
+    /// Select the first enabled option with `value`
+    /// (#109), recording its node identity. False when
+    /// no enabled option carries that value.
+    pub fn select_option_by_value(&mut self, id: DomNodeId, value: &str) -> bool {
+        let Some(oid) = self
+            .select_option_entries(id)
+            .iter()
+            .find(|(_, v, _, d, _)| v == value && !d)
+            .map(|(oid, _, _, _, _)| *oid)
+        else {
+            return false;
+        };
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.selected_option = Some(oid);
+            node.value = Some(value.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advance a `<select>` to the next enabled option
+    /// after the currently selected identity, wrapping
+    /// at the end (#109, ADR-0081). One option walk.
+    /// Records the new node identity and value; returns
+    /// the new value, or `None` when none is enabled.
+    pub fn advance_select(&mut self, id: DomNodeId) -> Option<String> {
+        let entries = self.select_option_entries(id);
+        let enabled: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, _, d, _))| !d)
+            .map(|(i, _)| i)
+            .collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let current = self.resolve_selected(id, &entries);
+        let next_idx = match current.and_then(|c| enabled.iter().position(|i| *i == c)) {
+            Some(pos) => enabled[(pos + 1) % enabled.len()],
+            None => enabled[0],
+        };
+        let (oid, value) = (entries[next_idx].0, entries[next_idx].1.clone());
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.selected_option = Some(oid);
+            node.value = Some(value.clone());
+        }
+        Some(value)
+    }
+
+    /// Current `<select>` value (ADR-0081): the selected
+    /// option identity's value, else empty. One walk.
+    /// A stale/disabled stored value never surfaces.
+    pub fn select_value(&self, id: DomNodeId) -> String {
+        let entries = self.select_option_entries(id);
+        self.resolve_selected(id, &entries)
+            .and_then(|idx| entries.get(idx))
+            .map(|(_, v, _, _, _)| v.clone())
             .unwrap_or_default()
     }
 
-    /// Label painted for the current `<select>` value.
+    /// Label painted for the currently selected option
+    /// identity (#109) — duplicate values with different
+    /// labels paint the chosen option's label. One walk.
     pub fn select_label(&self, id: DomNodeId) -> String {
-        let value = self.select_value(id);
-        self.select_options(id)
-            .into_iter()
-            .find(|(v, _, d, _)| *v == value && !d)
-            .map(|(_, label, _, _)| label)
+        let entries = self.select_option_entries(id);
+        self.resolve_selected(id, &entries)
+            .and_then(|idx| entries.into_iter().nth(idx))
+            .map(|(_, _, label, _, _)| label)
             .unwrap_or_default()
     }
 

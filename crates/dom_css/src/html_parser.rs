@@ -571,6 +571,7 @@ impl TreeSink for ArenaSink {
                 role: None,
                 value: None,
                 checked: None,
+                selected_option: None,
                 focused: false,
             });
             state.sync_side_tables();
@@ -725,6 +726,7 @@ impl ArenaSink {
             role: None,
             value: None,
             checked: None,
+            selected_option: None,
             focused: false,
         });
         state.sync_side_tables();

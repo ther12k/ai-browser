@@ -13,6 +13,13 @@ move to a release section when merged via PR.
   `fieldset[disabled]`) while interaction refusal keeps
   treating `aria-disabled` as disabled. Password exclusion
   unchanged.
+- Enter/Space on a `<select>` with duplicate option values
+  no longer gets stuck cycling the duplicates (#109): the
+  selected option is tracked by node identity, so
+  `a, a, b` reaches `b` and the painted label follows the
+  chosen duplicate. Value-addressed selection and
+  programmatic value writes select the first matching
+  enabled option.
 
 ### Added
 
