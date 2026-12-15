@@ -97,7 +97,7 @@ async fn mock_renderer(
     diff_floor: Arc<Mutex<DomEpoch>>,
 ) {
     let (mut stream, _) = listener.accept().await.expect("accept mock renderer");
-    let tab_id = TabId(1);
+    let mut tab_id;
     let mut url = "https://example.com/".to_string();
 
     loop {
@@ -105,6 +105,7 @@ async fn mock_renderer(
             Ok(env) => env,
             Err(_) => break, // Client disconnected.
         };
+        tab_id = env.tab_id;
         let req_id = env.request_id;
         match env.payload {
             ShellToRenderer::GetSemanticTree { .. } => {
@@ -1656,6 +1657,11 @@ async fn malformed_ipc_disconnects_only_that_tab() {
     let addr_a = listener_a.local_addr().expect("addr A");
     let garbage = tokio::spawn(async move {
         let (mut stream, _) = listener_a.accept().await.expect("accept A");
+        // Synchronize with the pending RPC: read the request frame
+        // first, then answer with malformed bytes so the pending
+        // waiter drain is genuinely exercised.
+        let _req: IpcEnvelope<ShellToRenderer> =
+            read_frame(&mut stream).await.expect("read request frame");
         let _ = stream.write_all(b"\xff\xff\xff\xffnot-a-frame").await;
         let _ = stream.flush().await;
         std::future::pending::<()>().await
@@ -1676,7 +1682,7 @@ async fn malformed_ipc_disconnects_only_that_tab() {
     ));
     let stream_b = TcpStream::connect(addr_b).await.expect("connect B");
     let (modal_tx_b, _rx_b) = mpsc::channel::<ModalPrompt>(8);
-    let client_b = GatedTabClient::new(stream_b, TabId(1), modal_tx_b, None);
+    let client_b = GatedTabClient::new(stream_b, TabId(2), modal_tx_b, None);
 
     let started = Instant::now();
     let err = tokio::time::timeout(Duration::from_secs(5), client_a.snapshot(false))

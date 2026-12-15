@@ -19,7 +19,7 @@ production behavior change was needed:
 
 - Tier3: two real renderers (tabs 41/42). Tab A navigates to a
   slow origin (connection accepted, never responds — genuinely
-  pending), then A is killed. The pending navigation fails fast
+  pending), then the owner closes A (Shutdown frame + terminate the owned child; no tab registry exists yet, that is #145). The pending navigation fails fast
   (<2s, not the RPC timeout), only A disconnects, tab B's
   document/epoch are unchanged and B still answers snapshots,
   and a stale-epoch action on B is still rejected.

@@ -10194,8 +10194,10 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
         task_origin: Some(origin_a.clone()),
         ..Default::default()
     });
+    let client_a = Arc::new(client_a);
+    let nav_client = Arc::clone(&client_a);
     let nav_a = tokio::spawn(async move {
-        client_a
+        nav_client
             .navigate(&mut policy_a, &format!("{origin_a}/slow"))
             .await
     });
@@ -10206,6 +10208,9 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
         .expect("slow accept timeout")
         .expect("slow accept signal");
 
+    // Owner close path: shell sends Shutdown, then terminates the
+    // child it owns (no tab registry exists yet — that is #145).
+    let _ = client_a.shutdown().await;
     child_a.kill().await.expect("kill tab A renderer");
     let started = Instant::now();
     let nav_result = tokio::time::timeout(Duration::from_secs(5), nav_a)
@@ -10216,7 +10221,12 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
         started.elapsed() < Duration::from_secs(2),
         "pending nav must fail fast after crash"
     );
-    assert!(nav_result.is_err(), "pending nav on crashed tab must fail");
+    let nav_err = nav_result.expect_err("pending nav on closed tab must fail");
+    assert!(
+        nav_err.contains("disconnected") || nav_err.contains("closed"),
+        "pending nav must fail as disconnect, got: {nav_err}"
+    );
+    assert!(client_a.is_disconnected(), "tab A marked disconnected");
 
     // Tab B intact: same document, snapshot still answers.
     assert!(!client_b.is_disconnected());
@@ -10238,7 +10248,11 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
             },
         )
         .await;
-    assert!(stale.is_err(), "stale-epoch action must be rejected");
+    let stale_err = stale.expect_err("stale-epoch action must be rejected");
+    assert!(
+        stale_err.contains("epoch mismatch"),
+        "stale rejection must name epoch mismatch, got: {stale_err}"
+    );
 
     shutdown_renderer(&client_b, &mut child_b).await;
     let _ = child_a.wait().await;
