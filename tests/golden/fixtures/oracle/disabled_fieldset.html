@@ -1,0 +1,15 @@
+<!DOCTYPE html><html><head><title>Disabled Fieldset</title><style>
+body { margin: 0; font-family: sans-serif; }
+fieldset { border: 0; margin: 36px; padding: 0; width: 420px; }
+legend { padding: 0; }
+label { display: block; height: 20px; font-size: 14px; }
+button { display: block; width: 180px; height: 40px; padding: 0; border: 0; margin: 0 0 12px 0; font-size: 15px; }
+input { display: block; width: 360px; height: 36px; padding: 0; border: 0; margin: 0; font-size: 15px; }
+</style></head><body>
+<fieldset disabled>
+<legend><button type="button" data-oracle="legend-button">Legend action</button></legend>
+<button type="button" data-oracle="inside-button">Inside action</button>
+<label for="inside-name">Inside name</label>
+<input data-oracle="inside-input" id="inside-name" type="text" value="Rizky">
+</fieldset>
+</body></html>

@@ -106,6 +106,7 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_flex_basis"),
     fixture("text_kerning"),
     fixture("text_multiline"),
+    fixture("disabled_fieldset"),
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -429,13 +430,27 @@ pub fn our_oracle_semantics(
             b.oracle_id.as_ref().map(|id| {
                 let class = role_class(b.role);
                 let raw_value = b.raw_value.clone().unwrap_or_default();
-                let (value, value_present) = match class.as_str() {
+                // Credential suppression keys on the native
+                // control type, not the projected role: an
+                // explicit role must not reclassify a password
+                // input into a value-carrying class.
+                let native_password = b.dom_node_id.is_some_and(|id| {
+                    doc.tag_name(id).is_some_and(|t| t.eq_ignore_ascii_case("input"))
+                        && doc
+                            .get_attribute(id, "type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                });
+                let (value, value_present) = if native_password {
+                    (String::new(), !raw_value.is_empty())
+                } else {
+                    match class.as_str() {
                     "password" => (String::new(), !raw_value.is_empty()),
                     "textbox" | "textarea" | "select" => {
                         let present = !raw_value.is_empty();
                         (raw_value, present)
                     }
                     _ => (String::new(), false),
+                    }
                 };
                 (
                     b.doc_order,
@@ -506,9 +521,11 @@ fn validate_semantics(semantics: &[OracleSemantic], side: &str) -> Result<(), St
     Ok(())
 }
 
-/// Short non-reversible fingerprint for name/value
-/// mismatch diagnostics: length + FNV-1a hash, so a
-/// failing gate is debuggable without page text.
+/// Short fingerprint for name/value mismatch
+/// diagnostics: length + FNV-1a hash, so a failing
+/// gate is debuggable without raw page text. This is
+/// not a confidentiality boundary for low-entropy
+/// text; diagnostics stay synthetic-fixture-only.
 fn text_fingerprint(raw: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in raw.bytes() {
@@ -582,6 +599,22 @@ pub fn compare_semantics(
             || c.has_aria_label
             || s.has_aria_labelledby
             || c.has_aria_labelledby;
+        if s.has_aria_label != c.has_aria_label {
+            push(
+                &s.oracle_id,
+                "has_aria_label",
+                s.has_aria_label.to_string(),
+                c.has_aria_label.to_string(),
+            );
+        }
+        if s.has_aria_labelledby != c.has_aria_labelledby {
+            push(
+                &s.oracle_id,
+                "has_aria_labelledby",
+                s.has_aria_labelledby.to_string(),
+                c.has_aria_labelledby.to_string(),
+            );
+        }
         if nameable && s.name != c.name {
             push(
                 &s.oracle_id,
@@ -590,27 +623,29 @@ pub fn compare_semantics(
                 text_fingerprint(&c.name),
             );
         }
-        match s.role_class.as_str() {
-            "textbox" | "textarea" | "select" => {
-                if s.value != c.value {
-                    push(
-                        &s.oracle_id,
-                        "value",
-                        text_fingerprint(&s.value),
-                        text_fingerprint(&c.value),
-                    );
-                }
-            }
-            "password" if s.value_present != c.value_present => {
+        let value_class = |class: &str| matches!(class, "textbox" | "textarea" | "select");
+        if value_class(&s.role_class) || value_class(&c.role_class) {
+            if s.value != c.value {
                 push(
                     &s.oracle_id,
-                    "value_present",
-                    s.value_present.to_string(),
-                    c.value_present.to_string(),
+                    "value",
+                    text_fingerprint(&s.value),
+                    text_fingerprint(&c.value),
                 );
             }
-            "password" => {}
-            _ => {}
+        }
+        if (value_class(&s.role_class)
+            || value_class(&c.role_class)
+            || s.role_class == "password"
+            || c.role_class == "password")
+            && s.value_present != c.value_present
+        {
+            push(
+                &s.oracle_id,
+                "value_present",
+                s.value_present.to_string(),
+                c.value_present.to_string(),
+            );
         }
         if s.checked != c.checked {
             push(
@@ -725,7 +760,8 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
          function measure(verified){var boxes=[];var els=document.querySelectorAll('[data-oracle]');\
          for(var i=0;i<els.length;i++){var el=els[i];var r=el.getBoundingClientRect();\
          var rc=roleClass(el);var val='';var present=false;\
-         if(rc==='password'){present=!!el.value;}\
+         var nativePw=el.tagName==='INPUT'&&(el.getAttribute('type')||'').toLowerCase()==='password';\
+         if(nativePw||rc==='password'){present=!!el.value;}\
          else if(rc==='textbox'||rc==='textarea'||rc==='select'){val=el.value||'';present=!!val;}\
          boxes.push({oracle_id:el.getAttribute('data-oracle'),\
          x:r.left+window.scrollX,y:r.top+window.scrollY,width:r.width,height:r.height,\
@@ -733,7 +769,7 @@ pub fn inject_probe_with_base(html: &str, base_href: Option<&str>) -> String {
          role_class:rc,name:accName(el),has_aria_label:!!norm(el.getAttribute('aria-label')),has_aria_labelledby:!!norm(el.getAttribute('aria-labelledby')),\
          value:val,value_present:present,\
          checked:(rc==='checkbox'||rc==='radio')?(el.getAttribute('aria-checked')!==null?el.getAttribute('aria-checked')==='true':!!el.checked):null,\
-         disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',readonly:!!el.readOnly||el.getAttribute('aria-readonly')==='true',\
+         disabled:!!el.disabled||(el.matches&&el.matches(':disabled'))||el.getAttribute('aria-disabled')==='true',readonly:!!el.readOnly||el.getAttribute('aria-readonly')==='true',\
          interactive:['button','link','textbox','password','checkbox','radio','select','textarea'].indexOf(rc)>=0});}\
          var out={viewport_width:window.innerWidth,viewport_height:window.innerHeight,font_verified:verified,boxes:boxes};\
          var pre=document.createElement('pre');\
@@ -2162,6 +2198,7 @@ mod tests {
             compare_semantics(&spec(), &[ours.clone()], &[chromium.clone()]).expect("compare");
         assert!(mismatches.is_empty(), "{mismatches:?}");
         chromium.has_aria_label = true;
+        ours.has_aria_label = true;
         chromium.name = "Feed".to_string();
         ours.name = "Feed".to_string();
         let mismatches =
@@ -2171,6 +2208,46 @@ mod tests {
         let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
         assert!(
             mismatches.iter().any(|m| m.field == "name"),
+            "{mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn oracle_semantic_native_password_suppressed_despite_role_override() {
+        // Suppression keys on the native control type, not
+        // the projected role: role="textbox" on a password
+        // input must not carry the dummy value out.
+        let html = "<label for=\"pin\">PIN</label>\
+            <input data-oracle=\"pin\" id=\"pin\" type=\"password\" \
+            role=\"textbox\" value=\"dummy-pin-1234\">";
+        let semantics = our_oracle_semantics(html, 1280, 720).expect("semantic dump");
+        assert_eq!(semantics.len(), 1);
+        assert_eq!(semantics[0].value, "");
+        assert!(semantics[0].value_present);
+        assert!(
+            !format!("{:?}", semantics[0]).contains("dummy-pin-1234"),
+            "raw projection must not contain the dummy value"
+        );
+    }
+
+    #[test]
+    fn oracle_semantic_label_flags_are_equality_checked() {
+        let mut ours = semantic_at("feed", "generic");
+        ours.has_aria_label = true;
+        let chromium = semantic_at("feed", "generic");
+        let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
+        assert!(
+            mismatches.iter().any(|m| m.field == "has_aria_label"),
+            "{mismatches:?}"
+        );
+        let mut ours = semantic_at("feed", "generic");
+        ours.has_aria_labelledby = true;
+        let chromium = semantic_at("feed", "generic");
+        let mismatches = compare_semantics(&spec(), &[ours], &[chromium]).expect("compare");
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.field == "has_aria_labelledby"),
             "{mismatches:?}"
         );
     }
