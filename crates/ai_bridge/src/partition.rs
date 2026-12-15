@@ -166,6 +166,15 @@ impl PartitionedStorage {
             .and_then(|entries| entries.remove(key));
         match removed {
             Some(value) => {
+                // Delete the empty bucket so churn cannot
+                // accumulate unaccounted retained keys.
+                if self
+                    .origin_storage
+                    .get(&(partition, origin.clone()))
+                    .is_some_and(|e| e.is_empty())
+                {
+                    self.origin_storage.remove(&(partition, origin.clone()));
+                }
                 let len = (origin.len() + key.len() + value.len()) as i64;
                 self.charge(partition, -len, -1);
                 true
@@ -294,5 +303,28 @@ mod tests {
         assert!(entries <= MAX_PARTITION_ENTRIES);
         assert!(store.storage_remove(&reg, s1, "https://example.test", "big0"));
         assert!(store.partition_usage(p1).0 < bytes);
+    }
+    #[test]
+    fn partition_churn_accounting_storage_and_cache() {
+        let mut reg = IdentityRegistry::new().expect("registry");
+        let (a1, p1) = reg.register_agent().expect("a1");
+        let s1 = reg.connect(a1).expect("s1");
+        let mut store = PartitionedStorage::new();
+        for i in 0..200 {
+            let origin = format!("https://host{i}.example.test");
+            assert!(store.storage_set(&reg, s1, &origin, "k", "v"));
+            assert!(store.storage_remove(&reg, s1, &origin, "k"));
+        }
+        assert_eq!(store.partition_usage(p1), (0, 0));
+        assert!(store.origin_storage.is_empty());
+        for i in 0..100 {
+            assert!(store.cache_put(&reg, s1, &format!("https://example.test/{i}"), b"body"));
+        }
+        let (bytes, entries) = store.partition_usage(p1);
+        assert_eq!(entries, 100);
+        assert!(bytes > 0 && bytes <= MAX_PARTITION_BYTES);
+        store.clear_partition(p1);
+        assert_eq!(store.partition_usage(p1), (0, 0));
+        assert!(store.cache.is_empty());
     }
 }

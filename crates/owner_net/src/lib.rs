@@ -707,7 +707,8 @@ pub struct PartitionHandle {
 /// simultaneously; a cookie stored under one handle is
 /// never visible under another. Every API takes the
 /// handle — there is no global/default jar fallback.
-#[derive(Default)]
+/// No `Default`: construction must allocate a unique
+/// issuer through checked initialization.
 pub struct PartitionedCookieJars {
     issuer: u64,
     next: u64,
