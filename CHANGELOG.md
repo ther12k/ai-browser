@@ -7,6 +7,21 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Workflow corpus C1 form-review fixture
+  (ADR-0113, Refs #152): manifest version 4 adds
+  WF-15 `form-review` — confirming before review
+  and after a post-review edit both stay in-page
+  with exact statuses, the review panel shows the
+  exact entered values and re-review replaces them
+  with distinct updated values, and the final
+  confirmation is rejected once (`human_refusal`)
+  before approval submits; committed fixture
+  count 20 under the pinned cap of 24; baseline
+  promoted from the CI scorecard with evidence.
+  Page-script review gate only; no server-side or
+  multi-page review session claimed. Synthetic
+  only, G-REAL HOLD; #152 stays open.
+
 - Workflow corpus C1 form-validation fixture
   (ADR-0112, Refs #152): manifest version 3 adds
   WF-14 `form-validation` — page-script validation

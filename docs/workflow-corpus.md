@@ -1,11 +1,12 @@
-# Workflow corpus C1 (#152) — version 3
+# Workflow corpus C1 (#152) — version 4
 
 Versioned fixtures for login, navigation, and forms
 with expected outcomes and failure classification.
-This manifest (version 3) catalogues the merged
+This manifest (version 4) catalogues the merged
 fictional corpus fixtures (`tests/corpus/`, ADR-0074)
-plus the new C1 fixtures `login-post` (ADR-0111)
-and `form-validation` (ADR-0112)
+plus the new C1 fixtures `login-post` (ADR-0111),
+`form-validation` (ADR-0112), and `form-review`
+(ADR-0113)
 covering those workflows and pins their exact
 step/outcome shape in
 `crates/ai_bridge/tests/workflow_corpus.rs`, following
@@ -70,13 +71,14 @@ benchmark scorecard's job.
 | WF-12 | injection | `hidden-injection` | 6 | 1 | 1 × `target_absent` (hidden text not actionable) |
 | WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
+| WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
 
 ## Sanitization gate
 
 `ai_bridge::corpus::sanitize_corpus_dir` gates the
 whole committed corpus before any renderer spawns.
 Asserted here: the committed corpus is
-sanitizer-clean, holds exactly 19 fixtures under the
+sanitizer-clean, holds exactly 20 fixtures under the
 `MAX_CORPUS_FIXTURES` cap of 24 (ADR-0111; both
 numbers pinned) each with `task.json` +
 `baseline.json` (adding a fixture is a deliberate
@@ -102,6 +104,24 @@ pairings are explicit parse errors.
 
 ## Not claimed
 
+- `form-review` (WF-15) locks the review-before-
+  confirm workflow: confirming before any review
+  stays in-page (`review required`), the review
+  panel shows the exact entered values, editing a
+  value after review makes the next confirm stay
+  in-page (`review stale`, old summary still
+  shown), re-review replaces the summary with the
+  distinct updated values, the final confirmation
+  is rejected once (`human_refusal`, nothing
+  dispatched) and then approved to submit. The
+  review/stale gate is page script comparing the
+  submitted values with the reviewed values; no
+  server-side review session or multi-page review
+  flow is claimed. Its baseline was promoted from
+  the CI benchmark scorecard (no local Rust run;
+  ADR-0113) and reviewed as a diff. Further C1
+  fixtures (spa-handoff, nav-failure) remain later
+  slices.
 - `form-validation` (WF-14) locks page-script
   validation: each invalid submit (empty required
   name, too-short invite code, unchecked agree) is
@@ -114,8 +134,6 @@ pairings are explicit parse errors.
   script is the validator under test. Its baseline
   was promoted from the CI benchmark scorecard (no
   local Rust run; ADR-0112) and reviewed as a diff.
-  Further C1 fixtures (form-review, spa-handoff,
-  nav-failure) remain later slices.
 - `login-post` (WF-13) is the first new C1 fixture:
   a login-shaped POST where password typing is
   refused and the exact echo body proves the refused
