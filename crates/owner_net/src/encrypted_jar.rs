@@ -998,19 +998,21 @@ fn file_exists(path: &Path) -> Result<bool, JarStoreError> {
     }
 }
 
-/// Validate an existing atomic-write destination before it is
-/// replaced. Absent is fine (first write); a present destination
-/// must be a non-symlink regular file, owned by the expected
-/// UID, with mode exactly `0600` — the same discipline as the
-/// read path. A foreign, symlinked, non-regular, or wrong-mode
-/// destination is never renamed over (which would silently
-/// destroy an object we do not own or trust), and a lookup
-/// error other than `NotFound` propagates instead of being
-/// treated as absent.
-fn validate_existing_destination(path: &Path, expected_uid: Uid) -> Result<(), JarStoreError> {
+/// Validate an existing profile object (atomic-write
+/// destination or tombstone) and report whether it is present.
+/// Absent is `Ok(false)`; a present object must be a
+/// non-symlink regular file, owned by the expected UID, with
+/// mode exactly `0600` — the same discipline as the read path.
+/// A foreign, symlinked, non-regular, or wrong-mode object is
+/// never renamed over, trusted as a tombstone, or used to
+/// justify deleting ciphertext (which would silently destroy
+/// data on the say-so of an object we do not own or trust),
+/// and a lookup error other than `NotFound` propagates instead
+/// of being treated as absent.
+fn validate_existing_regular_file(path: &Path, expected_uid: Uid) -> Result<bool, JarStoreError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(JarStoreError::UnsafePath),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -1021,7 +1023,14 @@ fn validate_existing_destination(path: &Path, expected_uid: Uid) -> Result<(), J
     if mode_of(&metadata) != 0o600 {
         return Err(JarStoreError::UnsafePath);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Validate an existing atomic-write destination before it is
+/// replaced. Absent is fine (first write); a present destination
+/// must pass [`validate_existing_regular_file`].
+fn validate_existing_destination(path: &Path, expected_uid: Uid) -> Result<(), JarStoreError> {
+    validate_existing_regular_file(path, expected_uid).map(|_| ())
 }
 
 /// Atomic write: same-directory temp (`O_CREAT|O_EXCL`, 0600),
@@ -1167,6 +1176,14 @@ struct DirEvidence {
 /// Sweep stray temps and orphan ciphertext left by interrupted
 /// revocation (tombstone present, jar still present), then report
 /// what evidence remains. Runs under the profile lock.
+///
+/// A matching `.revoked` name alone never justifies deleting
+/// ciphertext: every tombstone's metadata (non-symlink regular
+/// file, expected owner, mode `0600`) is validated before
+/// anything is removed. An unsafe tombstone refuses the whole
+/// sweep with `UnsafePath`, preserving both the tombstone and
+/// the jar (and any stray temps) for deliberate recovery;
+/// ciphertext is deleted only next to a validated tombstone.
 fn sweep_and_scan(dir: &Path, expected_uid: Uid) -> Result<DirEvidence, JarStoreError> {
     // Directory owner/mode before scanning or cleaning anything.
     validate_existing_dir(dir, expected_uid)?;
@@ -1185,11 +1202,19 @@ fn sweep_and_scan(dir: &Path, expected_uid: Uid) -> Result<DirEvidence, JarStore
             tombstones.insert(name.trim_end_matches(".revoked").to_string());
         }
     }
+    // Validate every tombstone before deleting anything: only
+    // a tombstone that is a non-symlink regular file owned by
+    // the expected UID with mode 0600 may condemn its jar. An
+    // unsafe tombstone (planted symlink, directory, wrong mode
+    // or owner) refuses the sweep and preserves both objects.
+    for stem in &tombstones {
+        validate_existing_regular_file(&dir.join(format!("{stem}.revoked")), expected_uid)?;
+    }
     // Validate every cleanup candidate (stray temps and orphan
-    // ciphertext next to a tombstone) before deleting any of
-    // them: a foreign-owned or non-regular candidate refuses
-    // the whole sweep with nothing removed. (An owned symlink
-    // may be unlinked; unlink never follows it.)
+    // ciphertext next to a validated tombstone) before deleting
+    // any of them: a foreign-owned or non-regular candidate
+    // refuses the whole sweep with nothing removed. (An owned
+    // symlink may be unlinked; unlink never follows it.)
     let orphans: Vec<PathBuf> = jars
         .intersection(&tombstones)
         .map(|stem| dir.join(format!("{stem}.jar")))
@@ -1353,12 +1378,22 @@ impl<B: KeyringBackend> EncryptedJarStore<B> {
 
     /// A tombstone lookup error other than `NotFound` propagates
     /// (`UnsafePath`): an unreadable tombstone must fail closed,
-    /// never read as "not revoked".
+    /// never read as "not revoked". The tombstone's metadata is
+    /// validated before it is trusted (non-symlink regular file,
+    /// expected owner, mode `0600`): an unsafe tombstone planted
+    /// after open makes load/save fail closed with `UnsafePath`
+    /// and preserves both it and the jar, instead of condemning
+    /// the ciphertext. It is not cached as revoked, so removing
+    /// or repairing the unsafe object restores the deliberate
+    /// recovery path on the next attempt/reopen.
     fn is_revoked(&mut self, partition: DurablePartitionId) -> Result<bool, JarStoreError> {
         if self.revoked.contains(&partition) {
             return Ok(true);
         }
-        if file_exists(&self.dir.join(tombstone_file_name(partition)))? {
+        if validate_existing_regular_file(
+            &self.dir.join(tombstone_file_name(partition)),
+            self.expected_uid,
+        )? {
             self.revoked.insert(partition);
             return Ok(true);
         }
@@ -2837,6 +2872,137 @@ mod tests {
         store.revoke(partition).unwrap();
         assert!(!jar_path.exists());
         assert_ne!(std::fs::read(&tombstone_path).unwrap(), b"planted");
+    }
+
+    /// Startup sweep must not delete ciphertext on a matching
+    /// `.revoked` name alone: an unsafe tombstone (wrong mode,
+    /// symlink, non-regular type; wrong owner via the shared
+    /// validator) preserves both objects across reopen and makes
+    /// load/save fail closed. Only a validated tombstone sweeps
+    /// the orphan jar; removing an unsafe tombstone recovers the
+    /// intact jar on reopen.
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_tombstone_preserves_jar_across_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let mode_of_path = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let save_jar = |partition: DurablePartitionId, value: &str| -> Vec<u8> {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with(value)).unwrap();
+            std::fs::read(dir.path().join(jar_file_name(partition))).unwrap()
+        };
+        let reopen_err = |fake: &FakeBackend| {
+            EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap_err()
+        };
+
+        // Wrong-mode tombstone planted after open: load/save fail
+        // closed with UnsafePath, both objects preserved.
+        let partition = DurablePartitionId::mint().unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let tombstone_path = dir.path().join(tombstone_file_name(partition));
+        let original = save_jar(partition, "keep-me");
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            std::fs::write(&tombstone_path, b"planted").unwrap();
+            std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert_eq!(
+                store.load(partition).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+            assert_eq!(
+                store.save(partition, &jar_with("clobber")).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+            assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+            assert_eq!(std::fs::read(&tombstone_path).unwrap(), b"planted");
+        }
+        // Reopen: sweep refuses before deleting anything — jar,
+        // tombstone, and even a stray temp all survive.
+        let temp_path = dir
+            .path()
+            .join(format!("{}.tmp-0123456789abcdef", partition.to_hex()));
+        std::fs::write(&temp_path, b"stray").unwrap();
+        assert_eq!(reopen_err(&fake), JarStoreError::UnsafePath);
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        assert_eq!(std::fs::read(&tombstone_path).unwrap(), b"planted");
+        assert_eq!(mode_of_path(&tombstone_path), 0o644);
+        assert!(temp_path.exists(), "nothing swept past unsafe tombstone");
+        // Owner branch of the same validator the sweep and
+        // is_revoked call (a second user is unavailable, so the
+        // injectable UID exercises it): with the mode repaired, a
+        // wrong owner still refuses, the correct owner validates.
+        std::fs::set_permissions(&tombstone_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong_uid = effective_uid().wrapping_add(1);
+        assert_eq!(
+            validate_existing_regular_file(&tombstone_path, wrong_uid).unwrap_err(),
+            JarStoreError::UnsafePath
+        );
+        assert_eq!(
+            validate_existing_regular_file(&tombstone_path, effective_uid()),
+            Ok(true)
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        // Now-valid tombstone: reopen sweeps the orphan jar and
+        // the stray temp, and load refuses as revoked.
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert!(!jar_path.exists(), "validated tombstone sweeps orphan");
+            assert!(!temp_path.exists(), "stray temp swept");
+            assert!(tombstone_path.exists());
+            assert_eq!(store.load(partition).unwrap_err(), JarStoreError::Revoked);
+            assert_eq!(
+                store.save(partition, &jar_with("zombie")).unwrap_err(),
+                JarStoreError::Revoked
+            );
+        }
+
+        // Symlinked tombstone: reopen refuses, jar, link, and
+        // link target preserved; removing the link recovers.
+        let partition2 = DurablePartitionId::mint().unwrap();
+        let jar2_path = dir.path().join(jar_file_name(partition2));
+        let tombstone2_path = dir.path().join(tombstone_file_name(partition2));
+        let original2 = save_jar(partition2, "link-keep");
+        let target = dir.path().join("elsewhere.bin");
+        std::fs::write(&target, b"target").unwrap();
+        std::os::unix::fs::symlink(&target, &tombstone2_path).unwrap();
+        assert_eq!(reopen_err(&fake), JarStoreError::UnsafePath);
+        assert_eq!(std::fs::read(&jar2_path).unwrap(), original2);
+        assert!(std::fs::symlink_metadata(&tombstone2_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        std::fs::remove_file(&tombstone2_path).unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            let mut loaded = store.load(partition2).unwrap().expect("jar recovered");
+            assert_eq!(header_of(&mut loaded).as_deref(), Some("session=link-keep"));
+        }
+
+        // Non-regular tombstone (directory): reopen refuses, jar
+        // and directory preserved; removing it recovers.
+        let partition3 = DurablePartitionId::mint().unwrap();
+        let jar3_path = dir.path().join(jar_file_name(partition3));
+        let tombstone3_path = dir.path().join(tombstone_file_name(partition3));
+        let original3 = save_jar(partition3, "dir-keep");
+        std::fs::create_dir(&tombstone3_path).unwrap();
+        assert_eq!(reopen_err(&fake), JarStoreError::UnsafePath);
+        assert_eq!(std::fs::read(&jar3_path).unwrap(), original3);
+        assert!(tombstone3_path.is_dir());
+        std::fs::remove_dir(&tombstone3_path).unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        let mut loaded = store.load(partition3).unwrap().expect("jar recovered");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=dir-keep"));
     }
 
     #[test]
