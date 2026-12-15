@@ -45,8 +45,13 @@ code path; its fetch stays credential-free.
   session off a different-port origin. `Authorization` is
   owner-supplied and bound to the initial origin.
 - **Subresources** are credential-free by default: no Cookie or
-  Authorization attached. A subresource `Set-Cookie` can only
-  establish state for its own domain scope (jar rules).
+  Authorization attached, and `Set-Cookie` is never stored — a
+  non-credentialed path cannot mutate later authenticated state.
+  The same store ban applies to post-strip cross-origin hops.
+  Body-preserving redirects (307/308) leaving the initial origin
+  or downgrading are refused, since a form body can carry
+  credentials; 301/302/303 drop the body and proceed
+  credential-free. Response bodies are byte-capped (2 MiB).
 - **Logout:** server `Max-Age=0` deletes owner-side;
   `clear_host`/`clear_all` are the owner teardown primitives.
 - **Fixture v2:** `test_fixture` bumps `FIXTURE_VERSION` to 2 —

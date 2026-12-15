@@ -24,6 +24,7 @@ pub const MAX_COOKIES: usize = 256;
 pub const MAX_COOKIE_PAIR_BYTES: usize = 4096;
 pub const MAX_SET_COOKIE_BYTES: usize = 8192;
 const MAX_REDIRECT_HOPS: usize = 5;
+pub const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameSite {
@@ -158,7 +159,19 @@ fn parse_expires(value: &str) -> Option<u64> {
     let hour: u64 = hms.next()?.parse().ok()?;
     let min: u64 = hms.next()?.parse().ok()?;
     let sec: u64 = hms.next()?.parse().ok()?;
-    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+    // Bound remotely supplied components before any arithmetic:
+    // out-of-range dates are ignored, never wrapped or panicking.
+    if !(1970..=9999).contains(&year) || day == 0 || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 31,
+    };
+    if day > days_in_month {
         return None;
     }
     // Days since epoch via civil calendar arithmetic.
@@ -188,11 +201,13 @@ impl CookieJar {
         self.cookies.is_empty()
     }
 
-    /// Drop every cookie for one host (owner-initiated logout /
-    /// partition teardown primitive).
+    /// Drop every cookie that would be sent to `host` — exact
+    /// host-only cookies and parent-domain cookies alike
+    /// (owner-initiated logout / partition teardown primitive).
     pub fn clear_host(&mut self, host: &str) {
         let host = host.to_ascii_lowercase();
-        self.cookies.retain(|c| c.domain != host);
+        self.cookies
+            .retain(|c| !(domain_matches(&host, &c.domain) && (!c.host_only || c.domain == host)));
     }
 
     pub fn clear_all(&mut self) {
@@ -520,10 +535,9 @@ impl OwnerFetchClient {
     }
 
     /// Subresource fetch: credential-free by default (ADR-0095).
-    /// No Cookie/Authorization is attached and Set-Cookie is still
-    /// stored owner-side only if it is same-origin with the
-    /// subresource URL itself — it can never establish state for a
-    /// different origin (jar domain rules enforce that).
+    /// No Cookie/Authorization is attached and Set-Cookie is
+    /// never stored: a non-credentialed path must not mutate
+    /// later authenticated state (Dot #172 loop0 P2).
     pub async fn fetch_subresource(
         &mut self,
         raw_url: &str,
@@ -588,11 +602,15 @@ impl OwnerFetchClient {
                 .await
                 .map_err(|_| OwnerNetError::DeadlineExceeded)?
                 .map_err(|_| OwnerNetError::Http)?;
-            // Store Set-Cookie owner-side on every hop, including
-            // redirects (login/logout). Never forwarded.
-            for value in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-                if let Ok(text) = value.to_str() {
-                    self.jar.store_set_cookie(&parsed, text);
+            // Store Set-Cookie owner-side only on credentialed
+            // hops inside the initial origin (login/logout 302s).
+            // Subresources and post-strip cross-origin hops never
+            // mutate the jar. Never forwarded.
+            if credentials_allowed {
+                for value in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+                    if let Ok(text) = value.to_str() {
+                        self.jar.store_set_cookie(&parsed, text);
+                    }
                 }
             }
             let status = resp.status();
@@ -616,9 +634,17 @@ impl OwnerFetchClient {
                     {
                         return Err(OwnerNetError::RedirectRefused);
                     }
-                    if hop.origin().ascii_serialization() != initial_origin
-                        || (parsed.scheme() == "https" && hop.scheme() == "http")
-                    {
+                    let leaves_origin = hop.origin().ascii_serialization() != initial_origin
+                        || (parsed.scheme() == "https" && hop.scheme() == "http");
+                    // A form body can carry credentials: a
+                    // body-preserving redirect (307/308) may not
+                    // leave the authorized origin or downgrade.
+                    // 301/302/303 drop the body, so they may
+                    // proceed credential-free (Dot #172 P1).
+                    if leaves_origin && body.is_some() && matches!(status.as_u16(), 307 | 308) {
+                        return Err(OwnerNetError::RedirectRefused);
+                    }
+                    if leaves_origin {
                         credentials_allowed = false;
                     }
                     if matches!(status.as_u16(), 301..=303) {
@@ -634,10 +660,21 @@ impl OwnerFetchClient {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("text/html")
                 .to_string();
-            let text = tokio::time::timeout_at(deadline, resp.text())
-                .await
-                .map_err(|_| OwnerNetError::DeadlineExceeded)?
-                .map_err(|_| OwnerNetError::Http)?;
+            // Body capped by bytes, not only duration.
+            let mut resp = resp;
+            let mut bytes: Vec<u8> = Vec::new();
+            loop {
+                let chunk = tokio::time::timeout_at(deadline, resp.chunk())
+                    .await
+                    .map_err(|_| OwnerNetError::DeadlineExceeded)?
+                    .map_err(|_| OwnerNetError::Http)?;
+                let Some(chunk) = chunk else { break };
+                if bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
+                    return Err(OwnerNetError::Http);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             return Ok(OwnerResponse {
                 final_url: parsed.to_string(),
                 status: status.as_u16(),

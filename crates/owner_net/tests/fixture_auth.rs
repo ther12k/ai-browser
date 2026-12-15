@@ -166,6 +166,13 @@ async fn subresource_is_credential_free_and_expiry_purges() {
     let sub = ledger.iter().rfind(|r| r.path == "/whoami").unwrap();
     assert!(!sub.cookie_present);
 
+    // Subresource Set-Cookie never mutates the jar.
+    client
+        .fetch_subresource(&format!("{base}/set-cookie"))
+        .await
+        .unwrap();
+    assert!(!client.jar().has_cookie("localhost", "planted"));
+
     // Server-side expiry: after TTL the session no longer resolves
     // even though the jar still presents it (then jar Max-Age
     // purges on its own clock in unit tests).
@@ -180,4 +187,39 @@ async fn subresource_is_credential_free_and_expiry_purges() {
         .await
         .unwrap();
     assert!(!resp.body.contains(ALICE_MARKER));
+}
+
+#[tokio::test]
+async fn cross_origin_hop_cannot_plant_cookie_and_body_redirect_refused() {
+    let origin_a = TwoAccountFixture::start().unwrap();
+    let origin_b = TwoAccountFixture::start().unwrap();
+    let mut client = client();
+    // Cross-origin hop Set-Cookie is not stored.
+    let target = format!("{}/set-cookie", origin_b.base_url());
+    let encoded = target.replace(':', "%3A").replace('/', "%2F");
+    client
+        .fetch_top_level(
+            &format!("{}/redirect?to={encoded}", origin_a.base_url()),
+            None,
+            None,
+            RequestContext::TopLevelSameSite,
+        )
+        .await
+        .unwrap();
+    assert!(!client.jar().has_cookie("localhost", "planted"));
+
+    // 307 body-preserving redirect leaving the origin is refused
+    // before the body (which can carry credentials) is re-sent.
+    let target = format!("{}/whoami", origin_b.base_url());
+    let encoded = target.replace(':', "%3A").replace('/', "%2F");
+    let result = client
+        .fetch_top_level(
+            &format!("{}/redirect307?to={encoded}", origin_a.base_url()),
+            Some("password=synthetic".into()),
+            None,
+            RequestContext::TopLevelSameSite,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(origin_b.ledger_count("/whoami", None), 0);
 }

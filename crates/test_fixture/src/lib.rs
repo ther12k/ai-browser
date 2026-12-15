@@ -414,6 +414,14 @@ fn route(
                 String::new(),
             )
         }
+        ("POST", p) if p.starts_with("/redirect307?to=") => {
+            let target = percent_decode(&p["/redirect307?to=".len()..]);
+            (
+                "307 Temporary Redirect".into(),
+                vec![("Location".into(), target)],
+                String::new(),
+            )
+        }
         ("GET", p) if p.starts_with("/redirect?to=") => {
             // Synthetic cross-origin redirect for #141 stripping
             // proofs. Target is percent-decoded; fixture-only.
@@ -424,6 +432,17 @@ fn route(
                 String::new(),
             )
         }
+        ("GET", "/set-cookie") => (
+            "200 OK".into(),
+            vec![
+                ("Content-Type".into(), "text/html".into()),
+                (
+                    "Set-Cookie".into(),
+                    "planted=1; HttpOnly; Secure; SameSite=Lax; Path=/".into(),
+                ),
+            ],
+            "planted".into(),
+        ),
         ("GET", "/whoami") => html(account.unwrap_or("anonymous")),
         _ => (
             "404 Not Found".into(),

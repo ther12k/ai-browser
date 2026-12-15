@@ -180,3 +180,32 @@ fn replacement_and_ordering_longer_path_first() {
         .unwrap();
     assert_eq!(header, "a=new");
 }
+
+#[test]
+fn expires_out_of_range_ignored_without_wrap() {
+    let mut jar = CookieJar::new();
+    // Absurd years / invalid days: attribute ignored, cookie is a
+    // session cookie, no panic or wrapped expiry.
+    for header in [
+        "a=1; Path=/; Expires=Wed, 21 Oct 99999999999 07:28:00 GMT",
+        "a=1; Path=/; Expires=Wed, 31 Feb 2030 07:28:00 GMT",
+        "a=1; Path=/; Expires=Wed, 21 Oct -5 07:28:00 GMT",
+    ] {
+        assert!(jar.store_set_cookie_at(&url("https://example.test/"), header, NOW));
+        assert!(jar.has_cookie("example.test", "a"));
+    }
+}
+
+#[test]
+fn clear_host_drops_parent_domain_cookies_too() {
+    let mut jar = CookieJar::new();
+    assert!(jar.store_set_cookie_at(
+        &url("https://sub.example.test/"),
+        "a=1; Domain=example.test; Path=/",
+        NOW
+    ));
+    assert!(jar.store_set_cookie_at(&url("https://other.test/"), "b=2; Path=/", NOW));
+    jar.clear_host("sub.example.test");
+    assert!(!jar.has_cookie("example.test", "a"));
+    assert!(jar.has_cookie("other.test", "b"));
+}
