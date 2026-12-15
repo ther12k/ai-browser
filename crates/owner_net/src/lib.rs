@@ -9,8 +9,9 @@
 //! inside a `Cookie` header the owner itself attaches to a request
 //! it makes. `Debug` output is redacted.
 //!
-//! Scope is synthetic-only until G-REAL: in-memory jar (persistence
-//! is #147, per-partition binding is #146), no real accounts.
+//! Scope is synthetic-only until G-REAL: in-memory jar plus
+//! encrypted persistent jars (#147, ADR-0105, in
+//! [`encrypted_jar`]; shell wiring deferred), no real accounts.
 //! Attachment is stricter than browsers on redirects: once a chain
 //! leaves its initial origin, neither `Cookie` nor `Authorization`
 //! is attached for the rest of the chain, even where cookie domain
@@ -19,6 +20,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use url::Url;
+
+pub mod encrypted_jar;
 
 pub const MAX_COOKIES: usize = 256;
 pub const MAX_COOKIE_PAIR_BYTES: usize = 4096;

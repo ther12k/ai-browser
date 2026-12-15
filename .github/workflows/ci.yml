@@ -28,7 +28,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Required to compile wgpu/egui/winit on Linux (even without running headed)
+      # Required to compile wgpu/egui/winit on Linux (even without running headed).
+      # libdbus-1-dev: owner_net's Linux Secret Service keyring backend
+      # (#147, ADR-0105) links the system libdbus via libdbus-sys;
+      # no vendored dbus.
       - name: Install Linux GUI build dependencies
         run: |
           sudo apt-get update
@@ -40,7 +43,8 @@ jobs:
             libgl1-mesa-dev \
             libasound2-dev \
             libxkbcommon-dev \
-            libwayland-dev
+            libwayland-dev \
+            libdbus-1-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master

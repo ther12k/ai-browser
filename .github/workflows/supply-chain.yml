@@ -44,3 +44,45 @@ jobs:
           tool: cargo-audit@0.23.0
       - name: Audit Cargo.lock
         run: cargo audit --deny warnings
+
+  linux-feature-graph:
+    name: Linux locked feature graph (no async zbus)
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout v4, pinned to reviewed commit SHA
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      # Evidence for the lockfile-only zbus-stack audit
+      # exceptions (#147): the async secret-service/zbus stack
+      # is in Cargo.lock's resolution superset via keyring's
+      # weak dependency, but must be absent from the compiled
+      # Linux graph (sync-secret-service only). Capture the
+      # locked, feature-annotated workspace tree as an artifact
+      # and fail if any async-stack package is selected, or if
+      # the sync stack is missing (which would make the absence
+      # vacuous).
+      - name: Capture locked Linux cargo tree with features
+        run: |
+          cargo tree --locked --workspace \
+            --target x86_64-unknown-linux-gnu \
+            --edges normal,build \
+            --format '{p} features=[{f}]' \
+            > cargo-tree-linux-locked.txt
+          cat cargo-tree-linux-locked.txt
+          if grep -E '(^| )(zbus|zbus_macros|zbus_names|secret-service|zvariant|zvariant_derive) v' cargo-tree-linux-locked.txt; then
+            echo "::error::async secret-service/zbus stack present in compiled Linux graph"
+            exit 1
+          fi
+          grep -E '(^| )dbus-secret-service v' cargo-tree-linux-locked.txt
+          grep -E '(^| )keyring v[^]]*sync-secret-service' cargo-tree-linux-locked.txt
+      - name: Upload cargo tree evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-tree-linux-locked
+          path: cargo-tree-linux-locked.txt
+          if-no-files-found: error
