@@ -1813,9 +1813,7 @@ impl SemanticExtractor {
             let safe_value = match (&role, &b.raw_value) {
                 (SemanticRole::TextInput { is_password: true }, _) => None,
                 (
-                    SemanticRole::TextInput { .. }
-                    | SemanticRole::TextArea
-                    | SemanticRole::Select,
+                    SemanticRole::TextInput { .. } | SemanticRole::TextArea | SemanticRole::Select,
                     raw,
                 ) if raw.as_deref().map_or(true, str::is_empty) => {
                     check_visual_honesty(&b.style, bounds, occlusion.visibility, &self.taint_cfg)
@@ -2075,11 +2073,13 @@ mod tests {
         );
         assert_eq!(by_name("Secret").value, None, "password value withheld");
         assert_eq!(
-            by_name("Camouflaged").value, None,
+            by_name("Camouflaged").value,
+            None,
             "populated but withheld value stays unavailable"
         );
         assert_eq!(
-            by_name("Camouflaged empty").value, None,
+            by_name("Camouflaged empty").value,
+            None,
             "empty but withheld value stays unavailable, not known-empty"
         );
     }
