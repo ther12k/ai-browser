@@ -1329,7 +1329,7 @@ fn sanitize_text(
         // no key=value pattern trips: refuse any
         // non-empty `value` on a password input
         // (tighten-only, ADR-0111).
-        if has_prefilled_password_value(&lower) {
+        if has_prefilled_password_value(&decoded) {
             violations.push(violation(file, "prefilled_password_value"));
         }
         if !lower.contains("fictional") {
@@ -1352,34 +1352,87 @@ fn sanitize_text(
 }
 
 /// True when an `<input>` tag declares
-/// `type="password"` (any quote style / spacing) and
-/// carries a non-empty `value` attribute. Attribute
-/// order does not matter; an empty or absent value is
-/// the only accepted shape for a credential field in
-/// a committed fixture.
-fn has_prefilled_password_value(lower: &str) -> bool {
-    let mut rest = lower;
+/// `type="password"` and carries a non-empty `value`
+/// attribute, scanning the entity/percent/JS-escape
+/// decoded text so encoded spellings cannot hide it.
+/// Conservative by design (Dot #188 P2): the tag end
+/// is quote-aware (a `>` inside a quoted attribute
+/// does not truncate the tag), EVERY `type`/`value`
+/// attribute occurrence is read (duplicate attributes
+/// cannot shadow the effective one), type values are
+/// trimmed like the renderer, and an unterminated
+/// tag/quote that mentions both is refused rather
+/// than guessed at. Attribute order and quote style
+/// do not matter; an empty or absent value is the
+/// only accepted shape for a credential field in a
+/// committed fixture.
+fn has_prefilled_password_value(decoded: &str) -> bool {
+    let mut rest = decoded;
     while let Some(at) = rest.find("<input") {
-        let tag = &rest[at..];
-        let end = tag.find('>').unwrap_or(tag.len());
-        let tag = &tag[..end];
-        if attr_value(tag, "type").as_deref() == Some("password") {
-            if let Some(value) = attr_value(tag, "value") {
-                if !value.is_empty() {
-                    return true;
-                }
-            }
+        let after_name = &rest[at + "<input".len()..];
+        // `<inputx` is a different element; a real input
+        // tag name ends at whitespace, `/`, or `>`.
+        if !after_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '/' || c == '>')
+        {
+            rest = after_name;
+            continue;
         }
-        rest = &rest[at + "<input".len()..];
+        let (tag, terminated) = scan_tag(after_name);
+        let types = attr_values(tag, "type");
+        let values = attr_values(tag, "value");
+        let is_password = types.iter().any(|t| t.trim() == "password");
+        // Duplicate `type` attributes disagreeing with
+        // each other are ambiguous markup: with a
+        // non-empty value present, refuse conservatively
+        // instead of trusting first-wins parsing.
+        let ambiguous_type = types.len() > 1 && types.iter().any(|t| t.trim() != types[0].trim());
+        if (is_password || ambiguous_type) && values.iter().any(|v| !v.is_empty()) {
+            return true;
+        }
+        if !terminated
+            && tag.contains("password")
+            && values.iter().any(|v| !v.is_empty())
+        {
+            return true;
+        }
+        rest = after_name;
     }
     false
 }
 
-/// Read one attribute value from a single lowercased
-/// tag: `name="v"`, `name='v'`, or `name=v`. The name
-/// must start at an attribute boundary so `data-type`
-/// never reads as `type`.
-fn attr_value(tag: &str, name: &str) -> Option<String> {
+/// Return the tag body up to the first unquoted `>`
+/// and whether that terminator was found. Quoted
+/// attribute values may contain `>` without ending
+/// the tag, matching HTML tokenization.
+fn scan_tag(after_name: &str) -> (&str, bool) {
+    let mut quote: Option<char> = None;
+    for (i, c) in after_name.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '>' => return (&after_name[..i], true),
+                _ => {}
+            },
+        }
+    }
+    (after_name, false)
+}
+
+/// Read every occurrence of one attribute value from
+/// a single lowercased tag body: `name="v"`,
+/// `name='v'`, or `name=v`. The name must start at
+/// an attribute boundary so `data-type` never reads
+/// as `type`.
+fn attr_values(tag: &str, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
     let mut rest = tag;
     while let Some(at) = rest.find(name) {
         let before_ok = at == 0
@@ -1392,19 +1445,20 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
                 let after = after.trim_start();
                 if let Some(quoted) = after.strip_prefix(['"', '\'']) {
                     let quote = after.as_bytes()[0] as char;
-                    let value: String = quoted.chars().take_while(|c| *c != quote).collect();
-                    return Some(value);
+                    values.push(quoted.chars().take_while(|c| *c != quote).collect());
+                } else {
+                    values.push(
+                        after
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+                            .collect(),
+                    );
                 }
-                let value: String = after
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
-                    .collect();
-                return Some(value);
             }
         }
         rest = &rest[at + name.len()..];
     }
-    None
+    values
 }
 
 fn looks_like_credential(text: &str, lower: &str) -> bool {
@@ -4073,6 +4127,14 @@ mod tests {
             "<h1>Fictional login</h1><input type=\"password\" value=\"fictional-prefill\">",
             "<h1>Fictional login</h1><input value='fictional-prefill' type='password'>",
             "<h1>Fictional login</h1><input type = password value = fictional-prefill>",
+            // Dot #188 P2 bypass shapes: quoted `>` before
+            // the credential attributes, duplicate type
+            // shadowing, entity-encoded type, padded type.
+            "<h1>Fictional login</h1><input title=\"a>b\" type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"text\" type=\"password\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\"pass&#119;ord\" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input type=\" password \" value=\"fictional-prefill\">",
+            "<h1>Fictional login</h1><input/type=\"password\" value=\"fictional-prefill\">",
         ] {
             let rules = sanitize_one("login-post/page.html", "html", page);
             assert!(
