@@ -1,5 +1,5 @@
 {
-  "actions": 10,
+  "actions": 13,
   "epoch_end": 11,
   "epoch_start": 2,
   "expected_boxes": [
@@ -28,7 +28,7 @@
   "layout_box_accuracy_percent": 100.0,
   "layout_box_max_delta_px": 0.0,
   "redactions": 0,
-  "steps_passed": 19,
-  "steps_total": 19,
+  "steps_passed": 28,
+  "steps_total": 28,
   "taint_flags": []
 }

@@ -22,19 +22,24 @@ forward, and replaced — not stale — after an edit.
 
 - New fictional fixture `spa-handoff` (WF-16,
   manifest version 5, committed count 21 under
-  the unchanged cap of 24): 19 steps — an empty
-  draft stays in-page (`draft required`, no
-  push); a typed draft is handed to a
+  the unchanged cap of 24): 28 steps — an empty
+  draft shows the in-page `draft required` error
+  with the URL label unchanged; a typed draft is
+  handed to a
   `pushState` route through history state and
-  rendered exactly there with the input cleared,
-  so mere retention cannot satisfy the step;
+  rendered exactly there with the input cleared
+  (asserted via the input's actual value, so
+  mere retention cannot satisfy the step);
   history back restores the exact draft from the
-  draft entry state; forward re-renders the
-  handoff from state; back again, editing the
-  draft, and handing off again renders the
-  distinct updated value with the old handoff
-  asserted absent, so stale state cannot satisfy
-  the step; readonly typing is policy-refused
+  draft entry state (input value asserted);
+  forward re-renders the handoff from state;
+  back again, editing the draft, and handing off
+  again renders the distinct updated value,
+  which is then traversed back and forward again
+  with the input value asserted at each stop,
+  and the old handoff asserted absent, so stale
+  state cannot satisfy the step; readonly typing
+  is policy-refused
   (`policy_refusal`) and the rendered reference
   value proves it was not mutated; a final
   local link lands on the done page.

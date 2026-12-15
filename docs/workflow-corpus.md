@@ -72,7 +72,7 @@ benchmark scorecard's job.
 | WF-13 | login | `login-post` | 12 | 3 | 1 × `policy_refusal` (password typing) |
 | WF-14 | forms | `form-validation` | 18 | 9 | 1 × `policy_refusal` (readonly typing) |
 | WF-15 | forms | `form-review` | 17 | 8 | 1 × `human_refusal` (final confirmation rejected) |
-| WF-16 | navigation | `spa-handoff` | 19 | 9 | 1 × `policy_refusal` (readonly typing) |
+| WF-16 | navigation | `spa-handoff` | 28 | 11 | 1 × `policy_refusal` (readonly typing) |
 
 ## Sanitization gate
 
@@ -106,17 +106,22 @@ pairings are explicit parse errors.
 ## Not claimed
 
 - `spa-handoff` (WF-16) locks the SPA draft
-  handoff workflow: an empty draft stays in-page
-  (`draft required`, no push), a typed draft is
+  handoff workflow: an empty draft shows the
+  in-page `draft required` error with the URL
+  label unchanged, a typed draft is
   handed to a `pushState` route through history
   state and rendered exactly there with the input
-  cleared (so retention cannot satisfy it),
+  cleared (asserted via the input's actual
+  value, so retention cannot satisfy it),
   history back restores the exact draft from the
-  draft entry state, forward re-renders the
-  handoff from state, and editing the draft after
-  returning hands off the distinct updated value
-  (the old handoff is asserted absent, so stale
-  state cannot satisfy the step); readonly typing
+  draft entry state (input value asserted),
+  forward re-renders the handoff from state, and
+  editing the draft after returning hands off
+  the distinct updated value, which is then
+  traversed back and forward again with the
+  input value asserted at each stop (the old
+  handoff is asserted absent, so stale state
+  cannot satisfy the step); readonly typing
   is policy-refused and the rendered reference
   value proves it was not mutated. The handoff is same-document
   page script plus history state; no server-side
