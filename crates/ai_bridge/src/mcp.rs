@@ -1908,7 +1908,11 @@ mod tests {
     fn mcp_revoked_or_expired_capability_denies_list_and_observe() {
         let mut fx = fixture(ApprovalMode::AutoAllow);
         initialize(&mut fx.server);
-        assert!(fx.server.engine_mut().expect("engine lock").revoke(fx.capability));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke(fx.capability));
         assert_eq!(
             call(&mut fx.server, "tabs.list", json!({}))["result"]["isError"],
             true
@@ -2231,11 +2235,7 @@ mod tests {
         );
         // Audit: capability allows + policy auto-allows
         // are recorded, redacted.
-        let capability_audit = fx
-            .server
-            .engine_mut()
-            .expect("engine lock")
-            .audit_records();
+        let capability_audit = fx.server.engine_mut().expect("engine lock").audit_records();
         assert!(capability_audit
             .iter()
             .any(|record| record.action_kind == "navigate"
@@ -2375,7 +2375,11 @@ mod tests {
         let mut fx = fixture_actions();
         let _own_tab = fx.own_tab;
         let _foreign_tab = fx.foreign_tab;
-        assert!(fx.server.engine_mut().expect("engine lock").revoke(fx.capability));
+        assert!(fx
+            .server
+            .engine_mut()
+            .expect("engine lock")
+            .revoke(fx.capability));
         denied(&mut fx, "page.click", with_node(action_args(_own_tab), 1));
         assert!(fx.server.source_mut().observe_calls.is_empty());
 
@@ -3240,12 +3244,8 @@ mod tests {
         // revoking/disconnecting one agent is visible
         // to its connection immediately while the
         // other agent stays fully intact.
-        let registry = Arc::new(Mutex::new(
-            IdentityRegistry::new().expect("registry"),
-        ));
-        let engine = Arc::new(Mutex::new(
-            CapabilityEngine::new().expect("engine"),
-        ));
+        let registry = Arc::new(Mutex::new(IdentityRegistry::new().expect("registry")));
+        let engine = Arc::new(Mutex::new(CapabilityEngine::new().expect("engine")));
         let (agent_a, session_a, tab_a, agent_b, session_b, tab_b) = {
             let mut registry = registry.lock().expect("registry lock");
             let (agent_a, _) = registry.register_agent().expect("agent a");

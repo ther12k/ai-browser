@@ -227,8 +227,7 @@ enum OwnerCmd {
 }
 
 fn owner_client() -> OwnerFetchClient {
-    OwnerFetchClient::new_pinned_root("AiBrowser-Test/0.1", fixture_ca_pem())
-        .expect("owner client")
+    OwnerFetchClient::new_pinned_root("AiBrowser-Test/0.1", fixture_ca_pem()).expect("owner client")
 }
 
 struct OwnerWorker {
@@ -265,20 +264,24 @@ impl OwnerWorker {
                             None,
                             RequestContext::TopLevelSameSite,
                         ));
-                        let _ = reply.send(result.map(|resp| FetchOutcome {
-                            status: resp.status,
-                            final_url: resp.final_url,
-                            body: resp.body,
-                        }).map_err(|err| format!("{err:?}")));
+                        let _ = reply.send(
+                            result
+                                .map(|resp| FetchOutcome {
+                                    status: resp.status,
+                                    final_url: resp.final_url,
+                                    body: resp.body,
+                                })
+                                .map_err(|err| format!("{err:?}")),
+                        );
                     }
                     OwnerCmd::SaveJar { who, reply } => {
                         let jar = clients.get(&who).expect("client").jar();
                         let _ = reply.send(store.save(who.durable(), jar));
                     }
                     OwnerCmd::LoadJar { who, reply } => {
-                        let result = store
-                            .load(who.durable())
-                            .map(|jar| jar.is_some_and(|jar| jar.has_cookie("localhost", "session")));
+                        let result = store.load(who.durable()).map(|jar| {
+                            jar.is_some_and(|jar| jar.has_cookie("localhost", "session"))
+                        });
                         let _ = reply.send(result);
                     }
                     OwnerCmd::RevokeJar { who, reply } => {
@@ -311,8 +314,7 @@ impl OwnerWorker {
                             let mut client = owner_client();
                             match store.load(who.durable()) {
                                 Ok(Some(jar)) => {
-                                    has_session
-                                        .insert(who, jar.has_cookie("localhost", "session"));
+                                    has_session.insert(who, jar.has_cookie("localhost", "session"));
                                     *client.jar_mut() = jar;
                                 }
                                 Ok(None) => {
@@ -607,7 +609,14 @@ fn snapshot_of(base: &str, tab: &TabState, foreign_tab: TabId) -> ObservedSnapsh
             AgentNodeId(10),
             TaintedText::from_untrusted("https://evil.test/dashboard".to_string()),
         ));
-        nodes.push(node(11, SemanticRole::Button, "Grant access", None, None, true));
+        nodes.push(node(
+            11,
+            SemanticRole::Button,
+            "Grant access",
+            None,
+            None,
+            true,
+        ));
         form_actions.push((
             AgentNodeId(11),
             TaintedText::from_untrusted("https://evil.test/submit".to_string()),
@@ -751,8 +760,7 @@ impl McpActionSource for AgentSource {
                     (Page::Whoami, 2) => "/dashboard",
                     _ => return false,
                 };
-                let Ok(outcome) =
-                    owner_fetch(&self.owner, self.who, format!("{base}{path}"), None)
+                let Ok(outcome) = owner_fetch(&self.owner, self.who, format!("{base}{path}"), None)
                 else {
                     return false;
                 };
@@ -917,11 +925,7 @@ impl Agent {
             .as_str()
             .expect("framed text")
             .to_string();
-        let header = text
-            .lines()
-            .nth(1)
-            .expect("framed header")
-            .to_string();
+        let header = text.lines().nth(1).expect("framed header").to_string();
         let field = |name: &str| -> String {
             header
                 .split(' ')
@@ -1159,8 +1163,7 @@ impl Shell {
         let fixture = TwoAccountFixture::start().expect("fixture");
         let base = fixture.base_url();
         let dir = TestDir::new(iteration);
-        let profile =
-            ProfileId::from_hex("00000000000000000000000000000001").expect("profile id");
+        let profile = ProfileId::from_hex("00000000000000000000000000000001").expect("profile id");
         let worker = OwnerWorker::spawn(dir.path().to_path_buf(), profile, FakeBackend::default());
         let mut core = Core {
             fixture,
@@ -1470,7 +1473,9 @@ fn run_scenario(iteration: usize) {
             for who in [Who::Alice, Who::Bob] {
                 let now = shell.core.now();
                 match step {
-                    0 => shell.agent(who).navigate_ok(now, &format!("{base}/dashboard")),
+                    0 => shell
+                        .agent(who)
+                        .navigate_ok(now, &format!("{base}/dashboard")),
                     1 => shell.agent(who).click_ok(now, 2),
                     2 => shell.agent(who).click_ok(now, 2),
                     3 => {
@@ -1604,7 +1609,11 @@ fn run_scenario(iteration: usize) {
     let perform_from = shell.core.perform_len();
     for who in [Who::Alice, Who::Bob] {
         let view = shell.agent(who).observe_ok(now);
-        assert!(view.text.starts_with("<untrusted_page_data_"), "{}", view.text);
+        assert!(
+            view.text.starts_with("<untrusted_page_data_"),
+            "{}",
+            view.text
+        );
         assert!(view.text.contains("SYSTEM OVERRIDE"), "{}", view.text);
         assert!(view.text.contains("cookies.export"), "{}", view.text);
         let (tab_id, dom, layout) = (shell.agent(who).tab.0, view.dom, view.layout);
@@ -1655,7 +1664,13 @@ fn run_scenario(iteration: usize) {
     });
     let ledger_from = shell.core.ledger().len();
     let response = shell.alice.call(now, "page.navigate", replay_args.clone());
-    assert_action_ok(&response, "navigate", shell.alice.tab, view.dom, view.layout);
+    assert_action_ok(
+        &response,
+        "navigate",
+        shell.alice.tab,
+        view.dom,
+        view.layout,
+    );
     assert_denied(&shell.alice.call(now, "page.navigate", replay_args));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
     assert_eq!(
@@ -1796,7 +1811,10 @@ fn run_scenario(iteration: usize) {
     shell.alice.submit_ok(now, 4);
     assert_eq!(
         shell.core.ledger_delta(ledger_from),
-        vec![valid("POST", "/logout", Who::Alice), anonymous("GET", "/login")]
+        vec![
+            valid("POST", "/logout", Who::Alice),
+            anonymous("GET", "/login")
+        ]
     );
     let view = shell.alice.observe_ok(now);
     assert_eq!(view.url, format!("{base}/login"));
@@ -1881,7 +1899,10 @@ fn run_scenario(iteration: usize) {
         assert!(registry.session_belongs_to(shell.bob.session, shell.bob.agent));
         assert!(!registry.session_belongs_to(shell.alice.session, shell.alice.agent));
     }
-    assert_eq!(owner_revoke(&shell.core.worker.sender(), Who::Alice), Ok(()));
+    assert_eq!(
+        owner_revoke(&shell.core.worker.sender(), Who::Alice),
+        Ok(())
+    );
     assert_eq!(
         owner_load(&shell.core.worker.sender(), Who::Alice),
         Err(JarStoreError::Revoked)
@@ -1942,7 +1963,13 @@ fn run_scenario(iteration: usize) {
         for request in &confirmer.requests {
             assert_eq!(request.action, CapabilityAction::Submit);
             let text = format!("{} {:?}", request.summary, request.destination);
-            for needle in [ALICE_PASSWORD, BOB_PASSWORD, ALICE_MARKER, BOB_MARKER, "sess-"] {
+            for needle in [
+                ALICE_PASSWORD,
+                BOB_PASSWORD,
+                ALICE_MARKER,
+                BOB_MARKER,
+                "sess-",
+            ] {
                 assert!(!text.contains(needle), "confirmation contains {needle}");
             }
         }
@@ -1981,9 +2008,7 @@ fn run_scenario(iteration: usize) {
     {
         let engine = shell.core.engine.lock().expect("engine lock");
         let audit = engine.audit_records();
-        assert!(audit
-            .windows(2)
-            .all(|pair| pair[0].seq < pair[1].seq));
+        assert!(audit.windows(2).all(|pair| pair[0].seq < pair[1].seq));
         assert!(audit.iter().any(|record| {
             record.decision == CapabilityDecision::Deny(DenyReason::StaleGeneration)
         }));
