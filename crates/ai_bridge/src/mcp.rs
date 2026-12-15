@@ -94,7 +94,9 @@
 //! call; a poisoned lock fails closed (generic
 //! denial) rather than authorizing against possibly
 //! torn state. The shell must not hold a
-//! registry/engine guard across a `handle_line` call.
+//! registry/engine guard across a `handle_line` call
+//! or across connection teardown (`disconnect` /
+//! drop), which acquires the same mutexes.
 //!
 //! Revocation ordering contract: final authorization
 //! and source dispatch are separate steps, so an

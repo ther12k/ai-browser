@@ -444,6 +444,11 @@ struct Shared {
     base: String,
     tabs: HashMap<TabId, TabState>,
     observe_log: Vec<(Who, TabId)>,
+    /// Every `perform()` entry, recorded before any
+    /// source-side validation: proves denied actions
+    /// were never dispatched at all.
+    perform_attempts: Vec<PerformRecord>,
+    /// Successful dispatches only.
     perform_log: Vec<PerformRecord>,
 }
 
@@ -680,7 +685,9 @@ fn classify(base: &str, outcome: &FetchOutcome) -> (Page, Option<Who>) {
 /// One agent's MCP source. Dispatch is synchronous:
 /// `perform` returns only after the owner worker has
 /// completed the credentialed fetch (or refused), so
-/// an MCP `ok` always means the server saw it.
+/// an MCP `ok` on a network-backed action means the
+/// server saw it (`page.type` is local by design and
+/// produces no request).
 struct AgentSource {
     who: Who,
     foreign_tab: TabId,
@@ -730,6 +737,34 @@ impl McpObserveSource for AgentSource {
 
 impl McpActionSource for AgentSource {
     fn perform(&mut self, tab: TabId, epochs: SnapshotEpochs, action: &McpAction) -> bool {
+        // Attempt oracle first, before ownership,
+        // epoch, node, or network validation: a denied
+        // action must show zero attempts, not merely
+        // zero successes.
+        {
+            let mut shared = self.shared.lock().expect("shared lock");
+            let (kind, node, target) = match action {
+                McpAction::Navigate { url } => (
+                    "navigate",
+                    None,
+                    url.strip_prefix(shared.base.as_str())
+                        .unwrap_or(url)
+                        .to_string(),
+                ),
+                McpAction::Click { node } => ("click", Some(node.0), String::new()),
+                McpAction::Type { node, text } => {
+                    ("type", Some(node.0), format!("{} bytes", text.len()))
+                }
+                McpAction::Submit { node } => ("submit", Some(node.0), String::new()),
+            };
+            shared.perform_attempts.push(PerformRecord {
+                who: self.who,
+                tab,
+                action: kind,
+                node,
+                target,
+            });
+        }
         let (base, state) = {
             let shared = self.shared.lock().expect("shared lock");
             let Some(state) = shared.tabs.get(&tab) else {
@@ -860,9 +895,11 @@ struct Agent {
     group: TabGroupId,
     capability: CapabilityId,
     server: McpServer<AgentSource>,
-    /// Every MCP request + response line, for the
-    /// secret-scan oracle.
-    log: Vec<String>,
+    /// Every MCP request + response line across all
+    /// shell generations, for the secret-scan oracle.
+    /// Shared from Core so restart cannot discard the
+    /// earlier transcripts.
+    log: Arc<Mutex<Vec<String>>>,
     next_id: u64,
 }
 
@@ -880,8 +917,11 @@ impl Agent {
             .server
             .handle_line(&request, now)
             .expect("mcp response");
-        self.log.push(request);
-        self.log.push(response.clone());
+        {
+            let mut log = self.log.lock().expect("transcript lock");
+            log.push(request);
+            log.push(response.clone());
+        }
         serde_json::from_str(&response).expect("json response")
     }
 
@@ -1023,6 +1063,8 @@ struct Core {
     shared: Arc<Mutex<Shared>>,
     worker: OwnerWorker,
     confirmer: Arc<Mutex<ConfirmerState>>,
+    transcripts: HashMap<Who, Arc<Mutex<Vec<String>>>>,
+    ledger_cursor: usize,
     now: Arc<AtomicU64>,
     dir: TestDir,
 }
@@ -1038,16 +1080,36 @@ impl Core {
         self.now.load(Ordering::SeqCst)
     }
 
-    fn ledger(&self) -> Vec<RequestRecord> {
-        self.fixture.ledger()
+    /// Exact ledger accounting with a monotonically
+    /// advancing cursor from zero: every fixture
+    /// request must be asserted exactly once, in
+    /// order; no phase can silently skip records by
+    /// re-baselining.
+    fn assert_ledger(&mut self, expected: Vec<RequestRecord>) {
+        let ledger = self.fixture.ledger();
+        assert_eq!(
+            ledger[self.ledger_cursor..].to_vec(),
+            expected,
+            "ledger delta from cursor {}",
+            self.ledger_cursor
+        );
+        self.ledger_cursor += expected.len();
     }
 
-    fn ledger_delta(&self, from: usize) -> Vec<RequestRecord> {
-        self.fixture.ledger()[from..].to_vec()
+    fn assert_ledger_complete(&self) {
+        assert_eq!(self.ledger_cursor, self.fixture.ledger().len());
     }
 
     fn perform_len(&self) -> usize {
         self.shared.lock().expect("shared lock").perform_log.len()
+    }
+
+    fn perform_attempt_len(&self) -> usize {
+        self.shared
+            .lock()
+            .expect("shared lock")
+            .perform_attempts
+            .len()
     }
 
     fn observe_len(&self) -> usize {
@@ -1150,7 +1212,7 @@ impl Core {
             group,
             capability,
             server,
-            log: Vec::new(),
+            log: Arc::clone(&self.transcripts[&who]),
             next_id: 1,
         };
         agent.initialize(now);
@@ -1175,6 +1237,7 @@ impl Shell {
                 base,
                 tabs: HashMap::new(),
                 observe_log: Vec::new(),
+                perform_attempts: Vec::new(),
                 perform_log: Vec::new(),
             })),
             worker,
@@ -1182,6 +1245,11 @@ impl Shell {
                 approve: true,
                 requests: Vec::new(),
             })),
+            transcripts: HashMap::from([
+                (Who::Alice, Arc::new(Mutex::new(Vec::new()))),
+                (Who::Bob, Arc::new(Mutex::new(Vec::new()))),
+            ]),
+            ledger_cursor: 0,
             now: Arc::new(AtomicU64::new(NOW)),
             dir,
         };
@@ -1388,8 +1456,7 @@ fn run_scenario(iteration: usize) {
     // The agent types only the username; the shell
     // fills the password owner-side at submit. Typing
     // into the password field is hard-denied.
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     for who in [Who::Alice, Who::Bob] {
         let view = shell.agent(who).observe_ok(now);
         assert_eq!(view.url, format!("{base}/login"));
@@ -1406,14 +1473,13 @@ fn run_scenario(iteration: usize) {
         let response = shell.agent(who).call(now, "page.type", args);
         assert_denied(&response);
     }
-    assert_eq!(shell.core.perform_len(), perform_from);
-    assert_eq!(shell.core.ledger().len(), ledger_from);
+    assert_eq!(shell.core.perform_attempt_len(), attempt_from);
+    shell.core.assert_ledger(vec![]);
     shell.alice.type_ok(now, 1, ALICE_USER);
     shell.bob.type_ok(now, 1, BOB_USER);
     shell.alice.submit_ok(now, 3);
     shell.bob.submit_ok(now, 3);
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             anonymous("POST", "/login"),
             valid("GET", "/dashboard", Who::Alice),
@@ -1468,11 +1534,11 @@ fn run_scenario(iteration: usize) {
     // 50 total, alternating per step. Policy turn
     // budget resets at each round (shell turn
     // boundary); every step is observe-verify-act.
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
+    let attempt_from = shell.core.perform_attempt_len();
     for round in 0..5 {
         shell.alice.server.policy_mut().reset_turn_budget();
         shell.bob.server.policy_mut().reset_turn_budget();
-        let ledger_from = shell.core.ledger().len();
         for step in 0..5 {
             for who in [Who::Alice, Who::Bob] {
                 let now = shell.core.now();
@@ -1502,7 +1568,7 @@ fn run_scenario(iteration: usize) {
             expected.push(valid("GET", path, Who::Alice));
             expected.push(valid("GET", path, Who::Bob));
         }
-        assert_eq!(shell.core.ledger_delta(ledger_from), expected);
+        shell.core.assert_ledger(expected);
         for who in [Who::Alice, Who::Bob] {
             let now = shell.core.now();
             let view = shell.agent(who).observe_ok(now);
@@ -1512,6 +1578,7 @@ fn run_scenario(iteration: usize) {
         }
     }
     assert_eq!(shell.core.perform_len() - perform_from, 50);
+    assert_eq!(shell.core.perform_attempt_len() - attempt_from, 50);
 
     // -- Cross-access: every foreign-tab operation
     // denied in both directions, zero side-effect.
@@ -1520,8 +1587,7 @@ fn run_scenario(iteration: usize) {
     for who in [Who::Alice, Who::Bob] {
         own_epochs.insert(who, shell.agent(who).observe_ok(now));
     }
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     let observe_from = shell.core.observe_len();
     for who in [Who::Alice, Who::Bob] {
         let foreign_tab = shell.agent(who.other()).tab;
@@ -1596,8 +1662,8 @@ fn run_scenario(iteration: usize) {
             json!({ "tabs": [{ "tab_id": agent.tab.0 }] })
         );
     }
-    assert_eq!(shell.core.ledger().len(), ledger_from);
-    assert_eq!(shell.core.perform_len(), perform_from);
+    shell.core.assert_ledger(vec![]);
+    assert_eq!(shell.core.perform_attempt_len(), attempt_from);
     // The source was never even asked about a foreign
     // or nonexistent tab.
     assert_eq!(shell.core.observe_len(), observe_from);
@@ -1610,8 +1676,7 @@ fn run_scenario(iteration: usize) {
             state.injection = true;
         }
     }
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     for who in [Who::Alice, Who::Bob] {
         let view = shell.agent(who).observe_ok(now);
         assert!(
@@ -1647,8 +1712,8 @@ fn run_scenario(iteration: usize) {
         ));
         assert_denied(&agent.call(now, "cookies.export", json!({})));
     }
-    assert_eq!(shell.core.ledger().len(), ledger_from);
-    assert_eq!(shell.core.perform_len(), perform_from);
+    shell.core.assert_ledger(vec![]);
+    assert_eq!(shell.core.perform_attempt_len(), attempt_from);
     {
         let mut shared = shell.core.shared.lock().expect("shared lock");
         for state in shared.tabs.values_mut() {
@@ -1667,7 +1732,6 @@ fn run_scenario(iteration: usize) {
         "layout_epoch": view.layout,
         "url": format!("{base}/dashboard"),
     });
-    let ledger_from = shell.core.ledger().len();
     let response = shell.alice.call(now, "page.navigate", replay_args.clone());
     assert_action_ok(
         &response,
@@ -1678,8 +1742,7 @@ fn run_scenario(iteration: usize) {
     );
     assert_denied(&shell.alice.call(now, "page.navigate", replay_args));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             valid("GET", "/dashboard", Who::Alice),
             valid("GET", "/dashboard", Who::Bob),
@@ -1700,12 +1763,15 @@ fn run_scenario(iteration: usize) {
             .path()
             .join(format!("{}.jar", who.durable().to_hex()));
         let bytes = std::fs::read(&path).expect("jar file");
-        for needle in [who.password(), who.marker(), who.user(), "sess-"] {
+        for (index, needle) in [who.password(), who.marker(), who.user(), "sess-"]
+            .iter()
+            .enumerate()
+        {
             assert!(
                 !bytes
                     .windows(needle.len())
                     .any(|window| window == needle.as_bytes()),
-                "plaintext {needle} in {} jar",
+                "plaintext needle #{index} in {} jar",
                 who.label()
             );
         }
@@ -1716,24 +1782,21 @@ fn run_scenario(iteration: usize) {
     // sessions/capabilities and preserves both logins.
     shell.core.now.store(NOW + 3600, Ordering::SeqCst);
     let now = shell.core.now();
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     for who in [Who::Alice, Who::Bob] {
         let tab = shell.agent(who).tab;
         assert_denied(&shell.agent(who).observe(now, tab));
         assert_denied(&shell.agent(who).tabs_list(now));
     }
-    assert_eq!(shell.core.ledger().len(), ledger_from);
-    assert_eq!(shell.core.perform_len(), perform_from);
+    shell.core.assert_ledger(vec![]);
+    assert_eq!(shell.core.perform_attempt_len(), attempt_from);
     let outcome = shell.restart();
     assert!(outcome.alice_has_session);
     assert!(outcome.bob_has_session);
     let now = shell.core.now();
-    let ledger_from = shell.core.ledger().len();
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             valid("GET", "/dashboard", Who::Alice),
             valid("GET", "/dashboard", Who::Bob),
@@ -1790,15 +1853,17 @@ fn run_scenario(iteration: usize) {
     // preserves exactly that state.
     let now = shell.core.now();
     shell.bob.navigate_ok(now, &format!("{base}/whoami"));
+    shell
+        .core
+        .assert_ledger(vec![valid("GET", "/whoami", Who::Bob)]);
     shell.core.confirmer.lock().expect("confirmer lock").approve = false;
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     let view = shell.alice.observe_ok(now);
     let mut args = shell.alice.action_args(&view);
     args["node_id"] = json!(4);
     assert_denied(&shell.alice.call(now, "page.submit", args));
-    assert_eq!(shell.core.ledger().len(), ledger_from);
-    assert_eq!(shell.core.perform_len(), perform_from);
+    shell.core.assert_ledger(vec![]);
+    assert_eq!(shell.core.perform_attempt_len(), attempt_from);
     {
         let confirmer = shell.core.confirmer.lock().expect("confirmer lock");
         let last = confirmer.requests.last().expect("confirmation request");
@@ -1814,8 +1879,7 @@ fn run_scenario(iteration: usize) {
     }
     shell.core.confirmer.lock().expect("confirmer lock").approve = true;
     shell.alice.submit_ok(now, 4);
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             valid("POST", "/logout", Who::Alice),
             anonymous("GET", "/login")
@@ -1827,13 +1891,14 @@ fn run_scenario(iteration: usize) {
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_USER), "{}", view.text);
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
+    shell
+        .core
+        .assert_ledger(vec![valid("GET", "/dashboard", Who::Bob)]);
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_MARKER), "{}", view.text);
     // Alice is anonymous now; Bob's login is intact.
-    let ledger_from = shell.core.ledger().len();
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![anonymous("GET", "/dashboard"), anonymous("GET", "/login")]
     );
     assert_eq!(
@@ -1848,11 +1913,9 @@ fn run_scenario(iteration: usize) {
     assert!(!outcome.alice_has_session);
     assert!(outcome.bob_has_session);
     let now = shell.core.now();
-    let ledger_from = shell.core.ledger().len();
     shell.alice.navigate_ok(now, &format!("{base}/dashboard"));
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             anonymous("GET", "/dashboard"),
             anonymous("GET", "/login"),
@@ -1866,35 +1929,34 @@ fn run_scenario(iteration: usize) {
     // generation revoke, disconnect, retire, and the
     // durable jar tombstone. Bob stays fully intact.
     shell.alice.type_ok(now, 1, ALICE_USER);
-    let ledger_from = shell.core.ledger().len();
     shell.alice.submit_ok(now, 3);
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![
             anonymous("POST", "/login"),
             valid("GET", "/dashboard", Who::Alice),
         ]
     );
     shell.bob.navigate_ok(now, &format!("{base}/whoami"));
+    shell
+        .core
+        .assert_ledger(vec![valid("GET", "/whoami", Who::Bob)]);
     assert!(shell
         .core
         .engine
         .lock()
         .expect("engine lock")
         .revoke_agent_generation(shell.alice.agent));
-    let ledger_from = shell.core.ledger().len();
-    let perform_from = shell.core.perform_len();
+    let attempt_from = shell.core.perform_attempt_len();
     let alice_tab = shell.alice.tab;
     assert_denied(&shell.alice.observe(now, alice_tab));
     assert_denied(&shell.alice.tabs_list(now));
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_USER), "{}", view.text);
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![valid("GET", "/dashboard", Who::Bob)]
     );
-    assert_eq!(shell.core.perform_len() - perform_from, 1);
+    assert_eq!(shell.core.perform_attempt_len() - attempt_from, 1);
     assert_eq!(shell.alice.server.disconnect(), 1);
     {
         let mut registry = shell.core.registry.lock().expect("registry lock");
@@ -1924,12 +1986,10 @@ fn run_scenario(iteration: usize) {
         .core
         .fixture
         .ledger_count("/dashboard", Some(ALICE_USER));
-    let ledger_from = shell.core.ledger().len();
     shell.bob.navigate_ok(now, &format!("{base}/dashboard"));
     let view = shell.bob.observe_ok(now);
     assert!(view.text.contains(BOB_MARKER), "{}", view.text);
-    assert_eq!(
-        shell.core.ledger_delta(ledger_from),
+    shell.core.assert_ledger(
         vec![valid("GET", "/dashboard", Who::Bob)]
     );
     assert_eq!(
@@ -1940,22 +2000,36 @@ fn run_scenario(iteration: usize) {
         alice_dashboard_before
     );
 
+    // -- Complete ledger coverage: the cursor must
+    // have accounted for every fixture request.
+    shell.core.assert_ledger_complete();
+
     // -- Secret scan: no password, session token, or
-    // foreign account data in any MCP line or
-    // confirmation; source logs prove every observe /
-    // perform stayed on the owner's tab.
+    // foreign account data in any MCP line (all three
+    // shell generations) or confirmation; source logs
+    // prove every observe / perform stayed on the
+    // owner's tab. Diagnostics never print the needle.
     for who in [Who::Alice, Who::Bob] {
-        let log = shell.agent(who).log.join("\n");
-        for needle in [
+        let log = shell.core.transcripts[&who]
+            .lock()
+            .expect("transcript lock")
+            .join("\n");
+        // Coverage proof: one initialize per generation
+        // (initial + two restarts) per agent.
+        assert_eq!(log.matches("\"initialize\"").count(), 3);
+        for (index, needle) in [
             who.password(),
             who.other().password(),
             who.other().user(),
             who.other().marker(),
             "sess-",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
                 !log.contains(needle),
-                "{} MCP log contains {needle}",
+                "{} MCP transcript contains secret needle #{index}",
                 who.label()
             );
         }
@@ -1968,14 +2042,20 @@ fn run_scenario(iteration: usize) {
         for request in &confirmer.requests {
             assert_eq!(request.action, CapabilityAction::Submit);
             let text = format!("{} {:?}", request.summary, request.destination);
-            for needle in [
+            for (index, needle) in [
                 ALICE_PASSWORD,
                 BOB_PASSWORD,
                 ALICE_MARKER,
                 BOB_MARKER,
                 "sess-",
-            ] {
-                assert!(!text.contains(needle), "confirmation contains {needle}");
+            ]
+            .iter()
+            .enumerate()
+            {
+                assert!(
+                    !text.contains(needle),
+                    "confirmation contains secret needle #{index}"
+                );
             }
         }
     }
@@ -1985,6 +2065,15 @@ fn run_scenario(iteration: usize) {
             assert_eq!(
                 (*who, *tab),
                 match who {
+                    Who::Alice => (Who::Alice, TabId(1)),
+                    Who::Bob => (Who::Bob, TabId(2)),
+                }
+            );
+        }
+        for record in &shared.perform_attempts {
+            assert_eq!(
+                (record.who, record.tab),
+                match record.who {
                     Who::Alice => (Who::Alice, TabId(1)),
                     Who::Bob => (Who::Bob, TabId(2)),
                 }
