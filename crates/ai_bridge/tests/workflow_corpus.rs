@@ -3,8 +3,9 @@
 //! failure classification, and the sanitization gate
 //! (including expected refusals).
 //!
-//! Version 3 adds the `form-validation` fixture
-//! (ADR-0112) after `login-post` (ADR-0111) on top
+//! Version 4 adds the `form-review` fixture
+//! (ADR-0113) after `form-validation` (ADR-0112)
+//! and `login-post` (ADR-0111) on top
 //! of the merged
 //! fictional corpus fixtures (`tests/corpus/`, ADR-0074)
 //! that cover login, navigation, and forms, and pins
@@ -37,7 +38,7 @@ use ai_bridge::corpus::{
 /// Manifest version. Bump on any case added/removed or
 /// any expected-outcome change; `docs/workflow-corpus.md`
 /// must carry the same version (asserted below).
-const WORKFLOW_CORPUS_VERSION: u32 = 3;
+const WORKFLOW_CORPUS_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -174,6 +175,14 @@ const CASES: &[Case] = &[
         ok_actions: 9,
         refusals: &[(PolicyDenied, 1)],
     },
+    Case {
+        id: "WF-15",
+        fixture: "form-review",
+        category: Category::Forms,
+        steps_total: 17,
+        ok_actions: 8,
+        refusals: &[(ConfirmationRejected, 1)],
+    },
 ];
 
 /// Failure classification for every expected outcome.
@@ -240,7 +249,7 @@ fn baseline_number(baseline: &str, key: &str) -> usize {
 fn workflow_corpus_manifest_cases_match_fixtures_exactly() {
     // Version pins: a wire-visible #139 fixture change or
     // a manifest change must be reviewed together.
-    assert_eq!(WORKFLOW_CORPUS_VERSION, 3);
+    assert_eq!(WORKFLOW_CORPUS_VERSION, 4);
     assert_eq!(
         test_fixture::FIXTURE_VERSION,
         2,
@@ -508,8 +517,8 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
         "committed corpus must be sanitizer-clean: {violations:?}"
     );
 
-    // The committed fixture count is exact (19 since
-    // ADR-0112; ADR-0111 raised the runner cap
+    // The committed fixture count is exact (20 since
+    // ADR-0113; ADR-0111 raised the runner cap
     // 17 -> 24): adding a
     // fixture is a deliberate manifest + baseline
     // decision, never a silent drop-in, and the cap
@@ -523,7 +532,7 @@ fn workflow_corpus_committed_fixtures_pass_sanitization_gate() {
     fixtures.sort();
     assert_eq!(
         fixtures.len(),
-        19,
+        20,
         "fixture set changed {fixtures:?}; review cap, manifest, and baselines together"
     );
     assert_eq!(MAX_CORPUS_FIXTURES, 24, "runner cap changed; ADR first");
