@@ -1,0 +1,2219 @@
+//! Encrypted persistent cookie jars (#147, ADR-0105).
+//!
+//! Owner custody only: this module lives in `owner_net`, which is
+//! linked only into `browser_shell`, never `tab_renderer`. The
+//! renderer never sees a key or a cookie value; there is no
+//! plaintext fallback and no password manager.
+//!
+//! Format v1: a canonical fixed-layout header (magic, version,
+//! algorithm ids, profile/partition ids, generation, wrap nonce,
+//! wrapped DEK, data nonce, ciphertext length) followed by
+//! XChaCha20-Poly1305 ciphertext. The whole header is the data
+//! AAD under the `ai-browser/owner-jar/v1` domain. Each durable
+//! partition has a random 256-bit DEK wrapped under a per-profile
+//! 256-bit KEK that exists only in the OS keyring (Linux Secret
+//! Service in v1). No keyring (or a non-Linux platform) means
+//! explicit ephemeral mode: saves are reported no-ops and an
+//! existing encrypted jar is never overwritten from ephemeral
+//! mode. Authentication failure, unknown format, a missing KEK,
+//! or a revoked partition refuse the load and preserve the file.
+//!
+//! Shell/dispatch wiring is deferred (#148/#151): the shell mints
+//! and persists the durable ids and hands the expected ids to
+//! this store; ids declared inside a jar file are never trusted.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use rand::rngs::OsRng;
+use rand::TryRngCore;
+use zeroize::Zeroizing;
+
+use crate::{
+    Cookie, CookieJar, SameSite, MAX_COOKIES, MAX_COOKIE_PAIR_BYTES, MAX_SET_COOKIE_BYTES,
+};
+
+/// Keyring service name for the per-profile KEK (ADR-0105 B1).
+/// The account is the hex profile id.
+pub const KEK_SERVICE: &str = "ai-browser.profile-kek.v1";
+
+const MAGIC: &[u8; 8] = b"AIBJAR1\0";
+const FORMAT_VERSION: u8 = 1;
+const AEAD_ID_XCHACHA20_POLY1305: u8 = 1;
+const HEADER_LEN: usize = 152;
+const TAG_LEN: usize = 16;
+const KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 24;
+const WRAPPED_DEK_LEN: usize = KEY_LEN + TAG_LEN;
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
+const DATA_AAD_DOMAIN: &[u8] = b"ai-browser/owner-jar/v1";
+const WRAP_AAD_DOMAIN: &[u8] = b"ai-browser/dek-wrap/v1";
+const LOCK_FILE_NAME: &str = ".lock";
+
+/// Errors carry no key, cookie, path-content, or header text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum JarStoreError {
+    /// An encrypted jar (or tombstone) exists but the profile KEK
+    /// is absent from the keyring. A new KEK is never silently
+    /// generated over existing data.
+    #[error("profile key missing from keyring")]
+    MissingKey,
+    /// The keyring is unavailable and an encrypted jar exists, so
+    /// loading (or overwriting) it is refused.
+    #[error("keyring unavailable")]
+    KeyringUnavailable,
+    /// The keyring is locked and an encrypted jar exists.
+    #[error("keyring locked")]
+    KeyringLocked,
+    /// The keyring backend failed, or returned a malformed KEK.
+    #[error("keyring error")]
+    KeyringError,
+    /// The partition has a durable tombstone; load/save refuse.
+    #[error("partition revoked")]
+    Revoked,
+    /// Another process holds the exclusive profile lock.
+    #[error("profile locked by another process")]
+    Locked,
+    /// AEAD authentication failed (header, wrap, ciphertext,
+    /// nonce, tag, or AAD), or the jar belongs to another
+    /// profile/partition. The file is preserved byte-for-byte.
+    #[error("jar authentication failed")]
+    AuthenticationFailed,
+    /// Unknown magic, version, algorithm id, or reserved byte.
+    /// No best-effort parse; the file is preserved.
+    #[error("unknown jar format")]
+    UnknownFormat,
+    /// Truncated, oversized, or structurally malformed jar.
+    #[error("malformed jar")]
+    MalformedJar,
+    /// Unsafe directory or file (symlink, wrong mode, or
+    /// non-regular). Persistent mode is refused.
+    #[error("unsafe profile path")]
+    UnsafePath,
+    /// A write failed (including oversized plaintext). The last
+    /// valid file is preserved.
+    #[error("jar write failed")]
+    WriteFailed,
+    /// Ephemeral mode must not overwrite an existing jar.
+    #[error("ephemeral save would overwrite an existing jar")]
+    EphemeralOverwriteRefused,
+    /// A jar exists for this partition but this store did not
+    /// successfully load or create it; saving would silently
+    /// destroy it. Load first.
+    #[error("existing jar was not loaded by this store")]
+    ExistingJarNotLoaded,
+    /// Profile key deletion requires all jars and tombstones to
+    /// be gone first (the KEK is deleted last).
+    #[error("profile still has jars or tombstones")]
+    ProfileNotEmpty,
+    /// The OS CSPRNG failed.
+    #[error("entropy source failed")]
+    EntropyFailed,
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], JarStoreError> {
+    let mut buf = [0u8; N];
+    OsRng
+        .try_fill_bytes(&mut buf)
+        .map_err(|_| JarStoreError::EntropyFailed)?;
+    Ok(buf)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn from_hex_16(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+macro_rules! durable_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// Opaque newtype with private fields: minted only from
+        /// the OS CSPRNG (or decoded from the shell registry's
+        /// strict lowercase hex). A tab id, registry handle,
+        /// numeric value, or filesystem path is never a security
+        /// identity; the filename derived from the hex id carries
+        /// no authority.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name([u8; 16]);
+
+        impl $name {
+            /// Mint a fresh random id. Ids are never reused.
+            pub fn mint() -> Result<Self, JarStoreError> {
+                Ok(Self(random_bytes::<16>()?))
+            }
+
+            /// Strict `[0-9a-f]{32}` decode for shell registry
+            /// storage. Anything else is rejected.
+            pub fn from_hex(text: &str) -> Option<Self> {
+                from_hex_16(text).map(Self)
+            }
+
+            pub fn to_hex(&self) -> String {
+                to_hex(&self.0)
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.to_hex())
+            }
+        }
+    };
+}
+
+durable_id!(
+    ProfileId,
+    "Durable profile identity: the KEK custody namespace."
+);
+durable_id!(
+    DurablePartitionId,
+    "Durable partition identity, bound to the in-memory #144 \
+     partition only by shell registration."
+);
+
+/// How the keyring failed, without platform detail text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringFault {
+    /// No keyring service is reachable.
+    Unavailable,
+    /// The keyring exists but is locked / access is denied.
+    Locked,
+    /// Any other backend failure.
+    Backend,
+}
+
+impl From<KeyringFault> for JarStoreError {
+    fn from(fault: KeyringFault) -> Self {
+        match fault {
+            KeyringFault::Unavailable => JarStoreError::KeyringUnavailable,
+            KeyringFault::Locked => JarStoreError::KeyringLocked,
+            KeyringFault::Backend => JarStoreError::KeyringError,
+        }
+    }
+}
+
+/// Injectable keyring backend. Production is the Linux
+/// Secret Service backend; tests use an in-memory
+/// fake. There is no production mock backend.
+pub trait KeyringBackend {
+    /// `Ok(None)` means no entry exists. A present secret is
+    /// returned zeroizing; the caller length-checks it.
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringFault>;
+    fn set_secret(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), KeyringFault>;
+    fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeyringFault>;
+}
+
+/// Backend for platforms with no supported keyring in v1:
+/// always unavailable, so the store is explicitly ephemeral.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnavailableBackend;
+
+impl KeyringBackend for UnavailableBackend {
+    fn get_secret(
+        &self,
+        _service: &str,
+        _account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringFault> {
+        Err(KeyringFault::Unavailable)
+    }
+
+    fn set_secret(
+        &self,
+        _service: &str,
+        _account: &str,
+        _secret: &[u8],
+    ) -> Result<(), KeyringFault> {
+        Err(KeyringFault::Unavailable)
+    }
+
+    fn delete_secret(&self, _service: &str, _account: &str) -> Result<(), KeyringFault> {
+        Err(KeyringFault::Unavailable)
+    }
+}
+
+/// Production backend: Linux Secret Service via the `keyring`
+/// crate (sync-secret-service; the mock store is never selected
+/// because this crate is a Linux-only dependency with the Secret
+/// Service store enabled).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SecretServiceBackend;
+
+#[cfg(target_os = "linux")]
+fn map_keyring_error(err: keyring::Error) -> KeyringFault {
+    match err {
+        keyring::Error::NoStorageAccess(_) => KeyringFault::Locked,
+        keyring::Error::PlatformFailure(_) => KeyringFault::Unavailable,
+        _ => KeyringFault::Backend,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl KeyringBackend for SecretServiceBackend {
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringFault> {
+        let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
+        match entry.get_secret() {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn set_secret(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), KeyringFault> {
+        let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
+        entry.set_secret(secret).map_err(map_keyring_error)
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeyringFault> {
+        let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+}
+
+/// Whether this store persists encrypted jars or is explicitly
+/// ephemeral (keyring unavailable/locked with no jar present, or
+/// an unsupported platform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreMode {
+    Persistent,
+    Ephemeral,
+}
+
+/// Result of a save: persisted to disk, or an ephemeral no-op
+/// (nothing was written).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Persisted,
+    Ephemeral,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical plaintext codec (manual binary, no serde; ADR-0105 B2)
+// ---------------------------------------------------------------------------
+
+fn encode_jar(jar: &CookieJar) -> Result<Zeroizing<Vec<u8>>, JarStoreError> {
+    let mut cookies: Vec<&Cookie> = jar.cookies.iter().collect();
+    cookies.sort_by_key(|c| c.creation_seq);
+    if cookies.len() > MAX_COOKIES {
+        return Err(JarStoreError::WriteFailed);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&jar.next_seq.to_le_bytes());
+    out.extend_from_slice(&(cookies.len() as u16).to_le_bytes());
+    for cookie in cookies {
+        if cookie.name.len() + cookie.value.len() > MAX_COOKIE_PAIR_BYTES {
+            return Err(JarStoreError::WriteFailed);
+        }
+        for field in [&cookie.name, &cookie.value, &cookie.domain, &cookie.path] {
+            if field.len() > MAX_SET_COOKIE_BYTES {
+                return Err(JarStoreError::WriteFailed);
+            }
+            out.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        let mut flags = 0u8;
+        if cookie.host_only {
+            flags |= 0b001;
+        }
+        if cookie.secure {
+            flags |= 0b010;
+        }
+        if cookie.http_only {
+            flags |= 0b100;
+        }
+        out.push(flags);
+        out.push(match cookie.same_site {
+            SameSite::Strict => 0,
+            SameSite::Lax => 1,
+            SameSite::None => 2,
+        });
+        match cookie.expires_at {
+            Some(expiry) => {
+                out.push(1);
+                out.extend_from_slice(&expiry.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&cookie.creation_seq.to_le_bytes());
+    }
+    if out.len() > MAX_PLAINTEXT_BYTES {
+        return Err(JarStoreError::WriteFailed);
+    }
+    Ok(Zeroizing::new(out))
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], JarStoreError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or(JarStoreError::MalformedJar)?;
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, JarStoreError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, JarStoreError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, JarStoreError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    /// Length-prefixed field, bounds-checked against the #141
+    /// caps before allocating.
+    fn field(&mut self) -> Result<String, JarStoreError> {
+        let len = self.u16()? as usize;
+        if len > MAX_SET_COOKIE_BYTES {
+            return Err(JarStoreError::MalformedJar);
+        }
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_string)
+            .map_err(|_| JarStoreError::MalformedJar)
+    }
+}
+
+fn decode_jar(bytes: &[u8]) -> Result<CookieJar, JarStoreError> {
+    if bytes.len() > MAX_PLAINTEXT_BYTES {
+        return Err(JarStoreError::MalformedJar);
+    }
+    let mut reader = Reader { bytes, pos: 0 };
+    let next_seq = reader.u64()?;
+    let count = reader.u16()? as usize;
+    if count > MAX_COOKIES {
+        return Err(JarStoreError::MalformedJar);
+    }
+    let mut cookies = Vec::with_capacity(count);
+    let mut last_seq = 0u64;
+    for _ in 0..count {
+        let name = reader.field()?;
+        let value = reader.field()?;
+        let domain = reader.field()?;
+        let path = reader.field()?;
+        if name.is_empty()
+            || name.len() + value.len() > MAX_COOKIE_PAIR_BYTES
+            || name.bytes().any(|b| b <= b' ' || b == b'=' || b == b';')
+            || value.bytes().any(|b| b < b' ' || b == 0x7f || b == b';')
+            || domain.is_empty()
+            || domain.bytes().any(|b| b <= b' ' || b == 0x7f)
+            || !path.starts_with('/')
+            || path.bytes().any(|b| b < b' ' || b == 0x7f)
+        {
+            return Err(JarStoreError::MalformedJar);
+        }
+        let flags = reader.u8()?;
+        if flags & !0b111 != 0 {
+            return Err(JarStoreError::MalformedJar);
+        }
+        let same_site = match reader.u8()? {
+            0 => SameSite::Strict,
+            1 => SameSite::Lax,
+            2 => SameSite::None,
+            _ => return Err(JarStoreError::MalformedJar),
+        };
+        let expires_at = match reader.u8()? {
+            0 => {
+                if reader.u64()? != 0 {
+                    return Err(JarStoreError::MalformedJar);
+                }
+                None
+            }
+            1 => Some(reader.u64()?),
+            _ => return Err(JarStoreError::MalformedJar),
+        };
+        let creation_seq = reader.u64()?;
+        if creation_seq == 0 || creation_seq <= last_seq || creation_seq > next_seq {
+            return Err(JarStoreError::MalformedJar);
+        }
+        last_seq = creation_seq;
+        if cookies
+            .iter()
+            .any(|c: &Cookie| c.name == name && c.domain == domain && c.path == path)
+        {
+            return Err(JarStoreError::MalformedJar);
+        }
+        cookies.push(Cookie {
+            name,
+            value,
+            domain,
+            host_only: flags & 0b001 != 0,
+            path,
+            secure: flags & 0b010 != 0,
+            http_only: flags & 0b100 != 0,
+            same_site,
+            expires_at,
+            creation_seq,
+        });
+    }
+    if reader.pos != bytes.len() {
+        return Err(JarStoreError::MalformedJar);
+    }
+    Ok(CookieJar { cookies, next_seq })
+}
+
+// ---------------------------------------------------------------------------
+// Format v1 encryption (ADR-0105 B1/B2)
+// ---------------------------------------------------------------------------
+
+fn wrap_aad(profile: ProfileId, partition: DurablePartitionId, generation: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(WRAP_AAD_DOMAIN.len() + 16 + 16 + 8);
+    aad.extend_from_slice(WRAP_AAD_DOMAIN);
+    aad.extend_from_slice(&profile.0);
+    aad.extend_from_slice(&partition.0);
+    aad.extend_from_slice(&generation.to_le_bytes());
+    aad
+}
+
+fn aead_encrypt(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, JarStoreError> {
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| JarStoreError::WriteFailed)
+}
+
+fn aead_decrypt(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, JarStoreError> {
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| JarStoreError::AuthenticationFailed)
+}
+
+/// Assemble a complete jar file. Key/nonce injection points are
+/// crate-private and exist for the known-answer test; production
+/// callers generate fresh random nonces per encryption.
+fn encrypt_blob(
+    profile: ProfileId,
+    partition: DurablePartitionId,
+    generation: u64,
+    kek: &[u8; KEY_LEN],
+    dek: &[u8; KEY_LEN],
+    wrap_nonce: &[u8; NONCE_LEN],
+    data_nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, JarStoreError> {
+    let wrapped_dek = aead_encrypt(
+        kek,
+        wrap_nonce,
+        dek,
+        &wrap_aad(profile, partition, generation),
+    )?;
+    debug_assert_eq!(wrapped_dek.len(), WRAPPED_DEK_LEN);
+    let ciphertext_len = plaintext
+        .len()
+        .checked_add(TAG_LEN)
+        .filter(|len| *len <= u32::MAX as usize)
+        .ok_or(JarStoreError::WriteFailed)?;
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(MAGIC);
+    header.push(FORMAT_VERSION);
+    header.push(AEAD_ID_XCHACHA20_POLY1305);
+    header.push(AEAD_ID_XCHACHA20_POLY1305);
+    header.push(0); // reserved
+    header.extend_from_slice(&profile.0);
+    header.extend_from_slice(&partition.0);
+    header.extend_from_slice(&generation.to_le_bytes());
+    header.extend_from_slice(wrap_nonce);
+    header.extend_from_slice(&wrapped_dek);
+    header.extend_from_slice(data_nonce);
+    header.extend_from_slice(&(ciphertext_len as u32).to_le_bytes());
+    debug_assert_eq!(header.len(), HEADER_LEN);
+    // Data AAD: domain + the whole canonical header (which binds
+    // profile, partition, and generation).
+    let mut aad = Vec::with_capacity(DATA_AAD_DOMAIN.len() + HEADER_LEN);
+    aad.extend_from_slice(DATA_AAD_DOMAIN);
+    aad.extend_from_slice(&header);
+    let ciphertext = aead_encrypt(dek, data_nonce, plaintext, &aad)?;
+    let mut blob = header;
+    blob.extend_from_slice(&ciphertext);
+    Ok(blob)
+}
+
+struct ParsedHeader {
+    generation: u64,
+    wrap_nonce: [u8; NONCE_LEN],
+    wrapped_dek: [u8; WRAPPED_DEK_LEN],
+    data_nonce: [u8; NONCE_LEN],
+}
+
+/// Parse and validate the header against the expected ids. The
+/// file's self-declared ids are never trusted: they must equal
+/// the expected ids before any unwrap is attempted.
+fn parse_header(
+    bytes: &[u8],
+    profile: ProfileId,
+    partition: DurablePartitionId,
+) -> Result<ParsedHeader, JarStoreError> {
+    if bytes.len() < HEADER_LEN + TAG_LEN {
+        return Err(JarStoreError::MalformedJar);
+    }
+    if &bytes[0..8] != MAGIC
+        || bytes[8] != FORMAT_VERSION
+        || bytes[9] != AEAD_ID_XCHACHA20_POLY1305
+        || bytes[10] != AEAD_ID_XCHACHA20_POLY1305
+        || bytes[11] != 0
+    {
+        return Err(JarStoreError::UnknownFormat);
+    }
+    if bytes[12..28] != profile.0 || bytes[28..44] != partition.0 {
+        return Err(JarStoreError::AuthenticationFailed);
+    }
+    let generation = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+    if generation == 0 {
+        return Err(JarStoreError::MalformedJar);
+    }
+    let ciphertext_len = u32::from_le_bytes(bytes[148..152].try_into().unwrap()) as usize;
+    if ciphertext_len < TAG_LEN || ciphertext_len != bytes.len() - HEADER_LEN {
+        return Err(JarStoreError::MalformedJar);
+    }
+    Ok(ParsedHeader {
+        generation,
+        wrap_nonce: bytes[52..76].try_into().unwrap(),
+        wrapped_dek: bytes[76..124].try_into().unwrap(),
+        data_nonce: bytes[124..148].try_into().unwrap(),
+    })
+}
+
+/// Unwrap the DEK and decrypt. Returns the plaintext, the DEK
+/// (retained zeroizing by the store for later saves), and the
+/// generation.
+fn decrypt_blob(
+    bytes: &[u8],
+    profile: ProfileId,
+    partition: DurablePartitionId,
+    kek: &[u8; KEY_LEN],
+) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<[u8; KEY_LEN]>, u64), JarStoreError> {
+    let header = parse_header(bytes, profile, partition)?;
+    let dek_plain = aead_decrypt(
+        kek,
+        &header.wrap_nonce,
+        &header.wrapped_dek,
+        &wrap_aad(profile, partition, header.generation),
+    )?;
+    let dek: [u8; KEY_LEN] = dek_plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| JarStoreError::AuthenticationFailed)?;
+    let dek = Zeroizing::new(dek);
+    let mut aad = Vec::with_capacity(DATA_AAD_DOMAIN.len() + HEADER_LEN);
+    aad.extend_from_slice(DATA_AAD_DOMAIN);
+    aad.extend_from_slice(&bytes[..HEADER_LEN]);
+    let plaintext = aead_decrypt(&dek, &header.data_nonce, &bytes[HEADER_LEN..], &aad)?;
+    Ok((plaintext, dek, header.generation))
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem discipline (ADR-0105 B5): 0700 directory, 0600 files,
+// O_NOFOLLOW, same-directory temp + fsync + rename + directory fsync.
+// Filenames derive only from validated hex ids.
+// ---------------------------------------------------------------------------
+
+fn jar_file_name(partition: DurablePartitionId) -> String {
+    format!("{}.jar", partition.to_hex())
+}
+
+fn tombstone_file_name(partition: DurablePartitionId) -> String {
+    format!("{}.revoked", partition.to_hex())
+}
+
+fn is_id_file_name(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|stem| from_hex_16(stem).is_some())
+}
+
+fn is_temp_file_name(name: &str) -> bool {
+    // `<32-hex>.tmp-<16-hex>`
+    let Some((stem, rest)) = name.split_once(".tmp-") else {
+        return false;
+    };
+    from_hex_16(stem).is_some()
+        && rest.len() == 16
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(unix)]
+fn mode_of(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+fn validate_existing_dir(dir: &Path) -> Result<(), JarStoreError> {
+    let metadata = std::fs::symlink_metadata(dir).map_err(|_| JarStoreError::UnsafePath)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(JarStoreError::UnsafePath);
+    }
+    // Tighten-or-refuse: refuse, never silently chmod a foreign
+    // directory.
+    #[cfg(unix)]
+    if mode_of(&metadata) != 0o700 {
+        return Err(JarStoreError::UnsafePath);
+    }
+    Ok(())
+}
+
+fn ensure_dir(dir: &Path) -> Result<(), JarStoreError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => return validate_existing_dir(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(JarStoreError::UnsafePath),
+    }
+    // Create parents first so the profile directory itself is
+    // created by us (and only then chmodded to exactly 0700).
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|_| JarStoreError::WriteFailed)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| JarStoreError::WriteFailed)?;
+            }
+            validate_existing_dir(dir)
+        }
+        // Lost a creation race: validate as a foreign directory,
+        // never chmod it.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => validate_existing_dir(dir),
+        Err(_) => Err(JarStoreError::WriteFailed),
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<(), JarStoreError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| JarStoreError::WriteFailed)?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Open (creating if needed) the profile lock file and take the
+/// exclusive non-blocking `flock` for the store lifetime.
+fn acquire_lock(dir: &Path) -> Result<File, JarStoreError> {
+    let path = dir.join(LOCK_FILE_NAME);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    // O_EXCL first so a file we created can be fchmodded to
+    // exactly 0600; a pre-existing file is validated, not fixed.
+    let created = options
+        .create_new(true)
+        .open(&path)
+        .map(|file| (file, true));
+    let (file, created) = match created {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            options.create_new(false);
+            (
+                options.open(&path).map_err(|_| JarStoreError::UnsafePath)?,
+                false,
+            )
+        }
+        Err(_) => return Err(JarStoreError::UnsafePath),
+    };
+    let metadata = file.metadata().map_err(|_| JarStoreError::UnsafePath)?;
+    if !metadata.is_file() {
+        return Err(JarStoreError::UnsafePath);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if created {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| JarStoreError::UnsafePath)?;
+        } else if mode_of(&metadata) != 0o600 {
+            return Err(JarStoreError::UnsafePath);
+        }
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fd is owned by `file`, which outlives the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::EWOULDBLOCK) {
+                return Err(JarStoreError::Locked);
+            }
+            return Err(JarStoreError::UnsafePath);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created;
+    Ok(file)
+}
+
+/// Read a jar file safely. `Ok(None)` = absent. Symlink,
+/// non-regular, or wrong-mode files refuse; oversized files are
+/// rejected from metadata before reading and again after.
+fn read_jar_file(path: &Path) -> Result<Option<Vec<u8>>, JarStoreError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(JarStoreError::UnsafePath),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(JarStoreError::UnsafePath);
+    }
+    #[cfg(unix)]
+    if mode_of(&metadata) != 0o600 {
+        return Err(JarStoreError::UnsafePath);
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(JarStoreError::MalformedJar);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| JarStoreError::UnsafePath)?;
+    let opened = file.metadata().map_err(|_| JarStoreError::UnsafePath)?;
+    if !opened.is_file() || opened.len() > MAX_FILE_BYTES {
+        return Err(JarStoreError::MalformedJar);
+    }
+    #[cfg(unix)]
+    if mode_of(&opened) != 0o600 {
+        return Err(JarStoreError::UnsafePath);
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| JarStoreError::UnsafePath)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(JarStoreError::MalformedJar);
+    }
+    Ok(Some(bytes))
+}
+
+fn file_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Atomic write: same-directory temp (`O_CREAT|O_EXCL`, 0600),
+/// write all, fsync file, rename over target, fsync directory.
+/// Plaintext is never written to any temp file; callers pass
+/// ciphertext or tombstone bytes only.
+fn atomic_write(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), JarStoreError> {
+    let stem = final_name
+        .strip_suffix(".jar")
+        .or_else(|| final_name.strip_suffix(".revoked"))
+        .unwrap_or(final_name);
+    let mut last_err = JarStoreError::WriteFailed;
+    for _ in 0..8 {
+        let temp_name = format!("{stem}.tmp-{}", to_hex(&random_bytes::<8>()?));
+        let temp_path = dir.join(&temp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match options.open(&temp_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(JarStoreError::WriteFailed),
+        };
+        let write_result = (|| -> Result<(), JarStoreError> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| JarStoreError::WriteFailed)?;
+            }
+            file.write_all(bytes)
+                .map_err(|_| JarStoreError::WriteFailed)?;
+            file.sync_all().map_err(|_| JarStoreError::WriteFailed)?;
+            drop(file);
+            std::fs::rename(&temp_path, dir.join(final_name))
+                .map_err(|_| JarStoreError::WriteFailed)?;
+            sync_dir(dir)
+        })();
+        match write_result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                last_err = err;
+                // Only temp-name collisions retry; other failures
+                // preserve the last valid file and report.
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn delete_file(dir: &Path, name: &str) -> Result<(), JarStoreError> {
+    match std::fs::remove_file(dir.join(name)) {
+        Ok(()) => sync_dir(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(JarStoreError::WriteFailed),
+    }
+}
+
+struct DirEvidence {
+    has_jar: bool,
+    has_tombstone: bool,
+}
+
+/// Sweep stray temps and orphan ciphertext left by interrupted
+/// revocation (tombstone present, jar still present), then report
+/// what evidence remains. Runs under the profile lock.
+fn sweep_and_scan(dir: &Path) -> Result<DirEvidence, JarStoreError> {
+    let entries = std::fs::read_dir(dir).map_err(|_| JarStoreError::UnsafePath)?;
+    let mut jars: HashSet<String> = HashSet::new();
+    let mut tombstones: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| JarStoreError::UnsafePath)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_temp_file_name(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        } else if is_id_file_name(&name, ".jar") {
+            jars.insert(name.trim_end_matches(".jar").to_string());
+        } else if is_id_file_name(&name, ".revoked") {
+            tombstones.insert(name.trim_end_matches(".revoked").to_string());
+        }
+    }
+    let mut swept = false;
+    for stem in jars.intersection(&tombstones) {
+        if std::fs::remove_file(dir.join(format!("{stem}.jar"))).is_ok() {
+            swept = true;
+        }
+    }
+    if swept {
+        let _ = sync_dir(dir);
+    }
+    Ok(DirEvidence {
+        has_jar: jars.iter().any(|stem| !tombstones.contains(stem)),
+        has_tombstone: !tombstones.is_empty(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+
+struct PartitionState {
+    dek: Zeroizing<[u8; KEY_LEN]>,
+    generation: u64,
+}
+
+/// Encrypted persistent jar store for one profile. Holds the
+/// exclusive profile lock for its lifetime; DEKs are retained
+/// zeroizing per loaded/created partition, the KEK is fetched
+/// from the keyring per load/save and dropped after use.
+pub struct EncryptedJarStore<B: KeyringBackend> {
+    dir: PathBuf,
+    profile: ProfileId,
+    backend: B,
+    mode: StoreMode,
+    _lock: File,
+    revoked: HashSet<DurablePartitionId>,
+    states: HashMap<DurablePartitionId, PartitionState>,
+    loaded_or_created: HashSet<DurablePartitionId>,
+}
+
+impl<B: KeyringBackend> std::fmt::Debug for EncryptedJarStore<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedJarStore")
+            .field("profile", &self.profile)
+            .field("mode", &self.mode)
+            .field("partitions", &self.states.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: KeyringBackend> EncryptedJarStore<B> {
+    /// Open the profile store, determining persistent vs explicit
+    /// ephemeral mode from keyring availability and on-disk
+    /// evidence (ADR-0105 B3):
+    ///
+    /// - KEK present (exactly 32 bytes): persistent.
+    /// - KEK absent and no jar/tombstone evidence (fresh
+    ///   profile): a KEK is created in the keyring; if the
+    ///   keyring is unavailable/locked, explicit ephemeral.
+    /// - KEK absent but evidence exists: `MissingKey` — a new
+    ///   KEK is never generated over existing data.
+    /// - Keyring unavailable/locked with a jar present: refuse.
+    ///   With no jar present: explicit ephemeral.
+    /// - Backend error or malformed KEK: refuse.
+    pub fn open(dir: &Path, profile: ProfileId, backend: B) -> Result<Self, JarStoreError> {
+        ensure_dir(dir)?;
+        let lock = acquire_lock(dir)?;
+        let evidence = sweep_and_scan(dir)?;
+        let account = profile.to_hex();
+        let mode = match backend.get_secret(KEK_SERVICE, &account) {
+            Ok(Some(kek)) => {
+                if kek.len() != KEY_LEN {
+                    return Err(JarStoreError::KeyringError);
+                }
+                StoreMode::Persistent
+            }
+            Ok(None) => {
+                if evidence.has_jar || evidence.has_tombstone {
+                    return Err(JarStoreError::MissingKey);
+                }
+                // Fresh profile: create the KEK. It is stored
+                // only in the keyring, never on disk.
+                let kek = Zeroizing::new(random_bytes::<KEY_LEN>()?);
+                match backend.set_secret(KEK_SERVICE, &account, &*kek) {
+                    Ok(()) => StoreMode::Persistent,
+                    Err(KeyringFault::Unavailable | KeyringFault::Locked) => StoreMode::Ephemeral,
+                    Err(KeyringFault::Backend) => return Err(JarStoreError::KeyringError),
+                }
+            }
+            Err(fault @ (KeyringFault::Unavailable | KeyringFault::Locked)) => {
+                if evidence.has_jar {
+                    return Err(fault.into());
+                }
+                StoreMode::Ephemeral
+            }
+            Err(KeyringFault::Backend) => return Err(JarStoreError::KeyringError),
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            profile,
+            backend,
+            mode,
+            _lock: lock,
+            revoked: HashSet::new(),
+            states: HashMap::new(),
+            loaded_or_created: HashSet::new(),
+        })
+    }
+
+    pub fn mode(&self) -> StoreMode {
+        self.mode
+    }
+
+    pub fn profile_id(&self) -> ProfileId {
+        self.profile
+    }
+
+    fn fetch_kek(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, JarStoreError> {
+        match self.backend.get_secret(KEK_SERVICE, &self.profile.to_hex()) {
+            Ok(Some(secret)) => {
+                let kek: [u8; KEY_LEN] = secret
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| JarStoreError::KeyringError)?;
+                Ok(Zeroizing::new(kek))
+            }
+            Ok(None) => Err(JarStoreError::MissingKey),
+            Err(fault) => Err(fault.into()),
+        }
+    }
+
+    fn is_revoked(&mut self, partition: DurablePartitionId) -> bool {
+        if self.revoked.contains(&partition) {
+            return true;
+        }
+        if file_exists(&self.dir.join(tombstone_file_name(partition))) {
+            self.revoked.insert(partition);
+            return true;
+        }
+        false
+    }
+
+    /// Load a partition's jar. `Ok(None)` means no jar exists yet
+    /// (fresh partition, or ephemeral session). A revoked
+    /// partition, an existing jar in ephemeral mode, a missing
+    /// KEK, an unknown format, or any authentication failure
+    /// refuse and preserve the file byte-for-byte.
+    pub fn load(
+        &mut self,
+        partition: DurablePartitionId,
+    ) -> Result<Option<CookieJar>, JarStoreError> {
+        if self.is_revoked(partition) {
+            return Err(JarStoreError::Revoked);
+        }
+        let path = self.dir.join(jar_file_name(partition));
+        let Some(bytes) = read_jar_file(&path)? else {
+            // Jar vanished (or never existed): forget any stale
+            // state so a later save cannot resurrect it under the
+            // old DEK/generation.
+            self.states.remove(&partition);
+            self.loaded_or_created.remove(&partition);
+            return Ok(None);
+        };
+        if self.mode == StoreMode::Ephemeral {
+            return Err(JarStoreError::KeyringUnavailable);
+        }
+        let kek = self.fetch_kek()?;
+        let (plaintext, dek, generation) = decrypt_blob(&bytes, self.profile, partition, &kek)?;
+        let jar = decode_jar(&plaintext)?;
+        self.states
+            .insert(partition, PartitionState { dek, generation });
+        self.loaded_or_created.insert(partition);
+        Ok(Some(jar))
+    }
+
+    /// Persist a partition's jar, or report an ephemeral no-op.
+    /// Ephemeral mode refuses if a jar file exists; persistent
+    /// mode refuses to overwrite a jar this store did not load or
+    /// create. Write failure preserves the last valid file.
+    pub fn save(
+        &mut self,
+        partition: DurablePartitionId,
+        jar: &CookieJar,
+    ) -> Result<SaveOutcome, JarStoreError> {
+        if self.is_revoked(partition) {
+            return Err(JarStoreError::Revoked);
+        }
+        let jar_path = self.dir.join(jar_file_name(partition));
+        if self.mode == StoreMode::Ephemeral {
+            if file_exists(&jar_path) {
+                return Err(JarStoreError::EphemeralOverwriteRefused);
+            }
+            return Ok(SaveOutcome::Ephemeral);
+        }
+        if file_exists(&jar_path) && !self.loaded_or_created.contains(&partition) {
+            return Err(JarStoreError::ExistingJarNotLoaded);
+        }
+        let plaintext = encode_jar(jar)?;
+        let kek = self.fetch_kek()?;
+        let (dek, generation) = match self.states.get(&partition) {
+            Some(state) => {
+                let generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or(JarStoreError::WriteFailed)?;
+                (Zeroizing::new(*state.dek), generation)
+            }
+            // First persistent save for this partition: fresh DEK.
+            None => (Zeroizing::new(random_bytes::<KEY_LEN>()?), 1),
+        };
+        let blob = encrypt_blob(
+            self.profile,
+            partition,
+            generation,
+            &kek,
+            &dek,
+            &random_bytes::<NONCE_LEN>()?,
+            &random_bytes::<NONCE_LEN>()?,
+            &plaintext,
+        )?;
+        // Re-check revocation immediately before the rename
+        // (under the same profile lock): a tombstone that
+        // appeared since the save began must win.
+        if self.is_revoked(partition) {
+            return Err(JarStoreError::Revoked);
+        }
+        atomic_write(&self.dir, &jar_file_name(partition), &blob)?;
+        self.states
+            .insert(partition, PartitionState { dek, generation });
+        self.loaded_or_created.insert(partition);
+        Ok(SaveOutcome::Persisted)
+    }
+
+    /// Crash-safe revocation (ADR-0105 B4): in-memory invalidation
+    /// first, then a durable tombstone (temp + fsync + rename +
+    /// directory fsync), then jar deletion. Success is reported
+    /// only after the tombstone is durable; jar-deletion failure
+    /// leaves orphan ciphertext that load still refuses via the
+    /// tombstone and that a later open/revoke sweeps. Needs no
+    /// keyring access, so logout works with the keyring down.
+    pub fn revoke(&mut self, partition: DurablePartitionId) -> Result<(), JarStoreError> {
+        let generation = self.next_tombstone_generation(partition);
+        // 1. In-memory invalidation first: later saves from this
+        // store fail even if the tombstone write fails.
+        self.revoked.insert(partition);
+        self.states.remove(&partition);
+        self.loaded_or_created.remove(&partition);
+        // 2. Durable tombstone: only profile_id, partition_id,
+        // generation. No secrets.
+        let mut tombstone = Vec::with_capacity(40);
+        tombstone.extend_from_slice(&self.profile.0);
+        tombstone.extend_from_slice(&partition.0);
+        tombstone.extend_from_slice(&generation.to_le_bytes());
+        atomic_write(&self.dir, &tombstone_file_name(partition), &tombstone)?;
+        // 3. Delete the jar (the only wrapped-DEK copy).
+        let _ = delete_file(&self.dir, &jar_file_name(partition));
+        Ok(())
+    }
+
+    fn next_tombstone_generation(&self, partition: DurablePartitionId) -> u64 {
+        if let Some(state) = self.states.get(&partition) {
+            return state.generation.saturating_add(1).max(1);
+        }
+        // Best effort from the (unauthenticated) header: the
+        // generation in a tombstone is informational; load
+        // refusal never depends on it.
+        if let Ok(Some(bytes)) = read_jar_file(&self.dir.join(jar_file_name(partition))) {
+            if let Ok(header) = parse_header(&bytes, self.profile, partition) {
+                return header.generation.saturating_add(1).max(1);
+            }
+        }
+        1
+    }
+
+    /// Delete the profile KEK from the keyring. Refuses while any
+    /// jar or tombstone remains: the KEK is deleted last, after
+    /// all ciphertext is gone, or it would orphan data.
+    pub fn delete_profile_key(&mut self) -> Result<(), JarStoreError> {
+        let evidence = sweep_and_scan(&self.dir)?;
+        if evidence.has_jar || evidence.has_tombstone {
+            return Err(JarStoreError::ProfileNotEmpty);
+        }
+        self.backend
+            .delete_secret(KEK_SERVICE, &self.profile.to_hex())
+            .map_err(JarStoreError::from)
+    }
+
+    /// Revoke a partition without opening the store: the
+    /// keyring-down logout path. Takes the profile lock, writes
+    /// the durable tombstone, and deletes the jar. No keyring
+    /// access is needed or attempted.
+    pub fn revoke_offline(
+        dir: &Path,
+        profile: ProfileId,
+        partition: DurablePartitionId,
+    ) -> Result<(), JarStoreError> {
+        ensure_dir(dir)?;
+        let _lock = acquire_lock(dir)?;
+        let _ = sweep_and_scan(dir)?;
+        let generation = match read_jar_file(&dir.join(jar_file_name(partition))) {
+            Ok(Some(bytes)) => parse_header(&bytes, profile, partition)
+                .map(|header| header.generation.saturating_add(1).max(1))
+                .unwrap_or(1),
+            _ => 1,
+        };
+        let mut tombstone = Vec::with_capacity(40);
+        tombstone.extend_from_slice(&profile.0);
+        tombstone.extend_from_slice(&partition.0);
+        tombstone.extend_from_slice(&generation.to_le_bytes());
+        atomic_write(dir, &tombstone_file_name(partition), &tombstone)?;
+        let _ = delete_file(dir, &jar_file_name(partition));
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl EncryptedJarStore<SecretServiceBackend> {
+    /// Open with the production Linux Secret Service backend.
+    pub fn open_platform(dir: &Path, profile: ProfileId) -> Result<Self, JarStoreError> {
+        Self::open(dir, profile, SecretServiceBackend)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl EncryptedJarStore<UnavailableBackend> {
+    /// Non-Linux v1: the keyring crate is not linked at all and
+    /// the store is explicitly ephemeral (or refuses, if an
+    /// encrypted jar exists).
+    pub fn open_platform(dir: &Path, profile: ProfileId) -> Result<Self, JarStoreError> {
+        Self::open(dir, profile, UnavailableBackend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RequestContext;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct FakeInner {
+        secrets: HashMap<(String, String), Vec<u8>>,
+        fault: Option<KeyringFault>,
+    }
+
+    /// In-memory keyring fake: test-only, clearly separated from
+    /// the production SecretServiceBackend.
+    #[derive(Clone, Default)]
+    struct FakeBackend {
+        inner: Arc<Mutex<FakeInner>>,
+    }
+
+    impl FakeBackend {
+        fn set_fault(&self, fault: Option<KeyringFault>) {
+            self.inner.lock().unwrap().fault = fault;
+        }
+
+        fn kek(&self, profile: ProfileId) -> Option<Vec<u8>> {
+            self.inner
+                .lock()
+                .unwrap()
+                .secrets
+                .get(&(KEK_SERVICE.to_string(), profile.to_hex()))
+                .cloned()
+        }
+
+        fn remove_kek(&self, profile: ProfileId) {
+            self.inner
+                .lock()
+                .unwrap()
+                .secrets
+                .remove(&(KEK_SERVICE.to_string(), profile.to_hex()));
+        }
+
+        fn insert_raw_kek(&self, profile: ProfileId, secret: Vec<u8>) {
+            self.inner
+                .lock()
+                .unwrap()
+                .secrets
+                .insert((KEK_SERVICE.to_string(), profile.to_hex()), secret);
+        }
+    }
+
+    impl KeyringBackend for FakeBackend {
+        fn get_secret(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringFault> {
+            let inner = self.inner.lock().unwrap();
+            if let Some(fault) = inner.fault {
+                return Err(fault);
+            }
+            Ok(inner
+                .secrets
+                .get(&(service.to_string(), account.to_string()))
+                .map(|secret| Zeroizing::new(secret.clone())))
+        }
+
+        fn set_secret(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+        ) -> Result<(), KeyringFault> {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(fault) = inner.fault {
+                return Err(fault);
+            }
+            inner
+                .secrets
+                .insert((service.to_string(), account.to_string()), secret.to_vec());
+            Ok(())
+        }
+
+        fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeyringFault> {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(fault) = inner.fault {
+                return Err(fault);
+            }
+            inner
+                .secrets
+                .remove(&(service.to_string(), account.to_string()));
+            Ok(())
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "aib-jar-test-{}-{}",
+                std::process::id(),
+                to_hex(&random_bytes::<8>().unwrap())
+            ));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn jar_with(value: &str) -> CookieJar {
+        let mut jar = CookieJar::new();
+        let url = url::Url::parse("https://example.test/dashboard").unwrap();
+        assert!(jar.store_set_cookie(
+            &url,
+            &format!("session={value}; Path=/; Secure; HttpOnly; SameSite=Strict")
+        ));
+        jar
+    }
+
+    fn header_of(jar: &mut CookieJar) -> Option<String> {
+        let url = url::Url::parse("https://example.test/dashboard").unwrap();
+        jar.cookie_header(&url, RequestContext::TopLevelSameSite)
+    }
+
+    /// Known-answer vector for format v1, computed independently
+    /// of this crate (Python XChaCha20-Poly1305 verified against
+    /// OpenSSL ChaCha20/Poly1305 primitives and the RFC 8439
+    /// AEAD vector). Fixed test-only KEK/DEK/nonces.
+    #[test]
+    fn kat_format_v1_exact_bytes() {
+        let profile = ProfileId::from_hex("000102030405060708090a0b0c0d0e0f").unwrap();
+        let partition = DurablePartitionId::from_hex("101112131415161718191a1b1c1d1e1f").unwrap();
+        let kek: [u8; 32] = std::array::from_fn(|i| 0x20 + i as u8);
+        let dek: [u8; 32] = std::array::from_fn(|i| 0x40 + i as u8);
+        let wrap_nonce: [u8; 24] = std::array::from_fn(|i| 0x60 + i as u8);
+        let data_nonce: [u8; 24] = std::array::from_fn(|i| 0x78 + i as u8);
+        let jar = CookieJar {
+            cookies: vec![Cookie {
+                name: "session".to_string(),
+                value: "kat-value".to_string(),
+                domain: "example.test".to_string(),
+                host_only: true,
+                path: "/".to_string(),
+                secure: true,
+                http_only: true,
+                same_site: SameSite::Lax,
+                expires_at: None,
+                creation_seq: 1,
+            }],
+            next_seq: 1,
+        };
+        let plaintext = encode_jar(&jar).unwrap();
+        assert_eq!(
+            to_hex(&plaintext),
+            "01000000000000000100070073657373696f6e09006b61742d76616c75650c006578616d706c652e7465737401002f07010000000000000000000100000000000000"
+        );
+        let blob = encrypt_blob(
+            profile,
+            partition,
+            1,
+            &kek,
+            &dek,
+            &wrap_nonce,
+            &data_nonce,
+            &plaintext,
+        )
+        .unwrap();
+        assert_eq!(
+            to_hex(&blob),
+            "4149424a4152310001010100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0100000000000000606162636465666768696a6b6c6d6e6f7071727374757677a8660265c134dd86e248df445eec61d627bdfe463db08f31387b63a166c8dcd83f886779778a00b9f78e3ddda9db843e78797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f52000000da2d55ed04b60ebf565e679685dd99fdea7a964e0954522e23ddeb59024595d067a54a8806d473dd15e81dfd5bb18a684ceb89a69930ae72fda8c06a7463b0118c27c737c6d7f925ccfb21229af62f67910b"
+        );
+        let (roundtrip, unwrapped, generation) =
+            decrypt_blob(&blob, profile, partition, &kek).unwrap();
+        assert_eq!(&*roundtrip, &*plaintext);
+        assert_eq!(&*unwrapped, &dek);
+        assert_eq!(generation, 1);
+        let mut decoded = decode_jar(&roundtrip).unwrap();
+        assert_eq!(
+            header_of(&mut decoded).as_deref(),
+            Some("session=kat-value")
+        );
+    }
+
+    #[test]
+    fn roundtrip_persistent_save_load_restart() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let mut jar = CookieJar::new();
+        let sub = url::Url::parse("https://sub.example.test/").unwrap();
+        assert!(jar.store_set_cookie(
+            &sub,
+            "session=abc; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600"
+        ));
+        assert!(jar.store_set_cookie(&sub, "pref=dark; Domain=example.test; Path=/; Secure"));
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(store.mode(), StoreMode::Persistent);
+            assert!(store.load(partition).unwrap().is_none());
+            assert_eq!(store.save(partition, &jar).unwrap(), SaveOutcome::Persisted);
+        }
+        // Restart: same directory, same keyring.
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        let mut loaded = store.load(partition).unwrap().expect("jar");
+        let sub_header = loaded
+            .cookie_header(&sub, RequestContext::TopLevelSameSite)
+            .unwrap();
+        assert!(sub_header.contains("session=abc"), "{sub_header}");
+        assert!(sub_header.contains("pref=dark"), "{sub_header}");
+        let parent = url::Url::parse("https://example.test/").unwrap();
+        let parent_header = loaded
+            .cookie_header(&parent, RequestContext::TopLevelSameSite)
+            .unwrap();
+        assert!(parent_header.contains("pref=dark"), "{parent_header}");
+        assert!(!parent_header.contains("session="), "{parent_header}");
+        // Unknown partition: nothing, no global fallback.
+        let other = DurablePartitionId::mint().unwrap();
+        assert!(store.load(other).unwrap().is_none());
+    }
+
+    #[test]
+    fn fresh_kek_created_once_and_only_in_keyring() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        {
+            let _store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+        }
+        let kek = fake.kek(profile).expect("KEK created for fresh profile");
+        assert_eq!(kek.len(), 32);
+        {
+            let _store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+        }
+        assert_eq!(fake.kek(profile).unwrap(), kek, "KEK not regenerated");
+        // The KEK bytes appear in no file in the profile dir.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes.windows(kek.len()).any(|w| w == kek.as_slice()),
+                "KEK leaked to disk"
+            );
+        }
+    }
+
+    #[test]
+    fn tamper_rejected_and_file_preserved() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("tamper-me")).unwrap();
+        }
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let original = std::fs::read(&jar_path).unwrap();
+        let cases: &[(usize, JarStoreError)] = &[
+            (0, JarStoreError::UnknownFormat),          // magic
+            (8, JarStoreError::UnknownFormat),          // version
+            (9, JarStoreError::UnknownFormat),          // aead_id
+            (10, JarStoreError::UnknownFormat),         // wrap_aead_id
+            (11, JarStoreError::UnknownFormat),         // reserved
+            (12, JarStoreError::AuthenticationFailed),  // profile id
+            (28, JarStoreError::AuthenticationFailed),  // partition id
+            (45, JarStoreError::AuthenticationFailed),  // generation (AAD)
+            (52, JarStoreError::AuthenticationFailed),  // wrap nonce
+            (76, JarStoreError::AuthenticationFailed),  // wrapped DEK
+            (123, JarStoreError::AuthenticationFailed), // wrap tag
+            (124, JarStoreError::AuthenticationFailed), // data nonce
+            (148, JarStoreError::MalformedJar),         // ciphertext_len
+            (152, JarStoreError::AuthenticationFailed), // ciphertext
+        ];
+        for (offset, expected) in cases {
+            let mut tampered = original.clone();
+            tampered[*offset] ^= 1;
+            std::fs::write(&jar_path, &tampered).unwrap();
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(
+                store.load(partition).unwrap_err(),
+                *expected,
+                "offset {offset}"
+            );
+            drop(store);
+            assert_eq!(
+                std::fs::read(&jar_path).unwrap(),
+                tampered,
+                "file preserved at offset {offset}"
+            );
+        }
+        // Tag tamper (last byte).
+        let mut tampered = original.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(&jar_path, &tampered).unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert_eq!(
+            store.load(partition).unwrap_err(),
+            JarStoreError::AuthenticationFailed
+        );
+    }
+
+    #[test]
+    fn unknown_version_no_destructive_write() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("v2-future")).unwrap();
+        }
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let mut bytes = std::fs::read(&jar_path).unwrap();
+        bytes[8] = 2; // future format version
+        std::fs::write(&jar_path, &bytes).unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert_eq!(
+            store.load(partition).unwrap_err(),
+            JarStoreError::UnknownFormat
+        );
+        // A failed load must not enable a destructive overwrite.
+        assert_eq!(
+            store.save(partition, &jar_with("overwrite")).unwrap_err(),
+            JarStoreError::ExistingJarNotLoaded
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn cross_partition_and_cross_profile_swaps_rejected() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let alice = DurablePartitionId::mint().unwrap();
+        let bob = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(alice, &jar_with("alice-token")).unwrap();
+            store.save(bob, &jar_with("bob-token")).unwrap();
+        }
+        let alice_path = dir.path().join(jar_file_name(alice));
+        let bob_path = dir.path().join(jar_file_name(bob));
+        let alice_bytes = std::fs::read(&alice_path).unwrap();
+        let bob_bytes = std::fs::read(&bob_path).unwrap();
+        // Whole-file swap between partitions.
+        std::fs::write(&alice_path, &bob_bytes).unwrap();
+        std::fs::write(&bob_path, &alice_bytes).unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(
+                store.load(alice).unwrap_err(),
+                JarStoreError::AuthenticationFailed
+            );
+            assert_eq!(
+                store.load(bob).unwrap_err(),
+                JarStoreError::AuthenticationFailed
+            );
+        }
+        // Wrapped-DEK transplant (wrap nonce + wrapped DEK only).
+        std::fs::write(&alice_path, &alice_bytes).unwrap();
+        std::fs::write(&bob_path, &bob_bytes).unwrap();
+        let mut transplanted = alice_bytes.clone();
+        transplanted[52..124].copy_from_slice(&bob_bytes[52..124]);
+        std::fs::write(&alice_path, &transplanted).unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(
+                store.load(alice).unwrap_err(),
+                JarStoreError::AuthenticationFailed
+            );
+        }
+        // Cross-profile: another profile (different KEK, own dir)
+        // must not load this jar under the same partition id.
+        std::fs::write(&alice_path, &alice_bytes).unwrap();
+        let other_dir = TestDir::new();
+        let other_profile = ProfileId::mint().unwrap();
+        {
+            let mut store =
+                EncryptedJarStore::open(other_dir.path(), other_profile, fake.clone()).unwrap();
+            store.save(alice, &jar_with("other-profile")).unwrap();
+        }
+        std::fs::write(other_dir.path().join(jar_file_name(alice)), &alice_bytes).unwrap();
+        let mut store = EncryptedJarStore::open(other_dir.path(), other_profile, fake).unwrap();
+        assert_eq!(
+            store.load(alice).unwrap_err(),
+            JarStoreError::AuthenticationFailed
+        );
+    }
+
+    #[test]
+    fn keyring_missing_locked_unavailable_backend() {
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        // Fresh profile, keyring unavailable/locked: explicit
+        // ephemeral, saves are reported no-ops, nothing written.
+        for fault in [KeyringFault::Unavailable, KeyringFault::Locked] {
+            let dir = TestDir::new();
+            let fake = FakeBackend::default();
+            fake.set_fault(Some(fault));
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+            assert_eq!(store.mode(), StoreMode::Ephemeral);
+            assert!(store.load(partition).unwrap().is_none());
+            assert_eq!(
+                store.save(partition, &jar_with("eph")).unwrap(),
+                SaveOutcome::Ephemeral
+            );
+            assert!(!dir.path().join(jar_file_name(partition)).exists());
+        }
+        // Fresh profile, backend error: refuse, not ephemeral.
+        {
+            let dir = TestDir::new();
+            let fake = FakeBackend::default();
+            fake.set_fault(Some(KeyringFault::Backend));
+            assert_eq!(
+                EncryptedJarStore::open(dir.path(), profile, fake).unwrap_err(),
+                JarStoreError::KeyringError
+            );
+        }
+        // Malformed (wrong-length) KEK: refuse.
+        {
+            let dir = TestDir::new();
+            let fake = FakeBackend::default();
+            fake.insert_raw_kek(profile, vec![7u8; 16]);
+            assert_eq!(
+                EncryptedJarStore::open(dir.path(), profile, fake).unwrap_err(),
+                JarStoreError::KeyringError
+            );
+        }
+        // Existing jar: unavailable/locked/backend all refuse at
+        // open; the jar is preserved.
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("keep-me")).unwrap();
+        }
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let original = std::fs::read(&jar_path).unwrap();
+        for (fault, expected) in [
+            (KeyringFault::Unavailable, JarStoreError::KeyringUnavailable),
+            (KeyringFault::Locked, JarStoreError::KeyringLocked),
+            (KeyringFault::Backend, JarStoreError::KeyringError),
+        ] {
+            fake.set_fault(Some(fault));
+            assert_eq!(
+                EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap_err(),
+                expected
+            );
+            assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        }
+        fake.set_fault(None);
+        // Existing jar, KEK deleted: MissingKey, no regeneration.
+        fake.remove_kek(profile);
+        assert_eq!(
+            EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap_err(),
+            JarStoreError::MissingKey
+        );
+        assert!(fake.kek(profile).is_none(), "KEK must not be regenerated");
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+    }
+
+    #[test]
+    fn ephemeral_never_overwrites_existing_jar() {
+        // A valid jar from another profile appears in an ephemeral
+        // store's directory (e.g. keyring went down, or the jar
+        // became visible later in the session).
+        let foreign_dir = TestDir::new();
+        let foreign_fake = FakeBackend::default();
+        let foreign_profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store =
+                EncryptedJarStore::open(foreign_dir.path(), foreign_profile, foreign_fake).unwrap();
+            store.save(partition, &jar_with("foreign")).unwrap();
+        }
+        let foreign_bytes =
+            std::fs::read(foreign_dir.path().join(jar_file_name(partition))).unwrap();
+
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        fake.set_fault(Some(KeyringFault::Unavailable));
+        let profile = ProfileId::mint().unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert_eq!(store.mode(), StoreMode::Ephemeral);
+        assert_eq!(
+            store.save(partition, &jar_with("eph")).unwrap(),
+            SaveOutcome::Ephemeral
+        );
+        // Jar appears after the ephemeral session started.
+        let jar_path = dir.path().join(jar_file_name(partition));
+        std::fs::write(&jar_path, &foreign_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&jar_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            store.save(partition, &jar_with("clobber")).unwrap_err(),
+            JarStoreError::EphemeralOverwriteRefused
+        );
+        assert_eq!(
+            store.load(partition).unwrap_err(),
+            JarStoreError::KeyringUnavailable
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), foreign_bytes);
+    }
+
+    #[test]
+    fn truncated_malformed_oversized_rejected() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("truncate-me")).unwrap();
+        }
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let original = std::fs::read(&jar_path).unwrap();
+        let mut appended = original.clone();
+        appended.push(0);
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            original[..100].to_vec(),
+            original[..original.len() - 1].to_vec(),
+            appended,
+            vec![0u8; (MAX_FILE_BYTES + 1) as usize],
+        ];
+        for case in cases {
+            std::fs::write(&jar_path, &case).unwrap();
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(
+                store.load(partition).unwrap_err(),
+                JarStoreError::MalformedJar,
+                "len {}",
+                case.len()
+            );
+            drop(store);
+            assert_eq!(std::fs::read(&jar_path).unwrap(), case, "preserved");
+        }
+    }
+
+    #[test]
+    fn revocation_restart_stale_write_and_interrupted_deletion() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let tombstone_path = dir.path().join(tombstone_file_name(partition));
+        let saved_bytes;
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("logout-me")).unwrap();
+            saved_bytes = std::fs::read(&jar_path).unwrap();
+            store.revoke(partition).unwrap();
+            assert!(!jar_path.exists(), "jar deleted");
+            assert!(tombstone_path.exists(), "tombstone durable");
+            // Stale write / load from the same store fail.
+            assert_eq!(
+                store.save(partition, &jar_with("zombie")).unwrap_err(),
+                JarStoreError::Revoked
+            );
+            assert_eq!(store.load(partition).unwrap_err(), JarStoreError::Revoked);
+        }
+        // Restart: still revoked.
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(store.load(partition).unwrap_err(), JarStoreError::Revoked);
+            assert_eq!(
+                store.save(partition, &jar_with("zombie")).unwrap_err(),
+                JarStoreError::Revoked
+            );
+        }
+        // Interrupted deletion: jar file reappears next to the
+        // tombstone. Load still refuses; open sweeps the orphan.
+        std::fs::write(&jar_path, &saved_bytes).unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+            assert!(!jar_path.exists(), "orphan ciphertext swept on open");
+            assert_eq!(store.load(partition).unwrap_err(), JarStoreError::Revoked);
+        }
+    }
+
+    #[test]
+    fn revocation_with_keyring_down() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("logout-down")).unwrap();
+            // Keyring goes down mid-session: revoke needs no key.
+            fake.set_fault(Some(KeyringFault::Unavailable));
+            store.revoke(partition).unwrap();
+            assert_eq!(store.load(partition).unwrap_err(), JarStoreError::Revoked);
+        }
+        // Offline logout path: jar exists, keyring down, store
+        // cannot even open — revocation still succeeds.
+        fake.set_fault(None);
+        let partition2 = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition2, &jar_with("offline")).unwrap();
+        }
+        fake.set_fault(Some(KeyringFault::Locked));
+        assert!(EncryptedJarStore::open(dir.path(), profile, fake.clone()).is_err());
+        EncryptedJarStore::<FakeBackend>::revoke_offline(dir.path(), profile, partition2).unwrap();
+        assert!(!dir.path().join(jar_file_name(partition2)).exists());
+        assert!(dir.path().join(tombstone_file_name(partition2)).exists());
+        fake.set_fault(None);
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert_eq!(store.load(partition2).unwrap_err(), JarStoreError::Revoked);
+    }
+
+    #[test]
+    fn interrupted_write_stray_temp_swept_jar_intact() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("survivor")).unwrap();
+        }
+        // Simulate a crashed write: stray temp next to valid jar.
+        let temp_path = dir
+            .path()
+            .join(format!("{}.tmp-0123456789abcdef", partition.to_hex()));
+        std::fs::write(&temp_path, b"partial garbage").unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert!(!temp_path.exists(), "stray temp swept");
+        let mut loaded = store.load(partition).unwrap().expect("jar intact");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=survivor"));
+    }
+
+    #[test]
+    fn oversized_plaintext_write_failed_preserves_last_valid() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        store.save(partition, &jar_with("good")).unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let original = std::fs::read(&jar_path).unwrap();
+        // 256 cookies at the field caps encode past 4 MiB.
+        let big = CookieJar {
+            cookies: (0..MAX_COOKIES)
+                .map(|i| Cookie {
+                    name: format!("n{i}"),
+                    value: "v".repeat(4000),
+                    domain: format!("{}.test", "a".repeat(8000)),
+                    host_only: true,
+                    path: format!("/{}", "p".repeat(8000)),
+                    secure: true,
+                    http_only: true,
+                    same_site: SameSite::Lax,
+                    expires_at: None,
+                    creation_seq: (i + 1) as u64,
+                })
+                .collect(),
+            next_seq: MAX_COOKIES as u64,
+        };
+        assert_eq!(
+            store.save(partition, &big).unwrap_err(),
+            JarStoreError::WriteFailed
+        );
+        assert_eq!(std::fs::read(&jar_path).unwrap(), original);
+        let mut loaded = store.load(partition).unwrap().expect("last valid jar");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=good"));
+    }
+
+    #[test]
+    fn no_plaintext_in_files_debug_or_errors() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        store
+            .save(partition, &jar_with("super-secret-value-12345"))
+            .unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            for needle in [
+                &b"super-secret-value-12345"[..],
+                b"example.test",
+                b"session",
+            ] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "plaintext {needle:?} in {path:?}"
+                );
+            }
+        }
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("super-secret"), "{debug}");
+        let err = JarStoreError::AuthenticationFailed.to_string();
+        assert!(!err.contains("super-secret"), "{err}");
+    }
+
+    #[test]
+    fn generation_increments_fresh_nonces_each_save() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let jar_path = dir.path().join(jar_file_name(partition));
+        let generation_of = |bytes: &[u8]| u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+        let first;
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("one")).unwrap();
+            first = std::fs::read(&jar_path).unwrap();
+            assert_eq!(generation_of(&first), 1);
+            store.save(partition, &jar_with("two")).unwrap();
+            let second = std::fs::read(&jar_path).unwrap();
+            assert_eq!(generation_of(&second), 2);
+            assert_ne!(first[52..76], second[52..76], "fresh wrap nonce");
+            assert_ne!(first[124..148], second[124..148], "fresh data nonce");
+            assert_ne!(first[76..124], second[76..124], "fresh wrap");
+        }
+        // Restart + load + save continues the generation.
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        let loaded = store.load(partition).unwrap().expect("jar");
+        store.save(partition, &loaded).unwrap();
+        assert_eq!(generation_of(&std::fs::read(&jar_path).unwrap()), 3);
+    }
+
+    #[test]
+    fn save_without_load_refuses_existing_jar() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        {
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            store.save(partition, &jar_with("first")).unwrap();
+        }
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+        assert_eq!(
+            store.save(partition, &jar_with("clobber")).unwrap_err(),
+            JarStoreError::ExistingJarNotLoaded
+        );
+        let mut loaded = store.load(partition).unwrap().expect("jar");
+        assert_eq!(header_of(&mut loaded).as_deref(), Some("session=first"));
+        assert_eq!(
+            store.save(partition, &jar_with("second")).unwrap(),
+            SaveOutcome::Persisted
+        );
+    }
+
+    #[test]
+    fn profile_lock_is_exclusive() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+        assert_eq!(
+            EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap_err(),
+            JarStoreError::Locked
+        );
+        drop(store);
+        let _store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+    }
+
+    #[test]
+    fn delete_profile_key_requires_empty_profile() {
+        let dir = TestDir::new();
+        let fake = FakeBackend::default();
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+        store.save(partition, &jar_with("x")).unwrap();
+        assert_eq!(
+            store.delete_profile_key().unwrap_err(),
+            JarStoreError::ProfileNotEmpty
+        );
+        store.revoke(partition).unwrap();
+        // Tombstone remains: KEK still cannot be deleted.
+        assert_eq!(
+            store.delete_profile_key().unwrap_err(),
+            JarStoreError::ProfileNotEmpty
+        );
+        drop(store);
+        // Fresh profile with no jars/tombstones: deletion works.
+        let dir2 = TestDir::new();
+        let profile2 = ProfileId::mint().unwrap();
+        let mut store2 = EncryptedJarStore::open(dir2.path(), profile2, fake.clone()).unwrap();
+        assert!(fake.kek(profile2).is_some());
+        store2.delete_profile_key().unwrap();
+        assert!(fake.kek(profile2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_dir_and_file_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = ProfileId::mint().unwrap();
+        let partition = DurablePartitionId::mint().unwrap();
+        // Directory with wrong mode: refuse, never chmod.
+        {
+            let dir = TestDir::new();
+            std::fs::create_dir(dir.path()).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake = FakeBackend::default();
+            assert_eq!(
+                EncryptedJarStore::open(dir.path(), profile, fake).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+            let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "foreign directory not chmodded");
+        }
+        // Symlinked directory: refuse.
+        {
+            let real = TestDir::new();
+            std::fs::create_dir(real.path()).unwrap();
+            std::fs::set_permissions(real.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let link = TestDir::new();
+            std::os::unix::fs::symlink(real.path(), link.path()).unwrap();
+            let fake = FakeBackend::default();
+            assert_eq!(
+                EncryptedJarStore::open(link.path(), profile, fake).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+        }
+        // Jar file with wrong mode: refuse load.
+        {
+            let dir = TestDir::new();
+            let fake = FakeBackend::default();
+            {
+                let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+                store.save(partition, &jar_with("mode")).unwrap();
+            }
+            let jar_path = dir.path().join(jar_file_name(partition));
+            std::fs::set_permissions(&jar_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake.clone()).unwrap();
+            assert_eq!(
+                store.load(partition).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+            drop(store);
+            // Symlinked jar file: refuse load.
+            let target = dir.path().join("elsewhere.bin");
+            std::fs::rename(&jar_path, &target).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&target, &jar_path).unwrap();
+            let mut store = EncryptedJarStore::open(dir.path(), profile, fake).unwrap();
+            assert_eq!(
+                store.load(partition).unwrap_err(),
+                JarStoreError::UnsafePath
+            );
+        }
+    }
+
+    #[test]
+    fn durable_id_hex_is_strict() {
+        let id = DurablePartitionId::mint().unwrap();
+        assert_eq!(DurablePartitionId::from_hex(&id.to_hex()), Some(id));
+        assert_eq!(id.to_hex().len(), 32);
+        for bad in [
+            "",
+            "abc",
+            "000102030405060708090A0B0C0D0E0F",   // uppercase
+            "000102030405060708090a0b0c0d0e0",    // short
+            "000102030405060708090a0b0c0d0e0f00", // long
+            "zz0102030405060708090a0b0c0d0e0f",   // non-hex
+            "../0102030405060708090a0b0c0d0e0",   // traversal-ish
+        ] {
+            assert_eq!(DurablePartitionId::from_hex(bad), None, "{bad}");
+            assert_eq!(ProfileId::from_hex(bad), None, "{bad}");
+        }
+        assert_ne!(
+            DurablePartitionId::mint().unwrap(),
+            DurablePartitionId::mint().unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_bounds_checked() {
+        assert_eq!(decode_jar(&[]).unwrap_err(), JarStoreError::MalformedJar);
+        // Count above MAX_COOKIES.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&((MAX_COOKIES + 1) as u16).to_le_bytes());
+        assert_eq!(decode_jar(&bytes).unwrap_err(), JarStoreError::MalformedJar);
+        // Trailing bytes after a valid encoding.
+        let encoded = encode_jar(&jar_with("x")).unwrap();
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            decode_jar(&trailing).unwrap_err(),
+            JarStoreError::MalformedJar
+        );
+        // Truncated field.
+        assert_eq!(
+            decode_jar(&encoded[..encoded.len() / 2]).unwrap_err(),
+            JarStoreError::MalformedJar
+        );
+        // Field length beyond remaining input / cap.
+        let mut bogus = Vec::new();
+        bogus.extend_from_slice(&1u64.to_le_bytes());
+        bogus.extend_from_slice(&1u16.to_le_bytes());
+        bogus.extend_from_slice(&u16::MAX.to_le_bytes());
+        bogus.extend_from_slice(b"short");
+        assert_eq!(decode_jar(&bogus).unwrap_err(), JarStoreError::MalformedJar);
+    }
+}

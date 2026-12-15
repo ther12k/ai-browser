@@ -11,6 +11,20 @@ reqwest.workspace = true
 thiserror.workspace = true
 url.workspace = true
 tokio.workspace = true
+# Encrypted persistent jars (#147, ADR-0105). Owner crate
+# only; never linked into tab_renderer.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+rand.workspace = true
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# Linux only: on other platforms the keyring crate is not
+# linked at all and the store reports explicit Ephemeral
+# mode (ADR-0105 B5; no mock-store fallback in production).
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 test_fixture = { path = "../test_fixture" }
