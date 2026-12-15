@@ -106,7 +106,6 @@ pub const ORACLE_FIXTURES: &[OracleFixture] = &[
     fixture("box_sizing_flex_basis"),
     fixture("text_kerning"),
     fixture("text_multiline"),
-    fixture("disabled_fieldset"),
 ];
 
 /// Golden fixtures deliberately not in the oracle, with
@@ -2273,6 +2272,11 @@ mod tests {
         assert_eq!(submit.role_class, "button");
         assert_eq!(submit.name, "Join standup");
         assert_eq!(by_id["form"].role_class, "generic");
+        // Disabled fieldset: first-legend button stays
+        // enabled, descendants outside it are disabled.
+        assert!(!by_id["legend-button"].disabled);
+        assert!(by_id["fieldset-button"].disabled);
+        assert!(by_id["fieldset-input"].disabled);
     }
 
     #[test]

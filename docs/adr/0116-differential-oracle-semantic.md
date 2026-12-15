@@ -64,7 +64,8 @@ geometry already exists, so this slice adds semantic.
 - Checked/disabled/readonly/interactive are compared
   exactly, including effective disabled inherited
   from a disabled fieldset (first-legend exception),
-  covered by the `disabled_fieldset` fixture. Set
+  covered by the fieldset pair in the `form_controls`
+  oracle copy. Set
   equality by oracle id holds on both sides, as with
   geometry.
 - Scorecard: per-fixture `semantic_elements`,
@@ -83,10 +84,9 @@ geometry already exists, so this slice adds semantic.
 
 ## Boundaries
 
-- Geometry threshold (2px), the empty allowlist, and
-  SKIPPED/required behavior are unchanged; the
-  registry grows by the `disabled_fieldset` fixture.
-  No threshold loosening.
+- Geometry threshold (2px), the empty allowlist, the
+  fixture registry, and SKIPPED/required behavior are
+  unchanged. No threshold loosening.
 - Synthetic fixtures only; no real accounts, no live
   shell wiring claim. G-REAL HOLD unchanged.
 - Network and security differential are not claimed

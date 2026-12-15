@@ -21,8 +21,7 @@ move to a release section when merged via PR.
   fixture and is reported in the scorecard without
   raw page text. Geometry threshold, empty
   allowlist, and fail-closed SKIPPED behavior are
-  unchanged (registry +1 `disabled_fieldset`
-  fixture); network/security differential is not
+  unchanged; network/security differential is not
   claimed and #154 stays open.
 
 - Workflow corpus C1 nav-failure fixture
