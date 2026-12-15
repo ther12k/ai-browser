@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Agent identity primitives (ADR-0102, #144): shell-issued opaque
+  `AgentId`/`SessionId`/`PartitionId` (private fields, no
+  `Deserialize`, monotonic, never reused), persistent partition vs
+  ephemeral session, reconnect mints a new session with no
+  authority carried over, tab binding, retire revokes sessions
+  and tabs.
+
 - Failure-recovery proofs (ADR-0101, #142): Tier3 two real tabs —
   killing tab A during a pending navigation fails it fast and
   leaves tab B document/epoch intact with stale actions still
