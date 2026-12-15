@@ -1650,6 +1650,36 @@ fn flex_shorthand_grow_only_sets_basis_zero_percent() {
 }
 
 #[test]
+fn flex_shorthand_basis_first_matches_factor_first() {
+    use crate::style_parser::{DimensionSpec, FlexBasisValue};
+    for value in ["flex: 120px 2 0", "flex: 2 0 120px"] {
+        let style = inline_style(value);
+        assert_eq!((style.flex_grow, style.flex_shrink), (2.0, 0.0), "{value}");
+        assert_eq!(
+            style.flex_basis,
+            FlexBasisValue::Dimension(DimensionSpec::Length(120.0)),
+            "{value}"
+        );
+    }
+    // Two-token basis-first: shrink defaults to 1.
+    let style = inline_style("flex: 120px 2");
+    assert_eq!((style.flex_grow, style.flex_shrink), (2.0, 1.0));
+    assert_eq!(
+        style.flex_basis,
+        FlexBasisValue::Dimension(DimensionSpec::Length(120.0))
+    );
+    // Invalid basis-first declarations keep the cascade winner.
+    let style = inline_style("flex: 3 1 40px; flex: 120px -1");
+    assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 1.0));
+    assert_eq!(
+        style.flex_basis,
+        FlexBasisValue::Dimension(DimensionSpec::Length(40.0))
+    );
+    let style = inline_style("flex: 3 1 40px; flex: banana 2 0");
+    assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 1.0));
+}
+
+#[test]
 fn flex_grow_negative_value_is_rejected() {
     let style = inline_style("flex-grow: 3; flex-grow: -1");
     assert_eq!(style.flex_grow, 3.0, "negative grow keeps the winner");

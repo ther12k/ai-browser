@@ -23,6 +23,10 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- `flex` shorthand now accepts the basis before the
+  grow/shrink group (`flex: 120px 2 0`, `flex: 120px 2`),
+  matching the factor-first forms; invalid declarations
+  still preserve the cascade winner (#80).
 - GET/POST form serialization no longer drops named fields
   marked only `aria-disabled="true"` (#91): entry-list
   construction now uses HTML-disabled (own `disabled` /
