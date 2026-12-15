@@ -549,12 +549,30 @@ fn parse_flex_basis(value: &str) -> Option<FlexBasisValue> {
     match value {
         "auto" => Some(FlexBasisValue::Auto),
         "content" => Some(FlexBasisValue::Content),
-        _ => parse_dimension(value).map(FlexBasisValue::Dimension),
+        _ => {
+            // Reject non-finite dimensions at the flex
+            // boundary (Dot P2, PR #174): the shared
+            // length parser clamps `inf%` to a finite
+            // winner and lets `infpx` through, so check
+            // the numeric token before delegating.
+            let numeric = value
+                .strip_suffix('%')
+                .or_else(|| value.strip_suffix("rem"))
+                .or_else(|| value.strip_suffix("em"))
+                .or_else(|| value.strip_suffix("px"))
+                .unwrap_or(value);
+            if !numeric.parse::<f32>().is_ok_and(|n| n.is_finite()) {
+                return None;
+            }
+            parse_dimension(value).map(FlexBasisValue::Dimension)
+        }
     }
 }
 
-/// `flex` shorthand: `none | auto | initial |
-/// <grow> [<shrink>] [<basis>] | <basis>`. A lone grow
+/// `flex` shorthand, supported subset: `none | auto |
+/// initial | [<grow> [<shrink>]] || <basis>` where basis
+/// is auto/content/length/percentage (no calc/min/max).
+/// A lone grow
 /// factor implies `flex-basis: 0%` (CSS Flexbox §7.1.1).
 fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, FlexBasisValue)> {
     match value {
@@ -571,19 +589,30 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, FlexBasisValue)> {
             // `flex: 100px` / `flex: content` = `1 1 <basis>`.
             None => parse_flex_basis(grow).map(|b| (1.0, 1.0, b)),
         },
-        [grow, second] => {
-            let g = parse_flex_factor(grow)?;
-            if let Some(shrink) = parse_flex_factor(second) {
-                Some((g, shrink, zero_percent))
+        [first, second] => {
+            if let Some(g) = parse_flex_factor(first) {
+                if let Some(shrink) = parse_flex_factor(second) {
+                    Some((g, shrink, zero_percent))
+                } else {
+                    parse_flex_basis(second).map(|b| (g, 1.0, b))
+                }
             } else {
-                parse_flex_basis(second).map(|b| (g, 1.0, b))
+                // Basis-first: `flex: 120px 2` = grow 2, shrink 1.
+                Some((parse_flex_factor(second)?, 1.0, parse_flex_basis(first)?))
             }
         }
-        [grow, shrink, basis] => Some((
-            parse_flex_factor(grow)?,
-            parse_flex_factor(shrink)?,
-            parse_flex_basis(basis)?,
-        )),
+        [first, second, third] => {
+            if let Some(g) = parse_flex_factor(first) {
+                Some((g, parse_flex_factor(second)?, parse_flex_basis(third)?))
+            } else {
+                // Basis-first: `flex: 120px 2 0` = grow 2, shrink 0.
+                Some((
+                    parse_flex_factor(second)?,
+                    parse_flex_factor(third)?,
+                    parse_flex_basis(first)?,
+                ))
+            }
+        }
         _ => None,
     }
 }
