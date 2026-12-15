@@ -1532,7 +1532,7 @@ fn run_scenario(iteration: usize) {
     // 50 total, alternating per step. Policy turn
     // budget resets at each round (shell turn
     // boundary); every step is observe-verify-act.
-    let attempt_from = shell.core.perform_attempt_len();
+    let perform_from = shell.core.perform_len();
     let attempt_from = shell.core.perform_attempt_len();
     for round in 0..5 {
         shell.alice.server.policy_mut().reset_turn_budget();
