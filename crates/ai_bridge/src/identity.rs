@@ -16,6 +16,10 @@
 //!   carries no authority once disconnected, and a new
 //!   session grants no authority by itself — authority
 //!   is checked against the live registry every time.
+//! - [`TabId`] (ipc_proto) is bound to exactly one
+//!   agent/partition at issue and unbound on close;
+//!   tab ownership groups are #145.
+//!
 //! The registry itself is a trusted shell-only
 //! interface: lifecycle mutators (`register_agent`,
 //! `connect`, `issue_tab`, `retire_agent`) are called
@@ -23,9 +27,6 @@
 //! operations are the session-scoped checks
 //! (`authorize_tab_op`, `close_tab_authorized`,
 //! group create/assign/list).
-//! - [`TabId`] (ipc_proto) is bound to exactly one
-//!   agent/partition at issue and unbound on close;
-//!   tab ownership groups are #145.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
