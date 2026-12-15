@@ -348,6 +348,23 @@ impl IdentityRegistry {
         views
     }
 
+    /// Every tab owned by the session's agent, sorted
+    /// by ID (#149 `tabs.list`). A dead session lists
+    /// nothing; another agent's tabs never appear.
+    pub fn owned_tabs(&self, session: SessionId) -> Vec<TabId> {
+        let Some(agent) = self.session_agent(session) else {
+            return Vec::new();
+        };
+        let mut tabs: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|(_, owner)| **owner == agent)
+            .map(|(tab, _)| *tab)
+            .collect();
+        tabs.sort_by_key(|t| t.0);
+        tabs
+    }
+
     pub fn ungrouped_tabs(&self, session: SessionId) -> Vec<TabId> {
         let Some(agent) = self.session_agent(session) else {
             return Vec::new();

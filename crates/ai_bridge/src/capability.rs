@@ -452,6 +452,103 @@ impl CapabilityEngine {
         CapabilityDecision::Allow
     }
 
+    /// Read preflight shared by enumeration and
+    /// observation (#149): grant exists, not revoked,
+    /// current generation, not expired, bound to this
+    /// live session, `Read` granted, and — when a tab
+    /// is named — tab in grant scope and still owned.
+    /// Origin is deliberately not checked here: it is
+    /// bound to the snapshot and checked in
+    /// [`Self::authorize`] before any output.
+    fn read_preflight_decision(
+        &self,
+        registry: &IdentityRegistry,
+        capability: CapabilityId,
+        session: SessionId,
+        tab: Option<TabId>,
+        now_unix: u64,
+    ) -> CapabilityDecision {
+        let Some(grant) = self.grants.get(&capability) else {
+            return CapabilityDecision::Deny(DenyReason::UnknownCapability);
+        };
+        if grant.revoked {
+            return CapabilityDecision::Deny(DenyReason::Revoked);
+        }
+        if grant.generation != self.generation_of(grant.agent) {
+            return CapabilityDecision::Deny(DenyReason::StaleGeneration);
+        }
+        if now_unix >= grant.expires_at_unix {
+            return CapabilityDecision::Deny(DenyReason::Expired);
+        }
+        if session != grant.session || !registry.session_belongs_to(session, grant.agent) {
+            return CapabilityDecision::Deny(DenyReason::SessionMismatch);
+        }
+        if !grant.actions.contains(&CapabilityAction::Read) {
+            return CapabilityDecision::Deny(DenyReason::ActionNotGranted);
+        }
+        if let Some(tab) = tab {
+            let in_scope = match &grant.tab_scope {
+                TabScope::OwnedTabs => true,
+                TabScope::Tabs(tabs) => tabs.contains(&tab),
+            };
+            if !in_scope || !registry.authorize_tab_op(session, tab, TabOp::Read) {
+                return CapabilityDecision::Deny(DenyReason::TabOutOfScope);
+            }
+        }
+        if grant.approval == ApprovalMode::HumanConfirmationRequired {
+            return CapabilityDecision::RequireConfirmation;
+        }
+        CapabilityDecision::Allow
+    }
+
+    /// Preflight one tab read before any page data is
+    /// requested (#149 `page.observe`): a denied,
+    /// revoked, expired, out-of-scope, or
+    /// confirmation-required grant must not even
+    /// invoke the snapshot source.
+    pub fn authorize_read_preflight(
+        &mut self,
+        registry: &IdentityRegistry,
+        capability: CapabilityId,
+        session: SessionId,
+        tab: TabId,
+        now_unix: u64,
+    ) -> CapabilityDecision {
+        let decision =
+            self.read_preflight_decision(registry, capability, session, Some(tab), now_unix);
+        self.record_audit(CapabilityAction::Read, decision);
+        decision
+    }
+
+    /// Tab enumeration under a read grant (#149
+    /// `tabs.list`): `None` unless the preflight
+    /// allows, else the owned tabs restricted to the
+    /// grant's tab scope — an explicit tab grant
+    /// enumerates only its scoped tabs, never the
+    /// session's whole tab set.
+    pub fn authorize_session_read_tabs(
+        &mut self,
+        registry: &IdentityRegistry,
+        capability: CapabilityId,
+        session: SessionId,
+        owned_tabs: Vec<TabId>,
+        now_unix: u64,
+    ) -> Option<Vec<TabId>> {
+        let decision = self.read_preflight_decision(registry, capability, session, None, now_unix);
+        self.record_audit(CapabilityAction::Read, decision);
+        if decision != CapabilityDecision::Allow {
+            return None;
+        }
+        let grant = self.grants.get(&capability)?;
+        Some(match &grant.tab_scope {
+            TabScope::OwnedTabs => owned_tabs,
+            TabScope::Tabs(scoped) => owned_tabs
+                .into_iter()
+                .filter(|tab| scoped.contains(tab))
+                .collect(),
+        })
+    }
+
     /// Re-evaluate a redirect hop: the target origin
     /// must independently satisfy the grant. The
     /// initial URL's allowance carries nothing over.
