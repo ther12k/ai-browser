@@ -87,6 +87,12 @@ pub struct IdentityRegistry {
     tabs: HashMap<TabId, AgentId>,
 }
 
+impl Default for IdentityRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IdentityRegistry {
     pub fn new() -> Self {
         static NEXT_ISSUER: AtomicU64 = AtomicU64::new(0);
