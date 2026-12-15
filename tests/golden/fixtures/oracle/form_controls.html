@@ -6,10 +6,10 @@ input { display: block; width: 360px; height: 36px; padding: 0; border: 0; margi
 button { display: block; width: 180px; height: 40px; padding: 0; border: 0; font-size: 15px; }
 fieldset { border: 0; margin: 0 36px 36px 36px; padding: 0; width: 420px; height: 170px; position: relative; }
 legend { padding: 0; }
-fieldset [data-oracle="legend-button"] { position: absolute; left: 0; top: 0; margin: 0; }
-fieldset [data-oracle="fieldset-button"] { position: absolute; left: 0; top: 52px; margin: 0; }
+fieldset .fs-legend { position: absolute; left: 0; top: 0; margin: 0; }
+fieldset .fs-inside { position: absolute; left: 0; top: 52px; margin: 0; }
 fieldset label { position: absolute; left: 0; top: 104px; }
-fieldset [data-oracle="fieldset-input"] { position: absolute; left: 0; top: 130px; margin: 0; }
+fieldset .fs-input { position: absolute; left: 0; top: 130px; margin: 0; }
 </style></head><body>
 <form data-oracle="form">
 <label for="name">Display name</label>
@@ -19,9 +19,9 @@ fieldset [data-oracle="fieldset-input"] { position: absolute; left: 0; top: 130p
 <button type="submit" data-oracle="submit">Join standup</button>
 </form>
 <fieldset disabled>
-<legend><button type="button" data-oracle="legend-button">Legend action</button></legend>
-<button type="button" data-oracle="fieldset-button">Inside action</button>
+<legend><button type="button" class="fs-legend" data-oracle="legend-button">Legend action</button></legend>
+<button type="button" class="fs-inside" data-oracle="fieldset-button">Inside action</button>
 <label for="inside-name">Inside name</label>
-<input data-oracle="fieldset-input" id="inside-name" type="text" value="Rizky">
+<input class="fs-input" data-oracle="fieldset-input" id="inside-name" type="text" value="Rizky">
 </fieldset>
 </body></html>
