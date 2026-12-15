@@ -399,11 +399,7 @@ fn role_class(role: Option<SemanticRole>) -> String {
         Some(SemanticRole::Dialog) => "dialog".to_string(),
         Some(SemanticRole::Image) => "image".to_string(),
         Some(SemanticRole::Canvas) => "canvas".to_string(),
-        Some(
-            SemanticRole::Document
-            | SemanticRole::Text
-            | SemanticRole::GenericInteractive,
-        )
+        Some(SemanticRole::Document | SemanticRole::Text | SemanticRole::GenericInteractive)
         | None => "generic".to_string(),
     }
 }
@@ -1538,11 +1534,11 @@ fn run_one_fixture(bin: &Path, fixtures_dir: &Path, spec: &OracleFixture) -> Fix
         Ok(boxes) => boxes,
         Err(err) => return error_scorecard(spec, 0, err),
     };
-    let our_semantics =
-        match our_oracle_semantics(&html, spec.viewport_width, spec.viewport_height) {
-            Ok(semantics) => semantics,
-            Err(err) => return error_scorecard(spec, ours.len(), err),
-        };
+    let our_semantics = match our_oracle_semantics(&html, spec.viewport_width, spec.viewport_height)
+    {
+        Ok(semantics) => semantics,
+        Err(err) => return error_scorecard(spec, ours.len(), err),
+    };
     let elements = ours.len();
 
     // Temporary probe copy + profile + screenshot, all
@@ -2043,8 +2039,7 @@ mod tests {
         ours.name = "Display name".to_string();
         ours.value = "Rizky".to_string();
         ours.value_present = true;
-        let mismatches =
-            compare_semantics(&spec(), &[ours.clone()], &[ours]).expect("compare");
+        let mismatches = compare_semantics(&spec(), &[ours.clone()], &[ours]).expect("compare");
         assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
@@ -2103,8 +2098,8 @@ mod tests {
             ),
         ];
         for (field, mutated) in mutations {
-            let mismatches = compare_semantics(&spec(), &[base.clone()], &[mutated])
-                .expect("compare");
+            let mismatches =
+                compare_semantics(&spec(), &[base.clone()], &[mutated]).expect("compare");
             assert!(
                 mismatches.iter().any(|m| m.field == field),
                 "mutation {field} not detected: {mismatches:?}"
@@ -2183,10 +2178,9 @@ mod tests {
 
     #[test]
     fn oracle_our_semantic_dump_form_controls() {
-        let html = std::fs::read_to_string(
-            fixtures_dir().join("oracle").join("form_controls.html"),
-        )
-        .expect("fixture readable");
+        let html =
+            std::fs::read_to_string(fixtures_dir().join("oracle").join("form_controls.html"))
+                .expect("fixture readable");
         let semantics = our_oracle_semantics(&html, 1280, 720).expect("semantic dump");
         let by_id: BTreeMap<&str, &OracleSemantic> = semantics
             .iter()
