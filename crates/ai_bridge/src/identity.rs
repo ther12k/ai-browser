@@ -19,6 +19,14 @@
 //! - [`TabId`] (ipc_proto) is bound to exactly one
 //!   agent/partition at issue and unbound on close;
 //!   tab ownership groups are #145.
+//!
+//! The registry itself is a trusted shell-only
+//! interface: lifecycle mutators (`register_agent`,
+//! `connect`, `issue_tab`, `retire_agent`) are called
+//! by the shell, never exposed to agents. Agent-facing
+//! operations are the session-scoped checks
+//! (`authorize_tab_op`, `close_tab_authorized`,
+//! group create/assign/list).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +73,36 @@ opaque_id!(
     /// Persistent storage partition, shell-issued.
     PartitionId
 );
+opaque_id!(
+    /// Tab group (UI organization only, not a security
+    /// boundary), shell-issued per agent (#145).
+    TabGroupId
+);
+
+/// Tab operation checked against owner + live session
+/// (#145). `Takeover` by a non-owner is always denied:
+/// there is no ownership-transfer path in this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabOp {
+    Read,
+    Control,
+    Close,
+    Takeover,
+}
+
+/// Minimal-UI view of one agent's tab group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabGroupView {
+    pub group: TabGroupId,
+    pub label: String,
+    pub tabs: Vec<TabId>,
+}
+
+#[derive(Debug, Clone)]
+struct TabGroupRecord {
+    owner: AgentId,
+    label: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AgentRecord {
@@ -82,9 +120,12 @@ pub struct IdentityRegistry {
     next_session: u64,
     next_partition: u64,
     next_tab: u64,
+    next_group: u64,
     agents: HashMap<AgentId, AgentRecord>,
     sessions: HashMap<SessionId, AgentId>,
     tabs: HashMap<TabId, AgentId>,
+    groups: HashMap<TabGroupId, TabGroupRecord>,
+    tab_group: HashMap<TabId, TabGroupId>,
 }
 
 impl IdentityRegistry {
@@ -108,9 +149,12 @@ impl IdentityRegistry {
             next_session: 0,
             next_partition: 0,
             next_tab: 0,
+            next_group: 0,
             agents: HashMap::new(),
             sessions: HashMap::new(),
             tabs: HashMap::new(),
+            groups: HashMap::new(),
+            tab_group: HashMap::new(),
         })
     }
 
@@ -198,8 +242,124 @@ impl IdentityRegistry {
         self.tabs.get(&tab).copied()
     }
 
-    pub fn close_tab(&mut self, tab: TabId) -> Option<AgentId> {
+    fn close_tab(&mut self, tab: TabId) -> Option<AgentId> {
+        self.tab_group.remove(&tab);
         self.tabs.remove(&tab)
+    }
+
+    /// Agent a live session belongs to, if any.
+    pub fn session_agent(&self, session: SessionId) -> Option<AgentId> {
+        let agent = *self.sessions.get(&session)?;
+        self.is_live_agent(agent).then_some(agent)
+    }
+
+    /// Authoritative tab-operation check (#145): the
+    /// session must be live and its agent must own the
+    /// tab. Cross-agent read/control/close/takeover
+    /// are all denied; group membership grants nothing.
+    /// Capability checks for the action itself remain
+    /// #148, on top of this ownership check.
+    pub fn authorize_tab_op(&self, session: SessionId, tab: TabId, _op: TabOp) -> bool {
+        match (self.session_agent(session), self.tab_owner(tab)) {
+            (Some(agent), Some(owner)) => agent == owner,
+            _ => false,
+        }
+    }
+
+    /// Close a tab only for its owner's live session.
+    pub fn close_tab_authorized(&mut self, session: SessionId, tab: TabId) -> bool {
+        if !self.authorize_tab_op(session, tab, TabOp::Close) {
+            return false;
+        }
+        self.close_tab(tab).is_some()
+    }
+
+    /// Create a tab group for the session's agent.
+    /// Groups organize UI; they are not a security
+    /// boundary and grant no tab access.
+    pub fn create_tab_group(
+        &mut self,
+        session: SessionId,
+        label: impl Into<String>,
+    ) -> Option<TabGroupId> {
+        let owner = self.session_agent(session)?;
+        let label = label.into();
+        // Bounded plain-text label: no control chars,
+        // max 64 chars; renderers must treat as text.
+        if label.is_empty() || label.chars().count() > 64 || label.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let group = TabGroupId {
+            issuer: self.issuer,
+            value: Self::mint(&mut self.next_group)?,
+        };
+        self.groups.insert(group, TabGroupRecord { owner, label });
+        Some(group)
+    }
+
+    /// Assign an owned tab to an owned group (both
+    /// must belong to the session's agent).
+    pub fn assign_tab_to_group(
+        &mut self,
+        session: SessionId,
+        tab: TabId,
+        group: TabGroupId,
+    ) -> bool {
+        let Some(agent) = self.session_agent(session) else {
+            return false;
+        };
+        if self.tab_owner(tab) != Some(agent)
+            || self.groups.get(&group).map(|g| g.owner) != Some(agent)
+        {
+            return false;
+        }
+        self.tab_group.insert(tab, group);
+        true
+    }
+
+    /// Minimal-UI listing: the agent's groups with
+    /// their tabs, plus ungrouped tabs under `None`
+    /// via [`Self::ungrouped_tabs`]. Sorted by ID for
+    /// deterministic rendering.
+    pub fn tab_groups_of(&self, session: SessionId) -> Vec<TabGroupView> {
+        let Some(agent) = self.session_agent(session) else {
+            return Vec::new();
+        };
+        let mut views: Vec<TabGroupView> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.owner == agent)
+            .map(|(group, g)| {
+                let mut tabs: Vec<TabId> = self
+                    .tab_group
+                    .iter()
+                    .filter(|(_, grp)| *grp == group)
+                    .map(|(tab, _)| *tab)
+                    .collect();
+                tabs.sort_by_key(|t| t.0);
+                TabGroupView {
+                    group: *group,
+                    label: g.label.clone(),
+                    tabs,
+                }
+            })
+            .collect();
+        views.sort_by_key(|v| v.group.get());
+        views
+    }
+
+    pub fn ungrouped_tabs(&self, session: SessionId) -> Vec<TabId> {
+        let Some(agent) = self.session_agent(session) else {
+            return Vec::new();
+        };
+        let mut tabs: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|(tab, owner)| **owner == agent && !self.tab_group.contains_key(tab))
+            .map(|(tab, _)| *tab)
+            .collect();
+        tabs.sort_by_key(|t| t.0);
+        tabs
     }
 
     /// Retire an agent: all its sessions lose authority
@@ -216,6 +376,11 @@ impl IdentityRegistry {
         record.live = false;
         self.sessions.retain(|_, owner| *owner != agent);
         self.tabs.retain(|_, owner| *owner != agent);
+        self.groups.retain(|_, g| g.owner != agent);
+        let live_groups: std::collections::HashSet<TabGroupId> =
+            self.groups.keys().copied().collect();
+        self.tab_group
+            .retain(|tab, group| self.tabs.contains_key(tab) && live_groups.contains(group));
         true
     }
 }
@@ -336,5 +501,70 @@ mod tests {
         assert_eq!(reg.issuer, u64::MAX);
         assert!(IdentityRegistry::with_issuer_counter(&counter).is_none());
         assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+    #[test]
+    fn tab_ops_cross_agent_always_denied() {
+        let mut reg = IdentityRegistry::new().expect("registry");
+        let (a1, _) = reg.register_agent().expect("a1");
+        let (a2, _) = reg.register_agent().expect("a2");
+        let s1 = reg.connect(a1).expect("s1");
+        let s2 = reg.connect(a2).expect("s2");
+        let tab = reg.issue_tab(a1).expect("tab");
+        for op in [TabOp::Read, TabOp::Control, TabOp::Close, TabOp::Takeover] {
+            assert!(reg.authorize_tab_op(s1, tab, op), "owner {op:?}");
+            assert!(!reg.authorize_tab_op(s2, tab, op), "cross-agent {op:?}");
+        }
+        // Cross-agent close does not close; owner close does.
+        assert!(!reg.close_tab_authorized(s2, tab));
+        assert_eq!(reg.tab_owner(tab), Some(a1));
+        assert!(reg.close_tab_authorized(s1, tab));
+        assert_eq!(reg.tab_owner(tab), None);
+        // Disconnected owner session loses tab access.
+        let tab2 = reg.issue_tab(a1).expect("tab2");
+        reg.disconnect(s1);
+        assert!(!reg.authorize_tab_op(s1, tab2, TabOp::Read));
+        assert!(!reg.close_tab_authorized(s1, tab2));
+    }
+
+    #[test]
+    fn tab_groups_per_agent_ui_only_no_access_grant() {
+        let mut reg = IdentityRegistry::new().expect("registry");
+        let (a1, _) = reg.register_agent().expect("a1");
+        let (a2, _) = reg.register_agent().expect("a2");
+        let s1 = reg.connect(a1).expect("s1");
+        let s2 = reg.connect(a2).expect("s2");
+        let t1 = reg.issue_tab(a1).expect("t1");
+        let t2 = reg.issue_tab(a1).expect("t2");
+        let group = reg.create_tab_group(s1, "work").expect("group");
+        assert!(reg.assign_tab_to_group(s1, t1, group));
+        // Other agent cannot assign into or use the group,
+        // and grouping grants it no tab access.
+        let foreign = reg.issue_tab(a2).expect("foreign");
+        assert!(!reg.assign_tab_to_group(s2, foreign, group));
+        assert!(!reg.assign_tab_to_group(s2, t1, group));
+        assert!(!reg.authorize_tab_op(s2, t1, TabOp::Read));
+        let views = reg.tab_groups_of(s1);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].label, "work");
+        assert_eq!(views[0].tabs, vec![t1]);
+        assert_eq!(reg.ungrouped_tabs(s1), vec![t2]);
+        assert!(reg.tab_groups_of(s2).is_empty());
+        // Retire removes groups and bindings.
+        assert!(reg.retire_agent(a1));
+        assert!(reg.tab_groups_of(s1).is_empty());
+        assert!(reg.ungrouped_tabs(s1).is_empty());
+    }
+    #[test]
+    fn tab_group_label_bounded_and_views_session_scoped() {
+        let mut reg = IdentityRegistry::new().expect("registry");
+        let (a1, _) = reg.register_agent().expect("a1");
+        let s1 = reg.connect(a1).expect("s1");
+        assert!(reg.create_tab_group(s1, "").is_none());
+        assert!(reg.create_tab_group(s1, "x".repeat(65)).is_none());
+        assert!(reg.create_tab_group(s1, "bad\nlabel").is_none());
+        assert!(reg.create_tab_group(s1, "ok").is_some());
+        reg.disconnect(s1);
+        assert!(reg.tab_groups_of(s1).is_empty());
+        assert!(reg.ungrouped_tabs(s1).is_empty());
     }
 }
