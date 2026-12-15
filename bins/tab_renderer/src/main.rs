@@ -3242,20 +3242,10 @@ impl RendererState {
                             }
                         }
                         Some(SemanticRole::Select) => {
-                            let options = self.doc.select_options(dom_id);
-                            let enabled: Vec<&String> = options
-                                .iter()
-                                .filter(|(_, _, d, _)| !d)
-                                .map(|(v, _, _, _)| v)
-                                .collect();
-                            if !enabled.is_empty() {
-                                let current = self.doc.select_value(dom_id);
-                                let idx = enabled
-                                    .iter()
-                                    .position(|v| **v == current)
-                                    .map(|i| (i + 1) % enabled.len())
-                                    .unwrap_or(0);
-                                let next = enabled[idx].clone();
+                            // Advance by option identity (#109):
+                            // duplicate values must not cycle
+                            // back to the first match.
+                            if let Some(next) = self.doc.advance_select(dom_id) {
                                 if let Ok(r) = self.js.dispatch_synthetic_event(
                                     &mut self.doc,
                                     SyntheticEvent::Input {
@@ -3789,6 +3779,12 @@ impl RendererState {
             | AgentAction::ScrollContainer { .. } => unreachable!(),
         };
 
+        // #109: a value-addressed SelectOption selects the
+        // first enabled option with that value (identity),
+        // so duplicate values paint a deterministic label.
+        if let Some(option_value) = select_option.as_deref() {
+            self.doc.select_option_by_value(dom_id, option_value);
+        }
         let checked_before = self.doc.get(dom_id).checked;
         let mut main_default_prevented = false;
         if let Some(synthetic) = synthetic {
@@ -6339,6 +6335,42 @@ mod tests {
             )
             .await;
         assert_eq!(result.unwrap_err(), ActionError::InvalidOption(size));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_enter_select_duplicate_values_reaches_distinct_option() {
+        use ipc_proto::messages::KeyboardKey;
+        // #109: values a, a, b — Enter must not get stuck
+        // cycling the duplicates; b is reachable and the
+        // label follows the chosen duplicate identity.
+        let (mut state, mut stream, shm_dir) = state_with_html(
+            "select_duplicate_values",
+            "<label for=\"sel\">Choice</label>\
+             <select id=\"sel\" style=\"width:160px;height:36px\">\
+               <option value=\"a\">First A</option>\
+               <option value=\"a\">Second A</option>\
+               <option value=\"b\">Bee</option></select>",
+        )
+        .await;
+        state.relayout_and_commit();
+        let size = agent_id_named(&state, "Choice");
+        press(&mut state, &mut stream, KeyboardKey::Tab)
+            .await
+            .expect("tab sel");
+        let sel_dom = state.doc.lookup_agent_node(size).expect("sel");
+        assert_eq!(state.doc.select_label(sel_dom), "First A");
+        press(&mut state, &mut stream, KeyboardKey::Enter)
+            .await
+            .expect("enter 1");
+        assert_eq!(state.doc.select_value(sel_dom), "a");
+        assert_eq!(state.doc.select_label(sel_dom), "Second A");
+        press(&mut state, &mut stream, KeyboardKey::Enter)
+            .await
+            .expect("enter 2");
+        assert_eq!(state.doc.select_value(sel_dom), "b");
+        assert_eq!(state.doc.select_label(sel_dom), "Bee");
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }

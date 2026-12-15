@@ -2270,6 +2270,116 @@ fn disabled_and_readonly_semantics_cover_fieldset_and_legend() {
 }
 
 #[test]
+fn select_duplicate_option_values_advance_by_identity() {
+    // #109: a, a, b — advancing must reach b, and the
+    // painted label follows the chosen duplicate.
+    let mut doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<select id=\"s\" name=\"s\">\
+         <option value=\"a\">First A</option>\
+         <option value=\"a\">Second A</option>\
+         <option value=\"b\">Bee</option></select>",
+    );
+    let sel = doc.get_element_by_id("s").expect("select");
+    assert_eq!(doc.selected_option_index(sel), Some(0));
+    assert_eq!(doc.select_label(sel), "First A");
+    assert_eq!(doc.advance_select(sel).as_deref(), Some("a"));
+    assert_eq!(doc.selected_option_index(sel), Some(1));
+    assert_eq!(doc.select_label(sel), "Second A");
+    assert_eq!(doc.advance_select(sel).as_deref(), Some("b"));
+    assert_eq!(doc.selected_option_index(sel), Some(2));
+    assert_eq!(doc.select_value(sel), "b");
+    // Wrap to first; programmatic value write resets
+    // identity to the first matching duplicate.
+    assert_eq!(doc.advance_select(sel).as_deref(), Some("a"));
+    assert_eq!(doc.selected_option_index(sel), Some(0));
+    doc.advance_select(sel);
+    assert_eq!(doc.selected_option_index(sel), Some(1));
+    assert!(doc.set_node_value(sel, "a".to_string()));
+    assert_eq!(doc.selected_option_index(sel), Some(0));
+}
+
+#[test]
+fn select_identity_survives_option_list_mutation() {
+    // Dot #170 P2: identity is the option NODE, not its
+    // position — inserting/removing/reordering earlier
+    // duplicates must not rebind the selection, and
+    // fallback applies only when the chosen node is
+    // removed or disabled.
+    let mut doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<select id=\"s\" name=\"s\">\
+         <option id=\"a1\" value=\"a\">First A</option>\
+         <option id=\"a2\" value=\"a\">Second A</option>\
+         <option id=\"b\" value=\"b\">Bee</option></select>",
+    );
+    let sel = doc.get_element_by_id("s").expect("select");
+    let a1 = doc.get_element_by_id("a1").expect("a1");
+    let a2 = doc.get_element_by_id("a2").expect("a2");
+    doc.advance_select(sel);
+    assert_eq!(doc.select_label(sel), "Second A");
+    // Insert a new duplicate before everything.
+    let a0 = doc.create_detached_element("option");
+    doc.set_attribute(a0, "value".to_string(), "a".to_string());
+    doc.set_text_content(a0, "Zeroth A".to_string());
+    assert!(doc.insert_before(sel, a0, Some(a1)));
+    assert_eq!(doc.select_label(sel), "Second A", "insert keeps identity");
+    assert_eq!(doc.selected_option_index(sel), Some(2));
+    // Advance from the true identity reaches b.
+    assert_eq!(doc.advance_select(sel).as_deref(), Some("b"));
+    // Back to Second A, then remove the earlier a1.
+    doc.select_option_by_value(sel, "a");
+    doc.advance_select(sel);
+    doc.advance_select(sel);
+    assert_eq!(doc.select_label(sel), "Second A");
+    assert!(doc.remove_node(a1));
+    assert_eq!(doc.select_label(sel), "Second A", "removal keeps identity");
+    // Reorder: move Second A to the front.
+    assert!(doc.insert_before(sel, a2, Some(a0)));
+    assert_eq!(doc.select_label(sel), "Second A", "reorder keeps identity");
+    assert_eq!(doc.selected_option_index(sel), Some(0));
+    // Removing the chosen node falls back to first
+    // enabled match of the stored value.
+    assert!(doc.remove_node(a2));
+    assert_eq!(doc.select_label(sel), "Zeroth A", "fallback after removal");
+}
+
+#[test]
+fn select_live_identity_value_change_and_disabled_fallback() {
+    // Dot #170 loop1 P2/P3: changing the chosen option's
+    // value keeps that node selected (current value
+    // derived, serialized); disabling it falls back.
+    let mut doc = Document::parse_simple_html(
+        "https://example.test/",
+        "<form id=\"f\" action=\"/go\"><select id=\"s\" name=\"s\">\
+         <option id=\"a1\" value=\"a\">First A</option>\
+         <option id=\"a2\" value=\"a\">Second A</option>\
+         <option id=\"b\" value=\"b\">Bee</option></select></form>",
+    );
+    let sel = doc.get_element_by_id("s").expect("select");
+    let a2 = doc.get_element_by_id("a2").expect("a2");
+    doc.advance_select(sel);
+    assert_eq!(doc.select_label(sel), "Second A");
+    // App code rewrites the chosen option's value.
+    doc.set_attribute(a2, "value".to_string(), "a2-new".to_string());
+    assert_eq!(doc.select_label(sel), "Second A", "identity kept");
+    assert_eq!(doc.select_value(sel), "a2-new", "current value derived");
+    let form = doc.get_element_by_id("f").expect("form");
+    let entries: Vec<(String, String)> = doc
+        .form_data_entries(form)
+        .into_iter()
+        .map(|e| (e.name, e.value))
+        .collect();
+    assert_eq!(entries, vec![("s".to_string(), "a2-new".to_string())]);
+    // Disabling the chosen node falls back to the first
+    // enabled option matching the stored value... stored
+    // value is still "a", so First A.
+    doc.set_attribute(a2, "disabled".to_string(), String::new());
+    assert_eq!(doc.select_label(sel), "First A", "disabled fallback");
+    assert_eq!(doc.select_value(sel), "a");
+}
+
+#[test]
 fn form_data_entries_shared_collector_textarea_and_select_empty() {
     // Dot #105 loop3 P2: one collector for submission
     // and fingerprint — textarea text fallback is an
