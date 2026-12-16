@@ -7,6 +7,15 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Headed proof preparation (ADR-0121, Refs #135/#143):
+  loopback-only `browser_shell --headed-proof` mode with
+  sanitized JSONL evidence, plus
+  `scripts/headed_proof.py` synthetic fixture, OS-level
+  screenshots, operator mouse/keyboard/scroll/submit
+  checkpoints, repeat runs, and hashed manifest. Virtual
+  or non-interactive runs are preparation evidence only;
+  #135/#143 stay open until real-display proof passes.
+
 - Crash respawn test now asserts disconnect
   classification, not any snapshot error (Refs #151).
 

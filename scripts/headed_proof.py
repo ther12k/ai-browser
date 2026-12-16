@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""Headed proof harness for A Browser issues #135/#143.
+
+Serves a synthetic loopback fixture, launches browser_shell in
+--headed-proof mode, captures OS-level screenshots, guides the
+operator through real mouse/keyboard/scroll/submit checkpoints,
+repeats the run, and writes an evidence manifest.
+
+This harness cannot cryptographically prove a display is real.
+`--display-kind` is therefore required and recorded as an
+operator declaration beside the environment probe. A virtual
+run can pass as `virtual_pass_not_real_proof`, never as H1/H2
+real-display proof.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+FIXTURE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Headed Proof Fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 32px; color: #111; }
+  h1 { font-size: 36px; }
+  #status { font-size: 24px; padding: 16px; background: #dff3ff; }
+  button, input { font-size: 24px; padding: 12px; margin: 8px 0; }
+  #scroller { height: 220px; overflow-y: scroll; border: 3px solid #333; padding: 12px; }
+  .tall { height: 900px; background: linear-gradient(#fff, #9fd); }
+</style>
+</head>
+<body>
+<h1>Headed Proof #135 #143</h1>
+<div id="status">status: ready</div>
+<button id="proof-button" type="button">Click proof button</button>
+<div id="counter">clicks: 0</div>
+<form action="/submitted" method="get">
+  <label for="q">Type proof</label><br>
+  <input id="q" name="q" value="" autocomplete="off">
+  <button id="submit" type="submit">Submit proof</button>
+</form>
+<div id="scroller"><div class="tall">Scroll inside this box</div></div>
+<script>
+  let clicks = 0;
+  const status = document.getElementById('status');
+  document.getElementById('proof-button').addEventListener('click', () => {
+    clicks += 1;
+    document.getElementById('counter').textContent = 'clicks: ' + clicks;
+    status.textContent = 'status: clicked';
+  });
+  document.getElementById('q').addEventListener('input', (event) => {
+    status.textContent = 'status: typed ' + event.target.value;
+  });
+  document.getElementById('scroller').addEventListener('scroll', (event) => {
+    status.textContent = 'status: scrolled ' + Math.round(event.target.scrollTop);
+  });
+</script>
+</body>
+</html>
+"""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class FixtureServer:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - stdlib name
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+                outer.requests.append(
+                    {"method": "GET", "path": parsed.path, "query": query}
+                )
+                if parsed.path == "/":
+                    body = FIXTURE_HTML.encode()
+                    status = 200
+                elif parsed.path == "/submitted":
+                    value = html.escape(query.get("q", [""])[0])
+                    body = (
+                        "<!doctype html><title>Submitted</title>"
+                        "<h1>Submitted proof</h1>"
+                        f"<div id=status>submitted: {value}</div>"
+                    ).encode()
+                    status = 200
+                else:
+                    body = b"not found"
+                    status = 404
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
+
+    def __enter__(self) -> "FixtureServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+def read_events(path: Path) -> list[dict[str, object]]:
+    if not path.exists():
+        return []
+    events = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            events.append(value)
+    return events
+
+
+def wait_for_events(
+    path: Path,
+    required: set[str],
+    process: subprocess.Popen[bytes],
+    timeout: float = 30.0,
+) -> list[dict[str, object]]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        events = read_events(path)
+        names = {str(event.get("event")) for event in events}
+        if required <= names:
+            return events
+        if "gpu_failed" in names or "navigation_failed" in names:
+            break
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    events = read_events(path)
+    names = {str(event.get("event")) for event in events}
+    raise RuntimeError(
+        f"missing shell evidence events {sorted(required - names)}; saw {sorted(names)}"
+    )
+
+
+def screenshot_command(tool: str, output: Path) -> list[str] | None:
+    if tool == "none":
+        return None
+    if tool == "auto":
+        if platform.system() == "Windows":
+            tool = "powershell"
+        else:
+            for candidate in ("grim", "scrot", "import", "gnome-screenshot"):
+                if shutil.which(candidate):
+                    tool = candidate
+                    break
+            else:
+                return None
+    if tool == "grim":
+        return ["grim", str(output)]
+    if tool == "scrot":
+        return ["scrot", str(output)]
+    if tool == "import":
+        return ["import", "-window", "root", str(output)]
+    if tool == "gnome-screenshot":
+        return ["gnome-screenshot", "-f", str(output)]
+    if tool == "powershell":
+        escaped = str(output).replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "$b=[System.Windows.Forms.SystemInformation]::VirtualScreen; "
+            "$bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; "
+            "$g=[System.Drawing.Graphics]::FromImage($bmp); "
+            "$g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); "
+            f"$bmp.Save('{escaped}',[System.Drawing.Imaging.ImageFormat]::Png); "
+            "$g.Dispose(); $bmp.Dispose()"
+        )
+        return ["powershell", "-NoProfile", "-Command", script]
+    raise ValueError(f"unknown screenshot tool: {tool}")
+
+
+def capture_screenshot(tool: str, output: Path) -> dict[str, object]:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = screenshot_command(tool, output)
+    if command is None:
+        return {"path": str(output), "status": "unavailable", "tool": tool}
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "path": str(output),
+            "status": "failed",
+            "tool": command[0],
+            "error": "screenshot_timeout_15s",
+        }
+    if completed.returncode != 0:
+        return {
+            "path": str(output),
+            "status": "failed",
+            "tool": command[0],
+            "stderr": completed.stderr.strip()[-500:],
+        }
+    if not output.exists() or output.read_bytes()[: len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+        return {"path": str(output), "status": "invalid_png", "tool": command[0]}
+    return {
+        "path": str(output),
+        "status": "captured",
+        "tool": command[0],
+        "bytes": output.stat().st_size,
+        "sha256": sha256_file(output),
+    }
+
+
+def validate_run(
+    events: list[dict[str, object]],
+    requests: list[dict[str, object]],
+    screenshots: list[dict[str, object]],
+    exit_code: int | None,
+    interactive: bool,
+) -> dict[str, object]:
+    names = [str(event.get("event")) for event in events]
+    input_kinds = [
+        str(event.get("kind"))
+        for event in events
+        if event.get("event") == "human_input_forwarded"
+    ]
+    captured = [shot for shot in screenshots if shot.get("status") == "captured"]
+    submitted = any(
+        request.get("path") == "/submitted"
+        and request.get("query") == {"q": ["proof"]}
+        for request in requests
+    )
+    renderer_exited = next(
+        (event for event in events if event.get("event") == "renderer_exited"),
+        {},
+    )
+    proof_finished = next(
+        (event for event in events if event.get("event") == "proof_finished"),
+        {},
+    )
+    checks = {
+        "window_created": "window_created" in names,
+        "gpu_initialized": "gpu_initialized" in names,
+        "navigation_committed": "navigation_committed" in names,
+        "renderer_frame_received": "renderer_frame_received" in names,
+        "first_surface_presented": "first_surface_presented" in names,
+        "close_requested": "close_requested" in names,
+        "renderer_exited_clean": renderer_exited.get("success") is True,
+        "proof_finished_bridge_done": proof_finished.get("bridge_done") is True,
+        "no_failure_events": not {"gpu_failed", "navigation_failed"} & set(names),
+        "shell_exit_zero": exit_code == 0,
+        "screenshots_captured": len(captured) >= (5 if interactive else 1),
+        "screenshot_changed": (
+            len({shot.get("sha256") for shot in captured}) > 1 if interactive else True
+        ),
+        # Button + input clicks are required; submit may be
+        # either a third click or Enter in the focused input.
+        "click_forwarded": input_kinds.count("click") >= 2 if interactive else True,
+        "key_forwarded": input_kinds.count("key") >= 5 if interactive else True,
+        "scroll_forwarded": input_kinds.count("scroll") >= 1 if interactive else True,
+        "form_submitted": submitted if interactive else True,
+    }
+    return {
+        "checks": checks,
+        "input_counts": {
+            kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
+        },
+        "verdict": "pass" if all(checks.values()) else "fail",
+    }
+
+
+def aggregate_verdict(
+    runs: list[dict[str, object]],
+    runs_requested: int,
+    display_kind: str,
+    interactive: bool,
+) -> str:
+    if not interactive:
+        return "incomplete_non_interactive"
+    all_pass = len(runs) == runs_requested and all(
+        run.get("verdict") == "pass" for run in runs
+    )
+    if not all_pass:
+        return "fail"
+    if display_kind == "virtual":
+        return "virtual_pass_not_real_proof"
+    if runs_requested < 2:
+        return "incomplete_single_run"
+    return "pass_pending_visual_review"
+
+
+def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
+    git_sha = None
+    completed = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode == 0:
+        git_sha = completed.stdout.strip()
+    suffix = ".exe" if platform.system() == "Windows" else ""
+    renderer_bin = shell_bin.parent / f"tab_renderer{suffix}"
+    return {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "display_env": {
+            key: os.environ.get(key)
+            for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
+        },
+        "git_sha": git_sha,
+        "shell_bin": str(shell_bin),
+        "shell_sha256": sha256_file(shell_bin) if shell_bin.exists() else None,
+        "renderer_bin": str(renderer_bin),
+        "renderer_sha256": (
+            sha256_file(renderer_bin) if renderer_bin.exists() else None
+        ),
+        "screenshot_tool_requested": screenshot_tool,
+        "screenshot_tools_available": {
+            tool: bool(shutil.which(tool))
+            for tool in ("grim", "scrot", "import", "gnome-screenshot", "powershell")
+        },
+    }
+
+
+def default_shell_bin() -> Path:
+    suffix = ".exe" if platform.system() == "Windows" else ""
+    return ROOT / "target" / "debug" / f"browser_shell{suffix}"
+
+
+def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "fixture.html").write_text(FIXTURE_HTML, encoding="utf-8")
+    shell_log = run_dir / "shell.jsonl"
+    stdout_path = run_dir / "shell.stdout.log"
+    stderr_path = run_dir / "shell.stderr.log"
+    screenshots: list[dict[str, object]] = []
+
+    with FixtureServer() as server:
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            process = subprocess.Popen(
+                [
+                    str(args.shell_bin),
+                    "--headed-proof",
+                    "--url",
+                    server.url,
+                    "--evidence-log",
+                    str(shell_log),
+                ],
+                cwd=ROOT,
+                stdout=stdout,
+                stderr=stderr,
+            )
+            try:
+                wait_for_events(
+                    shell_log,
+                    {
+                        "proof_started",
+                        "window_created",
+                        "gpu_initialized",
+                        "navigation_committed",
+                        "renderer_frame_received",
+                        "first_surface_presented",
+                    },
+                    process,
+                )
+                screenshots.append(
+                    capture_screenshot(args.screenshot_tool, run_dir / "01-initial.png")
+                )
+                if not args.non_interactive:
+                    checkpoints = [
+                        (
+                            "02-clicked.png",
+                            "Click 'Click proof button' once in the headed window, "
+                            "then press Enter here.",
+                        ),
+                        (
+                            "03-typed.png",
+                            "Click the 'Type proof' input, type exactly: proof, "
+                            "then press Enter here.",
+                        ),
+                        (
+                            "04-scrolled.png",
+                            "Scroll inside the bordered scroll box, then press Enter here.",
+                        ),
+                        (
+                            "05-submitted.png",
+                            "Click 'Submit proof' (or press Enter in the input), "
+                            "wait for 'Submitted proof', then press Enter here.",
+                        ),
+                    ]
+                    for filename, prompt in checkpoints:
+                        input(prompt + " ")
+                        time.sleep(0.5)
+                        screenshots.append(
+                            capture_screenshot(args.screenshot_tool, run_dir / filename)
+                        )
+                    input("Close the headed proof window, then press Enter here. ")
+                else:
+                    print(
+                        "Non-interactive run: close the headed proof window to finish.",
+                        flush=True,
+                    )
+                exit_code = process.wait(timeout=30)
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                raise
+
+        events = read_events(shell_log)
+        result = validate_run(
+            events,
+            server.requests,
+            screenshots,
+            exit_code,
+            interactive=not args.non_interactive,
+        )
+        result.update(
+            {
+                "fixture_url": server.url,
+                "fixture_sha256": sha256_file(run_dir / "fixture.html"),
+                "shell_log": str(shell_log),
+                "shell_log_sha256": sha256_file(shell_log),
+                "requests": server.requests,
+                "screenshots": screenshots,
+                "exit_code": exit_code,
+            }
+        )
+        write_json(run_dir / "result.json", result)
+        return result
+
+
+def self_test() -> int:
+    assert "Headed Proof #135 #143" in FIXTURE_HTML
+    assert 'id="proof-button"' in FIXTURE_HTML
+    assert 'id="scroller"' in FIXTURE_HTML
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        screenshots = []
+        for index in range(5):
+            path = root / f"{index}.png"
+            path.write_bytes(PNG_SIGNATURE + bytes([index]))
+            screenshots.append(
+                {
+                    "path": str(path),
+                    "status": "captured",
+                    "sha256": sha256_file(path),
+                }
+            )
+        events = [
+            {"event": name}
+            for name in (
+                "window_created",
+                "gpu_initialized",
+                "navigation_committed",
+                "renderer_frame_received",
+                "first_surface_presented",
+                "close_requested",
+            )
+        ]
+        events += [
+            {"event": "renderer_exited", "success": True, "code": 0},
+            {"event": "proof_finished", "bridge_done": True},
+        ]
+        events += [{"event": "human_input_forwarded", "kind": "click"}] * 3
+        events += [{"event": "human_input_forwarded", "kind": "key"}] * 5
+        events += [{"event": "human_input_forwarded", "kind": "scroll"}]
+        result = validate_run(
+            events,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert result["verdict"] == "pass", result
+
+        dirty_events = [
+            {**event, "success": False}
+            if event.get("event") == "renderer_exited"
+            else event
+            for event in events
+        ]
+        dirty = validate_run(
+            dirty_events,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert dirty["verdict"] == "fail", dirty
+        assert dirty["checks"]["renderer_exited_clean"] is False
+
+        failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
+        failed = validate_run(
+            failed_events,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert failed["verdict"] == "fail", failed
+
+    one_pass = [{"verdict": "pass"}]
+    two_pass = [{"verdict": "pass"}, {"verdict": "pass"}]
+    assert aggregate_verdict(one_pass, 1, "real", True) == "incomplete_single_run"
+    assert (
+        aggregate_verdict(two_pass, 2, "real", True)
+        == "pass_pending_visual_review"
+    )
+    assert (
+        aggregate_verdict(two_pass, 2, "virtual", True)
+        == "virtual_pass_not_real_proof"
+    )
+    assert (
+        aggregate_verdict(two_pass, 2, "real", False)
+        == "incomplete_non_interactive"
+    )
+    print("headed_proof self-test: pass")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shell-bin", type=Path, default=default_shell_bin())
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--display-kind", choices=("real", "virtual"))
+    parser.add_argument(
+        "--screenshot-tool",
+        choices=("auto", "none", "grim", "scrot", "import", "gnome-screenshot", "powershell"),
+        default="auto",
+    )
+    parser.add_argument("--non-interactive", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return args
+    if args.display_kind is None:
+        parser.error("--display-kind real|virtual is required")
+    if not 1 <= args.runs <= 10:
+        parser.error("--runs must be in 1..=10")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return self_test()
+
+    shell_bin = args.shell_bin.expanduser().resolve()
+    args.shell_bin = shell_bin
+    renderer_bin = shell_bin.with_name(
+        "tab_renderer.exe" if platform.system() == "Windows" else "tab_renderer"
+    )
+    if not shell_bin.exists() or not renderer_bin.exists():
+        print(
+            "Build both binaries first:\n"
+            "  cargo build --locked -p browser_shell -p tab_renderer\n"
+            f"Missing: {shell_bin} or {renderer_bin}",
+            file=sys.stderr,
+        )
+        return 2
+
+    out_dir = args.out_dir or (
+        ROOT
+        / "target"
+        / "headed-proof"
+        / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    )
+    out_dir = out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=False)
+
+    print(
+        "Headed proof captures full-screen OS screenshots. "
+        "Close or hide private windows; fixture is synthetic loopback only."
+    )
+    runs = []
+    for index in range(1, args.runs + 1):
+        run_dir = out_dir / f"run-{index}"
+        print(f"Run {index}/{args.runs}: {run_dir}")
+        try:
+            runs.append(run_once(args, run_dir))
+        except Exception as err:  # keep blocker evidence in the manifest
+            failure = {
+                "verdict": "fail",
+                "error": f"{type(err).__name__}: {err}",
+                "shell_log": str(run_dir / "shell.jsonl"),
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_json(run_dir / "result.json", failure)
+            runs.append(failure)
+
+    verdict = aggregate_verdict(
+        runs,
+        args.runs,
+        args.display_kind,
+        interactive=not args.non_interactive,
+    )
+    manifest = {
+        "harness": "headed_proof",
+        "issues": [135, 143],
+        "display_kind_operator_declared": args.display_kind,
+        "interactive": not args.non_interactive,
+        "runs_requested": args.runs,
+        "environment": environment_probe(shell_bin, args.screenshot_tool),
+        "runs": runs,
+        "verdict": verdict,
+        "claim_boundary": (
+            "Real-display H1/H2 proof only when display_kind_operator_declared=real, "
+            "interactive=true, every run passes, and screenshots are visually reviewed. "
+            "Virtual or non-interactive runs are preparation evidence only."
+        ),
+    }
+    write_json(out_dir / "manifest.json", manifest)
+    print(f"manifest: {out_dir / 'manifest.json'}")
+    print(f"verdict: {verdict}")
+    return (
+        0
+        if verdict in ("pass_pending_visual_review", "virtual_pass_not_real_proof")
+        else 1
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
