@@ -19,8 +19,11 @@
 //! but is descendant text in our snapshot, so comparing
 //! it would gate on taxonomy, not behavior); password
 //! values are compared by presence only and never leave
-//! either engine. Network and security differential are
-//! not claimed here.
+//! either engine. Network differential (document
+//! navigation request ledgers vs Chromium, ADR-0117)
+//! runs alongside this oracle in
+//! [`crate::network_oracle`]; full security differential
+//! is not claimed here.
 //!
 //! Fail-closed rules, no silent fallback:
 //! - Chromium missing + `AI_BROWSER_REQUIRE_CHROMIUM_ORACLE=1`
@@ -275,8 +278,15 @@ pub struct OracleSummary {
     pub mean_of_fixture_mean_per_side_delta_px: Option<f32>,
     pub excepted_count: usize,
     pub semantic_mismatch_count: usize,
+    /// Network differential (ADR-0117): cases run and
+    /// cases that did not pass. Zero cases on a skipped
+    /// run — the skip verdict covers them, never a
+    /// silent network pass.
+    pub network_case_count: usize,
+    pub network_mismatch_count: usize,
     pub verdict: String,
     pub fixtures: Vec<FixtureScorecard>,
+    pub network_cases: Vec<crate::network_oracle::NetworkCaseScorecard>,
 }
 
 impl OracleSummary {
@@ -1161,7 +1171,12 @@ fn error_scorecard(spec: &OracleFixture, elements: usize, error: String) -> Fixt
     }
 }
 
-fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>) -> OracleSummary {
+fn summarize(
+    oracle: &str,
+    fixture_count: usize,
+    fixtures: Vec<FixtureScorecard>,
+    network_cases: Vec<crate::network_oracle::NetworkCaseScorecard>,
+) -> OracleSummary {
     let worst_case = fixtures
         .iter()
         .filter_map(|f| f.max_delta_px)
@@ -1177,9 +1192,21 @@ fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>
     };
     let excepted_count = fixtures.iter().map(|f| f.excepted.len()).sum();
     let semantic_mismatch_count = fixtures.iter().map(|f| f.semantic_mismatch_count).sum();
+    let network_case_count = network_cases.len();
+    let network_mismatch_count = network_cases
+        .iter()
+        .filter(|c| c.verdict != "pass")
+        .count();
+    // A completed run must have run the network cases:
+    // an empty network list outside the skipped path is
+    // a fail, never a silent network pass.
     let verdict = if oracle == "skipped" {
         "skipped"
-    } else if fixtures.iter().all(|f| f.verdict == "pass") && !fixtures.is_empty() {
+    } else if fixtures.iter().all(|f| f.verdict == "pass")
+        && !fixtures.is_empty()
+        && network_case_count > 0
+        && network_mismatch_count == 0
+    {
         "pass"
     } else {
         "fail"
@@ -1192,8 +1219,11 @@ fn summarize(oracle: &str, fixture_count: usize, fixtures: Vec<FixtureScorecard>
         mean_of_fixture_mean_per_side_delta_px: mean,
         excepted_count,
         semantic_mismatch_count,
+        network_case_count,
+        network_mismatch_count,
         verdict: verdict.to_string(),
         fixtures,
+        network_cases,
     }
 }
 
@@ -1462,7 +1492,10 @@ fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
 /// exit *and* pipe drainage/join, output caps enforced
 /// during the read, and process-group cleanup of
 /// descendants on every failure path (fail-closed).
-fn run_chromium(bin: &Path, args: &[String]) -> Result<(bool, Vec<u8>, String), String> {
+pub(crate) fn run_chromium(
+    bin: &Path,
+    args: &[String],
+) -> Result<(bool, Vec<u8>, String), String> {
     run_chromium_with_limits(
         bin,
         args,
@@ -1596,7 +1629,11 @@ fn run_chromium_with_limits(
     }
 }
 
-fn chromium_base_args(window_width: u32, window_height: u32, profile_dir: &Path) -> Vec<String> {
+pub(crate) fn chromium_base_args(
+    window_width: u32,
+    window_height: u32,
+    profile_dir: &Path,
+) -> Vec<String> {
     vec![
         "--headless=new".to_string(),
         "--disable-gpu".to_string(),
@@ -1932,15 +1969,20 @@ pub fn run_oracle_with_bin(
         }
         return Ok(OracleOutcome::Skipped {
             reason: unavailable_reason.to_string(),
-            summary: summarize("skipped", specs.len(), Vec::new()),
+            summary: summarize("skipped", specs.len(), Vec::new(), Vec::new()),
         });
     };
     let cards: Vec<FixtureScorecard> = specs
         .iter()
         .map(|spec| run_one_fixture(&bin, fixtures_dir, spec))
         .collect();
+    // Network differential (ADR-0117) runs on every
+    // completed oracle run, subset or all: a completed
+    // scorecard without network cases would read as a
+    // network pass that never ran.
+    let network_cases = crate::network_oracle::run_network_differential(&bin);
     Ok(OracleOutcome::Completed {
-        summary: summarize("chromium", specs.len(), cards),
+        summary: summarize("chromium", specs.len(), cards, network_cases),
     })
 }
 
@@ -1978,7 +2020,7 @@ pub fn oracle_excluded_outcome(name: &str) -> Option<OracleOutcome> {
     card.verdict = "skipped".to_string();
     Some(OracleOutcome::Skipped {
         reason: format!("excluded: {reason}"),
-        summary: summarize("skipped", 1, vec![card]),
+        summary: summarize("skipped", 1, vec![card], Vec::new()),
     })
 }
 

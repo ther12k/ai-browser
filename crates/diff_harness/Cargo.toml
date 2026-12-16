@@ -10,9 +10,11 @@ compositor.workspace = true
 dom_css.workspace = true
 ipc_proto.workspace = true
 layout.workspace = true
+net.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

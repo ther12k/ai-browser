@@ -1,0 +1,760 @@
+//! Network differential oracle vs Chromium (ADR-0117,
+//! Refs #154).
+//!
+//! The geometry/semantic oracle (ADR-0071, ADR-0116)
+//! compares what both engines render from the same
+//! fixture file. It says nothing about what either
+//! engine puts on the wire. This module compares
+//! document-navigation network behaviour: a synthetic
+//! loopback HTTP server records an exact request ledger
+//! (method, request target, status sent, and whether a
+//! `Cookie`/`Authorization` header was present — never
+//! header values) while our `TabNetworkClient` and
+//! headless Chromium each navigate the same case. The
+//! ledgers must match exactly, entry for entry, in
+//! order; a missing, extra, reordered, or mutated entry
+//! fails the case.
+//!
+//! Two cases are expected divergences, asserted just as
+//! exactly per side rather than absorbed by a tolerance:
+//! cookie custody (our renderer client has no cookie
+//! jar, ADR-0095, so a `Set-Cookie` is never echoed;
+//! Chromium echoes it) and cross-origin redirect (our
+//! navigation gate refuses the hop before any socket to
+//! the second origin opens, ADR-0084; Chromium follows).
+//! If either side stops diverging in exactly the
+//! recorded way, the case fails — the divergence is the
+//! security assertion, not an exception.
+//!
+//! Boundaries: synthetic loopback fixtures only, GET
+//! document navigation only. Subresource loading, form
+//! POST wire behaviour, header parity beyond credential
+//! presence (User-Agent/Accept differ by design), TLS,
+//! and full security differential are not claimed here.
+//! G-REAL HOLD unchanged.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use net::{NetError, TabNetworkClient};
+use serde::Serialize;
+
+/// One recorded request. Credential headers are recorded
+/// as presence only; values never enter the ledger, the
+/// scorecard, or a CI log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LedgerEntry {
+    pub method: String,
+    pub target: String,
+    pub status: u16,
+    pub cookie_present: bool,
+    pub authorization_present: bool,
+}
+
+fn entry(method: &str, target: &str, status: u16, cookie: bool) -> LedgerEntry {
+    LedgerEntry {
+        method: method.to_string(),
+        target: target.to_string(),
+        status,
+        cookie_present: cookie,
+        authorization_present: false,
+    }
+}
+
+/// Per-case network scorecard. Ledgers are fixture-
+/// authored synthetic paths only, safe to print.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NetworkCaseScorecard {
+    pub case: String,
+    pub expected_divergence: bool,
+    pub ours_primary: Vec<LedgerEntry>,
+    pub ours_secondary: Vec<LedgerEntry>,
+    pub chromium_primary: Vec<LedgerEntry>,
+    pub chromium_secondary: Vec<LedgerEntry>,
+    pub verdict: String,
+    pub error: Option<String>,
+}
+
+struct CaseSpec {
+    name: &'static str,
+    start_path: &'static str,
+    /// Restricted loopback client (origin guard) vs the
+    /// plain client whose navigation gate is under test.
+    restricted: bool,
+    expected_divergence: bool,
+    ours_error: Option<&'static str>,
+    ours_marker: Option<&'static str>,
+    chromium_marker: Option<&'static str>,
+    ours_primary: Vec<LedgerEntry>,
+    ours_secondary: Vec<LedgerEntry>,
+    chromium_primary: Vec<LedgerEntry>,
+    chromium_secondary: Vec<LedgerEntry>,
+}
+
+fn case_specs() -> Vec<CaseSpec> {
+    let plain = vec![entry("GET", "/plain", 200, false)];
+    let chain = vec![
+        entry("GET", "/r1", 302, false),
+        entry("GET", "/r2", 301, false),
+        entry("GET", "/final", 200, false),
+    ];
+    let missing = vec![entry("GET", "/missing", 404, false)];
+    let query = vec![entry("GET", "/q?a=1&b=two", 200, false)];
+    vec![
+        CaseSpec {
+            name: "plain_document",
+            start_path: "/plain",
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("NET-PLAIN"),
+            chromium_marker: Some("NET-PLAIN"),
+            ours_primary: plain.clone(),
+            ours_secondary: Vec::new(),
+            chromium_primary: plain,
+            chromium_secondary: Vec::new(),
+        },
+        CaseSpec {
+            name: "redirect_chain",
+            start_path: "/r1",
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("NET-FINAL"),
+            chromium_marker: Some("NET-FINAL"),
+            ours_primary: chain.clone(),
+            ours_secondary: Vec::new(),
+            chromium_primary: chain,
+            chromium_secondary: Vec::new(),
+        },
+        CaseSpec {
+            name: "not_found",
+            start_path: "/missing",
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("NET-NOT-FOUND"),
+            chromium_marker: Some("NET-NOT-FOUND"),
+            ours_primary: missing.clone(),
+            ours_secondary: Vec::new(),
+            chromium_primary: missing,
+            chromium_secondary: Vec::new(),
+        },
+        // The fragment is client-side only: it must not
+        // reach the server on either side, while the
+        // query reaches it byte-for-byte.
+        CaseSpec {
+            name: "query_and_fragment",
+            start_path: "/q?a=1&b=two#frag",
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("NET-QUERY"),
+            chromium_marker: Some("NET-QUERY"),
+            ours_primary: query.clone(),
+            ours_secondary: Vec::new(),
+            chromium_primary: query,
+            chromium_secondary: Vec::new(),
+        },
+        // Expected divergence (ADR-0095 custody): our
+        // renderer client drops Set-Cookie and never
+        // echoes it; Chromium's jar echoes it on the
+        // redirect hop. Both ledgers asserted exactly.
+        CaseSpec {
+            name: "cookie_custody",
+            start_path: "/set",
+            restricted: true,
+            expected_divergence: true,
+            ours_error: None,
+            ours_marker: Some("NET-ECHO"),
+            chromium_marker: Some("NET-ECHO"),
+            ours_primary: vec![
+                entry("GET", "/set", 302, false),
+                entry("GET", "/echo", 200, false),
+            ],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/set", 302, false),
+                entry("GET", "/echo", 200, true),
+            ],
+            chromium_secondary: Vec::new(),
+        },
+        // Expected divergence (ADR-0084 gate): our
+        // same-origin gate refuses the cross-origin hop
+        // before any request reaches the second origin;
+        // Chromium follows it. Plain (unrestricted)
+        // client, so the gate — not the corpus origin
+        // guard — is what is measured.
+        CaseSpec {
+            name: "cross_origin_redirect",
+            start_path: "/cross",
+            restricted: false,
+            expected_divergence: true,
+            ours_error: Some("redirect_refused"),
+            ours_marker: None,
+            chromium_marker: Some("NET-LANDING"),
+            ours_primary: vec![entry("GET", "/cross", 302, false)],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![entry("GET", "/cross", 302, false)],
+            chromium_secondary: vec![entry("GET", "/landing", 200, false)],
+        },
+    ]
+}
+
+struct Route {
+    status: u16,
+    location: Option<String>,
+    set_cookie: bool,
+    marker: &'static str,
+}
+
+fn route(case: &str, secondary: bool, target: &str, secondary_port: u16) -> Route {
+    let plain = |status: u16, marker: &'static str| Route {
+        status,
+        location: None,
+        set_cookie: false,
+        marker,
+    };
+    let redirect = |status: u16, location: String| Route {
+        status,
+        location: Some(location),
+        set_cookie: false,
+        marker: "",
+    };
+    if secondary {
+        return match (case, target) {
+            ("cross_origin_redirect", "/landing") => plain(200, "NET-LANDING"),
+            _ => plain(404, "NET-UNEXPECTED-SECONDARY"),
+        };
+    }
+    match (case, target) {
+        ("plain_document", "/plain") => plain(200, "NET-PLAIN"),
+        ("redirect_chain", "/r1") => redirect(302, "/r2".to_string()),
+        ("redirect_chain", "/r2") => redirect(301, "/final".to_string()),
+        ("redirect_chain", "/final") => plain(200, "NET-FINAL"),
+        ("not_found", "/missing") => plain(404, "NET-NOT-FOUND"),
+        ("query_and_fragment", "/q?a=1&b=two") => plain(200, "NET-QUERY"),
+        ("cookie_custody", "/set") => Route {
+            status: 302,
+            location: Some("/echo".to_string()),
+            set_cookie: true,
+            marker: "",
+        },
+        ("cookie_custody", "/echo") => plain(200, "NET-ECHO"),
+        ("cross_origin_redirect", "/cross") => {
+            redirect(302, format!("http://127.0.0.1:{secondary_port}/landing"))
+        }
+        _ => plain(404, "NET-UNEXPECTED"),
+    }
+}
+
+const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+/// Parse a request head into (method, target, cookie
+/// present, authorization present). Header values are
+/// inspected for presence only and never retained.
+fn parse_request_head(head: &str) -> Option<(String, String, bool, bool)> {
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    if method.is_empty() || !target.starts_with('/') {
+        return None;
+    }
+    let mut cookie = false;
+    let mut authorization = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, _value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "cookie" => cookie = true,
+                "authorization" => authorization = true,
+                _ => {}
+            }
+        }
+    }
+    Some((method, target, cookie, authorization))
+}
+
+struct LedgerServer {
+    port: u16,
+    ledger: Arc<Mutex<Vec<LedgerEntry>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LedgerServer {
+    fn start(case: &'static str, secondary: bool, secondary_port: u16) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| format!("network oracle bind failed: {err}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("network oracle nonblocking failed: {err}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| format!("network oracle addr failed: {err}"))?
+            .port();
+        let ledger = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_ledger = Arc::clone(&ledger);
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let conn_ledger = Arc::clone(&thread_ledger);
+                        std::thread::spawn(move || {
+                            handle_connection(stream, case, secondary, secondary_port, conn_ledger);
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            ledger,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(mut self) -> Vec<LedgerEntry> {
+        // Brief settle so a connection thread that already
+        // accepted a request can record it before we read
+        // the ledger; bounded, and the ledger assertion is
+        // exact either way.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.ledger
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    case: &'static str,
+    secondary: bool,
+    secondary_port: u16,
+    ledger: Arc<Mutex<Vec<LedgerEntry>>>,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > MAX_REQUEST_HEAD_BYTES {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let Some((method, target, cookie, authorization)) = parse_request_head(&head) else {
+        // Speculative/preconnect socket with no request:
+        // not a ledger entry, nothing recorded.
+        return;
+    };
+    let routed = route(case, secondary, &target, secondary_port);
+    if let Ok(mut guard) = ledger.lock() {
+        guard.push(LedgerEntry {
+            method,
+            target,
+            status: routed.status,
+            cookie_present: cookie,
+            authorization_present: authorization,
+        });
+    }
+    let reason = match routed.status {
+        200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        404 => "Not Found",
+        _ => "Status",
+    };
+    // `data:,` icon: no favicon request may pollute the
+    // exact ledger on the Chromium side.
+    let body = format!(
+        "<html><head><link rel=\"icon\" href=\"data:,\"><title>net</title></head><body>{}</body></html>",
+        routed.marker
+    );
+    let mut response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n",
+        routed.status,
+        reason,
+        body.len()
+    );
+    if let Some(location) = &routed.location {
+        response.push_str(&format!("Location: {location}\r\n"));
+    }
+    if routed.set_cookie {
+        response.push_str("Set-Cookie: session=synthetic-fixture; Path=/\r\n");
+    }
+    response.push_str("\r\n");
+    response.push_str(&body);
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SideOutcome {
+    primary: Vec<LedgerEntry>,
+    secondary: Vec<LedgerEntry>,
+    marker: Option<String>,
+    error: Option<String>,
+}
+
+/// Exact body-text extraction: the text between the
+/// first `<body>` and its `</body>`, trimmed. No
+/// substring search for the expected marker — the whole
+/// body text must equal it.
+fn extract_body_text(html: &str) -> Option<String> {
+    let start = html.find("<body>")? + "<body>".len();
+    let end = html[start..].find("</body>")? + start;
+    Some(html[start..end].trim().to_string())
+}
+
+/// Exact ledger comparison: same entries, same order.
+/// Any mutated field, extra entry, missing entry, or
+/// reorder is a mismatch.
+pub fn compare_ledgers(ours: &[LedgerEntry], chromium: &[LedgerEntry]) -> Result<(), String> {
+    if ours == chromium {
+        return Ok(());
+    }
+    let first_diff = ours
+        .iter()
+        .zip(chromium.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| ours.len().min(chromium.len()));
+    Err(format!(
+        "ledger mismatch at entry {first_diff}: ours {} entries, chromium {} entries",
+        ours.len(),
+        chromium.len()
+    ))
+}
+
+fn validate_side(
+    case: &str,
+    side: &str,
+    outcome: &SideOutcome,
+    expected_primary: &[LedgerEntry],
+    expected_secondary: &[LedgerEntry],
+    expected_marker: Option<&str>,
+    expected_error: Option<&str>,
+) -> Result<(), String> {
+    compare_ledgers(&outcome.primary, expected_primary)
+        .map_err(|err| format!("{case} {side} primary {err}"))?;
+    compare_ledgers(&outcome.secondary, expected_secondary)
+        .map_err(|err| format!("{case} {side} secondary {err}"))?;
+    if outcome.marker.as_deref() != expected_marker {
+        return Err(format!(
+            "{case} {side} body marker {:?} != expected {:?}",
+            outcome.marker, expected_marker
+        ));
+    }
+    if outcome.error.as_deref() != expected_error {
+        return Err(format!(
+            "{case} {side} error {:?} != expected {:?}",
+            outcome.error, expected_error
+        ));
+    }
+    Ok(())
+}
+
+fn validate_case(
+    spec: &CaseSpec,
+    ours: &SideOutcome,
+    chromium: &SideOutcome,
+) -> Result<(), String> {
+    validate_side(
+        spec.name,
+        "ours",
+        ours,
+        &spec.ours_primary,
+        &spec.ours_secondary,
+        spec.ours_marker,
+        spec.ours_error,
+    )?;
+    validate_side(
+        spec.name,
+        "chromium",
+        chromium,
+        &spec.chromium_primary,
+        &spec.chromium_secondary,
+        spec.chromium_marker,
+        None,
+    )?;
+    if !spec.expected_divergence {
+        compare_ledgers(&ours.primary, &chromium.primary)
+            .map_err(|err| format!("{} primary {err}", spec.name))?;
+        compare_ledgers(&ours.secondary, &chromium.secondary)
+            .map_err(|err| format!("{} secondary {err}", spec.name))?;
+    } else if ours.primary == chromium.primary && ours.secondary == chromium.secondary {
+        // The recorded divergence stopped happening:
+        // that is a failure, not a pass.
+        return Err(format!(
+            "{} expected divergence no longer observed",
+            spec.name
+        ));
+    }
+    Ok(())
+}
+
+fn error_kind(err: &NetError) -> &'static str {
+    match err {
+        NetError::RedirectRefused => "redirect_refused",
+        NetError::OriginNotAllowed => "origin_not_allowed",
+        NetError::UnsupportedScheme(_) => "unsupported_scheme",
+        NetError::DeadlineExceeded => "deadline_exceeded",
+        NetError::FormBodyTooLarge => "form_body_too_large",
+        NetError::InvalidUrl(_) => "invalid_url",
+        NetError::Http(_) => "http",
+    }
+}
+
+fn run_our_side(spec: &CaseSpec) -> Result<SideOutcome, String> {
+    // Secondary first so the primary's cross-origin
+    // Location can name its real port.
+    let secondary = LedgerServer::start(spec.name, true, 0)?;
+    let primary = LedgerServer::start(spec.name, false, secondary.port)?;
+    let origin = format!("http://127.0.0.1:{}", primary.port);
+    let url = format!("{origin}{}", spec.start_path);
+    let client = if spec.restricted {
+        TabNetworkClient::new_restricted("AiBrowser-NetworkOracle/0.1", &origin)
+    } else {
+        TabNetworkClient::new("AiBrowser-NetworkOracle/0.1")
+    }
+    .map_err(|err| format!("{} client build failed: {}", spec.name, error_kind(&err)))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("{} runtime build failed: {err}", spec.name))?;
+    let result = runtime.block_on(client.fetch_document(&url));
+    let (marker, error) = match result {
+        Ok(resp) => (extract_body_text(&resp.body), None),
+        Err(err) => (None, Some(error_kind(&err).to_string())),
+    };
+    Ok(SideOutcome {
+        primary: primary.finish(),
+        secondary: secondary.finish(),
+        marker,
+        error,
+    })
+}
+
+fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String> {
+    let secondary = LedgerServer::start(spec.name, true, 0)?;
+    let primary = LedgerServer::start(spec.name, false, secondary.port)?;
+    let url = format!("http://127.0.0.1:{}{}", primary.port, spec.start_path);
+    let stamp = format!("ai_browser_net_oracle_{}_{}", std::process::id(), spec.name);
+    let profile_dir = std::env::temp_dir().join(format!("{stamp}_profile"));
+    let mut args = crate::oracle::chromium_base_args(1280, 720, &profile_dir);
+    args.push("--virtual-time-budget=10000".to_string());
+    args.push("--dump-dom".to_string());
+    args.push(url);
+    let run = crate::oracle::run_chromium(bin, &args);
+    let _ = std::fs::remove_dir_all(&profile_dir);
+    let (success, stdout, stderr) = run?;
+    let primary_ledger = primary.finish();
+    let secondary_ledger = secondary.finish();
+    if !success {
+        return Err(format!(
+            "{} chromium dump-dom failed: {}",
+            spec.name,
+            stderr.chars().take(400).collect::<String>()
+        ));
+    }
+    let dom = String::from_utf8_lossy(&stdout);
+    Ok(SideOutcome {
+        primary: primary_ledger,
+        secondary: secondary_ledger,
+        marker: extract_body_text(&dom),
+        error: None,
+    })
+}
+
+/// Run every network case against both engines. A case
+/// that errors on either side is a failed scorecard,
+/// never a skipped pass; the caller only invokes this
+/// when a Chromium binary exists (the same fail-closed
+/// SKIPPED/required rule as the fixture oracle).
+pub fn run_network_differential(bin: &Path) -> Vec<NetworkCaseScorecard> {
+    case_specs()
+        .iter()
+        .map(|spec| {
+            let ours = run_our_side(spec);
+            let chromium = run_chromium_side(bin, spec);
+            match (ours, chromium) {
+                (Ok(ours), Ok(chromium)) => {
+                    let verdict = validate_case(spec, &ours, &chromium);
+                    NetworkCaseScorecard {
+                        case: spec.name.to_string(),
+                        expected_divergence: spec.expected_divergence,
+                        ours_primary: ours.primary,
+                        ours_secondary: ours.secondary,
+                        chromium_primary: chromium.primary,
+                        chromium_secondary: chromium.secondary,
+                        verdict: if verdict.is_ok() { "pass" } else { "fail" }.to_string(),
+                        error: verdict.err(),
+                    }
+                }
+                (Err(err), _) | (_, Err(err)) => NetworkCaseScorecard {
+                    case: spec.name.to_string(),
+                    expected_divergence: spec.expected_divergence,
+                    ours_primary: Vec::new(),
+                    ours_secondary: Vec::new(),
+                    chromium_primary: Vec::new(),
+                    chromium_secondary: Vec::new(),
+                    verdict: "error".to_string(),
+                    error: Some(err),
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str) -> CaseSpec {
+        case_specs()
+            .into_iter()
+            .find(|s| s.name == name)
+            .expect("case exists")
+    }
+
+    fn outcome(
+        primary: Vec<LedgerEntry>,
+        secondary: Vec<LedgerEntry>,
+        marker: Option<&str>,
+        error: Option<&str>,
+    ) -> SideOutcome {
+        SideOutcome {
+            primary,
+            secondary,
+            marker: marker.map(str::to_string),
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn ledger_comparison_detects_every_mutation() {
+        let base = vec![
+            entry("GET", "/r1", 302, false),
+            entry("GET", "/final", 200, false),
+        ];
+        assert!(compare_ledgers(&base, &base).is_ok());
+        let mutations: Vec<Vec<LedgerEntry>> = vec![
+            // method, target, status, cookie, authorization
+            vec![entry("POST", "/r1", 302, false), base[1].clone()],
+            vec![entry("GET", "/r1x", 302, false), base[1].clone()],
+            vec![entry("GET", "/r1", 301, false), base[1].clone()],
+            vec![entry("GET", "/r1", 302, true), base[1].clone()],
+            vec![
+                LedgerEntry {
+                    authorization_present: true,
+                    ..base[0].clone()
+                },
+                base[1].clone(),
+            ],
+            // extra, missing, reordered, substring-similar
+            vec![base[0].clone(), base[1].clone(), base[1].clone()],
+            vec![base[0].clone()],
+            vec![base[1].clone(), base[0].clone()],
+            vec![entry("GET", "/r", 302, false), base[1].clone()],
+        ];
+        for mutated in mutations {
+            assert!(
+                compare_ledgers(&base, &mutated).is_err(),
+                "mutation must be detected: {mutated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_head_records_presence_never_values() {
+        let head = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: session=secret-value\r\nAuthorization: Bearer secret-token\r\n\r\n";
+        let (method, target, cookie, authorization) =
+            parse_request_head(head).expect("parses");
+        assert_eq!(method, "GET");
+        assert_eq!(target, "/echo");
+        assert!(cookie);
+        assert!(authorization);
+        assert!(parse_request_head("").is_none());
+        assert!(parse_request_head("GET http://example.test/ HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn body_text_extraction_is_exact() {
+        assert_eq!(
+            extract_body_text("<html><body>NET-PLAIN</body></html>").as_deref(),
+            Some("NET-PLAIN")
+        );
+        assert_eq!(extract_body_text("<html></html>"), None);
+        // Extra body content is a different body, not a
+        // substring pass.
+        assert_ne!(
+            extract_body_text("<body>NET-PLAIN extra</body>").as_deref(),
+            Some("NET-PLAIN")
+        );
+    }
+
+    #[test]
+    fn expected_divergence_must_actually_diverge() {
+        let spec = spec("cookie_custody");
+        let ours = outcome(
+            spec.ours_primary.clone(),
+            Vec::new(),
+            spec.ours_marker,
+            None,
+        );
+        // Chromium behaving like ours (no cookie echo)
+        // must fail: the divergence is the assertion.
+        let chromium_like_ours = ours.clone();
+        assert!(validate_case(&spec, &ours, &chromium_like_ours).is_err());
+        let chromium = outcome(
+            spec.chromium_primary.clone(),
+            Vec::new(),
+            spec.chromium_marker,
+            None,
+        );
+        assert!(validate_case(&spec, &ours, &chromium).is_ok());
+    }
+
+    #[test]
+    fn our_client_ledgers_match_every_case_expectation() {
+        // Loopback integration for our side only; the
+        // Chromium side runs in the CI oracle gate.
+        for spec in case_specs() {
+            let ours = run_our_side(&spec).expect("our side runs");
+            validate_side(
+                spec.name,
+                "ours",
+                &ours,
+                &spec.ours_primary,
+                &spec.ours_secondary,
+                spec.ours_marker,
+                spec.ours_error,
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+}

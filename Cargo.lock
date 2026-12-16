@@ -958,9 +958,11 @@ dependencies = [
  "ipc_proto",
  "layout",
  "libc",
+ "net",
  "png",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
