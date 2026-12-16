@@ -68,6 +68,12 @@ jobs:
       - name: Check formatting (gate)
         run: scripts/fmt_check.sh
 
+      # Headed proof harness logic (ADR-0121, #135/#143):
+      # display-free self-test only. CI is virtual and must
+      # never be claimed as real-display H1/H2 proof.
+      - name: Headed proof harness self-test (gate)
+        run: python3 scripts/headed_proof.py --self-test
+
       - name: Clippy (gate, zero warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

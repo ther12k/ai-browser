@@ -1,4 +1,5 @@
 mod compositor_pass;
+mod headed_proof;
 mod headless;
 mod human_input;
 mod panel_state;
@@ -24,6 +25,7 @@ use ai_bridge::subagent::{
     BrowserSubagent, BrowserSubagentTask, HandoffState, ProfileIsolation, SubagentArtifact,
     SubagentProgressEvent, SubagentTabHandle,
 };
+use headed_proof::{HeadedProofArgs, HeadedProofLogger};
 use ai_bridge::tab_client::GatedTabClient;
 use compositor::shm::ShmFrameStore;
 use compositor::som_overlay::{build_som_instances, SomBoxInstance};
@@ -97,6 +99,9 @@ struct GpuState {
     tab_texture_size: (u32, u32),
     som_instance_buffer: wgpu::Buffer,
     shm: ShmFrameStore,
+    adapter_name: String,
+    adapter_backend: String,
+    adapter_device_type: String,
 }
 
 impl GpuState {
@@ -137,6 +142,7 @@ impl GpuState {
             })
             .await
             .ok_or_else(|| "no suitable wgpu adapter found".to_string())?;
+        let adapter_info = adapter.get_info();
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -264,6 +270,9 @@ impl GpuState {
             tab_texture_size: (1, 1),
             som_instance_buffer,
             shm,
+            adapter_name: adapter_info.name,
+            adapter_backend: format!("{:?}", adapter_info.backend),
+            adapter_device_type: format!("{:?}", adapter_info.device_type),
         })
     }
 
@@ -421,6 +430,8 @@ struct BrowserShellApp {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     shm_dir: PathBuf,
     pending_frame: Option<ShmFrameDescriptor>,
+    proof_logger: Option<HeadedProofLogger>,
+    surface_present_count: u64,
     /// Owner-side credentialed fetch + cookie jar (#141,
     /// ADR-0095/0100). Custody lives here in the shell process;
     /// the renderer never links `owner_net`. Navigation routing
@@ -437,6 +448,7 @@ impl BrowserShellApp {
         exiting: Arc<AtomicBool>,
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
         shm_dir: PathBuf,
+        proof_logger: Option<HeadedProofLogger>,
     ) -> Self {
         Self {
             window: None,
@@ -453,6 +465,8 @@ impl BrowserShellApp {
             shutdown_tx,
             shm_dir,
             pending_frame: None,
+            proof_logger,
+            surface_present_count: 0,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
         }
     }
@@ -526,8 +540,41 @@ impl BrowserShellApp {
             return;
         };
         let context = self.panel_state.human_input_context();
+        let proof_fields = match &msg {
+            ShellToRenderer::HumanPointerClick { x, y, button } => Some(serde_json::json!({
+                "kind": "click",
+                "x": x,
+                "y": y,
+                "button": format!("{button:?}"),
+            })),
+            ShellToRenderer::HumanKeyInput { key, modifiers } => Some(serde_json::json!({
+                "kind": "key",
+                // Never record the typed character itself.
+                "key_class": if key == "Enter" || key == "Backspace" {
+                    key.as_str()
+                } else {
+                    "character"
+                },
+                "modifiers": modifiers,
+            })),
+            ShellToRenderer::HumanScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => Some(serde_json::json!({
+                "kind": "scroll",
+                "x": x,
+                "y": y,
+                "delta_x": delta_x,
+                "delta_y": delta_y,
+            })),
+            _ => None,
+        };
         if self.human_input_tx.try_send((msg, context)).is_err() {
             tracing::warn!("human input channel closed/full; dropping viewport input");
+        } else if let (Some(logger), Some(fields)) = (&self.proof_logger, proof_fields) {
+            logger.event("human_input_forwarded", fields);
         }
     }
 
@@ -685,25 +732,71 @@ impl BrowserShellApp {
                 .chain(std::iter::once(encoder.finish())),
         );
         surface_texture.present();
+        self.surface_present_count += 1;
+        if self.surface_present_count == 1 {
+            if let Some(logger) = &self.proof_logger {
+                logger.event(
+                    "first_surface_presented",
+                    serde_json::json!({
+                        "surface_width": surf_w,
+                        "surface_height": surf_h,
+                        "scale_factor": scale,
+                    }),
+                );
+            }
+        }
     }
 }
 
 impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
+            let title = if self.proof_logger.is_some() {
+                "AI Browser Headed Proof #135 #143"
+            } else {
+                "AI-Native Rust Browser"
+            };
             let attrs = Window::default_attributes()
-                .with_title("AI-Native Rust Browser")
+                .with_title(title)
                 .with_inner_size(winit::dpi::LogicalSize::new(1320.0, 840.0));
             let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
+            if let Some(logger) = &self.proof_logger {
+                let size = win.inner_size();
+                logger.event(
+                    "window_created",
+                    serde_json::json!({
+                        "title": title,
+                        "inner_width": size.width,
+                        "inner_height": size.height,
+                        "scale_factor": win.scale_factor(),
+                    }),
+                );
+            }
             match GpuState::new(&win, &self.egui_ctx, self.shm_dir.clone()) {
                 Ok(gpu) => {
                     tracing::info!("browser_shell wgpu pipeline initialized");
+                    if let Some(logger) = &self.proof_logger {
+                        logger.event(
+                            "gpu_initialized",
+                            serde_json::json!({
+                                "adapter_name": gpu.adapter_name,
+                                "adapter_backend": gpu.adapter_backend,
+                                "adapter_device_type": gpu.adapter_device_type,
+                            }),
+                        );
+                    }
                     self.gpu = Some(gpu);
                 }
                 Err(err) => {
                     tracing::error!(
                         "wgpu init failed ({err}); shell continues without GPU rendering"
                     );
+                    if let Some(logger) = &self.proof_logger {
+                        logger.event(
+                            "gpu_failed",
+                            serde_json::json!({ "error": err }),
+                        );
+                    }
                 }
             }
             self.window = Some(win);
@@ -723,10 +816,30 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
             ShellWakeEvent::DomEpochAdvanced { new_epoch, .. } => {
                 self.panel_state.on_dom_epoch_advanced(new_epoch);
             }
-            ShellWakeEvent::NavigationCommitted { epoch, .. } => {
+            ShellWakeEvent::NavigationCommitted { url, epoch, .. } => {
                 self.panel_state.on_dom_epoch_advanced(epoch);
+                if let Some(logger) = &self.proof_logger {
+                    logger.event(
+                        "navigation_committed",
+                        serde_json::json!({
+                            "url": url,
+                            "dom_epoch": epoch.0,
+                        }),
+                    );
+                }
             }
             ShellWakeEvent::FramePresented { frame, .. } => {
+                if self.pending_frame.is_none() && self.surface_present_count == 0 {
+                    if let Some(logger) = &self.proof_logger {
+                        logger.event(
+                            "renderer_frame_received",
+                            serde_json::json!({
+                                "frame_width": frame.width,
+                                "frame_height": frame.height,
+                            }),
+                        );
+                    }
+                }
                 self.pending_frame = Some(frame);
             }
             ShellWakeEvent::LayoutPaintEpochAdvanced { .. } => {}
@@ -748,6 +861,14 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 // waits (bounded) for the child to exit before returning,
                 // so the child is never orphaned on the normal path.
                 self.exiting.store(true, Ordering::SeqCst);
+                if let Some(logger) = &self.proof_logger {
+                    logger.event(
+                        "close_requested",
+                        serde_json::json!({
+                            "surface_present_count": self.surface_present_count,
+                        }),
+                    );
+                }
                 if let Some(tx) = self.shutdown_tx.take() {
                     let _ = tx.send(());
                 }
@@ -1086,6 +1207,7 @@ async fn run_ipc_bridge(
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     done_tx: std::sync::mpsc::Sender<()>,
     shm_dir: PathBuf,
+    proof: Option<(HeadedProofArgs, HeadedProofLogger)>,
 ) {
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
@@ -1110,9 +1232,10 @@ async fn run_ipc_bridge(
         return;
     }
 
-    let renderer_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("tab_renderer")));
+    let renderer_exe = std::env::current_exe().ok().and_then(|p| {
+        p.parent()
+            .map(|d| d.join(format!("tab_renderer{}", std::env::consts::EXE_SUFFIX)))
+    });
     let renderer_exe = match renderer_exe {
         Some(p) if p.exists() => p,
         Some(p) => {
@@ -1130,14 +1253,20 @@ async fn run_ipc_bridge(
     // Synthetic profile, partial hardening (ADR-0096): GUI browsing is restricted
     // to an operator-declared origin until owner-proxied networking
     // (#141). No declaration, no renderer launch.
-    let operator_origin = match std::env::var("AI_BROWSER_ALLOWED_ORIGIN") {
-        Ok(origin) if !origin.is_empty() => origin,
-        _ => {
-            tracing::error!(
-                "AI_BROWSER_ALLOWED_ORIGIN must declare the operator origin; refusing renderer launch"
-            );
-            let _ = done_tx.send(());
-            return;
+    let operator_origin = if let Some((proof_args, _)) = &proof {
+        // Headed proof is loopback-only and the operator named
+        // the exact fixture URL on the CLI (ADR-0121).
+        proof_args.operator_origin()
+    } else {
+        match std::env::var("AI_BROWSER_ALLOWED_ORIGIN") {
+            Ok(origin) if !origin.is_empty() => origin,
+            _ => {
+                tracing::error!(
+                    "AI_BROWSER_ALLOWED_ORIGIN must declare the operator origin; refusing renderer launch"
+                );
+                let _ = done_tx.send(());
+                return;
+            }
         }
     };
     let mut command = tokio::process::Command::new(&renderer_exe);
@@ -1229,6 +1358,34 @@ async fn run_ipc_bridge(
     );
     let _ = client_slot.set(Arc::clone(&client));
 
+    if let Some((proof_args, proof_logger)) = proof.clone() {
+        let proof_client = Arc::clone(&client);
+        tokio::spawn(async move {
+            proof_logger.event(
+                "navigation_started",
+                serde_json::json!({ "url": proof_args.url }),
+            );
+            let mut session = SessionPolicy::default();
+            session
+                .allowed_origins
+                .insert(proof_args.operator_origin());
+            let mut policy = PolicyEngine::new(session);
+            match proof_client.navigate(&mut policy, &proof_args.url).await {
+                Ok(envelope) => proof_logger.event(
+                    "navigation_snapshot",
+                    serde_json::json!({
+                        "dom_epoch": envelope.epochs().dom.0,
+                        "layout_epoch": envelope.epochs().layout.0,
+                    }),
+                ),
+                Err(err) => proof_logger.event(
+                    "navigation_failed",
+                    serde_json::json!({ "error": err }),
+                ),
+            }
+        });
+    }
+
     // Take Over viewport input (issue #56): forward each
     // message the winit thread approved to the renderer.
     {
@@ -1300,23 +1457,34 @@ async fn run_ipc_bridge(
         subagent_rx,
     ));
 
-    tokio::select! {
+    let renderer_status = tokio::select! {
         status = child.wait() => {
             tracing::info!(?status, "tab_renderer exited");
+            status.ok()
         }
         _ = &mut shutdown_rx => {
             let _ = client.shutdown().await;
             match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
                 Ok(status) => {
                     tracing::info!(?status, "tab_renderer exited after Shutdown");
+                    status.ok()
                 }
                 Err(_) => {
                     tracing::warn!("tab_renderer did not exit after Shutdown; killing");
                     let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    child.wait().await.ok()
                 }
             }
         }
+    };
+    if let Some((_, proof_logger)) = &proof {
+        proof_logger.event(
+            "renderer_exited",
+            serde_json::json!({
+                "success": renderer_status.map(|status| status.success()),
+                "code": renderer_status.and_then(|status| status.code()),
+            }),
+        );
     }
     let _ = done_tx.send(());
 }
@@ -1356,6 +1524,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let proof = match headed_proof::parse_headed_proof_args(&cli_args) {
+        Ok(Some(args)) => {
+            let logger = match HeadedProofLogger::create(&args.evidence_log) {
+                Ok(logger) => logger,
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(2);
+                }
+            };
+            logger.event(
+                "proof_started",
+                serde_json::json!({
+                    "url": args.url,
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                }),
+            );
+            Some((args, logger))
+        }
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+
     let event_loop = EventLoop::<ShellWakeEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
 
@@ -1381,6 +1575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bridge_router = Arc::clone(&router);
         let bridge_exiting = Arc::clone(&exiting);
         let bridge_shm_dir = shm_dir.clone();
+        let bridge_proof = proof.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1396,6 +1591,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown_rx,
                 done_tx,
                 bridge_shm_dir,
+                bridge_proof,
             ));
         });
     }
@@ -1406,10 +1602,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         exiting,
         Some(shutdown_tx),
         shm_dir,
+        proof.as_ref().map(|(_, logger)| logger.clone()),
     );
     event_loop.run_app(&mut app)?;
     // Best-effort bounded wait for the tab_renderer child to exit cleanly
     // before the process ends, so it is never orphaned on the normal path.
-    let _ = done_rx.recv_timeout(Duration::from_secs(3));
+    let bridge_done = done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    if let Some((_, logger)) = &proof {
+        logger.event(
+            "proof_finished",
+            serde_json::json!({ "bridge_done": bridge_done }),
+        );
+    }
     Ok(())
 }
