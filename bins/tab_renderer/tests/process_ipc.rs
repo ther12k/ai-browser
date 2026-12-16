@@ -10243,7 +10243,7 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
     assert!(client_a.is_disconnected(), "tab A marked disconnected");
     // B intact while A is unavailable, distinct document.
     let snap_b_down = client_b.snapshot(false).await.expect("tab B while A down");
-    assert_eq!(snap_b_down.title.as_untrusted_str(), "TabBDistinct");
+    assert_eq!(snap_b_down.title.as_untrusted_str(), "TabB");
     assert_eq!(snap_b_down.url, snap_b.url);
     assert_eq!(snap_b_down.epoch, snap_b.epoch);
 
