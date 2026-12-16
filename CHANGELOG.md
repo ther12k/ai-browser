@@ -7,6 +7,9 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Crash respawn test now asserts disconnect
+  classification, not any snapshot error (Refs #151).
+
 - Epic #156 evidence manifest
   (`docs/epic-156-evidence-manifest.md`): proven
   synthetic/headless vs partial vs blocked, after
