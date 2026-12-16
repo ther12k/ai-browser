@@ -509,10 +509,7 @@ fn handle_connection(
             authorization_present: authorization,
         }),
         Err(_) => {
-            record_capture_error(
-                &capture_error,
-                "network oracle ledger poisoned".to_string(),
-            );
+            record_capture_error(&capture_error, "network oracle ledger poisoned".to_string());
             return;
         }
     }
