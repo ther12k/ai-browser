@@ -1201,8 +1201,7 @@ fn summarize(
     // survivors.
     let mut network_names: Vec<&str> = network_cases.iter().map(|c| c.case.as_str()).collect();
     network_names.sort_unstable();
-    let mut expected_names: Vec<&str> =
-        crate::network_oracle::EXPECTED_NETWORK_CASES.to_vec();
+    let mut expected_names: Vec<&str> = crate::network_oracle::EXPECTED_NETWORK_CASES.to_vec();
     expected_names.sort_unstable();
     let verdict = if oracle == "skipped" {
         "skipped"

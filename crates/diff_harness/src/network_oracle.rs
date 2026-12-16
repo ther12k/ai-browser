@@ -816,8 +816,7 @@ mod tests {
         // dropping it would let an absence assertion pass
         // on an incomplete ledger.
         let server = LedgerServer::start("plain_document", false, 0).expect("server starts");
-        let mut stream =
-            TcpStream::connect(("127.0.0.1", server.port)).expect("client connects");
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).expect("client connects");
         stream
             .write_all(b"GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .expect("client writes");
