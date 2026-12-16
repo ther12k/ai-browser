@@ -53,14 +53,20 @@ adds network.
   zero network cases, and a completed run whose
   network case set is not exactly the pinned six
   (shrunk, duplicated, or failing) cannot pass.
-- Ledger completeness: shutdown drains connections
-  already queued in the listen backlog before joining
-  handlers, so an absence assertion never passes on
-  an incomplete capture; server cleanup is RAII on
-  every failure exit. Each Chromium run uses an
-  exclusively created private profile directory
-  (never a predictable path adopted or deleted), and
-  body-text comparison is exact, untrimmed.
+- Ledger completeness is fail-closed: shutdown drains
+  connections already queued in the listen backlog
+  before joining handlers, and any capture failure —
+  accept error, worker panic, incomplete or
+  unparseable request head, response write failure —
+  invalidates the scorecard instead of returning
+  surviving entries. An empty speculative socket is
+  the only no-entry connection. Server cleanup is
+  RAII on every failure exit. Each Chromium run uses
+  an exclusively created owner-only (0700 on Unix)
+  profile directory — never a predictable path
+  adopted or deleted — and a cleanup failure is
+  surfaced as an error. Body-text comparison is
+  exact, untrimmed.
 - Scorecard: per-case ledgers for both sides and both
   origins, expected-divergence flag, verdict, and
   bounded error; the summary carries case and

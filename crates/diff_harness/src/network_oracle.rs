@@ -288,6 +288,20 @@ struct LedgerServer {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     connections: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    /// First capture failure (accept error, worker
+    /// panic, incomplete/unparseable request). Any
+    /// capture failure invalidates the ledger: finish()
+    /// errors instead of returning surviving entries as
+    /// a normal, possibly passing, capture.
+    capture_error: Arc<Mutex<Option<String>>>,
+}
+
+fn record_capture_error(slot: &Arc<Mutex<Option<String>>>, message: String) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(message);
+        }
+    }
 }
 
 impl LedgerServer {
@@ -304,9 +318,11 @@ impl LedgerServer {
         let ledger = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(Mutex::new(Vec::new()));
+        let capture_error = Arc::new(Mutex::new(None));
         let thread_ledger = Arc::clone(&ledger);
         let thread_stop = Arc::clone(&stop);
         let thread_connections = Arc::clone(&connections);
+        let thread_capture_error = Arc::clone(&capture_error);
         let handle = std::thread::spawn(move || loop {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -317,11 +333,23 @@ impl LedgerServer {
                     // an absence assertion could pass on
                     // an incomplete capture.
                     let conn_ledger = Arc::clone(&thread_ledger);
+                    let conn_capture_error = Arc::clone(&thread_capture_error);
                     let conn = std::thread::spawn(move || {
-                        handle_connection(stream, case, secondary, secondary_port, conn_ledger);
+                        handle_connection(
+                            stream,
+                            case,
+                            secondary,
+                            secondary_port,
+                            conn_ledger,
+                            conn_capture_error,
+                        );
                     });
-                    if let Ok(mut guard) = thread_connections.lock() {
-                        guard.push(conn);
+                    match thread_connections.lock() {
+                        Ok(mut guard) => guard.push(conn),
+                        Err(_) => record_capture_error(
+                            &thread_capture_error,
+                            "network oracle connection registry poisoned".to_string(),
+                        ),
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -330,7 +358,14 @@ impl LedgerServer {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    record_capture_error(
+                        &thread_capture_error,
+                        format!("network oracle accept failed: {err}"),
+                    );
+                    break;
+                }
             }
         });
         Ok(Self {
@@ -339,6 +374,7 @@ impl LedgerServer {
             stop,
             handle: Some(handle),
             connections,
+            capture_error,
         })
     }
 
@@ -357,21 +393,44 @@ impl LedgerServer {
         // connection can arrive after the drain.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-        if let Ok(mut guard) = self.connections.lock() {
-            for conn in guard.drain(..) {
-                let _ = conn.join();
+            if handle.join().is_err() {
+                record_capture_error(
+                    &self.capture_error,
+                    "network oracle accept thread panicked".to_string(),
+                );
             }
+        }
+        match self.connections.lock() {
+            Ok(mut guard) => {
+                for conn in guard.drain(..) {
+                    if conn.join().is_err() {
+                        record_capture_error(
+                            &self.capture_error,
+                            "network oracle connection thread panicked".to_string(),
+                        );
+                    }
+                }
+            }
+            Err(_) => record_capture_error(
+                &self.capture_error,
+                "network oracle connection registry poisoned".to_string(),
+            ),
         }
     }
 
-    fn finish(mut self) -> Vec<LedgerEntry> {
+    fn finish(mut self) -> Result<Vec<LedgerEntry>, String> {
         self.shutdown();
+        if let Ok(guard) = self.capture_error.lock() {
+            if let Some(message) = guard.clone() {
+                return Err(message);
+            }
+        } else {
+            return Err("network oracle capture state poisoned".to_string());
+        }
         self.ledger
             .lock()
             .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map_err(|_| "network oracle ledger poisoned".to_string())
     }
 }
 
@@ -391,11 +450,13 @@ fn handle_connection(
     secondary: bool,
     secondary_port: u16,
     ledger: Arc<Mutex<Vec<LedgerEntry>>>,
+    capture_error: Arc<Mutex<Option<String>>>,
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut read_error: Option<String> = None;
     loop {
         if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > MAX_REQUEST_HEAD_BYTES {
             break;
@@ -403,24 +464,57 @@ fn handle_connection(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                read_error = Some(format!("network oracle request read failed: {err}"));
+                break;
+            }
         }
+    }
+    if buf.is_empty() && read_error.is_none() {
+        // Speculative/preconnect socket that closed with
+        // no request bytes: not a ledger entry.
+        return;
+    }
+    // Anything else must be a complete request head.
+    // A partial or unparseable request invalidates the
+    // capture: credential-absence fields must never be
+    // evaluated on incomplete bytes.
+    if let Some(message) = read_error {
+        record_capture_error(&capture_error, message);
+        return;
+    }
+    if !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        record_capture_error(
+            &capture_error,
+            "network oracle incomplete request head".to_string(),
+        );
+        return;
     }
     let head = String::from_utf8_lossy(&buf);
     let Some((method, target, cookie, authorization)) = parse_request_head(&head) else {
-        // Speculative/preconnect socket with no request:
-        // not a ledger entry, nothing recorded.
+        record_capture_error(
+            &capture_error,
+            "network oracle unparseable request head".to_string(),
+        );
         return;
     };
     let routed = route(case, secondary, &target, secondary_port);
-    if let Ok(mut guard) = ledger.lock() {
-        guard.push(LedgerEntry {
+    match ledger.lock() {
+        Ok(mut guard) => guard.push(LedgerEntry {
             method,
             target,
             status: routed.status,
             cookie_present: cookie,
             authorization_present: authorization,
-        });
+        }),
+        Err(_) => {
+            record_capture_error(
+                &capture_error,
+                "network oracle ledger poisoned".to_string(),
+            );
+            return;
+        }
     }
     let reason = match routed.status {
         200 => "OK",
@@ -449,8 +543,15 @@ fn handle_connection(
     }
     response.push_str("\r\n");
     response.push_str(&body);
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
+    if let Err(err) = stream
+        .write_all(response.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        record_capture_error(
+            &capture_error,
+            format!("network oracle response write failed: {err}"),
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -593,15 +694,32 @@ fn run_our_side(spec: &CaseSpec) -> Result<SideOutcome, String> {
         Err(err) => (None, Some(error_kind(&err).to_string())),
     };
     Ok(SideOutcome {
-        primary: primary.finish(),
-        secondary: secondary.finish(),
+        primary: primary.finish()?,
+        secondary: secondary.finish()?,
         marker,
         error,
     })
 }
 
+/// Create `dir` exclusively, owner-only on Unix.
+/// Returns `Ok(false)` when the path already exists —
+/// a pre-existing directory is never adopted.
+fn create_exclusive_dir(dir: &Path) -> Result<bool, String> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(format!("network oracle profile dir failed: {err}")),
+    }
+}
+
 /// Allocate an exclusively-owned private temp directory:
-/// `create_dir` fails if the path exists, so a stale
+/// creation fails if the path exists, so a stale
 /// directory from an interrupted run (or PID reuse) is
 /// never adopted, and cleanup only ever removes a
 /// directory this run created.
@@ -621,10 +739,8 @@ fn exclusive_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
             nanos,
             seq
         ));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("network oracle profile dir failed: {err}")),
+        if create_exclusive_dir(&dir)? {
+            return Ok(dir);
         }
     }
     Err("network oracle profile dir: no exclusive name available".to_string())
@@ -641,11 +757,16 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
     args.push(url);
     let run = crate::oracle::run_chromium(bin, &args);
     // Clean up only the directory this run created, and
-    // drain both ledgers before propagating any launch
-    // error, so no failure exit leaks a server.
-    let _ = std::fs::remove_dir_all(&profile_dir);
+    // drain both ledgers before propagating any error,
+    // so no failure exit leaks a server. A cleanup
+    // failure is surfaced, never silently left behind.
+    let cleanup = std::fs::remove_dir_all(&profile_dir)
+        .map_err(|err| format!("{} profile cleanup failed: {err}", spec.name));
     let primary_ledger = primary.finish();
     let secondary_ledger = secondary.finish();
+    cleanup?;
+    let primary_ledger = primary_ledger?;
+    let secondary_ledger = secondary_ledger?;
     let (success, stdout, stderr) = run?;
     if !success {
         return Err(format!(
@@ -820,7 +941,7 @@ mod tests {
         stream
             .write_all(b"GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .expect("client writes");
-        let ledger = server.finish();
+        let ledger = server.finish().expect("capture complete");
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[0].method, "GET");
         assert_eq!(ledger[0].target, "/plain");
@@ -833,8 +954,66 @@ mod tests {
         let second = exclusive_temp_dir("plain_document").expect("second dir");
         assert_ne!(first, second);
         assert!(first.is_dir() && second.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         std::fs::remove_dir_all(&first).expect("cleanup first");
         std::fs::remove_dir_all(&second).expect("cleanup second");
+    }
+
+    #[test]
+    fn preexisting_sentinel_dir_is_never_adopted() {
+        let base = exclusive_temp_dir("sentinel_base").expect("base dir");
+        let sentinel = base.join("profile");
+        std::fs::create_dir(&sentinel).expect("sentinel dir");
+        std::fs::write(sentinel.join("keep"), b"keep").expect("sentinel file");
+        let created = create_exclusive_dir(&sentinel).expect("no error");
+        assert!(!created);
+        assert_eq!(
+            std::fs::read(sentinel.join("keep")).expect("sentinel intact"),
+            b"keep"
+        );
+        std::fs::remove_dir_all(&base).expect("cleanup base");
+    }
+
+    #[test]
+    fn partial_request_invalidates_capture_empty_socket_does_not() {
+        use std::io::Write;
+        // Empty speculative socket: closes with no bytes,
+        // capture stays valid and empty.
+        let server = LedgerServer::start("plain_document", false, 0).expect("server starts");
+        let stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connects");
+        drop(stream);
+        assert_eq!(server.finish().expect("empty capture valid").len(), 0);
+        // Partial request head (no terminator, then EOF):
+        // credential fields must not be read off
+        // incomplete bytes; the capture fails closed.
+        let server = LedgerServer::start("plain_document", false, 0).expect("server starts");
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connects");
+        stream
+            .write_all(b"GET /plain HTTP/1.1\r\nCookie: session=x")
+            .expect("writes partial");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half close");
+        assert!(server.finish().is_err());
+    }
+
+    #[test]
+    fn injected_capture_error_invalidates_finish() {
+        let server = LedgerServer::start("plain_document", false, 0).expect("server starts");
+        record_capture_error(
+            &server.capture_error,
+            "network oracle accept failed: injected".to_string(),
+        );
+        assert!(server.finish().is_err());
     }
 
     #[test]
