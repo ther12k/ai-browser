@@ -270,6 +270,7 @@ def validate_run(
         "window_created": "window_created" in names,
         "gpu_initialized": "gpu_initialized" in names,
         "navigation_committed": "navigation_committed" in names,
+        "renderer_frame_received": "renderer_frame_received" in names,
         "first_surface_presented": "first_surface_presented" in names,
         "close_requested": "close_requested" in names,
         "renderer_exited": "renderer_exited" in names,
@@ -279,7 +280,9 @@ def validate_run(
         "screenshot_changed": (
             len({shot.get("sha256") for shot in captured}) > 1 if interactive else True
         ),
-        "click_forwarded": input_kinds.count("click") >= 3 if interactive else True,
+        # Button + input clicks are required; submit may be
+        # either a third click or Enter in the focused input.
+        "click_forwarded": input_kinds.count("click") >= 2 if interactive else True,
         "key_forwarded": input_kinds.count("key") >= 5 if interactive else True,
         "scroll_forwarded": input_kinds.count("scroll") >= 1 if interactive else True,
         "form_submitted": submitted if interactive else True,
@@ -359,6 +362,7 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                         "window_created",
                         "gpu_initialized",
                         "navigation_committed",
+                        "renderer_frame_received",
                         "first_surface_presented",
                     },
                     process,
@@ -457,6 +461,7 @@ def self_test() -> int:
                 "window_created",
                 "gpu_initialized",
                 "navigation_committed",
+                "renderer_frame_received",
                 "first_surface_presented",
                 "close_requested",
                 "renderer_exited",
@@ -535,10 +540,23 @@ def main(argv: list[str]) -> int:
     )
     runs = []
     for index in range(1, args.runs + 1):
-        print(f"Run {index}/{args.runs}: {out_dir / f'run-{index}'}")
-        runs.append(run_once(args, out_dir / f"run-{index}"))
+        run_dir = out_dir / f"run-{index}"
+        print(f"Run {index}/{args.runs}: {run_dir}")
+        try:
+            runs.append(run_once(args, run_dir))
+        except Exception as err:  # keep blocker evidence in the manifest
+            failure = {
+                "verdict": "fail",
+                "error": f"{type(err).__name__}: {err}",
+                "shell_log": str(run_dir / "shell.jsonl"),
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_json(run_dir / "result.json", failure)
+            runs.append(failure)
 
-    all_pass = all(run["verdict"] == "pass" for run in runs)
+    all_pass = len(runs) == args.runs and all(
+        run["verdict"] == "pass" for run in runs
+    )
     if args.non_interactive:
         verdict = "incomplete_non_interactive"
     elif all_pass and args.display_kind == "real":

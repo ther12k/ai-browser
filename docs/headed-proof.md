@@ -65,7 +65,7 @@ terminal checkpoints exactly:
 
 The harness captures `01-initial.png` through
 `05-submitted.png`, records the fixture requests, validates at
-least three forwarded clicks, five forwarded keys, one scroll,
+least two forwarded clicks, five forwarded keys, one scroll,
 the submitted `q=proof` request, changed screenshots, clean
 shell exit, renderer exit, and proof completion.
 
