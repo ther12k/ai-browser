@@ -6,7 +6,7 @@
 # reported as blocked, never claimed.
 # Usage: scripts/reliability_demo.sh [runs 1..100, default 10]
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 if [ "$#" -ge 1 ]; then RUNS="$1"; else RUNS=10; fi
 case "$RUNS" in
   ''|*[!0-9]*|????*) echo "runs must be an integer in 1..=100" >&2; exit 2 ;;
@@ -18,7 +18,7 @@ fi
 mkdir -p target || exit 2
 # No stale evidence: a prior report must never look
 # current if this run fails before writing a fresh one.
-rm -f target/demo-report.json target/demo-report.json.tmp || exit 2
+rm -f target/demo-report.json target/demo-report.json.tmp target/reliability-report.json || exit 2
 
 # Each stage runs exactly once; failures are classified in
 # the report, never retried silently.
@@ -39,7 +39,7 @@ report = {
     "oracle_repeat": classify(int(os.environ["ORACLE_RC"])),
     "two_agent_e2e": classify(int(os.environ["AGENTS_RC"])),
     "headed": "blocked:#135/#143",
-    "artifacts": ["target/reliability-report.json"],
+    "artifacts": ["target/reliability-report.json"] if os.path.exists("target/reliability-report.json") else [],
     "retries": 0,
 }
 report["verdict"] = (
