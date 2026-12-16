@@ -248,6 +248,36 @@ mod tests {
     }
 
     #[test]
+    fn fixture_child_execution_error_is_error_not_mismatch() {
+        let mut completed = outcome("fail");
+        if let OracleOutcome::Completed { summary } = &mut completed {
+            summary.fixtures.push(crate::oracle::FixtureScorecard {
+                fixture: "centered_card".to_string(),
+                viewport_width: 1280,
+                viewport_height: 720,
+                elements: 0,
+                threshold_px: ORACLE_THRESHOLD_PX,
+                max_delta_px: None,
+                mean_per_side_delta_px: None,
+                worst: None,
+                excepted: Vec::new(),
+                semantic_elements: 0,
+                semantic_mismatch_count: 0,
+                semantic_mismatches: Vec::new(),
+                pixel_screenshot_bytes: None,
+                pixel_nonblank: None,
+                font_verified: None,
+                ssim: None,
+                verdict: "error".to_string(),
+                error: Some("launch failed synthetic-pass".to_string()),
+            });
+        }
+        let report = run_reliability(1, || Ok(completed.clone()));
+        assert_eq!(report.records[0].class, RunClass::Error);
+        assert_eq!(report.mismatch_count, 0);
+    }
+
+    #[test]
     fn zero_runs_is_fail_never_silent_pass() {
         let report = run_reliability(0, || Ok(outcome("pass")));
         assert_eq!(report.verdict, "fail");
