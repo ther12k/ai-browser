@@ -1194,14 +1194,21 @@ fn summarize(
     let semantic_mismatch_count = fixtures.iter().map(|f| f.semantic_mismatch_count).sum();
     let network_case_count = network_cases.len();
     let network_mismatch_count = network_cases.iter().filter(|c| c.verdict != "pass").count();
-    // A completed run must have run the network cases:
-    // an empty network list outside the skipped path is
-    // a fail, never a silent network pass.
+    // A completed run must have run exactly the pinned
+    // network case set, once each: an empty, shrunk, or
+    // duplicated network list outside the skipped path
+    // is a fail, never a silent network pass on the
+    // survivors.
+    let mut network_names: Vec<&str> = network_cases.iter().map(|c| c.case.as_str()).collect();
+    network_names.sort_unstable();
+    let mut expected_names: Vec<&str> =
+        crate::network_oracle::EXPECTED_NETWORK_CASES.to_vec();
+    expected_names.sort_unstable();
     let verdict = if oracle == "skipped" {
         "skipped"
     } else if fixtures.iter().all(|f| f.verdict == "pass")
         && !fixtures.is_empty()
-        && network_case_count > 0
+        && network_names == expected_names
         && network_mismatch_count == 0
     {
         "pass"
@@ -2028,6 +2035,41 @@ mod tests {
 
     fn spec() -> OracleFixture {
         fixture("box_sizing")
+    }
+
+    #[test]
+    fn summarize_requires_exact_pinned_network_case_set() {
+        // Whole-case deletion mutation: a completed run
+        // missing one pinned network case must fail, not
+        // pass on the survivors. Duplication fails too;
+        // only the skipped path may carry zero cases.
+        let mut card = error_scorecard(&spec(), 0, String::new());
+        card.verdict = "pass".to_string();
+        let network_card = |name: &str| crate::network_oracle::NetworkCaseScorecard {
+            case: name.to_string(),
+            expected_divergence: false,
+            ours_primary: Vec::new(),
+            ours_secondary: Vec::new(),
+            chromium_primary: Vec::new(),
+            chromium_secondary: Vec::new(),
+            verdict: "pass".to_string(),
+            error: None,
+        };
+        let full: Vec<_> = crate::network_oracle::EXPECTED_NETWORK_CASES
+            .iter()
+            .map(|name| network_card(name))
+            .collect();
+        let ok = summarize("chromium", 1, vec![card.clone()], full.clone());
+        assert_eq!(ok.verdict, "pass");
+        let shrunk = summarize("chromium", 1, vec![card.clone()], full[..5].to_vec());
+        assert_eq!(shrunk.verdict, "fail");
+        let mut duplicated = full.clone();
+        duplicated.push(network_card("plain_document"));
+        let duplicated = summarize("chromium", 1, vec![card.clone()], duplicated);
+        assert_eq!(duplicated.verdict, "fail");
+        let skipped = summarize("skipped", 1, vec![card], Vec::new());
+        assert_eq!(skipped.verdict, "skipped");
+        assert_eq!(skipped.network_case_count, 0);
     }
 
     /// Semantic fields every probe entry must carry

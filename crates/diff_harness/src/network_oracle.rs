@@ -307,23 +307,30 @@ impl LedgerServer {
         let thread_ledger = Arc::clone(&ledger);
         let thread_stop = Arc::clone(&stop);
         let thread_connections = Arc::clone(&connections);
-        let handle = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let conn_ledger = Arc::clone(&thread_ledger);
-                        let conn = std::thread::spawn(move || {
-                            handle_connection(stream, case, secondary, secondary_port, conn_ledger);
-                        });
-                        if let Ok(mut guard) = thread_connections.lock() {
-                            guard.push(conn);
-                        }
+        let handle = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Accept even after stop is set: a
+                    // connection already queued in the
+                    // backlog at shutdown must be drained
+                    // into the ledger, never dropped, or
+                    // an absence assertion could pass on
+                    // an incomplete capture.
+                    let conn_ledger = Arc::clone(&thread_ledger);
+                    let conn = std::thread::spawn(move || {
+                        handle_connection(stream, case, secondary, secondary_port, conn_ledger);
+                    });
+                    if let Ok(mut guard) = thread_connections.lock() {
+                        guard.push(conn);
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
             }
         });
         Ok(Self {
@@ -335,15 +342,19 @@ impl LedgerServer {
         })
     }
 
-    fn finish(mut self) -> Vec<LedgerEntry> {
-        // Deterministic drain, no fixed sleep: stop
-        // accepting, join the accept thread, then join
-        // every connection thread. A connection thread
-        // ends when its client closes (response is
-        // `Connection: close`; a speculative socket ends
-        // when the browser process exits) or at its read
-        // timeout, so the ledger is complete when the
-        // joins return.
+    fn shutdown(&mut self) {
+        // Deterministic drain, no fixed sleep: set stop,
+        // the accept loop drains every already-queued
+        // connection before breaking on WouldBlock, then
+        // join the accept thread and every connection
+        // thread. A connection thread ends when its
+        // client closes (response is `Connection: close`;
+        // a speculative socket ends when the browser
+        // process exits) or at its read timeout, so the
+        // ledger is complete when the joins return.
+        // finish() is called only after the client has
+        // exited or its fetch returned, so no new
+        // connection can arrive after the drain.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -353,10 +364,24 @@ impl LedgerServer {
                 let _ = conn.join();
             }
         }
+    }
+
+    fn finish(mut self) -> Vec<LedgerEntry> {
+        self.shutdown();
         self.ledger
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+}
+
+impl Drop for LedgerServer {
+    fn drop(&mut self) {
+        // RAII cleanup: a setup or launch error after the
+        // listener starts must not leak the accept thread
+        // or socket. Bounded by the connection read
+        // timeout.
+        self.shutdown();
     }
 }
 
@@ -437,13 +462,14 @@ struct SideOutcome {
 }
 
 /// Exact body-text extraction: the text between the
-/// first `<body>` and its `</body>`, trimmed. No
-/// substring search for the expected marker — the whole
-/// body text must equal it.
+/// first `<body>` and its `</body>`, untrimmed — a
+/// whitespace-only mutation around the marker is a
+/// mismatch. No substring search for the expected
+/// marker — the whole body text must equal it.
 fn extract_body_text(html: &str) -> Option<String> {
     let start = html.find("<body>")? + "<body>".len();
     let end = html[start..].find("</body>")? + start;
-    Some(html[start..end].trim().to_string())
+    Some(html[start..end].to_string())
 }
 
 /// Exact ledger comparison: same entries, same order.
@@ -574,21 +600,53 @@ fn run_our_side(spec: &CaseSpec) -> Result<SideOutcome, String> {
     })
 }
 
+/// Allocate an exclusively-owned private temp directory:
+/// `create_dir` fails if the path exists, so a stale
+/// directory from an interrupted run (or PID reuse) is
+/// never adopted, and cleanup only ever removes a
+/// directory this run created.
+fn exclusive_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ai_browser_net_oracle_{}_{}_{}_{}",
+            std::process::id(),
+            tag,
+            nanos,
+            seq
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("network oracle profile dir failed: {err}")),
+        }
+    }
+    Err("network oracle profile dir: no exclusive name available".to_string())
+}
+
 fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String> {
     let secondary = LedgerServer::start(spec.name, true, 0)?;
     let primary = LedgerServer::start(spec.name, false, secondary.port)?;
     let url = format!("http://127.0.0.1:{}{}", primary.port, spec.start_path);
-    let stamp = format!("ai_browser_net_oracle_{}_{}", std::process::id(), spec.name);
-    let profile_dir = std::env::temp_dir().join(format!("{stamp}_profile"));
+    let profile_dir = exclusive_temp_dir(spec.name)?;
     let mut args = crate::oracle::chromium_base_args(1280, 720, &profile_dir);
     args.push("--virtual-time-budget=10000".to_string());
     args.push("--dump-dom".to_string());
     args.push(url);
     let run = crate::oracle::run_chromium(bin, &args);
+    // Clean up only the directory this run created, and
+    // drain both ledgers before propagating any launch
+    // error, so no failure exit leaks a server.
     let _ = std::fs::remove_dir_all(&profile_dir);
-    let (success, stdout, stderr) = run?;
     let primary_ledger = primary.finish();
     let secondary_ledger = secondary.finish();
+    let (success, stdout, stderr) = run?;
     if !success {
         return Err(format!(
             "{} chromium dump-dom failed: {}",
@@ -604,6 +662,19 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
         error: None,
     })
 }
+
+/// Exact pinned case set. A completed oracle run must
+/// carry precisely these cases, once each — deleting or
+/// duplicating a whole case fails the summary, it does
+/// not pass on the survivors.
+pub const EXPECTED_NETWORK_CASES: [&str; 6] = [
+    "plain_document",
+    "redirect_chain",
+    "not_found",
+    "query_and_fragment",
+    "cookie_custody",
+    "cross_origin_redirect",
+];
 
 /// Run every network case against both engines. A case
 /// that errors on either side is a failed scorecard,
@@ -729,6 +800,51 @@ mod tests {
             extract_body_text("<body>NET-PLAIN extra</body>").as_deref(),
             Some("NET-PLAIN")
         );
+        // Whitespace-only mutation is a mismatch too:
+        // extraction is exact, never trimmed.
+        assert_ne!(
+            extract_body_text("<body> NET-PLAIN\n</body>").as_deref(),
+            Some("NET-PLAIN")
+        );
+    }
+
+    #[test]
+    fn queued_connection_at_shutdown_is_drained_into_ledger() {
+        use std::io::Write;
+        // A connection queued in the backlog when finish()
+        // sets stop must still be accepted and recorded;
+        // dropping it would let an absence assertion pass
+        // on an incomplete ledger.
+        let server = LedgerServer::start("plain_document", false, 0).expect("server starts");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", server.port)).expect("client connects");
+        stream
+            .write_all(b"GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("client writes");
+        let ledger = server.finish();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].method, "GET");
+        assert_eq!(ledger[0].target, "/plain");
+        assert_eq!(ledger[0].status, 200);
+    }
+
+    #[test]
+    fn exclusive_temp_dirs_never_collide_or_adopt_existing() {
+        let first = exclusive_temp_dir("plain_document").expect("first dir");
+        let second = exclusive_temp_dir("plain_document").expect("second dir");
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        std::fs::remove_dir_all(&first).expect("cleanup first");
+        std::fs::remove_dir_all(&second).expect("cleanup second");
+    }
+
+    #[test]
+    fn expected_case_set_matches_case_specs_exactly() {
+        let mut names: Vec<&str> = case_specs().iter().map(|s| s.name).collect();
+        names.sort_unstable();
+        let mut expected = EXPECTED_NETWORK_CASES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
     }
 
     #[test]

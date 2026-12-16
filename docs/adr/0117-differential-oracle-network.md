@@ -50,8 +50,17 @@ adds network.
   SKIPPED/required rule as the fixture oracle: no
   Chromium plus required is an error, no Chromium
   locally is an explicit skip whose summary carries
-  zero network cases, and a completed run with zero
-  or failing network cases cannot pass.
+  zero network cases, and a completed run whose
+  network case set is not exactly the pinned six
+  (shrunk, duplicated, or failing) cannot pass.
+- Ledger completeness: shutdown drains connections
+  already queued in the listen backlog before joining
+  handlers, so an absence assertion never passes on
+  an incomplete capture; server cleanup is RAII on
+  every failure exit. Each Chromium run uses an
+  exclusively created private profile directory
+  (never a predictable path adopted or deleted), and
+  body-text comparison is exact, untrimmed.
 - Scorecard: per-case ledgers for both sides and both
   origins, expected-divergence flag, verdict, and
   bounded error; the summary carries case and
