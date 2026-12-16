@@ -112,6 +112,18 @@ jobs:
           export CHROMIUM_BIN
           cargo run --quiet -p diff_harness --bin agent_visual_verify -- --oracle-all
 
+      # Reliability harness (ADR-0119, #155): repeat the
+      # full oracle 3 times in CI (10 for local/demo),
+      # no hidden retry, failures classified, sanitized
+      # report artifact. Any non-pass run fails the step.
+      - name: Reliability repeat oracle (gate)
+        env:
+          AI_BROWSER_REQUIRE_CHROMIUM_ORACLE: "1"
+        run: |
+          CHROMIUM_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          export CHROMIUM_BIN
+          cargo run --quiet -p diff_harness --bin agent_visual_verify -- --reliability-runs 3
+
       # The sanitized offline corpus benchmark (ADR-0074)
       # runs every fixture through the real gated dispatch
       # + policy + renderer path (scripted, no LLM,

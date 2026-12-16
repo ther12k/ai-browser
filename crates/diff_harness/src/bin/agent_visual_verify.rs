@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use diff_harness::oracle::{oracle_required, run_oracle, OracleOutcome};
+use diff_harness::reliability::run_reliability;
 
 fn print_outcome(outcome: &OracleOutcome) {
     match outcome {
@@ -137,6 +138,7 @@ fn main() {
     let mut out: Option<PathBuf> = None;
     let mut compare: Option<PathBuf> = None;
     let mut oracle_all = false;
+    let mut reliability_runs: Option<usize> = None;
     let mut scorecard_out: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -154,6 +156,14 @@ fn main() {
                 scorecard_out = args.get(i).map(PathBuf::from);
             }
             "--oracle-all" => oracle_all = true,
+            "--reliability-runs" => {
+                i += 1;
+                reliability_runs = args.get(i).and_then(|v| v.parse().ok());
+                if reliability_runs.is_none() {
+                    eprintln!("--reliability-runs needs a positive integer");
+                    std::process::exit(2);
+                }
+            }
             other if !other.starts_with("--") => fixture = other.to_string(),
             other => {
                 eprintln!("unknown argument: {other}");
@@ -165,6 +175,45 @@ fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixtures_dir = root.join("tests/golden/fixtures");
     let scorecard_out = scorecard_out.unwrap_or_else(|| root.join("target/oracle-scorecard.json"));
+
+    if let Some(runs) = reliability_runs {
+        // Reliability harness (ADR-0119, #155): repeat the
+        // full oracle exactly `runs` times, no hidden
+        // retry, failures classified, sanitized artifact.
+        let report = run_reliability(runs, || {
+            run_oracle(&fixtures_dir, None, oracle_required())
+        });
+        println!(
+            "reliability_report: {}",
+            serde_json::to_string(&report).expect("report serializes")
+        );
+        let artifact = scorecard_out.with_file_name("reliability-report.json");
+        let written = std::fs::create_dir_all(artifact.parent().unwrap_or(&root))
+            .and_then(|()| {
+                std::fs::write(
+                    &artifact,
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&report).expect("report serializes")
+                    ),
+                )
+            })
+            .is_ok();
+        if written {
+            println!("reliability artifact: {}", artifact.display());
+        }
+        let verdict = if !written {
+            GateVerdict::Fail
+        } else if report.passed() {
+            GateVerdict::Pass
+        } else if report.verdict == "skipped" {
+            GateVerdict::Skipped
+        } else {
+            GateVerdict::Fail
+        };
+        println!("verdict: {}", verdict.label());
+        std::process::exit(verdict.exit_code());
+    }
 
     if oracle_all {
         let verdict = oracle_gate(&fixtures_dir, None, &scorecard_out);
