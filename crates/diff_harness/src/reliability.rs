@@ -226,8 +226,9 @@ mod tests {
     fn child_execution_error_is_error_not_mismatch() {
         let mut completed = outcome("fail");
         if let OracleOutcome::Completed { summary } = &mut completed {
-            summary.network_cases.push(
-                crate::network_oracle::NetworkCaseScorecard {
+            summary
+                .network_cases
+                .push(crate::network_oracle::NetworkCaseScorecard {
                     case: "plain_document".to_string(),
                     expected_divergence: false,
                     ours_primary: Vec::new(),
@@ -236,8 +237,7 @@ mod tests {
                     chromium_secondary: Vec::new(),
                     verdict: "error".to_string(),
                     error: Some("launch failed synthetic-pass".to_string()),
-                },
-            );
+                });
         }
         let report = run_reliability(1, || Ok(completed.clone()));
         assert_eq!(report.records[0].class, RunClass::Error);
