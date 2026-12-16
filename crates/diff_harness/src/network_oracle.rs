@@ -791,6 +791,14 @@ fn error_kind(err: &NetError) -> &'static str {
     }
 }
 
+/// Synthetic fixture credentials must never ride an
+/// error string, even via Chromium stderr echoing the
+/// start URL.
+fn redact_synthetic_credentials(text: &str) -> String {
+    text.replace("synthetic-user", "[redacted]")
+        .replace("synthetic-pass", "[redacted]")
+}
+
 fn start_url(spec: &CaseSpec, port: u16) -> String {
     if spec.userinfo {
         format!(
@@ -903,7 +911,7 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
         return Err(format!(
             "{} chromium dump-dom failed: {}",
             spec.name,
-            stderr.chars().take(400).collect::<String>()
+            redact_synthetic_credentials(&stderr.chars().take(400).collect::<String>())
         ));
     }
     let dom = String::from_utf8_lossy(&stdout);
@@ -1149,6 +1157,15 @@ mod tests {
             "network oracle accept failed: injected".to_string(),
         );
         assert!(server.finish().is_err());
+    }
+
+    #[test]
+    fn synthetic_credentials_are_redacted_from_errors() {
+        let redacted = redact_synthetic_credentials(
+            "failed http://synthetic-user:synthetic-pass@127.0.0.1/plain",
+        );
+        assert!(!redacted.contains("synthetic-user"));
+        assert!(!redacted.contains("synthetic-pass"));
     }
 
     #[test]
