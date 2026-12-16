@@ -1,5 +1,5 @@
-//! Network differential oracle vs Chromium (ADR-0117,
-//! Refs #154).
+//! Network + security differential oracle vs Chromium
+//! (ADR-0117, ADR-0118, Refs #154).
 //!
 //! The geometry/semantic oracle (ADR-0071, ADR-0116)
 //! compares what both engines render from the same
@@ -26,12 +26,23 @@
 //! recorded way, the case fails — the divergence is the
 //! security assertion, not an exception.
 //!
+//! Security cases (ADR-0118) are absolute, not
+//! tolerance-based: initial-URL userinfo refused before
+//! any socket, redirect-hop userinfo refused after the
+//! initial request is recorded (Chromium strips
+//! userinfo and loads without `Authorization` absent a
+//! 401 challenge — pinned divergence), foreign
+//! `Domain` and out-of-`Path` cookies echoed by neither
+//! side, in-`Path` cookie echoed by Chromium only.
+//! Synthetic credentials only; presence recorded,
+//! values never.
+//!
 //! Boundaries: synthetic loopback fixtures only, GET
 //! document navigation only. Subresource loading, form
 //! POST wire behaviour, header parity beyond credential
 //! presence (User-Agent/Accept differ by design), TLS,
-//! and full security differential are not claimed here.
-//! G-REAL HOLD unchanged.
+//! and browser security parity beyond these cases are
+//! not claimed here. G-REAL HOLD unchanged.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -81,6 +92,9 @@ pub struct NetworkCaseScorecard {
 struct CaseSpec {
     name: &'static str,
     start_path: &'static str,
+    /// Start URL carries synthetic userinfo credentials
+    /// (security differential, ADR-0118).
+    userinfo: bool,
     /// Restricted loopback client (origin guard) vs the
     /// plain client whose navigation gate is under test.
     restricted: bool,
@@ -107,6 +121,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "plain_document",
             start_path: "/plain",
+            userinfo: false,
             restricted: true,
             expected_divergence: false,
             ours_error: None,
@@ -120,6 +135,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "redirect_chain",
             start_path: "/r1",
+            userinfo: false,
             restricted: true,
             expected_divergence: false,
             ours_error: None,
@@ -133,6 +149,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "not_found",
             start_path: "/missing",
+            userinfo: false,
             restricted: true,
             expected_divergence: false,
             ours_error: None,
@@ -149,6 +166,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "query_and_fragment",
             start_path: "/q?a=1&b=two#frag",
+            userinfo: false,
             restricted: true,
             expected_divergence: false,
             ours_error: None,
@@ -166,6 +184,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "cookie_custody",
             start_path: "/set",
+            userinfo: false,
             restricted: true,
             expected_divergence: true,
             ours_error: None,
@@ -191,6 +210,7 @@ fn case_specs() -> Vec<CaseSpec> {
         CaseSpec {
             name: "cross_origin_redirect",
             start_path: "/cross",
+            userinfo: false,
             restricted: false,
             expected_divergence: true,
             ours_error: Some("redirect_refused"),
@@ -201,27 +221,136 @@ fn case_specs() -> Vec<CaseSpec> {
             chromium_primary: vec![entry("GET", "/cross", 302, false)],
             chromium_secondary: vec![entry("GET", "/landing", 200, false)],
         },
+        // Security differential (ADR-0118). Expected
+        // divergence: URL userinfo credentials are refused
+        // by our client before any socket opens; Chromium
+        // strips them and loads without Authorization
+        // (no 401 challenge in this fixture).
+        CaseSpec {
+            name: "userinfo_initial_url",
+            start_path: "/plain",
+            userinfo: true,
+            restricted: false,
+            expected_divergence: true,
+            ours_error: Some("origin_not_allowed"),
+            ours_marker: None,
+            chromium_marker: Some("SEC-PLAIN"),
+            ours_primary: Vec::new(),
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![entry("GET", "/plain", 200, false)],
+            chromium_secondary: Vec::new(),
+        },
+        // Expected divergence: a same-origin redirect hop
+        // carrying userinfo is refused by our gate;
+        // Chromium follows with userinfo stripped.
+        CaseSpec {
+            name: "redirect_to_userinfo",
+            start_path: "/to-userinfo",
+            userinfo: false,
+            restricted: false,
+            expected_divergence: true,
+            ours_error: Some("redirect_refused"),
+            ours_marker: None,
+            chromium_marker: Some("SEC-LANDING"),
+            ours_primary: vec![entry("GET", "/to-userinfo", 302, false)],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/to-userinfo", 302, false),
+                entry("GET", "/landing", 200, false),
+            ],
+            chromium_secondary: Vec::new(),
+        },
+        // Absolute agreement: a Set-Cookie for a foreign
+        // Domain is never echoed by either side (Chromium
+        // rejects it; our client has no jar).
+        CaseSpec {
+            name: "cookie_foreign_domain",
+            start_path: "/set-foreign",
+            userinfo: false,
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("SEC-ECHO"),
+            chromium_marker: Some("SEC-ECHO"),
+            ours_primary: vec![
+                entry("GET", "/set-foreign", 302, false),
+                entry("GET", "/echo", 200, false),
+            ],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/set-foreign", 302, false),
+                entry("GET", "/echo", 200, false),
+            ],
+            chromium_secondary: Vec::new(),
+        },
+        // Absolute agreement: a Path-scoped cookie is not
+        // sent outside its path by either side.
+        CaseSpec {
+            name: "cookie_path_scope",
+            start_path: "/set-path",
+            userinfo: false,
+            restricted: true,
+            expected_divergence: false,
+            ours_error: None,
+            ours_marker: Some("SEC-ECHO"),
+            chromium_marker: Some("SEC-ECHO"),
+            ours_primary: vec![
+                entry("GET", "/set-path", 302, false),
+                entry("GET", "/echo", 200, false),
+            ],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/set-path", 302, false),
+                entry("GET", "/echo", 200, false),
+            ],
+            chromium_secondary: Vec::new(),
+        },
+        // Matched in-scope control for cookie_path_scope:
+        // same Path=/other stimulus, redirect inside the
+        // path. Chromium echoes, ours never does — proves
+        // the scoped stimulus is real, not a missing
+        // header trivially passing the agreement case.
+        CaseSpec {
+            name: "cookie_path_in_scope",
+            start_path: "/set-path-in",
+            userinfo: false,
+            restricted: true,
+            expected_divergence: true,
+            ours_error: None,
+            ours_marker: Some("SEC-ECHO"),
+            chromium_marker: Some("SEC-ECHO"),
+            ours_primary: vec![
+                entry("GET", "/set-path-in", 302, false),
+                entry("GET", "/other/echo", 200, false),
+            ],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/set-path-in", 302, false),
+                entry("GET", "/other/echo", 200, true),
+            ],
+            chromium_secondary: Vec::new(),
+        },
     ]
 }
 
 struct Route {
     status: u16,
     location: Option<String>,
-    set_cookie: bool,
+    set_cookie: Option<&'static str>,
     marker: &'static str,
 }
 
-fn route(case: &str, secondary: bool, target: &str, secondary_port: u16) -> Route {
+fn route(case: &str, secondary: bool, target: &str, secondary_port: u16, own_port: u16) -> Route {
     let plain = |status: u16, marker: &'static str| Route {
         status,
         location: None,
-        set_cookie: false,
+        set_cookie: None,
         marker,
     };
     let redirect = |status: u16, location: String| Route {
         status,
         location: Some(location),
-        set_cookie: false,
+        set_cookie: None,
         marker: "",
     };
     if secondary {
@@ -240,13 +369,40 @@ fn route(case: &str, secondary: bool, target: &str, secondary_port: u16) -> Rout
         ("cookie_custody", "/set") => Route {
             status: 302,
             location: Some("/echo".to_string()),
-            set_cookie: true,
+            set_cookie: Some("session=synthetic-fixture; Path=/"),
             marker: "",
         },
         ("cookie_custody", "/echo") => plain(200, "NET-ECHO"),
         ("cross_origin_redirect", "/cross") => {
             redirect(302, format!("http://127.0.0.1:{secondary_port}/landing"))
         }
+        ("userinfo_initial_url", "/plain") => plain(200, "SEC-PLAIN"),
+        ("redirect_to_userinfo", "/to-userinfo") => redirect(
+            302,
+            format!("http://synthetic-user:synthetic-pass@127.0.0.1:{own_port}/landing"),
+        ),
+        ("redirect_to_userinfo", "/landing") => plain(200, "SEC-LANDING"),
+        ("cookie_foreign_domain", "/set-foreign") => Route {
+            status: 302,
+            location: Some("/echo".to_string()),
+            set_cookie: Some("session=synthetic-fixture; Domain=example.com; Path=/"),
+            marker: "",
+        },
+        ("cookie_foreign_domain", "/echo") => plain(200, "SEC-ECHO"),
+        ("cookie_path_scope", "/set-path") => Route {
+            status: 302,
+            location: Some("/echo".to_string()),
+            set_cookie: Some("session=synthetic-fixture; Path=/other"),
+            marker: "",
+        },
+        ("cookie_path_scope", "/echo") => plain(200, "SEC-ECHO"),
+        ("cookie_path_in_scope", "/set-path-in") => Route {
+            status: 302,
+            location: Some("/other/echo".to_string()),
+            set_cookie: Some("session=synthetic-fixture; Path=/other"),
+            marker: "",
+        },
+        ("cookie_path_in_scope", "/other/echo") => plain(200, "SEC-ECHO"),
         _ => plain(404, "NET-UNEXPECTED"),
     }
 }
@@ -340,6 +496,7 @@ impl LedgerServer {
                             case,
                             secondary,
                             secondary_port,
+                            port,
                             conn_ledger,
                             conn_capture_error,
                         );
@@ -449,6 +606,7 @@ fn handle_connection(
     case: &'static str,
     secondary: bool,
     secondary_port: u16,
+    own_port: u16,
     ledger: Arc<Mutex<Vec<LedgerEntry>>>,
     capture_error: Arc<Mutex<Option<String>>>,
 ) {
@@ -499,7 +657,7 @@ fn handle_connection(
         );
         return;
     };
-    let routed = route(case, secondary, &target, secondary_port);
+    let routed = route(case, secondary, &target, secondary_port, own_port);
     match ledger.lock() {
         Ok(mut guard) => guard.push(LedgerEntry {
             method,
@@ -535,8 +693,8 @@ fn handle_connection(
     if let Some(location) = &routed.location {
         response.push_str(&format!("Location: {location}\r\n"));
     }
-    if routed.set_cookie {
-        response.push_str("Set-Cookie: session=synthetic-fixture; Path=/\r\n");
+    if let Some(cookie) = routed.set_cookie {
+        response.push_str(&format!("Set-Cookie: {cookie}\r\n"));
     }
     response.push_str("\r\n");
     response.push_str(&body);
@@ -668,13 +826,32 @@ fn error_kind(err: &NetError) -> &'static str {
     }
 }
 
+/// Synthetic fixture credentials must never ride an
+/// error string, even via Chromium stderr echoing the
+/// start URL.
+fn redact_synthetic_credentials(text: &str) -> String {
+    text.replace("synthetic-user", "[redacted]")
+        .replace("synthetic-pass", "[redacted]")
+}
+
+fn start_url(spec: &CaseSpec, port: u16) -> String {
+    if spec.userinfo {
+        format!(
+            "http://synthetic-user:synthetic-pass@127.0.0.1:{port}{}",
+            spec.start_path
+        )
+    } else {
+        format!("http://127.0.0.1:{port}{}", spec.start_path)
+    }
+}
+
 fn run_our_side(spec: &CaseSpec) -> Result<SideOutcome, String> {
     // Secondary first so the primary's cross-origin
     // Location can name its real port.
     let secondary = LedgerServer::start(spec.name, true, 0)?;
     let primary = LedgerServer::start(spec.name, false, secondary.port)?;
     let origin = format!("http://127.0.0.1:{}", primary.port);
-    let url = format!("{origin}{}", spec.start_path);
+    let url = start_url(spec, primary.port);
     let client = if spec.restricted {
         TabNetworkClient::new_restricted("AiBrowser-NetworkOracle/0.1", &origin)
     } else {
@@ -746,7 +923,7 @@ fn exclusive_temp_dir(tag: &str) -> Result<std::path::PathBuf, String> {
 fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String> {
     let secondary = LedgerServer::start(spec.name, true, 0)?;
     let primary = LedgerServer::start(spec.name, false, secondary.port)?;
-    let url = format!("http://127.0.0.1:{}{}", primary.port, spec.start_path);
+    let url = start_url(spec, primary.port);
     let profile_dir = exclusive_temp_dir(spec.name)?;
     let mut args = crate::oracle::chromium_base_args(1280, 720, &profile_dir);
     args.push("--virtual-time-budget=10000".to_string());
@@ -769,7 +946,10 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
         return Err(format!(
             "{} chromium dump-dom failed: {}",
             spec.name,
-            stderr.chars().take(400).collect::<String>()
+            redact_synthetic_credentials(&stderr)
+                .chars()
+                .take(400)
+                .collect::<String>()
         ));
     }
     let dom = String::from_utf8_lossy(&stdout);
@@ -785,13 +965,18 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
 /// carry precisely these cases, once each — deleting or
 /// duplicating a whole case fails the summary, it does
 /// not pass on the survivors.
-pub const EXPECTED_NETWORK_CASES: [&str; 6] = [
+pub const EXPECTED_NETWORK_CASES: [&str; 11] = [
     "plain_document",
     "redirect_chain",
     "not_found",
     "query_and_fragment",
     "cookie_custody",
     "cross_origin_redirect",
+    "userinfo_initial_url",
+    "redirect_to_userinfo",
+    "cookie_foreign_domain",
+    "cookie_path_scope",
+    "cookie_path_in_scope",
 ];
 
 /// Run every network case against both engines. A case
@@ -1011,6 +1196,38 @@ mod tests {
             "network oracle accept failed: injected".to_string(),
         );
         assert!(server.finish().is_err());
+    }
+
+    #[test]
+    fn synthetic_credentials_are_redacted_from_errors() {
+        let redacted = redact_synthetic_credentials(
+            "failed http://synthetic-user:synthetic-pass@127.0.0.1/plain",
+        );
+        assert!(!redacted.contains("synthetic-user"));
+        assert!(!redacted.contains("synthetic-pass"));
+    }
+
+    #[test]
+    fn cookie_case_stimuli_are_exactly_as_claimed() {
+        // Omitting or altering the scoped Set-Cookie
+        // stimulus must fail here, not trivially pass the
+        // no-echo agreement cases.
+        assert_eq!(
+            route("cookie_foreign_domain", false, "/set-foreign", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Domain=example.com; Path=/")
+        );
+        assert_eq!(
+            route("cookie_path_scope", false, "/set-path", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/other")
+        );
+        assert_eq!(
+            route("cookie_path_in_scope", false, "/set-path-in", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/other")
+        );
+        assert_eq!(
+            route("cookie_custody", false, "/set", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/")
+        );
     }
 
     #[test]

@@ -312,6 +312,14 @@ impl TabNetworkClient {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(NetError::UnsupportedScheme(parsed.scheme().to_string()));
         }
+        // Userinfo credentials never reach the wire from
+        // the renderer client (ADR-0095 custody, ADR-0118):
+        // refuse before any socket opens, on every client,
+        // not only restricted ones. The URL is not carried
+        // in the error.
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(NetError::OriginNotAllowed);
+        }
         // Offline-corpus guard on the parsed URL, before
         // any socket opens: percent/entity/JS-constructed
         // spellings all normalize to the same origin here.
@@ -465,6 +473,20 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn plain_client_refuses_userinfo_before_any_socket() {
+        // ADR-0118: URL credentials must never become an
+        // Authorization header from the renderer client,
+        // even unrestricted. Port 9 discard: refusal must
+        // happen before connecting, so no server is needed.
+        let client = TabNetworkClient::new("test").expect("client");
+        let err = client
+            .fetch_document("http://synthetic-user:synthetic-pass@127.0.0.1:9/plain")
+            .await
+            .expect_err("userinfo refused");
+        assert!(matches!(err, NetError::OriginNotAllowed));
+    }
 
     #[tokio::test]
     async fn in_flight_tracking_covers_delayed_response_body() {

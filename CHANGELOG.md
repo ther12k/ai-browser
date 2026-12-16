@@ -7,6 +7,21 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Differential oracle C3 security, absolute
+  (ADR-0118, Closes #154): five security cases join
+  the pinned oracle case set (now exactly eleven).
+  Synthetic URL userinfo credentials are refused by
+  our client before any socket opens, on the initial
+  URL (new fix in `TabNetworkClient`, every client)
+  and on redirect hops, while Chromium strips userinfo
+  and loads without `Authorization` — both pinned as exact expected
+  divergences. Foreign-`Domain` and out-of-`Path`
+  cookies are echoed by neither side. Credential
+  presence only, never values. With visual
+  (ADR-0071), semantic (ADR-0116), and network
+  (ADR-0117), the #154 differential DoD is complete;
+  thresholds unchanged, G-REAL HOLD.
+
 - Differential oracle C3 network ledger
   (ADR-0117, Refs #154): every completed Chromium
   oracle run now also navigates synthetic loopback
