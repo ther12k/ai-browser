@@ -10277,7 +10277,6 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
     let _ = child_a.wait().await;
     slow_server.abort();
     page_server.abort();
-    page_b_server.abort();
     let _ = std::fs::remove_dir_all(shm_a);
     let _ = std::fs::remove_dir_all(shm_b);
 }
