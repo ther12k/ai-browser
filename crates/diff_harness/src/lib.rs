@@ -31,6 +31,7 @@ use layout::semantic_extractor::{ExtractOptions, SemanticExtractor};
 use layout::taint_filter::TaintFilterConfig;
 use serde::{Deserialize, Serialize};
 
+pub mod network_oracle;
 pub mod oracle;
 
 pub const GEOMETRY_TOLERANCE_PX: f32 = 4.0;
