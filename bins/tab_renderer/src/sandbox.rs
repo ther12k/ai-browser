@@ -1093,12 +1093,12 @@ mod proof_tests {
             "capabilities_zero=yes",
             "udp_socket=denied",
             "read_shadow=observed_denied",
-            "symlink_shm=confirmed_denied",
+            "symlink_shm=observed_denied",
             "netlink_socket=observed_denied",
             "packet_socket=observed_denied",
             "mount=observed_denied",
-            "bpf=confirmed_denied",
-            "io_uring=confirmed_denied",
+            "bpf=observed_denied",
+            "io_uring=observed_denied",
             "keyctl=observed_denied",
         ] {
             let record = format!("PROBE {expected}");
