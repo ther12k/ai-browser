@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Renderer crash recovery proof (Refs #151): Tier3
+  kill tab A renderer, disconnected+fail-fast, fresh
+  renderer same tab id recovers navigation, tab B
+  document/epoch intact. Headed screenshots still
+  owed; #151 stays open, G-REAL HOLD.
+
 - Sandbox negative proof extended (Refs #136):
   symlink-in-shm, bpf, io_uring, `/etc/shadow`,
   AF_NETLINK/AF_PACKET, mount, keyctl all
