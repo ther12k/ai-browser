@@ -1,0 +1,119 @@
+# Headed proof runbook — #135 H1 + #143 H2
+
+This prepares and runs the real-display proof for the headed
+`browser_shell`. It does not by itself prove H1/H2: proof exists
+only after the interactive sequence below passes on a real
+display, twice, and the screenshots are visually reviewed.
+
+## What is proven by each part
+
+- `browser_shell --headed-proof` proves the native window was
+  created, wgpu initialized, the loopback fixture navigated,
+  a renderer frame was received, the surface presented, human
+  input was forwarded, and shutdown completed. Its JSONL log
+  deliberately does not contain typed characters or screenshots.
+- `scripts/headed_proof.py` serves the synthetic fixture,
+  captures full-screen OS-level screenshots from outside the
+  shell process, guides real operator input, repeats the run,
+  validates shell/server/screenshot evidence, and writes
+  `manifest.json` with hashes.
+- A virtual display is preparation evidence only. The harness
+  records `--display-kind` as an operator declaration and
+  returns `virtual_pass_not_real_proof` for virtual runs.
+
+## Prerequisites
+
+- A real display for H1/H2. Close or hide private windows:
+  screenshots are full-screen.
+- Rust toolchain and Python 3.
+- Linux screenshot tool, one of `grim`, `scrot`, ImageMagick
+  `import`, or `gnome-screenshot`. Windows uses built-in
+  PowerShell + System.Drawing.
+- No real account or external site is used. The fixture is
+  served from `127.0.0.1` on an ephemeral port.
+
+## Build
+
+From the repository root:
+
+```sh
+cargo build --locked -p browser_shell -p tab_renderer
+```
+
+## Run on a real display
+
+Linux or Windows:
+
+```sh
+python3 scripts/headed_proof.py --display-kind real --runs 2
+```
+
+Windows may use `py` instead of `python3`:
+
+```powershell
+py scripts\headed_proof.py --display-kind real --runs 2
+```
+
+For each run, keep the headed window visible and follow the
+terminal checkpoints exactly:
+
+1. Click **Click proof button** once.
+2. Click the **Type proof** input and type exactly `proof`.
+3. Scroll inside the bordered scroll box.
+4. Click **Submit proof** and wait for **Submitted proof**.
+5. Close the headed proof window.
+
+The harness captures `01-initial.png` through
+`05-submitted.png`, records the fixture requests, validates at
+least three forwarded clicks, five forwarded keys, one scroll,
+the submitted `q=proof` request, changed screenshots, clean
+shell exit, renderer exit, and proof completion.
+
+## Virtual-display preparation run
+
+```sh
+python3 scripts/headed_proof.py --display-kind virtual --runs 2
+```
+
+This exercises the same path where a virtual display exists,
+but the verdict remains `virtual_pass_not_real_proof`. Do not
+close #135 or #143 from a virtual run.
+
+## Evidence to return
+
+Return the complete output directory printed by the harness,
+normally `target/headed-proof/<timestamp>/`, containing:
+
+- `manifest.json`
+- per-run `result.json`
+- per-run `shell.jsonl`
+- per-run `fixture.html`
+- per-run screenshots `01-initial.png` … `05-submitted.png`
+- shell stdout/stderr logs
+
+Reviewers must visually confirm the screenshots show the
+headed window and the expected state changes. Hashes in the
+manifest bind the reviewed files to the run.
+
+## PASS / FAIL
+
+PASS for H1/H2 requires all of:
+
+- `--display-kind real`
+- interactive run, not `--non-interactive`
+- two runs, both `verdict: pass`
+- manifest `verdict: pass`
+- screenshots visually reviewed
+- no `gpu_failed` or `navigation_failed` shell event
+
+Anything else is FAIL or preparation evidence. In particular,
+CI, headless PNG capture, a virtual display, and a
+non-interactive launch do not close #135 or #143.
+
+## Self-test
+
+The display-free harness logic is checked in CI:
+
+```sh
+python3 scripts/headed_proof.py --self-test
+```
