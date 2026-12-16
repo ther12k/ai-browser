@@ -102,7 +102,7 @@ PASS for H1/H2 requires all of:
 - `--display-kind real`
 - interactive run, not `--non-interactive`
 - two runs, both `verdict: pass`
-- manifest `verdict: pass`
+- manifest `verdict: pass_pending_visual_review`
 - screenshots visually reviewed
 - no `gpu_failed` or `navigation_failed` shell event
 

@@ -266,6 +266,14 @@ def validate_run(
         and request.get("query") == {"q": ["proof"]}
         for request in requests
     )
+    renderer_exited = next(
+        (event for event in events if event.get("event") == "renderer_exited"),
+        {},
+    )
+    proof_finished = next(
+        (event for event in events if event.get("event") == "proof_finished"),
+        {},
+    )
     checks = {
         "window_created": "window_created" in names,
         "gpu_initialized": "gpu_initialized" in names,
@@ -273,8 +281,9 @@ def validate_run(
         "renderer_frame_received": "renderer_frame_received" in names,
         "first_surface_presented": "first_surface_presented" in names,
         "close_requested": "close_requested" in names,
-        "renderer_exited": "renderer_exited" in names,
-        "proof_finished": "proof_finished" in names,
+        "renderer_exited_clean": renderer_exited.get("success") is True,
+        "proof_finished_bridge_done": proof_finished.get("bridge_done") is True,
+        "no_failure_events": not {"gpu_failed", "navigation_failed"} & set(names),
         "shell_exit_zero": exit_code == 0,
         "screenshots_captured": len(captured) >= (5 if interactive else 1),
         "screenshot_changed": (
@@ -294,6 +303,26 @@ def validate_run(
         },
         "verdict": "pass" if all(checks.values()) else "fail",
     }
+
+
+def aggregate_verdict(
+    runs: list[dict[str, object]],
+    runs_requested: int,
+    display_kind: str,
+    interactive: bool,
+) -> str:
+    if not interactive:
+        return "incomplete_non_interactive"
+    all_pass = len(runs) == runs_requested and all(
+        run.get("verdict") == "pass" for run in runs
+    )
+    if not all_pass:
+        return "fail"
+    if display_kind == "virtual":
+        return "virtual_pass_not_real_proof"
+    if runs_requested < 2:
+        return "incomplete_single_run"
+    return "pass_pending_visual_review"
 
 
 def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
@@ -464,9 +493,11 @@ def self_test() -> int:
                 "renderer_frame_received",
                 "first_surface_presented",
                 "close_requested",
-                "renderer_exited",
-                "proof_finished",
             )
+        ]
+        events += [
+            {"event": "renderer_exited", "success": True, "code": 0},
+            {"event": "proof_finished", "bridge_done": True},
         ]
         events += [{"event": "human_input_forwarded", "kind": "click"}] * 3
         events += [{"event": "human_input_forwarded", "kind": "key"}] * 5
@@ -479,6 +510,48 @@ def self_test() -> int:
             interactive=True,
         )
         assert result["verdict"] == "pass", result
+
+        dirty_events = [
+            {**event, "success": False}
+            if event.get("event") == "renderer_exited"
+            else event
+            for event in events
+        ]
+        dirty = validate_run(
+            dirty_events,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert dirty["verdict"] == "fail", dirty
+        assert dirty["checks"]["renderer_exited_clean"] is False
+
+        failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
+        failed = validate_run(
+            failed_events,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert failed["verdict"] == "fail", failed
+
+    one_pass = [{"verdict": "pass"}]
+    two_pass = [{"verdict": "pass"}, {"verdict": "pass"}]
+    assert aggregate_verdict(one_pass, 1, "real", True) == "incomplete_single_run"
+    assert (
+        aggregate_verdict(two_pass, 2, "real", True)
+        == "pass_pending_visual_review"
+    )
+    assert (
+        aggregate_verdict(two_pass, 2, "virtual", True)
+        == "virtual_pass_not_real_proof"
+    )
+    assert (
+        aggregate_verdict(two_pass, 2, "real", False)
+        == "incomplete_non_interactive"
+    )
     print("headed_proof self-test: pass")
     return 0
 
@@ -554,17 +627,12 @@ def main(argv: list[str]) -> int:
             write_json(run_dir / "result.json", failure)
             runs.append(failure)
 
-    all_pass = len(runs) == args.runs and all(
-        run["verdict"] == "pass" for run in runs
+    verdict = aggregate_verdict(
+        runs,
+        args.runs,
+        args.display_kind,
+        interactive=not args.non_interactive,
     )
-    if args.non_interactive:
-        verdict = "incomplete_non_interactive"
-    elif all_pass and args.display_kind == "real":
-        verdict = "pass"
-    elif all_pass:
-        verdict = "virtual_pass_not_real_proof"
-    else:
-        verdict = "fail"
     manifest = {
         "harness": "headed_proof",
         "issues": [135, 143],
@@ -583,7 +651,11 @@ def main(argv: list[str]) -> int:
     write_json(out_dir / "manifest.json", manifest)
     print(f"manifest: {out_dir / 'manifest.json'}")
     print(f"verdict: {verdict}")
-    return 0 if verdict in ("pass", "virtual_pass_not_real_proof") else 1
+    return (
+        0
+        if verdict in ("pass_pending_visual_review", "virtual_pass_not_real_proof")
+        else 1
+    )
 
 
 if __name__ == "__main__":
