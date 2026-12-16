@@ -22,6 +22,17 @@ move to a release section when merged via PR.
   (ADR-0117), the #154 differential DoD is complete;
   thresholds unchanged, G-REAL HOLD.
 
+- Reliability harness core (ADR-0119, Refs #155):
+  `agent_visual_verify --reliability-runs N` repeats
+  the full Chromium oracle exactly N times with no
+  hidden retry or early exit, records every run
+  classified pass/mismatch/skipped/error, flags mixed
+  outcomes flaky (fail), and writes a sanitized
+  `target/reliability-report.json` (counts/classes/
+  metrics only). CI gate runs 3 repeats; 10 for
+  local/demo. Headed/two-agent demo composition stays
+  open on #155 (#135/#143).
+
 - Differential oracle C3 network ledger
   (ADR-0117, Refs #154): every completed Chromium
   oracle run now also navigates synthetic loopback
