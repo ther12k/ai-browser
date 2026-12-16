@@ -228,7 +228,21 @@ def capture_screenshot(tool: str, output: Path) -> dict[str, object]:
     command = screenshot_command(tool, output)
     if command is None:
         return {"path": str(output), "status": "unavailable", "tool": tool}
-    completed = subprocess.run(command, check=False, capture_output=True, text=True)
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "path": str(output),
+            "status": "failed",
+            "tool": command[0],
+            "error": "screenshot_timeout_15s",
+        }
     if completed.returncode != 0:
         return {
             "path": str(output),
@@ -335,6 +349,8 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
     )
     if completed.returncode == 0:
         git_sha = completed.stdout.strip()
+    suffix = ".exe" if platform.system() == "Windows" else ""
+    renderer_bin = shell_bin.parent / f"tab_renderer{suffix}"
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -347,6 +363,10 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
         "git_sha": git_sha,
         "shell_bin": str(shell_bin),
         "shell_sha256": sha256_file(shell_bin) if shell_bin.exists() else None,
+        "renderer_bin": str(renderer_bin),
+        "renderer_sha256": (
+            sha256_file(renderer_bin) if renderer_bin.exists() else None
+        ),
         "screenshot_tool_requested": screenshot_tool,
         "screenshot_tools_available": {
             tool: bool(shutil.which(tool))
