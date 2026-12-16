@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Renderer manual respawn proof (Refs #151): Tier3
+  kill tab A renderer, disconnected+fail-fast, fresh
+  renderer same tab id + explicit re-navigation loads
+  page again, tab B distinct document/epoch intact.
+  Owner-side automatic recovery not proven; headed
+  screenshots still owed; #151 open, G-REAL HOLD.
+
 - Sandbox negative proof extended (Refs #136):
   symlink-in-shm, bpf, io_uring, `/etc/shadow`,
   AF_NETLINK/AF_PACKET, mount, keyctl all
