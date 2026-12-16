@@ -7,14 +7,18 @@
 # Usage: scripts/reliability_demo.sh [runs 1..100, default 10]
 set -uo pipefail
 cd "$(dirname "$0")/.."
-RUNS="${1:-10}"
+if [ "$#" -ge 1 ]; then RUNS="$1"; else RUNS=10; fi
 case "$RUNS" in
-  ''|*[!0-9]*) echo "runs must be an integer in 1..=100" >&2; exit 2 ;;
+  ''|*[!0-9]*|????*) echo "runs must be an integer in 1..=100" >&2; exit 2 ;;
 esac
+# At most 3 digits here, so arithmetic cannot overflow.
 if [ "$RUNS" -lt 1 ] || [ "$RUNS" -gt 100 ]; then
   echo "runs must be an integer in 1..=100" >&2; exit 2
 fi
-mkdir -p target
+mkdir -p target || exit 2
+# No stale evidence: a prior report must never look
+# current if this run fails before writing a fresh one.
+rm -f target/demo-report.json target/demo-report.json.tmp || exit 2
 
 # Each stage runs exactly once; failures are classified in
 # the report, never retried silently.
@@ -46,11 +50,18 @@ report["verdict"] = (
     and "fail" not in (report["oracle_repeat"], report["two_agent_e2e"])
     else "fail"
 )
-with open("target/demo-report.json", "w") as f:
+with open("target/demo-report.json.tmp", "w") as f:
     json.dump(report, f, indent=2)
     f.write("\n")
+os.replace("target/demo-report.json.tmp", "target/demo-report.json")
 print("demo_report:", json.dumps(report))
 PY
+REPORT_RC=$?
+if [ "$REPORT_RC" -ne 0 ]; then
+  echo "demo report generation failed" >&2
+  rm -f target/demo-report.json.tmp
+  exit 2
+fi
 echo "demo artifact: target/demo-report.json"
 if [ "$ORACLE_RC" -ne 0 ]; then exit "$ORACLE_RC"; fi
 exit "$AGENTS_RC"
