@@ -72,6 +72,15 @@ fn classify(result: &Result<OracleOutcome, String>, run: usize) -> RunRecord {
                 OracleOutcome::Completed { .. } => {
                     if summary.passed() {
                         RunClass::Pass
+                    } else if summary.fixtures.iter().any(|f| f.verdict == "error")
+                        || summary.network_cases.iter().any(|c| c.verdict == "error")
+                    {
+                        // Child execution failure (launch/io)
+                        // wrapped in a Completed summary is
+                        // infrastructure Error, not an
+                        // assertion Mismatch. Raw error text
+                        // is never exported.
+                        RunClass::Error
                     } else {
                         RunClass::Mismatch
                     }
@@ -106,7 +115,7 @@ pub fn run_reliability<F>(runs: usize, mut run_fn: F) -> ReliabilityReport
 where
     F: FnMut() -> Result<OracleOutcome, String>,
 {
-    let mut records = Vec::with_capacity(runs);
+    let mut records = Vec::with_capacity(runs.min(1024));
     for run in 1..=runs {
         records.push(classify(&run_fn(), run));
     }
@@ -211,6 +220,31 @@ mod tests {
         let skipped = run_reliability(2, || Ok(outcome("skipped")));
         assert_eq!(skipped.verdict, "skipped");
         assert!(!skipped.passed());
+    }
+
+    #[test]
+    fn child_execution_error_is_error_not_mismatch() {
+        let mut completed = outcome("fail");
+        if let OracleOutcome::Completed { summary } = &mut completed {
+            summary.network_cases.push(
+                crate::network_oracle::NetworkCaseScorecard {
+                    case: "plain_document".to_string(),
+                    expected_divergence: false,
+                    ours_primary: Vec::new(),
+                    ours_secondary: Vec::new(),
+                    chromium_primary: Vec::new(),
+                    chromium_secondary: Vec::new(),
+                    verdict: "error".to_string(),
+                    error: Some("launch failed synthetic-pass".to_string()),
+                },
+            );
+        }
+        let report = run_reliability(1, || Ok(completed.clone()));
+        assert_eq!(report.records[0].class, RunClass::Error);
+        assert_eq!(report.error_count, 1);
+        assert_eq!(report.mismatch_count, 0);
+        let json = serde_json::to_string(&report).expect("serializes");
+        assert!(!json.contains("synthetic-pass"));
     }
 
     #[test]

@@ -160,9 +160,12 @@ fn main() {
             "--oracle-all" => oracle_all = true,
             "--reliability-runs" => {
                 i += 1;
-                reliability_runs = args.get(i).and_then(|v| v.parse().ok());
+                reliability_runs = args
+                    .get(i)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (1..=100).contains(n));
                 if reliability_runs.is_none() {
-                    eprintln!("--reliability-runs needs a positive integer");
+                    eprintln!("--reliability-runs needs an integer in 1..=100");
                     std::process::exit(2);
                 }
             }
