@@ -6,6 +6,8 @@
 //!        [--compare png] [--scorecard-out json]
 //!        agent_visual_verify --oracle-all
 //!        [--scorecard-out json]
+//!        agent_visual_verify --reliability-runs N
+//!        (repeat oracle, classified, no retry; ADR-0119)
 //! `--compare` additionally diffs the rendered frame
 //! against another PNG file and prints the metadata-only
 //! visual-diff report (PR5); it does not change the gate
