@@ -8,8 +8,8 @@ move to a release section when merged via PR.
 ### Added
 
 - Differential oracle C3 security, absolute
-  (ADR-0118, Closes #154): four security cases join
-  the pinned oracle case set (now exactly ten).
+  (ADR-0118, Closes #154): five security cases join
+  the pinned oracle case set (now exactly eleven).
   Synthetic URL userinfo credentials are refused by
   our client before any socket opens, on the initial
   URL (new fix in `TabNetworkClient`, every client)

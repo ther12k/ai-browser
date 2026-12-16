@@ -15,8 +15,8 @@ no allowlist, exact per-side ledgers.
 
 ## Decision
 
-- Four security cases join the pinned network-oracle
-  case set (now exactly ten; a shrunk or duplicated set
+- Five security cases join the pinned network-oracle
+  case set (now exactly eleven; a shrunk or duplicated set
   fails the summary, ADR-0117):
   - `userinfo_initial_url` (expected divergence):
     synthetic URL userinfo credentials are refused by
@@ -38,6 +38,13 @@ no allowlist, exact per-side ledgers.
   - `cookie_path_scope` (absolute agreement): a
     `Path`-scoped cookie is not sent outside its path
     by either side.
+  - `cookie_path_in_scope` (matched control): the same
+    `Path=/other` stimulus redirected inside its path
+    is echoed by Chromium and never by our client,
+    proving the scoped stimulus is real. Route-level
+    tests also assert the exact scoped `Set-Cookie`
+    stimulus for every cookie case, so omitting the
+    header cannot trivially pass.
 - Credential material is synthetic and presence-only:
   ledgers record `Cookie`/`Authorization` presence,
   never values; the synthetic password appears in no

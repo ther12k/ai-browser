@@ -27,11 +27,14 @@
 //! security assertion, not an exception.
 //!
 //! Security cases (ADR-0118) are absolute, not
-//! tolerance-based: userinfo credentials refused before
-//! any socket (initial URL and redirect hop; Chromium
-//! sends Authorization — pinned divergence), foreign
+//! tolerance-based: initial-URL userinfo refused before
+//! any socket, redirect-hop userinfo refused after the
+//! initial request is recorded (Chromium strips
+//! userinfo and loads without `Authorization` absent a
+//! 401 challenge — pinned divergence), foreign
 //! `Domain` and out-of-`Path` cookies echoed by neither
-//! side. Synthetic credentials only; presence recorded,
+//! side, in-`Path` cookie echoed by Chromium only.
+//! Synthetic credentials only; presence recorded,
 //! values never.
 //!
 //! Boundaries: synthetic loopback fixtures only, GET
@@ -302,6 +305,31 @@ fn case_specs() -> Vec<CaseSpec> {
             ],
             chromium_secondary: Vec::new(),
         },
+        // Matched in-scope control for cookie_path_scope:
+        // same Path=/other stimulus, redirect inside the
+        // path. Chromium echoes, ours never does — proves
+        // the scoped stimulus is real, not a missing
+        // header trivially passing the agreement case.
+        CaseSpec {
+            name: "cookie_path_in_scope",
+            start_path: "/set-path-in",
+            userinfo: false,
+            restricted: true,
+            expected_divergence: true,
+            ours_error: None,
+            ours_marker: Some("SEC-ECHO"),
+            chromium_marker: Some("SEC-ECHO"),
+            ours_primary: vec![
+                entry("GET", "/set-path-in", 302, false),
+                entry("GET", "/other/echo", 200, false),
+            ],
+            ours_secondary: Vec::new(),
+            chromium_primary: vec![
+                entry("GET", "/set-path-in", 302, false),
+                entry("GET", "/other/echo", 200, true),
+            ],
+            chromium_secondary: Vec::new(),
+        },
     ]
 }
 
@@ -368,6 +396,13 @@ fn route(case: &str, secondary: bool, target: &str, secondary_port: u16, own_por
             marker: "",
         },
         ("cookie_path_scope", "/echo") => plain(200, "SEC-ECHO"),
+        ("cookie_path_in_scope", "/set-path-in") => Route {
+            status: 302,
+            location: Some("/other/echo".to_string()),
+            set_cookie: Some("session=synthetic-fixture; Path=/other"),
+            marker: "",
+        },
+        ("cookie_path_in_scope", "/other/echo") => plain(200, "SEC-ECHO"),
         _ => plain(404, "NET-UNEXPECTED"),
     }
 }
@@ -911,7 +946,10 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
         return Err(format!(
             "{} chromium dump-dom failed: {}",
             spec.name,
-            redact_synthetic_credentials(&stderr.chars().take(400).collect::<String>())
+            redact_synthetic_credentials(&stderr)
+                .chars()
+                .take(400)
+                .collect::<String>()
         ));
     }
     let dom = String::from_utf8_lossy(&stdout);
@@ -927,7 +965,7 @@ fn run_chromium_side(bin: &Path, spec: &CaseSpec) -> Result<SideOutcome, String>
 /// carry precisely these cases, once each — deleting or
 /// duplicating a whole case fails the summary, it does
 /// not pass on the survivors.
-pub const EXPECTED_NETWORK_CASES: [&str; 10] = [
+pub const EXPECTED_NETWORK_CASES: [&str; 11] = [
     "plain_document",
     "redirect_chain",
     "not_found",
@@ -938,6 +976,7 @@ pub const EXPECTED_NETWORK_CASES: [&str; 10] = [
     "redirect_to_userinfo",
     "cookie_foreign_domain",
     "cookie_path_scope",
+    "cookie_path_in_scope",
 ];
 
 /// Run every network case against both engines. A case
@@ -1166,6 +1205,29 @@ mod tests {
         );
         assert!(!redacted.contains("synthetic-user"));
         assert!(!redacted.contains("synthetic-pass"));
+    }
+
+    #[test]
+    fn cookie_case_stimuli_are_exactly_as_claimed() {
+        // Omitting or altering the scoped Set-Cookie
+        // stimulus must fail here, not trivially pass the
+        // no-echo agreement cases.
+        assert_eq!(
+            route("cookie_foreign_domain", false, "/set-foreign", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Domain=example.com; Path=/")
+        );
+        assert_eq!(
+            route("cookie_path_scope", false, "/set-path", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/other")
+        );
+        assert_eq!(
+            route("cookie_path_in_scope", false, "/set-path-in", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/other")
+        );
+        assert_eq!(
+            route("cookie_custody", false, "/set", 0, 0).set_cookie,
+            Some("session=synthetic-fixture; Path=/")
+        );
     }
 
     #[test]
