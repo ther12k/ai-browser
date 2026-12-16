@@ -287,6 +287,7 @@ struct LedgerServer {
     ledger: Arc<Mutex<Vec<LedgerEntry>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    connections: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl LedgerServer {
@@ -302,16 +303,21 @@ impl LedgerServer {
             .port();
         let ledger = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(Mutex::new(Vec::new()));
         let thread_ledger = Arc::clone(&ledger);
         let thread_stop = Arc::clone(&stop);
+        let thread_connections = Arc::clone(&connections);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let conn_ledger = Arc::clone(&thread_ledger);
-                        std::thread::spawn(move || {
+                        let conn = std::thread::spawn(move || {
                             handle_connection(stream, case, secondary, secondary_port, conn_ledger);
                         });
+                        if let Ok(mut guard) = thread_connections.lock() {
+                            guard.push(conn);
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -325,18 +331,27 @@ impl LedgerServer {
             ledger,
             stop,
             handle: Some(handle),
+            connections,
         })
     }
 
     fn finish(mut self) -> Vec<LedgerEntry> {
-        // Brief settle so a connection thread that already
-        // accepted a request can record it before we read
-        // the ledger; bounded, and the ledger assertion is
-        // exact either way.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Deterministic drain, no fixed sleep: stop
+        // accepting, join the accept thread, then join
+        // every connection thread. A connection thread
+        // ends when its client closes (response is
+        // `Connection: close`; a speculative socket ends
+        // when the browser process exits) or at its read
+        // timeout, so the ledger is complete when the
+        // joins return.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.connections.lock() {
+            for conn in guard.drain(..) {
+                let _ = conn.join();
+            }
         }
         self.ledger
             .lock()
