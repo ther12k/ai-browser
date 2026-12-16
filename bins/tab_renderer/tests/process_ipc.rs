@@ -10333,7 +10333,11 @@ async fn renderer_crash_respawn_recovers_tab_other_tab_intact() {
     let crashed = tokio::time::timeout(Duration::from_secs(5), client_a.snapshot(false))
         .await
         .expect("crashed snapshot must not hang");
-    assert!(crashed.is_err(), "crashed tab snapshot must fail");
+    let crashed_err = crashed.expect_err("crashed tab snapshot must fail");
+    assert!(
+        crashed_err.contains("disconnected") || crashed_err.contains("closed"),
+        "crashed snapshot must fail as disconnect, got: {crashed_err}"
+    );
     assert!(client_a.is_disconnected(), "tab A marked disconnected");
     // B intact while A is unavailable, distinct document.
     let snap_b_down = client_b.snapshot(false).await.expect("tab B while A down");
