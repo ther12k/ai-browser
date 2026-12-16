@@ -7,6 +7,25 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Differential oracle C3 network ledger
+  (ADR-0117, Refs #154): every completed Chromium
+  oracle run now also navigates synthetic loopback
+  cases (plain document, redirect chain, 404,
+  query-plus-fragment) with our network client and
+  Chromium against a recording server, and compares
+  the exact request ledgers (method, target, status,
+  credential-header presence only, never values) and
+  final body text. Cookie custody (our client never
+  echoes `Set-Cookie`; Chromium does) and
+  cross-origin redirect (our gate refuses before the
+  second origin is contacted; Chromium follows) are
+  pinned as exact expected divergences that fail if
+  they stop diverging. GET document navigation only;
+  subresources, form POST wire behaviour, and full
+  security differential are not claimed and #154
+  stays open. Geometry threshold, empty allowlist,
+  and fail-closed SKIPPED behavior are unchanged.
+
 - Differential oracle C3 semantic projection
   (ADR-0116, Refs #154): the Chromium oracle probe
   now also compares, per `data-oracle` element and
