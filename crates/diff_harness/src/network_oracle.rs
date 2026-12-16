@@ -72,16 +72,6 @@ fn entry(method: &str, target: &str, status: u16, cookie: bool) -> LedgerEntry {
     }
 }
 
-fn entry_auth(method: &str, target: &str, status: u16) -> LedgerEntry {
-    LedgerEntry {
-        method: method.to_string(),
-        target: target.to_string(),
-        status,
-        cookie_present: false,
-        authorization_present: true,
-    }
-}
-
 /// Per-case network scorecard. Ledgers are fixture-
 /// authored synthetic paths only, safe to print.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -231,7 +221,8 @@ fn case_specs() -> Vec<CaseSpec> {
         // Security differential (ADR-0118). Expected
         // divergence: URL userinfo credentials are refused
         // by our client before any socket opens; Chromium
-        // turns them into an Authorization header.
+        // strips them and loads without Authorization
+        // (no 401 challenge in this fixture).
         CaseSpec {
             name: "userinfo_initial_url",
             start_path: "/plain",
@@ -243,12 +234,12 @@ fn case_specs() -> Vec<CaseSpec> {
             chromium_marker: Some("SEC-PLAIN"),
             ours_primary: Vec::new(),
             ours_secondary: Vec::new(),
-            chromium_primary: vec![entry_auth("GET", "/plain", 200)],
+            chromium_primary: vec![entry("GET", "/plain", 200, false)],
             chromium_secondary: Vec::new(),
         },
         // Expected divergence: a same-origin redirect hop
         // carrying userinfo is refused by our gate;
-        // Chromium follows and sends Authorization.
+        // Chromium follows with userinfo stripped.
         CaseSpec {
             name: "redirect_to_userinfo",
             start_path: "/to-userinfo",
@@ -262,7 +253,7 @@ fn case_specs() -> Vec<CaseSpec> {
             ours_secondary: Vec::new(),
             chromium_primary: vec![
                 entry("GET", "/to-userinfo", 302, false),
-                entry_auth("GET", "/landing", 200),
+                entry("GET", "/landing", 200, false),
             ],
             chromium_secondary: Vec::new(),
         },

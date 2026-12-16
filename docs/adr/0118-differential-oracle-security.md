@@ -21,8 +21,9 @@ no allowlist, exact per-side ledgers.
   - `userinfo_initial_url` (expected divergence):
     synthetic URL userinfo credentials are refused by
     our client before any socket opens — ledger empty,
-    error `origin_not_allowed` — while Chromium turns
-    them into an `Authorization` header. This required
+    error `origin_not_allowed` — while Chromium strips
+    them and loads without `Authorization` (no 401
+    challenge in this fixture). This required
     a real fix: `TabNetworkClient` now refuses userinfo
     on the initial URL for every client, not only
     restricted ones (custody ADR-0095). The URL never
@@ -30,7 +31,7 @@ no allowlist, exact per-side ledgers.
   - `redirect_to_userinfo` (expected divergence): a
     same-origin redirect hop carrying userinfo is
     refused by our navigation gate (ADR-0084); Chromium
-    follows and sends `Authorization`.
+    follows with userinfo stripped, no `Authorization`.
   - `cookie_foreign_domain` (absolute agreement): a
     `Set-Cookie` for a foreign `Domain` is echoed by
     neither side.

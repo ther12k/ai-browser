@@ -13,8 +13,8 @@ move to a release section when merged via PR.
   Synthetic URL userinfo credentials are refused by
   our client before any socket opens, on the initial
   URL (new fix in `TabNetworkClient`, every client)
-  and on redirect hops, while Chromium sends
-  `Authorization` — both pinned as exact expected
+  and on redirect hops, while Chromium strips userinfo
+  and loads without `Authorization` — both pinned as exact expected
   divergences. Foreign-`Domain` and out-of-`Path`
   cookies are echoed by neither side. Credential
   presence only, never values. With visual
