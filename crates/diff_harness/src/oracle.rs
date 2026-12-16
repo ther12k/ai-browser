@@ -1193,10 +1193,7 @@ fn summarize(
     let excepted_count = fixtures.iter().map(|f| f.excepted.len()).sum();
     let semantic_mismatch_count = fixtures.iter().map(|f| f.semantic_mismatch_count).sum();
     let network_case_count = network_cases.len();
-    let network_mismatch_count = network_cases
-        .iter()
-        .filter(|c| c.verdict != "pass")
-        .count();
+    let network_mismatch_count = network_cases.iter().filter(|c| c.verdict != "pass").count();
     // A completed run must have run the network cases:
     // an empty network list outside the skipped path is
     // a fail, never a silent network pass.
@@ -1492,10 +1489,7 @@ fn spawn_capped_reader<R: std::io::Read + Send + 'static>(
 /// exit *and* pipe drainage/join, output caps enforced
 /// during the read, and process-group cleanup of
 /// descendants on every failure path (fail-closed).
-pub(crate) fn run_chromium(
-    bin: &Path,
-    args: &[String],
-) -> Result<(bool, Vec<u8>, String), String> {
+pub(crate) fn run_chromium(bin: &Path, args: &[String]) -> Result<(bool, Vec<u8>, String), String> {
     run_chromium_with_limits(
         bin,
         args,

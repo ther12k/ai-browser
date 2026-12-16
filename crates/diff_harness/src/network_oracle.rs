@@ -707,8 +707,7 @@ mod tests {
     #[test]
     fn request_head_records_presence_never_values() {
         let head = "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: session=secret-value\r\nAuthorization: Bearer secret-token\r\n\r\n";
-        let (method, target, cookie, authorization) =
-            parse_request_head(head).expect("parses");
+        let (method, target, cookie, authorization) = parse_request_head(head).expect("parses");
         assert_eq!(method, "GET");
         assert_eq!(target, "/echo");
         assert!(cookie);
