@@ -8,10 +8,12 @@ move to a release section when merged via PR.
 ### Added
 
 - Sandbox negative proof extended (Refs #136):
-  probe child also denied `/etc/shadow` read, symlink
-  creation in shm, AF_NETLINK/AF_PACKET sockets,
-  mount, bpf, io_uring, keyctl. Endpoint-scoped
-  egress still unproven; #136 stays open, G-REAL HOLD.
+  symlink-in-shm and invalid-arg bpf/io_uring
+  confirmed-denied (attributable to Landlock/seccomp);
+  `/etc/shadow`, AF_NETLINK/AF_PACKET, mount, keyctl
+  observed-denied only (host may deny non-root).
+  Endpoint-scoped egress still unproven; #136 stays
+  open, G-REAL HOLD.
 
 - Demo harness composition (ADR-0120, Refs #155):
   `scripts/reliability_demo.sh [runs]` one command —

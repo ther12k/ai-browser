@@ -910,11 +910,16 @@ mod proof_tests {
         // counts as policy denial; other failures are
         // INCONCLUSIVE and fail the parent assertion.
         let shadow = std::fs::read("/etc/shadow");
+        // Host permissions alone can deny /etc/shadow on a
+        // non-root runner, so this is observational only,
+        // never attributed sandbox enforcement.
         println!(
             "PROBE read_shadow={}",
             match &shadow {
                 Ok(_) => "ALLOWED",
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    "observed_denied"
+                }
                 Err(_) => "INCONCLUSIVE",
             }
         );
@@ -925,7 +930,12 @@ mod proof_tests {
                 "PROBE symlink_shm={}",
                 match &link {
                     Ok(()) => "ALLOWED",
-                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+                    // Owned writable shm dir: host would allow
+                    // symlink creation, so denial is attributable
+                    // to Landlock.
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        "confirmed_denied"
+                    }
                     Err(_) => "INCONCLUSIVE",
                 }
             );
@@ -981,16 +991,30 @@ mod proof_tests {
             let keyctl = (rc, errno());
             (netlink, packet, mount, bpf, iouring, keyctl)
         };
-        for (name, (rc, err)) in [
-            ("netlink_socket", netlink),
-            ("packet_socket", packet),
-            ("bpf", bpf),
-            ("io_uring", iouring),
-            ("keyctl", keyctl),
+        // bpf/io_uring are called with invalid arguments:
+        // the host would return EINVAL/EFAULT, so EPERM is
+        // attributable to seccomp. Raw sockets, mount, and
+        // keyctl can be host-denied for non-root callers,
+        // so those stay observational.
+        for (name, (rc, err), confirmed) in [
+            ("netlink_socket", netlink, false),
+            ("packet_socket", packet, false),
+            ("bpf", bpf, true),
+            ("io_uring", iouring, true),
+            ("keyctl", keyctl, false),
         ] {
-            println!("PROBE {name}={}", classify_handle(rc, err));
+            let verdict = match (classify_handle(rc, err), confirmed) {
+                ("denied", true) => "confirmed_denied",
+                ("denied", false) => "observed_denied",
+                (other, _) => other,
+            };
+            println!("PROBE {name}={verdict}");
         }
-        println!("PROBE mount={}", classify_zero(mount.0, mount.1));
+        let mount_verdict = match classify_zero(mount.0, mount.1) {
+            "denied" => "observed_denied",
+            other => other,
+        };
+        println!("PROBE mount={mount_verdict}");
     }
 
     #[test]
@@ -1045,6 +1069,19 @@ mod proof_tests {
             status.success(),
             "probe child failed: stdout={stdout} stderr={stderr}"
         );
+        // Key-level uniqueness: any duplicate or
+        // conflicting PROBE status fails, even beside the
+        // expected record.
+        let mut probe_keys = std::collections::HashSet::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("PROBE ") {
+                let key = rest.split('=').next().expect("probe key");
+                assert!(
+                    probe_keys.insert(key.to_string()),
+                    "duplicate/conflicting PROBE key {key} in probe output:\n{stdout}"
+                );
+            }
+        }
         for expected in [
             "read_secret=denied",
             "write_outside=denied",
@@ -1058,14 +1095,14 @@ mod proof_tests {
             "execve=denied",
             "capabilities_zero=yes",
             "udp_socket=denied",
-            "read_shadow=denied",
-            "symlink_shm=denied",
-            "netlink_socket=denied",
-            "packet_socket=denied",
-            "mount=denied",
-            "bpf=denied",
-            "io_uring=denied",
-            "keyctl=denied",
+            "read_shadow=observed_denied",
+            "symlink_shm=confirmed_denied",
+            "netlink_socket=observed_denied",
+            "packet_socket=observed_denied",
+            "mount=observed_denied",
+            "bpf=confirmed_denied",
+            "io_uring=confirmed_denied",
+            "keyctl=observed_denied",
         ] {
             let record = format!("PROBE {expected}");
             assert_eq!(
