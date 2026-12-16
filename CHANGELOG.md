@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Demo harness composition (ADR-0120, Refs #155):
+  `scripts/reliability_demo.sh [runs]` one command —
+  oracle repeat (default 10, classified, no retry) +
+  two-agent synthetic E2E, sanitized
+  `target/demo-report.json`, headed reported blocked
+  #135/#143, never claimed.
+
 - Differential oracle C3 security, absolute
   (ADR-0118, Closes #154): five security cases join
   the pinned oracle case set (now exactly eleven).
