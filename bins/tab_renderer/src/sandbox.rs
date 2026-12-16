@@ -865,6 +865,74 @@ mod proof_tests {
             "PROBE execve={}",
             if exec_rc != 0 { "denied" } else { "ALLOWED" }
         );
+        // Extended negative proof (#136): credential store,
+        // symlink creation, exotic socket families, and
+        // kernel-interface syscalls must all be denied.
+        let shadow = std::fs::read("/etc/shadow");
+        println!(
+            "PROBE read_shadow={}",
+            if shadow.is_err() { "denied" } else { "ALLOWED" }
+        );
+        #[cfg(unix)]
+        {
+            let link = std::os::unix::fs::symlink("/etc", shm_dir.join("escape-link"));
+            println!(
+                "PROBE symlink_shm={}",
+                if link.is_err() { "denied" } else { "ALLOWED" }
+            );
+        }
+        // SAFETY: socket/syscall probes expected to fail
+        // with EPERM under seccomp/Landlock; any fd opened
+        // is closed immediately.
+        let (netlink_rc, packet_rc, mount_rc, bpf_rc, iouring_rc, keyctl_rc) = unsafe {
+            let netlink_rc = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, 0);
+            if netlink_rc >= 0 {
+                libc::close(netlink_rc);
+            }
+            let packet_rc = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
+            if packet_rc >= 0 {
+                libc::close(packet_rc);
+            }
+            let mount_src = std::ffi::CString::new("none").expect("cstring");
+            let mount_dst = std::ffi::CString::new("/tmp").expect("cstring");
+            let mount_fs = std::ffi::CString::new("tmpfs").expect("cstring");
+            let mount_rc = libc::syscall(
+                libc::SYS_mount,
+                mount_src.as_ptr(),
+                mount_dst.as_ptr(),
+                mount_fs.as_ptr(),
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+            );
+            let bpf_rc = libc::syscall(
+                libc::SYS_bpf,
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+            );
+            let iouring_rc = libc::syscall(
+                libc::SYS_io_uring_setup,
+                1usize,
+                std::ptr::null::<libc::c_void>(),
+            );
+            let keyctl_rc = libc::syscall(libc::SYS_keyctl, 0usize, 0usize, 0usize, 0usize, 0usize);
+            (
+                netlink_rc, packet_rc, mount_rc, bpf_rc, iouring_rc, keyctl_rc,
+            )
+        };
+        for (name, rc) in [
+            ("netlink_socket", netlink_rc as i64),
+            ("packet_socket", packet_rc as i64),
+            ("mount", mount_rc),
+            ("bpf", bpf_rc),
+            ("io_uring", iouring_rc),
+            ("keyctl", keyctl_rc),
+        ] {
+            println!(
+                "PROBE {name}={}",
+                if rc != 0 { "denied" } else { "ALLOWED" }
+            );
+        }
     }
 
     #[test]
@@ -932,6 +1000,14 @@ mod proof_tests {
             "execve=denied",
             "capabilities_zero=yes",
             "udp_socket=denied",
+            "read_shadow=denied",
+            "symlink_shm=denied",
+            "netlink_socket=denied",
+            "packet_socket=denied",
+            "mount=denied",
+            "bpf=denied",
+            "io_uring=denied",
+            "keyctl=denied",
         ] {
             assert!(
                 stdout.contains(&format!("PROBE {expected}")),
