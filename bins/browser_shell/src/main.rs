@@ -25,12 +25,12 @@ use ai_bridge::subagent::{
     BrowserSubagent, BrowserSubagentTask, HandoffState, ProfileIsolation, SubagentArtifact,
     SubagentProgressEvent, SubagentTabHandle,
 };
-use headed_proof::{HeadedProofArgs, HeadedProofLogger};
 use ai_bridge::tab_client::GatedTabClient;
 use compositor::shm::ShmFrameStore;
 use compositor::som_overlay::{build_som_instances, SomBoxInstance};
 use compositor::{SOM_OVERLAY_WGSL, VIEWPORT_WGSL};
 use compositor_pass::ViewportRenderArgs;
+use headed_proof::{HeadedProofArgs, HeadedProofLogger};
 use ipc_proto::messages::{MouseButton, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, ShmFrameDescriptor, TabId, TaintedText};
 use owner_net::OwnerFetchClient;
@@ -792,10 +792,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                         "wgpu init failed ({err}); shell continues without GPU rendering"
                     );
                     if let Some(logger) = &self.proof_logger {
-                        logger.event(
-                            "gpu_failed",
-                            serde_json::json!({ "error": err }),
-                        );
+                        logger.event("gpu_failed", serde_json::json!({ "error": err }));
                     }
                 }
             }
@@ -1366,9 +1363,7 @@ async fn run_ipc_bridge(
                 serde_json::json!({ "url": proof_args.url }),
             );
             let mut session = SessionPolicy::default();
-            session
-                .allowed_origins
-                .insert(proof_args.operator_origin());
+            session.allowed_origins.insert(proof_args.operator_origin());
             let mut policy = PolicyEngine::new(session);
             match proof_client.navigate(&mut policy, &proof_args.url).await {
                 Ok(envelope) => proof_logger.event(
@@ -1378,10 +1373,9 @@ async fn run_ipc_bridge(
                         "layout_epoch": envelope.epochs().layout.0,
                     }),
                 ),
-                Err(err) => proof_logger.event(
-                    "navigation_failed",
-                    serde_json::json!({ "error": err }),
-                ),
+                Err(err) => {
+                    proof_logger.event("navigation_failed", serde_json::json!({ "error": err }))
+                }
             }
         });
     }

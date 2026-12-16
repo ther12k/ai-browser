@@ -43,9 +43,7 @@ impl HeadedProofArgs {
     }
 }
 
-pub fn parse_headed_proof_args(
-    args: &[String],
-) -> Result<Option<HeadedProofArgs>, String> {
+pub fn parse_headed_proof_args(args: &[String]) -> Result<Option<HeadedProofArgs>, String> {
     if !args.iter().any(|arg| arg == "--headed-proof") {
         return Ok(None);
     }
