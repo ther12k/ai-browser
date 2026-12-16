@@ -7,6 +7,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Epic #156 evidence manifest
+  (`docs/epic-156-evidence-manifest.md`): proven
+  synthetic/headless vs partial vs blocked, after
+  PR #199. Does not close #156; G-REAL HOLD.
+
 - Renderer manual respawn proof (Refs #151): Tier3
   kill tab A renderer, disconnected+fail-fast, fresh
   renderer same tab id + explicit re-navigation loads
