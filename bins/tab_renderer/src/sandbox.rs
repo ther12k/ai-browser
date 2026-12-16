@@ -930,11 +930,10 @@ mod proof_tests {
                 "PROBE symlink_shm={}",
                 match &link {
                     Ok(()) => "ALLOWED",
-                    // Owned writable shm dir: host would allow
-                    // symlink creation, so denial is attributable
-                    // to Landlock.
+                    // Observational only: host policy could
+                    // also deny; no attribution claimed.
                     Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                        "confirmed_denied"
+                        "observed_denied"
                     }
                     Err(_) => "INCONCLUSIVE",
                 }
@@ -991,22 +990,20 @@ mod proof_tests {
             let keyctl = (rc, errno());
             (netlink, packet, mount, bpf, iouring, keyctl)
         };
-        // bpf/io_uring are called with invalid arguments:
-        // the host would return EINVAL/EFAULT, so EPERM is
-        // attributable to seccomp. Raw sockets, mount, and
-        // keyctl can be host-denied for non-root callers,
-        // so those stay observational.
-        for (name, (rc, err), confirmed) in [
-            ("netlink_socket", netlink, false),
-            ("packet_socket", packet, false),
-            ("bpf", bpf, true),
-            ("io_uring", iouring, true),
-            ("keyctl", keyctl, false),
+        // All observational: a host policy could return
+        // the same permission error before the renderer
+        // policy contributes, so no case here claims
+        // attributed enforcement.
+        for (name, (rc, err)) in [
+            ("netlink_socket", netlink),
+            ("packet_socket", packet),
+            ("bpf", bpf),
+            ("io_uring", iouring),
+            ("keyctl", keyctl),
         ] {
-            let verdict = match (classify_handle(rc, err), confirmed) {
-                ("denied", true) => "confirmed_denied",
-                ("denied", false) => "observed_denied",
-                (other, _) => other,
+            let verdict = match classify_handle(rc, err) {
+                "denied" => "observed_denied",
+                other => other,
             };
             println!("PROBE {name}={verdict}");
         }
