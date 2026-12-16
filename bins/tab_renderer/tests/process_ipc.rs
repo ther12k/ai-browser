@@ -10275,3 +10275,71 @@ async fn renderer_crash_during_pending_nav_leaves_other_tab_intact() {
     let _ = std::fs::remove_dir_all(shm_a);
     let _ = std::fs::remove_dir_all(shm_b);
 }
+
+/// Tier3 #151 crash recovery: after tab A's renderer is killed,
+/// a fresh renderer for the same tab recovers navigation while
+/// tab B's document/epoch stay intact throughout.
+#[tokio::test]
+async fn renderer_crash_respawn_recovers_tab_other_tab_intact() {
+    let page_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind page");
+    let page_port = page_listener.local_addr().expect("page addr").port();
+    let page_server = tokio::spawn(serve_test_page(
+        page_listener,
+        "<html><title>Recover</title><body><p>Alive</p></body></html>".to_string(),
+    ));
+    let origin = format!("http://127.0.0.1:{page_port}");
+    let policy = || {
+        PolicyEngine::new(SessionPolicy {
+            task_origin: Some(origin.clone()),
+            ..Default::default()
+        })
+    };
+
+    let (mut child_a, client_a, _pa, _ma, shm_a) = spawn_renderer_tab("crash_recover_a", 51).await;
+    let (mut child_b, client_b, _pb, _mb, shm_b) = spawn_renderer_tab("crash_recover_b", 52).await;
+    let mut policy_a = policy();
+    let snap_a = client_a
+        .navigate(&mut policy_a, &format!("{origin}/"))
+        .await
+        .expect("tab A navigate");
+    assert_eq!(snap_a.title.as_untrusted_str(), "Recover");
+    let mut policy_b = policy();
+    let snap_b = client_b
+        .navigate(&mut policy_b, &format!("{origin}/"))
+        .await
+        .expect("tab B navigate");
+
+    // Crash A hard; its client must report disconnected and fail.
+    child_a.kill().await.expect("kill tab A");
+    let _ = child_a.wait().await;
+    let crashed = tokio::time::timeout(Duration::from_secs(5), client_a.snapshot(false))
+        .await
+        .expect("crashed snapshot must not hang");
+    assert!(crashed.is_err(), "crashed tab snapshot must fail");
+    assert!(client_a.is_disconnected(), "tab A marked disconnected");
+
+    // Recovery: fresh renderer, same tab id, navigation works.
+    let (mut child_a2, client_a2, _pa2, _ma2, shm_a2) =
+        spawn_renderer_tab("crash_recover_a2", 51).await;
+    assert!(!client_a2.is_disconnected());
+    let mut policy_a2 = policy();
+    let snap_a2 = client_a2
+        .navigate(&mut policy_a2, &format!("{origin}/"))
+        .await
+        .expect("recovered tab A navigate");
+    assert_eq!(snap_a2.title.as_untrusted_str(), "Recover");
+    assert_eq!(snap_a2.url, snap_a.url);
+
+    // B untouched by crash and recovery.
+    assert!(!client_b.is_disconnected());
+    let snap_b2 = client_b.snapshot(false).await.expect("tab B snapshot");
+    assert_eq!(snap_b2.url, snap_b.url);
+    assert_eq!(snap_b2.epoch, snap_b.epoch);
+
+    shutdown_renderer(&client_a2, &mut child_a2).await;
+    shutdown_renderer(&client_b, &mut child_b).await;
+    page_server.abort();
+    let _ = std::fs::remove_dir_all(shm_a);
+    let _ = std::fs::remove_dir_all(shm_a2);
+    let _ = std::fs::remove_dir_all(shm_b);
+}
