@@ -182,9 +182,7 @@ fn main() {
         // Reliability harness (ADR-0119, #155): repeat the
         // full oracle exactly `runs` times, no hidden
         // retry, failures classified, sanitized artifact.
-        let report = run_reliability(runs, || {
-            run_oracle(&fixtures_dir, None, oracle_required())
-        });
+        let report = run_reliability(runs, || run_oracle(&fixtures_dir, None, oracle_required()));
         println!(
             "reliability_report: {}",
             serde_json::to_string(&report).expect("report serializes")
