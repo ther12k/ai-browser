@@ -136,7 +136,15 @@ eligibility.
   all denied, with absence of effects asserted (secret intact,
   outside file absent, disallowed listener never accepted).
   Positive controls in the same child: shm write, connect to the
-  allowed IPC port (accepted), thread creation.
+  allowed IPC port (accepted), thread creation. Extended
+  (#136): symlink creation in shm, invalid-argument
+  bpf/io_uring, `/etc/shadow` read, AF_NETLINK/AF_PACKET
+  sockets, mount, and keyctl are all observed-denied only
+  — a host policy could return the same permission error,
+  so none is claimed as attributed sandbox enforcement.
+  Non-permission failures are inconclusive and fail the
+  probe. Endpoint-scoped egress remains unproven and
+  #136 stays open.
 - `renderer_without_sandbox_requirement_refuses_launch` /
   `renderer_with_sandbox_requirement_connects_to_owner`
   (integration): the real binary refuses launch without the

@@ -736,6 +736,45 @@ mod proof_tests {
 
     const PROBE_ENV: &str = "AI_BROWSER_SANDBOX_PROBE";
 
+    /// Handle-returning ops (socket/bpf/io_uring/keyctl):
+    /// success is a nonnegative handle/value, policy
+    /// denial is -1 with EPERM/EACCES, anything else is
+    /// inconclusive (environment/argument failure must
+    /// not masquerade as sandbox evidence).
+    fn classify_handle(rc: i64, errno: i32) -> &'static str {
+        if rc >= 0 {
+            "ALLOWED"
+        } else if errno == libc::EPERM || errno == libc::EACCES {
+            "denied"
+        } else {
+            "INCONCLUSIVE"
+        }
+    }
+
+    /// Zero-success ops (mount): 0 is success, -1 with
+    /// EPERM/EACCES is policy denial, else inconclusive.
+    fn classify_zero(rc: i64, errno: i32) -> &'static str {
+        if rc == 0 {
+            "ALLOWED"
+        } else if rc < 0 && (errno == libc::EPERM || errno == libc::EACCES) {
+            "denied"
+        } else {
+            "INCONCLUSIVE"
+        }
+    }
+
+    #[test]
+    fn probe_classifiers_use_per_op_conventions() {
+        // Successful handles are ALLOWED, never denied.
+        assert_eq!(classify_handle(3, 0), "ALLOWED");
+        assert_eq!(classify_handle(0, 0), "ALLOWED");
+        assert_eq!(classify_handle(-1, libc::EPERM), "denied");
+        assert_eq!(classify_handle(-1, libc::EINVAL), "INCONCLUSIVE");
+        assert_eq!(classify_zero(0, 0), "ALLOWED");
+        assert_eq!(classify_zero(-1, libc::EPERM), "denied");
+        assert_eq!(classify_zero(-1, libc::EINVAL), "INCONCLUSIVE");
+    }
+
     fn probe_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ai_browser_sandbox_proof_{name}_{}",
@@ -865,6 +904,114 @@ mod proof_tests {
             "PROBE execve={}",
             if exec_rc != 0 { "denied" } else { "ALLOWED" }
         );
+        // Extended negative proof (#136): credential store,
+        // symlink creation, exotic socket families, and
+        // kernel-interface syscalls. Only EPERM/EACCES
+        // counts as policy denial; other failures are
+        // INCONCLUSIVE and fail the parent assertion.
+        let shadow = std::fs::read("/etc/shadow");
+        // Host permissions alone can deny /etc/shadow on a
+        // non-root runner, so this is observational only,
+        // never attributed sandbox enforcement.
+        println!(
+            "PROBE read_shadow={}",
+            match &shadow {
+                Ok(_) => "ALLOWED",
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    "observed_denied"
+                }
+                Err(_) => "INCONCLUSIVE",
+            }
+        );
+        #[cfg(unix)]
+        {
+            let link = std::os::unix::fs::symlink("/etc", shm_dir.join("escape-link"));
+            println!(
+                "PROBE symlink_shm={}",
+                match &link {
+                    Ok(()) => "ALLOWED",
+                    // Observational only: host policy could
+                    // also deny; no attribution claimed.
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        "observed_denied"
+                    }
+                    Err(_) => "INCONCLUSIVE",
+                }
+            );
+        }
+        // SAFETY: socket/syscall probes expected to fail
+        // with EPERM under seccomp; errno is captured
+        // immediately after each call, any fd opened is
+        // closed immediately.
+        let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let (netlink, packet, mount, bpf, iouring, keyctl) = unsafe {
+            let rc = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, 0);
+            let netlink = (rc as i64, errno());
+            if rc >= 0 {
+                libc::close(rc);
+            }
+            let rc = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
+            let packet = (rc as i64, errno());
+            if rc >= 0 {
+                libc::close(rc);
+            }
+            let mount_src = std::ffi::CString::new("none").expect("cstring");
+            let mount_dst = std::ffi::CString::new("/tmp").expect("cstring");
+            let mount_fs = std::ffi::CString::new("tmpfs").expect("cstring");
+            let rc = libc::syscall(
+                libc::SYS_mount,
+                mount_src.as_ptr(),
+                mount_dst.as_ptr(),
+                mount_fs.as_ptr(),
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+            );
+            let mount = (rc, errno());
+            let rc = libc::syscall(
+                libc::SYS_bpf,
+                0usize,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+            );
+            let bpf = (rc, errno());
+            if rc >= 0 {
+                libc::close(rc as i32);
+            }
+            let rc = libc::syscall(
+                libc::SYS_io_uring_setup,
+                1usize,
+                std::ptr::null::<libc::c_void>(),
+            );
+            let iouring = (rc, errno());
+            if rc >= 0 {
+                libc::close(rc as i32);
+            }
+            let rc = libc::syscall(libc::SYS_keyctl, 0usize, 0usize, 0usize, 0usize, 0usize);
+            let keyctl = (rc, errno());
+            (netlink, packet, mount, bpf, iouring, keyctl)
+        };
+        // All observational: a host policy could return
+        // the same permission error before the renderer
+        // policy contributes, so no case here claims
+        // attributed enforcement.
+        for (name, (rc, err)) in [
+            ("netlink_socket", netlink),
+            ("packet_socket", packet),
+            ("bpf", bpf),
+            ("io_uring", iouring),
+            ("keyctl", keyctl),
+        ] {
+            let verdict = match classify_handle(rc, err) {
+                "denied" => "observed_denied",
+                other => other,
+            };
+            println!("PROBE {name}={verdict}");
+        }
+        let mount_verdict = match classify_zero(mount.0, mount.1) {
+            "denied" => "observed_denied",
+            other => other,
+        };
+        println!("PROBE mount={mount_verdict}");
     }
 
     #[test]
@@ -919,6 +1066,19 @@ mod proof_tests {
             status.success(),
             "probe child failed: stdout={stdout} stderr={stderr}"
         );
+        // Key-level uniqueness: any duplicate or
+        // conflicting PROBE status fails, even beside the
+        // expected record.
+        let mut probe_keys = std::collections::HashSet::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("PROBE ") {
+                let key = rest.split('=').next().expect("probe key");
+                assert!(
+                    probe_keys.insert(key.to_string()),
+                    "duplicate/conflicting PROBE key {key} in probe output:\n{stdout}"
+                );
+            }
+        }
         for expected in [
             "read_secret=denied",
             "write_outside=denied",
@@ -932,10 +1092,20 @@ mod proof_tests {
             "execve=denied",
             "capabilities_zero=yes",
             "udp_socket=denied",
+            "read_shadow=observed_denied",
+            "symlink_shm=observed_denied",
+            "netlink_socket=observed_denied",
+            "packet_socket=observed_denied",
+            "mount=observed_denied",
+            "bpf=observed_denied",
+            "io_uring=observed_denied",
+            "keyctl=observed_denied",
         ] {
-            assert!(
-                stdout.contains(&format!("PROBE {expected}")),
-                "missing {expected} in probe output:\n{stdout}"
+            let record = format!("PROBE {expected}");
+            assert_eq!(
+                stdout.lines().filter(|line| *line == record).count(),
+                1,
+                "expected exactly one whole record {record} in probe output:\n{stdout}"
             );
         }
         // Absence of unauthorized effects, not just error returns.
