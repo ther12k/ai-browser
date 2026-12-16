@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Sandbox negative proof extended (Refs #136):
+  probe child also denied `/etc/shadow` read, symlink
+  creation in shm, AF_NETLINK/AF_PACKET sockets,
+  mount, bpf, io_uring, keyctl. Endpoint-scoped
+  egress still unproven; #136 stays open, G-REAL HOLD.
+
 - Demo harness composition (ADR-0120, Refs #155):
   `scripts/reliability_demo.sh [runs]` one command —
   oracle repeat (default 10, classified, no retry) +
