@@ -280,14 +280,15 @@ def validate_run(
         and request.get("query") == {"q": ["proof"]}
         for request in requests
     )
-    renderer_exited = next(
-        (event for event in events if event.get("event") == "renderer_exited"),
-        {},
-    )
-    proof_finished = next(
-        (event for event in events if event.get("event") == "proof_finished"),
-        {},
-    )
+    # Terminal events are singular: a duplicate (clean or
+    # conflicting, in either order) is ambiguous evidence,
+    # so validate all of them, never just the first.
+    renderer_exited = [
+        event for event in events if event.get("event") == "renderer_exited"
+    ]
+    proof_finished = [
+        event for event in events if event.get("event") == "proof_finished"
+    ]
     checks = {
         "window_created": "window_created" in names,
         "gpu_initialized": "gpu_initialized" in names,
@@ -295,8 +296,10 @@ def validate_run(
         "renderer_frame_received": "renderer_frame_received" in names,
         "first_surface_presented": "first_surface_presented" in names,
         "close_requested": "close_requested" in names,
-        "renderer_exited_clean": renderer_exited.get("success") is True,
-        "proof_finished_bridge_done": proof_finished.get("bridge_done") is True,
+        "renderer_exited_clean": len(renderer_exited) == 1
+        and renderer_exited[0].get("success") is True,
+        "proof_finished_bridge_done": len(proof_finished) == 1
+        and proof_finished[0].get("bridge_done") is True,
         "no_failure_events": not {"gpu_failed", "navigation_failed"} & set(names),
         "shell_exit_zero": exit_code == 0,
         "screenshots_captured": len(captured) >= (5 if interactive else 1),
@@ -314,6 +317,10 @@ def validate_run(
         "checks": checks,
         "input_counts": {
             kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
+        },
+        "terminal_event_counts": {
+            "renderer_exited": len(renderer_exited),
+            "proof_finished": len(proof_finished),
         },
         "verdict": "pass" if all(checks.values()) else "fail",
     }
@@ -546,6 +553,44 @@ def self_test() -> int:
         )
         assert dirty["verdict"] == "fail", dirty
         assert dirty["checks"]["renderer_exited_clean"] is False
+
+        # Duplicate/conflicting terminal events fail closed
+        # in either order; first-event-only validation
+        # would pass the clean-first variants.
+        clean_exit = {"event": "renderer_exited", "success": True, "code": 0}
+        dirty_exit = {"event": "renderer_exited", "success": False, "code": 1}
+        done = {"event": "proof_finished", "bridge_done": True}
+        not_done = {"event": "proof_finished", "bridge_done": False}
+        for extra, check in (
+            (clean_exit, "renderer_exited_clean"),
+            (dirty_exit, "renderer_exited_clean"),
+            (done, "proof_finished_bridge_done"),
+            (not_done, "proof_finished_bridge_done"),
+        ):
+            dup = validate_run(
+                events + [extra],
+                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                screenshots,
+                0,
+                interactive=True,
+            )
+            assert dup["verdict"] == "fail", dup
+            assert dup["checks"][check] is False, dup
+        # Conflicting pair with the dirty event first must
+        # not be rescued by the later clean one.
+        conflict_first = [
+            dirty_exit if event.get("event") == "renderer_exited" else event
+            for event in events
+        ] + [clean_exit]
+        conflict = validate_run(
+            conflict_first,
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert conflict["verdict"] == "fail", conflict
+        assert conflict["terminal_event_counts"]["renderer_exited"] == 2
 
         failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
         failed = validate_run(
