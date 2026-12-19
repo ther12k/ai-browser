@@ -5,6 +5,14 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+
+- Headed proof `validate_run` now requires exactly one
+  clean `renderer_exited` and one `proof_finished`
+  terminal event; duplicate or conflicting terminal
+  events fail closed in either order instead of trusting
+  the first (Refs #135/#143, preparation only).
+
 ### Added
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
