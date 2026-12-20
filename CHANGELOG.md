@@ -34,7 +34,10 @@ move to a release section when merged via PR.
   only against an independently supplied
   `--expected-git-sha` (mismatch fails the run), and
   malformed artifact metadata is invalid evidence, never a
-  crash (self-test covers all three).
+  crash (self-test covers all three). Artifact evidence
+  beside the exe pair is authoritative for the pair: a
+  matching checkout HEAD never overrides a stale or
+  discordant artifact manifest.
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with

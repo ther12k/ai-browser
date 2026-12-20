@@ -59,7 +59,13 @@ PR merge-tree artifact): `source_identity` is
 manifest `git_sha` is well-formed and equal to the expected
 SHA; a mismatch fails the run as
 `fail_identity_unconfirmed`, and no expected SHA is recorded
-as `unverified_no_expected_sha`. Malformed artifact
+as `unverified_no_expected_sha`. When artifact evidence is
+present beside the exe pair it is authoritative for the
+pair: a matching checkout HEAD never overrides a discordant
+or stale artifact manifest, because checkout identity proves
+the source tree, not the binaries actually run.
+`confirmed_checkout` is only the local-build path with no
+artifact manifest. Malformed artifact
 metadata is recorded as invalid evidence, never a crash. The CI build is not proof by
 itself; H1/H2 still requires the interactive real-display run
 below.

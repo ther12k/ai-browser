@@ -430,22 +430,28 @@ def source_identity(
 
     Confirmed only when an independently supplied expected
     SHA (e.g. the merged main SHA read from GitHub, never
-    copied from the artifact itself) matches either the
-    checkout HEAD or a bytes-matching artifact manifest with
-    a well-formed git_sha. Anything else is explicitly
-    unverified or a mismatch, never silently accepted.
+    copied from the artifact itself) matches the binaries
+    actually run. When artifact evidence is present beside
+    the exe pair it is authoritative for the pair: a matching
+    checkout HEAD proves the source tree, not stale binaries
+    left in target/debug, so it never overrides a discordant
+    artifact manifest. Checkout identity confirms only the
+    local-build path, where no artifact manifest exists.
+    Anything else is explicitly unverified or a mismatch,
+    never silently accepted.
     """
     if expected_git_sha is None:
         return "unverified_no_expected_sha"
+    if artifact is not None:
+        if (
+            artifact.get("bytes_match") is True
+            and artifact.get("git_sha_valid") is True
+            and artifact.get("git_sha") == expected_git_sha
+        ):
+            return "confirmed_artifact"
+        return "mismatch_expected_sha"
     if git_status == "ok" and git_sha == expected_git_sha:
         return "confirmed_checkout"
-    if (
-        artifact is not None
-        and artifact.get("bytes_match") is True
-        and artifact.get("git_sha_valid") is True
-        and artifact.get("git_sha") == expected_git_sha
-    ):
-        return "confirmed_artifact"
     return "mismatch_expected_sha"
 
 
@@ -831,6 +837,31 @@ def self_test() -> int:
                 source_identity(None, "unavailable", result, "a" * 40)
                 == "mismatch_expected_sha"
             ), (bad, result)
+        # Matching checkout must not override discordant
+        # artifact evidence: stale pair from an older commit,
+        # and a bytes-mismatched pair, both stay mismatch
+        # even when checkout HEAD equals the expected SHA.
+        older = {
+            "valid": True,
+            "git_sha": "c" * 40,
+            "git_sha_valid": True,
+            "bytes_match": True,
+        }
+        assert (
+            source_identity("a" * 40, "ok", older, "a" * 40)
+            == "mismatch_expected_sha"
+        )
+        stale_bytes = {**older, "git_sha": "a" * 40, "bytes_match": False}
+        assert (
+            source_identity("a" * 40, "ok", stale_bytes, "a" * 40)
+            == "mismatch_expected_sha"
+        )
+        # Local-build path: no artifact manifest, checkout
+        # identity alone confirms.
+        assert (
+            source_identity("a" * 40, "ok", None, "a" * 40)
+            == "confirmed_checkout"
+        )
         (root / "manifest.json").write_text("{not json", encoding="utf-8")
         broken = artifact_identity(
             shell_bin,
