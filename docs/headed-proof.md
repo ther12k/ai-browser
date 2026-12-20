@@ -48,10 +48,19 @@ against `SHA256SUMS` and the `git_sha` in `manifest.json`,
 then place both exes plus `manifest.json` and `SHA256SUMS`
 in `target\debug\` (the harness default, renderer beside the
 shell). Git is not required in this mode: the harness records
-`git_status: unavailable` and takes source identity from the
-artifact manifest beside the exes, trusted only when both
-recorded hashes match the actual exe bytes
-(`artifact_manifest.verified`). The CI build is not proof by
+`git_status: unavailable`. The artifact manifest beside the
+exes only proves `bytes_match` (adjacent metadata agrees
+with the exe bytes), not provenance. For real-display
+evidence pass `--expected-git-sha <merged-main-sha>` with
+the SHA obtained independently from GitHub (never copied
+from the artifact, and use the push-to-main artifact, not a
+PR merge-tree artifact): `source_identity` is
+`confirmed_artifact` only when the bytes match and the
+manifest `git_sha` is well-formed and equal to the expected
+SHA; a mismatch fails the run as
+`fail_identity_unconfirmed`, and no expected SHA is recorded
+as `unverified_no_expected_sha`. Malformed artifact
+metadata is recorded as invalid evidence, never a crash. The CI build is not proof by
 itself; H1/H2 still requires the interactive real-display run
 below.
 
@@ -66,7 +75,7 @@ python3 scripts/headed_proof.py --display-kind real --runs 2
 Windows may use `py` instead of `python3`:
 
 ```powershell
-py scripts\headed_proof.py --display-kind real --runs 2
+py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha>
 ```
 
 For each run, keep the headed window visible and follow the

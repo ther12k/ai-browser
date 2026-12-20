@@ -346,48 +346,114 @@ def aggregate_verdict(
     return "pass_pending_visual_review"
 
 
+def valid_git_sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
 def artifact_identity(
     shell_bin: Path,
     renderer_bin: Path,
     shell_sha256: str | None,
     renderer_sha256: str | None,
 ) -> dict[str, object] | None:
-    """Identity from a CI artifact manifest beside the exe pair.
+    """Identity claim from a CI artifact manifest beside the exes.
 
     The proof PC may have neither Git nor a checkout; the
     downloaded artifact's manifest.json (placed beside the
-    exes) is then the source identity. It is only trusted
-    when both recorded hashes match the actual exe bytes.
+    exes) then carries the claimed source identity.
+    `bytes_match` only proves the adjacent metadata agrees
+    with the actual exe bytes; it does not by itself confirm
+    the claimed commit (see source_identity in the probe).
+    Malformed metadata is an evidence result, never an
+    exception: this runs after the interactive runs, when
+    losing the final manifest would waste the whole proof.
     """
     manifest_path = shell_bin.parent / "manifest.json"
     if not manifest_path.exists():
         return None
+    invalid = {
+        "path": str(manifest_path),
+        "valid": False,
+        "git_sha": None,
+        "git_sha_valid": False,
+        "ref": None,
+        "profile": None,
+        "bytes_match": False,
+    }
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"path": str(manifest_path), "valid": False, "verified": False}
-    recorded = {}
-    if isinstance(data, dict) and isinstance(data.get("files"), list):
-        for entry in data["files"]:
-            if isinstance(entry, dict):
-                recorded[entry.get("name")] = entry.get("sha256")
-    verified = (
+        return invalid
+    if not isinstance(data, dict):
+        return invalid
+    recorded: dict[str, str] = {}
+    files = data.get("files")
+    if isinstance(files, list):
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            sha = entry.get("sha256")
+            if isinstance(name, str) and isinstance(sha, str):
+                recorded[name] = sha
+    bytes_match = (
         shell_sha256 is not None
         and renderer_sha256 is not None
         and recorded.get(shell_bin.name) == shell_sha256
         and recorded.get(renderer_bin.name) == renderer_sha256
     )
+    git_sha = data.get("git_sha")
+    ref = data.get("ref")
+    profile = data.get("profile")
     return {
         "path": str(manifest_path),
-        "valid": isinstance(data, dict),
-        "git_sha": data.get("git_sha") if isinstance(data, dict) else None,
-        "ref": data.get("ref") if isinstance(data, dict) else None,
-        "profile": data.get("profile") if isinstance(data, dict) else None,
-        "verified": verified,
+        "valid": True,
+        "git_sha": git_sha if isinstance(git_sha, str) else None,
+        "git_sha_valid": valid_git_sha(git_sha),
+        "ref": ref if isinstance(ref, str) else None,
+        "profile": profile if isinstance(profile, str) else None,
+        "bytes_match": bytes_match,
     }
 
 
-def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
+def source_identity(
+    git_sha: str | None,
+    git_status: str,
+    artifact: dict[str, object] | None,
+    expected_git_sha: str | None,
+) -> str:
+    """Provenance verdict, distinct from mere bytes agreement.
+
+    Confirmed only when an independently supplied expected
+    SHA (e.g. the merged main SHA read from GitHub, never
+    copied from the artifact itself) matches either the
+    checkout HEAD or a bytes-matching artifact manifest with
+    a well-formed git_sha. Anything else is explicitly
+    unverified or a mismatch, never silently accepted.
+    """
+    if expected_git_sha is None:
+        return "unverified_no_expected_sha"
+    if git_status == "ok" and git_sha == expected_git_sha:
+        return "confirmed_checkout"
+    if (
+        artifact is not None
+        and artifact.get("bytes_match") is True
+        and artifact.get("git_sha_valid") is True
+        and artifact.get("git_sha") == expected_git_sha
+    ):
+        return "confirmed_artifact"
+    return "mismatch_expected_sha"
+
+
+def environment_probe(
+    shell_bin: Path,
+    screenshot_tool: str,
+    expected_git_sha: str | None = None,
+) -> dict[str, object]:
     # Git is optional evidence, never a prerequisite: the
     # proof PC may run from a CI artifact with no Git and no
     # checkout. A missing git binary must not crash manifest
@@ -415,6 +481,9 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
     renderer_sha256 = (
         sha256_file(renderer_bin) if renderer_bin.exists() else None
     )
+    artifact = artifact_identity(
+        shell_bin, renderer_bin, shell_sha256, renderer_sha256
+    )
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -426,8 +495,10 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
         },
         "git_sha": git_sha,
         "git_status": git_status,
-        "artifact_manifest": artifact_identity(
-            shell_bin, renderer_bin, shell_sha256, renderer_sha256
+        "artifact_manifest": artifact,
+        "expected_git_sha": expected_git_sha,
+        "source_identity": source_identity(
+            git_sha, git_status, artifact, expected_git_sha
         ),
         "shell_bin": str(shell_bin),
         "shell_sha256": shell_sha256,
@@ -694,7 +765,9 @@ def self_test() -> int:
 
         subprocess.run = no_git  # type: ignore[assignment]
         try:
-            probe = environment_probe(shell_bin, "auto")
+            probe = environment_probe(shell_bin, "auto", "a" * 40)
+            no_expected = environment_probe(shell_bin, "auto")
+            wrong_expected = environment_probe(shell_bin, "auto", "b" * 40)
         finally:
             subprocess.run = real_run  # type: ignore[assignment]
         assert probe["git_status"] == "unavailable", probe
@@ -702,7 +775,16 @@ def self_test() -> int:
         artifact = probe["artifact_manifest"]
         assert isinstance(artifact, dict), probe
         assert artifact["git_sha"] == "a" * 40, artifact
-        assert artifact["verified"] is True, artifact
+        assert artifact["bytes_match"] is True, artifact
+        # Bytes agreement alone is not provenance: confirmed
+        # only against an independently supplied expected SHA.
+        assert probe["source_identity"] == "confirmed_artifact", probe
+        assert (
+            no_expected["source_identity"] == "unverified_no_expected_sha"
+        ), no_expected
+        assert (
+            wrong_expected["source_identity"] == "mismatch_expected_sha"
+        ), wrong_expected
 
         manifest["files"][0]["sha256"] = "0" * 64
         (root / "manifest.json").write_text(
@@ -714,7 +796,49 @@ def self_test() -> int:
             sha256_file(shell_bin),
             sha256_file(renderer_bin),
         )
-        assert tampered is not None and tampered["verified"] is False
+        assert tampered is not None and tampered["bytes_match"] is False
+
+        # Malformed metadata is an evidence result, never an
+        # exception that loses the final manifest: unhashable
+        # name, non-string hash, non-list files, non-dict root,
+        # and a bytes-matching pair with no git_sha at all.
+        for bad in (
+            {"git_sha": "a" * 40, "files": [{"name": ["x"], "sha256": "y"}]},
+            {"git_sha": "a" * 40, "files": [{"name": shell_bin.name, "sha256": 7}]},
+            {"git_sha": "a" * 40, "files": "nope"},
+            ["not", "a", "dict"],
+            {
+                "files": [
+                    {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
+                    {
+                        "name": renderer_bin.name,
+                        "sha256": sha256_file(renderer_bin),
+                    },
+                ]
+            },
+        ):
+            (root / "manifest.json").write_text(
+                json.dumps(bad), encoding="utf-8"
+            )
+            result = artifact_identity(
+                shell_bin,
+                renderer_bin,
+                sha256_file(shell_bin),
+                sha256_file(renderer_bin),
+            )
+            assert result is not None, bad
+            assert (
+                source_identity(None, "unavailable", result, "a" * 40)
+                == "mismatch_expected_sha"
+            ), (bad, result)
+        (root / "manifest.json").write_text("{not json", encoding="utf-8")
+        broken = artifact_identity(
+            shell_bin,
+            renderer_bin,
+            sha256_file(shell_bin),
+            sha256_file(renderer_bin),
+        )
+        assert broken is not None and broken["valid"] is False, broken
 
     one_pass = [{"verdict": "pass"}]
     two_pass = [{"verdict": "pass"}, {"verdict": "pass"}]
@@ -746,6 +870,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=("auto", "none", "grim", "scrot", "import", "gnome-screenshot", "powershell"),
         default="auto",
     )
+    parser.add_argument(
+        "--expected-git-sha",
+        help=(
+            "independently obtained commit SHA the exe pair must "
+            "come from (e.g. merged main read from GitHub, never "
+            "copied from the artifact); a mismatch fails the run"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -755,6 +887,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--display-kind real|virtual is required")
     if not 1 <= args.runs <= 10:
         parser.error("--runs must be in 1..=10")
+    if args.expected_git_sha is not None:
+        args.expected_git_sha = args.expected_git_sha.strip().lower()
+        if not valid_git_sha(args.expected_git_sha):
+            parser.error("--expected-git-sha must be a full 40-hex SHA")
     return args
 
 
@@ -812,13 +948,25 @@ def main(argv: list[str]) -> int:
         args.display_kind,
         interactive=not args.non_interactive,
     )
+    environment = environment_probe(
+        shell_bin, args.screenshot_tool, args.expected_git_sha
+    )
+    # An independently supplied expected SHA is a hard gate:
+    # a genuine build of the wrong commit is not this proof.
+    if (
+        args.expected_git_sha is not None
+        and not str(environment["source_identity"]).startswith("confirmed_")
+        and verdict
+        in ("pass_pending_visual_review", "virtual_pass_not_real_proof")
+    ):
+        verdict = "fail_identity_unconfirmed"
     manifest = {
         "harness": "headed_proof",
         "issues": [135, 143],
         "display_kind_operator_declared": args.display_kind,
         "interactive": not args.non_interactive,
         "runs_requested": args.runs,
-        "environment": environment_probe(shell_bin, args.screenshot_tool),
+        "environment": environment,
         "runs": runs,
         "verdict": verdict,
         "claim_boundary": (

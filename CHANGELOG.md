@@ -29,9 +29,12 @@ move to a release section when merged via PR.
   where its mode is set. The headed harness environment
   probe no longer requires Git: a missing git binary records
   `git_status: unavailable` instead of crashing manifest
-  formation, and source identity comes from the artifact
-  `manifest.json` beside the exe pair, verified against the
-  actual exe hashes (self-test covers both).
+  formation. Artifact metadata beside the exe pair only
+  proves `bytes_match`; provenance is `confirmed_artifact`
+  only against an independently supplied
+  `--expected-git-sha` (mismatch fails the run), and
+  malformed artifact metadata is invalid evidence, never a
+  crash (self-test covers all three).
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with
