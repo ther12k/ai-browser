@@ -14,9 +14,11 @@ on:
   workflow_dispatch:
 
 # Never cancel a run that may be producing the artifact a proof
-# session is about to download; queue instead.
+# session is about to download. Keyed by exact SHA: with a
+# ref-only group, a third push would cancel the second push's
+# still-pending run, and that SHA's artifact would never exist.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 permissions:

@@ -45,8 +45,13 @@ On a Windows proof PC without a Rust toolchain, use the
 `windows-headed-proof-exe-<git-sha>` for the exact commit under
 proof, verify `browser_shell.exe` and `tab_renderer.exe`
 against `SHA256SUMS` and the `git_sha` in `manifest.json`,
-then place both exes in `target\debug\` (the harness default,
-renderer beside the shell). The CI build is not proof by
+then place both exes plus `manifest.json` and `SHA256SUMS`
+in `target\debug\` (the harness default, renderer beside the
+shell). Git is not required in this mode: the harness records
+`git_status: unavailable` and takes source identity from the
+artifact manifest beside the exes, trusted only when both
+recorded hashes match the actual exe bytes
+(`artifact_manifest.verified`). The CI build is not proof by
 itself; H1/H2 still requires the interactive real-display run
 below.
 

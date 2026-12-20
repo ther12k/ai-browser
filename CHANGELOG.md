@@ -26,7 +26,12 @@ move to a release section when merged via PR.
   #135/#143 stay open, G-REAL HOLD. Also fixes the first
   Windows-only `-D warnings` failure it exposed:
   `owner_net` jar directory builder is `mut` only on unix,
-  where its mode is set.
+  where its mode is set. The headed harness environment
+  probe no longer requires Git: a missing git binary records
+  `git_status: unavailable` instead of crashing manifest
+  formation, and source identity comes from the artifact
+  `manifest.json` beside the exe pair, verified against the
+  actual exe hashes (self-test covers both).
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with

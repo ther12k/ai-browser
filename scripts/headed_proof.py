@@ -346,18 +346,75 @@ def aggregate_verdict(
     return "pass_pending_visual_review"
 
 
-def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
-    git_sha = None
-    completed = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
+def artifact_identity(
+    shell_bin: Path,
+    renderer_bin: Path,
+    shell_sha256: str | None,
+    renderer_sha256: str | None,
+) -> dict[str, object] | None:
+    """Identity from a CI artifact manifest beside the exe pair.
+
+    The proof PC may have neither Git nor a checkout; the
+    downloaded artifact's manifest.json (placed beside the
+    exes) is then the source identity. It is only trusted
+    when both recorded hashes match the actual exe bytes.
+    """
+    manifest_path = shell_bin.parent / "manifest.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"path": str(manifest_path), "valid": False, "verified": False}
+    recorded = {}
+    if isinstance(data, dict) and isinstance(data.get("files"), list):
+        for entry in data["files"]:
+            if isinstance(entry, dict):
+                recorded[entry.get("name")] = entry.get("sha256")
+    verified = (
+        shell_sha256 is not None
+        and renderer_sha256 is not None
+        and recorded.get(shell_bin.name) == shell_sha256
+        and recorded.get(renderer_bin.name) == renderer_sha256
     )
-    if completed.returncode == 0:
-        git_sha = completed.stdout.strip()
+    return {
+        "path": str(manifest_path),
+        "valid": isinstance(data, dict),
+        "git_sha": data.get("git_sha") if isinstance(data, dict) else None,
+        "ref": data.get("ref") if isinstance(data, dict) else None,
+        "profile": data.get("profile") if isinstance(data, dict) else None,
+        "verified": verified,
+    }
+
+
+def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
+    # Git is optional evidence, never a prerequisite: the
+    # proof PC may run from a CI artifact with no Git and no
+    # checkout. A missing git binary must not crash manifest
+    # formation after the interactive runs complete.
+    git_sha = None
+    git_status = "unavailable"
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        completed = None
+    if completed is not None:
+        if completed.returncode == 0:
+            git_sha = completed.stdout.strip()
+            git_status = "ok"
+        else:
+            git_status = "error"
     suffix = ".exe" if platform.system() == "Windows" else ""
     renderer_bin = shell_bin.parent / f"tab_renderer{suffix}"
+    shell_sha256 = sha256_file(shell_bin) if shell_bin.exists() else None
+    renderer_sha256 = (
+        sha256_file(renderer_bin) if renderer_bin.exists() else None
+    )
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -368,12 +425,14 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
             for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
         },
         "git_sha": git_sha,
-        "shell_bin": str(shell_bin),
-        "shell_sha256": sha256_file(shell_bin) if shell_bin.exists() else None,
-        "renderer_bin": str(renderer_bin),
-        "renderer_sha256": (
-            sha256_file(renderer_bin) if renderer_bin.exists() else None
+        "git_status": git_status,
+        "artifact_manifest": artifact_identity(
+            shell_bin, renderer_bin, shell_sha256, renderer_sha256
         ),
+        "shell_bin": str(shell_bin),
+        "shell_sha256": shell_sha256,
+        "renderer_bin": str(renderer_bin),
+        "renderer_sha256": renderer_sha256,
         "screenshot_tool_requested": screenshot_tool,
         "screenshot_tools_available": {
             tool: bool(shutil.which(tool))
@@ -601,6 +660,61 @@ def self_test() -> int:
             interactive=True,
         )
         assert failed["verdict"] == "fail", failed
+
+    # Git-less artifact mode: no git binary on the proof PC
+    # must not crash the environment probe, and the artifact
+    # manifest beside the exe pair is the source identity,
+    # trusted only when both hashes match the actual bytes.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        suffix = ".exe" if platform.system() == "Windows" else ""
+        shell_bin = root / f"browser_shell{suffix}"
+        renderer_bin = root / f"tab_renderer{suffix}"
+        shell_bin.write_bytes(b"shell-bytes")
+        renderer_bin.write_bytes(b"renderer-bytes")
+        manifest = {
+            "git_sha": "a" * 40,
+            "ref": "refs/heads/main",
+            "profile": "debug",
+            "files": [
+                {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
+                {
+                    "name": renderer_bin.name,
+                    "sha256": sha256_file(renderer_bin),
+                },
+            ],
+        }
+        (root / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        real_run = subprocess.run
+
+        def no_git(*_args: object, **_kwargs: object) -> object:
+            raise FileNotFoundError("git")
+
+        subprocess.run = no_git  # type: ignore[assignment]
+        try:
+            probe = environment_probe(shell_bin, "auto")
+        finally:
+            subprocess.run = real_run  # type: ignore[assignment]
+        assert probe["git_status"] == "unavailable", probe
+        assert probe["git_sha"] is None, probe
+        artifact = probe["artifact_manifest"]
+        assert isinstance(artifact, dict), probe
+        assert artifact["git_sha"] == "a" * 40, artifact
+        assert artifact["verified"] is True, artifact
+
+        manifest["files"][0]["sha256"] = "0" * 64
+        (root / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        tampered = artifact_identity(
+            shell_bin,
+            renderer_bin,
+            sha256_file(shell_bin),
+            sha256_file(renderer_bin),
+        )
+        assert tampered is not None and tampered["verified"] is False
 
     one_pass = [{"verdict": "pass"}]
     two_pass = [{"verdict": "pass"}, {"verdict": "pass"}]
