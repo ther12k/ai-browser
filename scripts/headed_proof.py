@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,6 +87,22 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_file_or_error(path: Path) -> tuple[str | None, str | None]:
+    """Hash, or a stored reason instead of a traceback.
+
+    A file that vanishes or locks mid-hash is blocker
+    evidence: callers record the error in the manifest and
+    fail closed (digest None never matches), rather than
+    crashing and losing the whole proof record.
+    """
+    if not path.exists():
+        return None, f"missing: {path}"
+    try:
+        return sha256_file(path), None
+    except OSError as err:
+        return None, f"{type(err).__name__}: {err}"
 
 
 def write_json(path: Path, value: object) -> None:
@@ -346,18 +363,371 @@ def aggregate_verdict(
     return "pass_pending_visual_review"
 
 
-def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object]:
-    git_sha = None
-    completed = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
+def final_verdict(verdict: str, source_identity_value: str) -> str:
+    """Identity gate at the final verdict seam.
+
+    A real interactive pass is only pass_pending_visual_review
+    with confirmed executable identity. Omitting
+    --expected-git-sha makes it explicitly incomplete, and a
+    supplied-but-mismatched identity fails it; neither may
+    exit 0 described as needing only visual review. Virtual
+    runs stay labeled preparation evidence without provenance.
+    """
+    if verdict == "virtual_pass_not_real_proof":
+        # A supplied-but-mismatched identity fails even a
+        # virtual preparation run; only missing provenance
+        # keeps the preparation label.
+        if source_identity_value.startswith("mismatch_"):
+            return "fail_identity_unconfirmed"
+        return verdict
+    if verdict != "pass_pending_visual_review":
+        return verdict
+    if source_identity_value.startswith("confirmed_"):
+        return verdict
+    if source_identity_value == "pending_provenance_verification":
+        return "incomplete_pending_provenance_verification"
+    if source_identity_value in (
+        "unverified_no_expected_sha",
+        "source_only_checkout",
+        "self_consistent_artifact_unprovenanced",
+    ):
+        return "incomplete_identity_unconfirmed"
+    return "fail_identity_unconfirmed"
+
+
+def valid_git_sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(c in "0123456789abcdef" for c in value)
     )
-    if completed.returncode == 0:
-        git_sha = completed.stdout.strip()
+
+
+def artifact_identity(
+    shell_bin: Path,
+    renderer_bin: Path,
+    shell_sha256: str | None,
+    renderer_sha256: str | None,
+) -> dict[str, object] | None:
+    """Identity claim from a CI artifact manifest beside the exes.
+
+    The proof PC may have neither Git nor a checkout; the
+    downloaded artifact's manifest.json (placed beside the
+    exes) then carries the claimed source identity.
+    `bytes_match` only proves the adjacent metadata agrees
+    with the actual exe bytes; it does not by itself confirm
+    the claimed commit (see source_identity in the probe).
+    Malformed metadata is an evidence result, never an
+    exception: this runs after the interactive runs, when
+    losing the final manifest would waste the whole proof.
+    """
+    manifest_path = shell_bin.parent / "manifest.json"
+    if not manifest_path.exists():
+        return None
+    invalid = {
+        "path": str(manifest_path),
+        "valid": False,
+        "git_sha": None,
+        "git_sha_valid": False,
+        "ref": None,
+        "profile": None,
+        "workflow_run_id": None,
+        "repository": None,
+        "bytes_match": False,
+    }
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return invalid
+    if not isinstance(data, dict):
+        return invalid
+    recorded: dict[str, str] = {}
+    files = data.get("files")
+    if isinstance(files, list):
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            sha = entry.get("sha256")
+            if isinstance(name, str) and isinstance(sha, str):
+                recorded[name] = sha
+    bytes_match = (
+        shell_sha256 is not None
+        and renderer_sha256 is not None
+        and recorded.get(shell_bin.name) == shell_sha256
+        and recorded.get(renderer_bin.name) == renderer_sha256
+    )
+    git_sha = data.get("git_sha")
+    ref = data.get("ref")
+    profile = data.get("profile")
+    run_id = data.get("workflow_run_id")
+    repository = data.get("repository")
+    return {
+        "path": str(manifest_path),
+        "valid": True,
+        "git_sha": git_sha if isinstance(git_sha, str) else None,
+        "git_sha_valid": valid_git_sha(git_sha),
+        "ref": ref if isinstance(ref, str) else None,
+        "profile": profile if isinstance(profile, str) else None,
+        "workflow_run_id": (
+            str(run_id)
+            if isinstance(run_id, (str, int))
+            and str(run_id).isdigit()
+            else None
+        ),
+        "repository": repository if isinstance(repository, str) else None,
+        "bytes_match": bytes_match,
+    }
+
+
+def valid_artifact_digest(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    digest = value.removeprefix("sha256:")
+    return len(digest) == 64 and all(
+        c in "0123456789abcdef" for c in digest
+    )
+
+
+def trusted_artifact_verification(
+    archive_path: Path | None,
+    digest: object,
+    shell_name: str,
+    renderer_name: str,
+    shell_sha256: str | None,
+    renderer_sha256: str | None,
+    expected_git_sha: str | None,
+    trusted_run_id: object,
+) -> dict[str, object]:
+    """Bind the executed pair to the selected workflow artifact.
+
+    A digest string alone proves nothing about the local
+    bytes: an operator mix-up could pair correct GitHub
+    metadata with an extracted pair from another package.
+    Verification therefore hashes the actual downloaded
+    archive against the independently supplied digest, then
+    reads the pair and manifest from inside that archive and
+    compares them with the executed pair. Any missing or
+    mismatched piece fails closed (verified=False); the
+    caller decides pending vs mismatch from `supplied`.
+    """
+    result: dict[str, object] = {
+        "supplied": archive_path is not None,
+        "path": str(archive_path) if archive_path else None,
+        "archive_sha256": None,
+        "digest_match": False,
+        "pair_match": False,
+        "manifest_match": False,
+        "verified": False,
+        "reason": "archive_not_supplied",
+        "single_open_handle": False,
+    }
+    if archive_path is None:
+        return result
+    if not valid_artifact_digest(digest):
+        result["reason"] = "digest_malformed"
+        return result
+    # One stable open handle for both steps: hash from the
+    # open file, then read zip entries from the same handle.
+    # Reopening by path would let a swapped archive make the
+    # digest describe different bytes than the pair read back.
+    try:
+        handle = archive_path.open("rb")
+    except OSError:
+        result["reason"] = "archive_unreadable"
+        return result
+    with handle:
+        result["single_open_handle"] = True
+        digest_hash = hashlib.sha256()
+        try:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest_hash.update(chunk)
+        except OSError:
+            result["reason"] = "archive_unreadable"
+            return result
+        archive_sha256 = digest_hash.hexdigest()
+        result["archive_sha256"] = archive_sha256
+        expected_digest = str(digest).removeprefix("sha256:")
+        if archive_sha256 != expected_digest:
+            result["reason"] = "archive_digest_mismatch"
+            return result
+        result["digest_match"] = True
+        handle.seek(0)
+        try:
+            with zipfile.ZipFile(handle) as archive:
+                entries: dict[str, list[str]] = {}
+                for name in archive.namelist():
+                    if name.endswith("/"):
+                        continue
+                    entries.setdefault(Path(name).name, []).append(name)
+                wanted = (shell_name, renderer_name, "manifest.json")
+                if any(len(entries.get(name, [])) != 1 for name in wanted):
+                    result["reason"] = "archive_entries_missing_or_ambiguous"
+                    return result
+                archived_hashes = {
+                    name: hashlib.sha256(
+                        archive.read(entries[name][0])
+                    ).hexdigest()
+                    for name in (shell_name, renderer_name)
+                }
+                manifest_data = json.loads(
+                    archive.read(entries["manifest.json"][0]).decode("utf-8")
+                )
+        except (OSError, ValueError, zipfile.BadZipFile, KeyError):
+            result["reason"] = "archive_unreadable_or_malformed"
+            return result
+    if (
+        archived_hashes[shell_name] != shell_sha256
+        or archived_hashes[renderer_name] != renderer_sha256
+    ):
+        result["reason"] = "executed_pair_not_in_archive"
+        return result
+    result["pair_match"] = True
+    if not isinstance(manifest_data, dict):
+        result["reason"] = "archive_manifest_malformed"
+        return result
+    recorded: dict[str, str] = {}
+    files = manifest_data.get("files")
+    if isinstance(files, list):
+        for entry in files:
+            if isinstance(entry, dict):
+                name, sha = entry.get("name"), entry.get("sha256")
+                if isinstance(name, str) and isinstance(sha, str):
+                    recorded[name] = sha
+    run_id = manifest_data.get("workflow_run_id")
+    if (
+        manifest_data.get("git_sha") != expected_git_sha
+        or str(run_id) != str(trusted_run_id)
+        or recorded.get(shell_name) != shell_sha256
+        or recorded.get(renderer_name) != renderer_sha256
+    ):
+        result["reason"] = "archive_manifest_mismatch"
+        return result
+    result["manifest_match"] = True
+    result["verified"] = True
+    result["reason"] = "verified"
+    return result
+
+
+def source_identity(
+    git_sha: str | None,
+    git_status: str,
+    artifact: dict[str, object] | None,
+    expected_git_sha: str | None,
+    trusted: dict[str, object] | None = None,
+) -> str:
+    """Provenance verdict, distinct from mere bytes agreement.
+
+    Confirmed only when an independently supplied expected
+    SHA (e.g. the merged main SHA read from GitHub, never
+    copied from the artifact itself) matches the binaries
+    actually run. When artifact evidence is present beside
+    the exe pair it is authoritative for the pair: a matching
+    checkout HEAD proves the source tree, not stale binaries
+    left in target/debug, so it never overrides a discordant
+    artifact manifest. A bare matching checkout is
+    source-only preparation, never confirmed executable
+    identity: stale binaries left in target/debug from a
+    previous build are not linked to the checkout bytes by
+    HEAD alone. Confirmation requires a build-produced
+    record tying the exact pair to the SHA (the manifest
+    beside the pair, bytes verified) checked against the
+    independently supplied expected SHA. Anything else is
+    explicitly unverified or a mismatch, never silently
+    accepted.
+    """
+    if expected_git_sha is None:
+        return "unverified_no_expected_sha"
+    if artifact is not None:
+        if not (
+            artifact.get("bytes_match") is True
+            and artifact.get("git_sha_valid") is True
+            and artifact.get("git_sha") == expected_git_sha
+        ):
+            return "mismatch_expected_sha"
+        if not trusted:
+            return "self_consistent_artifact_unprovenanced"
+        run_id = trusted.get("run_id")
+        digest = trusted.get("artifact_digest")
+        if not (
+            isinstance(run_id, str)
+            and run_id.isdigit()
+            and artifact.get("workflow_run_id") == run_id
+            and valid_artifact_digest(digest)
+        ):
+            return "mismatch_trusted_provenance"
+        # Run id + digest strings are metadata claims, not
+        # proof about these bytes. Confirmation additionally
+        # requires the downloaded archive itself, hashed
+        # against the digest, with the executed pair and
+        # manifest read back from inside it. Metadata without
+        # the archive is pending verification, never
+        # confirmed and never merely pending visual review;
+        # a supplied archive that does not bind fails closed.
+        verification = trusted.get("archive_verification")
+        if isinstance(verification, dict) and verification.get(
+            "verified"
+        ) is True:
+            return "confirmed_artifact"
+        if isinstance(verification, dict) and verification.get(
+            "supplied"
+        ) is True:
+            return "mismatch_trusted_provenance"
+        return "pending_provenance_verification"
+    if git_status == "ok" and git_sha == expected_git_sha:
+        return "source_only_checkout"
+    return "mismatch_expected_sha"
+
+
+def environment_probe(
+    shell_bin: Path,
+    screenshot_tool: str,
+    expected_git_sha: str | None = None,
+    trusted: dict[str, object] | None = None,
+    trusted_archive: Path | None = None,
+) -> dict[str, object]:
+    # Git is optional evidence, never a prerequisite: the
+    # proof PC may run from a CI artifact with no Git and no
+    # checkout. A missing git binary must not crash manifest
+    # formation after the interactive runs complete.
+    git_sha = None
+    git_status = "unavailable"
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        completed = None
+    if completed is not None:
+        if completed.returncode == 0:
+            git_sha = completed.stdout.strip()
+            git_status = "ok"
+        else:
+            git_status = "error"
     suffix = ".exe" if platform.system() == "Windows" else ""
     renderer_bin = shell_bin.parent / f"tab_renderer{suffix}"
+    shell_sha256, shell_sha256_error = sha256_file_or_error(shell_bin)
+    renderer_sha256, renderer_sha256_error = sha256_file_or_error(
+        renderer_bin
+    )
+    artifact = artifact_identity(
+        shell_bin, renderer_bin, shell_sha256, renderer_sha256
+    )
+    if trusted is not None or trusted_archive is not None:
+        trusted = dict(trusted or {})
+        trusted["archive_verification"] = trusted_artifact_verification(
+            trusted_archive,
+            trusted.get("artifact_digest"),
+            shell_bin.name,
+            renderer_bin.name,
+            shell_sha256,
+            renderer_sha256,
+            expected_git_sha,
+            trusted.get("run_id"),
+        )
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -368,12 +738,19 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
             for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
         },
         "git_sha": git_sha,
-        "shell_bin": str(shell_bin),
-        "shell_sha256": sha256_file(shell_bin) if shell_bin.exists() else None,
-        "renderer_bin": str(renderer_bin),
-        "renderer_sha256": (
-            sha256_file(renderer_bin) if renderer_bin.exists() else None
+        "git_status": git_status,
+        "artifact_manifest": artifact,
+        "expected_git_sha": expected_git_sha,
+        "trusted_provenance": trusted,
+        "source_identity": source_identity(
+            git_sha, git_status, artifact, expected_git_sha, trusted
         ),
+        "shell_bin": str(shell_bin),
+        "shell_sha256": shell_sha256,
+        "shell_sha256_error": shell_sha256_error,
+        "renderer_bin": str(renderer_bin),
+        "renderer_sha256": renderer_sha256,
+        "renderer_sha256_error": renderer_sha256_error,
         "screenshot_tool_requested": screenshot_tool,
         "screenshot_tools_available": {
             tool: bool(shutil.which(tool))
@@ -385,6 +762,113 @@ def environment_probe(shell_bin: Path, screenshot_tool: str) -> dict[str, object
 def default_shell_bin() -> Path:
     suffix = ".exe" if platform.system() == "Windows" else ""
     return ROOT / "target" / "debug" / f"browser_shell{suffix}"
+
+
+def stage_pair(
+    shell_bin: Path, renderer_bin: Path, stage_dir: Path
+) -> dict[str, object]:
+    """Copy the pair into a private run directory pre-launch.
+
+    Hashing the operator's paths after the runs would let a
+    rebuild or re-extract between attempts (or after them)
+    make provenance describe a different pair than the one
+    that produced the evidence. Both attempts therefore
+    execute the same staged copies, hashed when staged and
+    re-hashed before and after every attempt.
+    """
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        stage_dir.chmod(0o700)
+    except OSError:
+        pass
+    staged: dict[str, object] = {"stage_dir": str(stage_dir)}
+    errors: list[str] = []
+    for key, source in (("shell", shell_bin), ("renderer", renderer_bin)):
+        target = stage_dir / source.name
+        staged[f"{key}_bin"] = str(target)
+        staged[f"{key}_source"] = str(source)
+        try:
+            shutil.copyfile(source, target)
+        except OSError as err:
+            # Missing/locked source is a stored fail, never a
+            # traceback before any manifest exists.
+            staged[f"{key}_sha256"] = None
+            staged[f"{key}_error"] = f"{type(err).__name__}: {err}"
+            errors.append(f"{key}: {staged[f'{key}_error']}")
+            continue
+        try:
+            target.chmod(0o555)
+        except OSError:
+            pass
+        digest, error = sha256_file_or_error(target)
+        staged[f"{key}_sha256"] = digest
+        staged[f"{key}_error"] = error
+        if error is not None:
+            errors.append(f"{key}: {error}")
+    manifest_source = shell_bin.parent / "manifest.json"
+    staged_manifest = stage_dir / "manifest.json"
+    if manifest_source.exists():
+        try:
+            shutil.copyfile(manifest_source, staged_manifest)
+        except OSError as err:
+            staged["manifest_copied"] = False
+            staged["manifest_sha256"] = None
+            staged["manifest_error"] = f"{type(err).__name__}: {err}"
+            errors.append(f"manifest: {staged['manifest_error']}")
+        else:
+            try:
+                staged_manifest.chmod(0o444)
+            except OSError:
+                pass
+            staged["manifest_copied"] = True
+            digest, error = sha256_file_or_error(staged_manifest)
+            staged["manifest_sha256"] = digest
+            staged["manifest_error"] = error
+            if error is not None:
+                errors.append(f"manifest: {error}")
+    else:
+        staged["manifest_copied"] = False
+        staged["manifest_sha256"] = None
+        staged["manifest_error"] = None
+    staged["errors"] = errors
+    return staged
+
+
+def staged_identity_record(
+    staged: dict[str, object], attempt: int, phase: str
+) -> dict[str, object]:
+    """Explicit per-attempt identity of the staged pair."""
+    record: dict[str, object] = {"attempt": attempt, "phase": phase}
+    matches = True
+    for key in ("shell", "renderer"):
+        path = Path(str(staged[f"{key}_bin"]))
+        current, error = sha256_file_or_error(path)
+        record[f"{key}_sha256"] = current
+        record[f"{key}_sha256_error"] = error
+        # An unreadable staged file never matches, even if
+        # staging also failed to hash it (None == None).
+        record[f"{key}_matches_stage"] = (
+            error is None and current == staged[f"{key}_sha256"]
+        )
+        matches = matches and record[f"{key}_matches_stage"] is True
+    manifest = Path(str(staged["stage_dir"])) / "manifest.json"
+    if staged.get("manifest_copied") is True:
+        current_manifest, manifest_error = sha256_file_or_error(manifest)
+        record["manifest_matches_stage"] = (
+            manifest_error is None
+            and current_manifest == staged.get("manifest_sha256")
+        )
+    else:
+        current_manifest, manifest_error = None, None
+        record["manifest_matches_stage"] = (
+            staged.get("manifest_sha256") is None
+            and staged.get("manifest_error") is None
+        )
+    record["manifest_sha256"] = current_manifest
+    record["manifest_sha256_error"] = manifest_error
+    matches = matches and record["manifest_matches_stage"] is True
+    record["matches_stage"] = matches
+    return record
 
 
 def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
@@ -479,12 +963,22 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
             exit_code,
             interactive=not args.non_interactive,
         )
+        fixture_sha256, fixture_sha256_error = sha256_file_or_error(
+            run_dir / "fixture.html"
+        )
+        shell_log_sha256, shell_log_sha256_error = sha256_file_or_error(
+            shell_log
+        )
+        if fixture_sha256_error or shell_log_sha256_error:
+            result["verdict"] = "fail"
         result.update(
             {
                 "fixture_url": server.url,
-                "fixture_sha256": sha256_file(run_dir / "fixture.html"),
+                "fixture_sha256": fixture_sha256,
+                "fixture_sha256_error": fixture_sha256_error,
                 "shell_log": str(shell_log),
-                "shell_log_sha256": sha256_file(shell_log),
+                "shell_log_sha256": shell_log_sha256,
+                "shell_log_sha256_error": shell_log_sha256_error,
                 "requests": server.requests,
                 "screenshots": screenshots,
                 "exit_code": exit_code,
@@ -602,6 +1096,320 @@ def self_test() -> int:
         )
         assert failed["verdict"] == "fail", failed
 
+    # Git-less artifact mode: no git binary on the proof PC
+    # must not crash the environment probe, and the artifact
+    # manifest beside the exe pair is the source identity,
+    # trusted only when both hashes match the actual bytes.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        suffix = ".exe" if platform.system() == "Windows" else ""
+        shell_bin = root / f"browser_shell{suffix}"
+        renderer_bin = root / f"tab_renderer{suffix}"
+        shell_bin.write_bytes(b"shell-bytes")
+        renderer_bin.write_bytes(b"renderer-bytes")
+        manifest = {
+            "git_sha": "a" * 40,
+            "ref": "refs/heads/main",
+            "profile": "debug",
+            "workflow_run_id": "12345",
+            "repository": "ther12k/ai-browser",
+            "files": [
+                {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
+                {
+                    "name": renderer_bin.name,
+                    "sha256": sha256_file(renderer_bin),
+                },
+            ],
+        }
+        (root / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        real_run = subprocess.run
+
+        def no_git(*_args: object, **_kwargs: object) -> object:
+            raise FileNotFoundError("git")
+
+        # Real archive bytes: the downloaded workflow
+        # artifact zip containing the pair + manifest. Its
+        # sha256 is the trusted digest; a placeholder digest
+        # with no archive bytes must never confirm.
+        archive_path = root / "windows-headed-proof-exe.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.write(shell_bin, shell_bin.name)
+            archive.write(renderer_bin, renderer_bin.name)
+            archive.write(root / "manifest.json", "manifest.json")
+        archive_digest = "sha256:" + sha256_file(archive_path)
+        subprocess.run = no_git  # type: ignore[assignment]
+        try:
+            trusted = {
+                "run_id": "12345",
+                "artifact_digest": archive_digest,
+            }
+            probe = environment_probe(
+                shell_bin, "auto", "a" * 40, trusted, archive_path
+            )
+            pending = environment_probe(
+                shell_bin, "auto", "a" * 40, trusted
+            )
+            wrong_digest = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "12345", "artifact_digest": "sha256:" + "d" * 64},
+                archive_path,
+            )
+            unprovenanced = environment_probe(
+                shell_bin, "auto", "a" * 40
+            )
+            wrong_run = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "99999", "artifact_digest": "sha256:" + "d" * 64},
+            )
+            bad_digest = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "12345", "artifact_digest": "sha256:nope"},
+            )
+            no_expected = environment_probe(shell_bin, "auto")
+            wrong_expected = environment_probe(shell_bin, "auto", "b" * 40)
+        finally:
+            subprocess.run = real_run  # type: ignore[assignment]
+        assert probe["git_status"] == "unavailable", probe
+        assert probe["git_sha"] is None, probe
+        artifact = probe["artifact_manifest"]
+        assert isinstance(artifact, dict), probe
+        assert artifact["git_sha"] == "a" * 40, artifact
+        assert artifact["bytes_match"] is True, artifact
+        # Bytes agreement alone is not provenance: a local
+        # manifest (even rewritten around repackaged old
+        # exes with recalculated checksums) is only
+        # self-consistent. Confirmed requires the actual
+        # downloaded archive hashed against the trusted
+        # digest with the executed pair read back from it.
+        assert probe["source_identity"] == "confirmed_artifact", probe
+        verification = probe["trusted_provenance"]["archive_verification"]
+        assert verification["verified"] is True, verification
+        assert verification["digest_match"] is True, verification
+        assert verification["pair_match"] is True, verification
+        # Correct metadata without the archive bytes is
+        # pending provenance verification, never confirmed
+        # and never merely pending visual review.
+        assert (
+            pending["source_identity"] == "pending_provenance_verification"
+        ), pending
+        assert (
+            final_verdict(
+                "pass_pending_visual_review",
+                "pending_provenance_verification",
+            )
+            == "incomplete_pending_provenance_verification"
+        )
+        # Supplied archive whose bytes do not hash to the
+        # trusted digest fails closed.
+        assert (
+            wrong_digest["source_identity"]
+            == "mismatch_trusted_provenance"
+        ), wrong_digest
+        assert (
+            unprovenanced["source_identity"]
+            == "self_consistent_artifact_unprovenanced"
+        ), unprovenanced
+        assert (
+            final_verdict(
+                "pass_pending_visual_review",
+                "self_consistent_artifact_unprovenanced",
+            )
+            == "incomplete_identity_unconfirmed"
+        )
+        assert (
+            wrong_run["source_identity"] == "mismatch_trusted_provenance"
+        ), wrong_run
+        assert (
+            bad_digest["source_identity"] == "mismatch_trusted_provenance"
+        ), bad_digest
+        assert (
+            no_expected["source_identity"] == "unverified_no_expected_sha"
+        ), no_expected
+        assert (
+            wrong_expected["source_identity"] == "mismatch_expected_sha"
+        ), wrong_expected
+
+        # Operator mix-up: correct GitHub metadata and the
+        # genuine archive, but the executed pair came from
+        # another local package with its manifest rewritten
+        # to agree. The pair is not inside the trusted
+        # archive, so this must fail closed, not confirm.
+        other = root / "other-package"
+        other.mkdir()
+        other_shell = other / shell_bin.name
+        other_renderer = other / renderer_bin.name
+        other_shell.write_bytes(b"other-shell-bytes")
+        other_renderer.write_bytes(b"other-renderer-bytes")
+        other_manifest = {
+            **manifest,
+            "files": [
+                {"name": shell_bin.name, "sha256": sha256_file(other_shell)},
+                {
+                    "name": renderer_bin.name,
+                    "sha256": sha256_file(other_renderer),
+                },
+            ],
+        }
+        (other / "manifest.json").write_text(
+            json.dumps(other_manifest), encoding="utf-8"
+        )
+        mixup = environment_probe(
+            other_shell, "auto", "a" * 40, trusted, archive_path
+        )
+        assert (
+            mixup["source_identity"] == "mismatch_trusted_provenance"
+        ), mixup
+        mixup_verification = mixup["trusted_provenance"][
+            "archive_verification"
+        ]
+        assert (
+            mixup_verification["reason"] == "executed_pair_not_in_archive"
+        ), mixup_verification
+
+        # TOCTOU staging: pair staged+verified before launch;
+        # swapping operator paths between attempts cannot
+        # change staged bytes, and tampering the staged copy
+        # is detected by the per-attempt identity record.
+        staged = stage_pair(shell_bin, renderer_bin, root / "staged-pair")
+        pre1 = staged_identity_record(staged, 1, "before_launch")
+        assert pre1["matches_stage"] is True, pre1
+        original_shell = shell_bin.read_bytes()
+        shell_bin.write_bytes(b"rebuilt-between-attempts")
+        pre2 = staged_identity_record(staged, 2, "before_launch")
+        assert pre2["matches_stage"] is True, pre2
+        assert pre2["shell_sha256"] == pre1["shell_sha256"]
+        shell_bin.write_bytes(original_shell)
+        staged_shell = Path(str(staged["shell_bin"]))
+        staged_shell.chmod(0o755)
+        staged_shell.write_bytes(b"tampered-staged")
+        tampered_stage = staged_identity_record(staged, 2, "before_launch")
+        assert tampered_stage["matches_stage"] is False, tampered_stage
+        # Archive swap between hashing and reading: verifier
+        # hashes and reads one stable open handle, so
+        # replacing the path mid-verification cannot change
+        # the bytes the digest describes.
+        real_zipfile = zipfile.ZipFile
+        swapped = root / "swapped.zip"
+        with real_zipfile(swapped, "w") as archive:
+            archive.writestr(shell_bin.name, b"swapped-shell")
+            archive.writestr(renderer_bin.name, b"swapped-renderer")
+            archive.writestr("manifest.json", "{}")
+
+        def swapping_zipfile(file, *a, **kw):  # type: ignore[no-untyped-def]
+            os.replace(swapped, archive_path)
+            return real_zipfile(file, *a, **kw)
+
+        zipfile.ZipFile = swapping_zipfile  # type: ignore[assignment]
+        try:
+            stable = trusted_artifact_verification(
+                archive_path,
+                archive_digest,
+                shell_bin.name,
+                renderer_bin.name,
+                sha256_file(shell_bin),
+                sha256_file(renderer_bin),
+                "a" * 40,
+                "12345",
+            )
+        finally:
+            zipfile.ZipFile = real_zipfile  # type: ignore[assignment]
+        assert stable["verified"] is True, stable
+        assert stable["single_open_handle"] is True, stable
+
+        manifest["files"][0]["sha256"] = "0" * 64
+        (root / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        tampered = artifact_identity(
+            shell_bin,
+            renderer_bin,
+            sha256_file(shell_bin),
+            sha256_file(renderer_bin),
+        )
+        assert tampered is not None and tampered["bytes_match"] is False
+
+        # Malformed metadata is an evidence result, never an
+        # exception that loses the final manifest: unhashable
+        # name, non-string hash, non-list files, non-dict root,
+        # and a bytes-matching pair with no git_sha at all.
+        for bad in (
+            {"git_sha": "a" * 40, "files": [{"name": ["x"], "sha256": "y"}]},
+            {"git_sha": "a" * 40, "files": [{"name": shell_bin.name, "sha256": 7}]},
+            {"git_sha": "a" * 40, "files": "nope"},
+            ["not", "a", "dict"],
+            {
+                "files": [
+                    {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
+                    {
+                        "name": renderer_bin.name,
+                        "sha256": sha256_file(renderer_bin),
+                    },
+                ]
+            },
+        ):
+            (root / "manifest.json").write_text(
+                json.dumps(bad), encoding="utf-8"
+            )
+            result = artifact_identity(
+                shell_bin,
+                renderer_bin,
+                sha256_file(shell_bin),
+                sha256_file(renderer_bin),
+            )
+            assert result is not None, bad
+            assert (
+                source_identity(None, "unavailable", result, "a" * 40)
+                == "mismatch_expected_sha"
+            ), (bad, result)
+        # Matching checkout must not override discordant
+        # artifact evidence: stale pair from an older commit,
+        # and a bytes-mismatched pair, both stay mismatch
+        # even when checkout HEAD equals the expected SHA.
+        older = {
+            "valid": True,
+            "git_sha": "c" * 40,
+            "git_sha_valid": True,
+            "bytes_match": True,
+        }
+        assert (
+            source_identity("a" * 40, "ok", older, "a" * 40)
+            == "mismatch_expected_sha"
+        )
+        stale_bytes = {**older, "git_sha": "a" * 40, "bytes_match": False}
+        assert (
+            source_identity("a" * 40, "ok", stale_bytes, "a" * 40)
+            == "mismatch_expected_sha"
+        )
+        # Stale-pair path: matching checkout, no manifest
+        # beside the pair. HEAD proves the source tree, not
+        # that stale target/debug binaries were built from
+        # it, so this is source-only preparation and a real
+        # pass stays incomplete, never confirmed.
+        assert (
+            source_identity("a" * 40, "ok", None, "a" * 40)
+            == "source_only_checkout"
+        )
+        assert (
+            final_verdict("pass_pending_visual_review", "source_only_checkout")
+            == "incomplete_identity_unconfirmed"
+        )
+        (root / "manifest.json").write_text("{not json", encoding="utf-8")
+        broken = artifact_identity(
+            shell_bin,
+            renderer_bin,
+            sha256_file(shell_bin),
+            sha256_file(renderer_bin),
+        )
+        assert broken is not None and broken["valid"] is False, broken
+
     one_pass = [{"verdict": "pass"}]
     two_pass = [{"verdict": "pass"}, {"verdict": "pass"}]
     assert aggregate_verdict(one_pass, 1, "real", True) == "incomplete_single_run"
@@ -617,6 +1425,219 @@ def self_test() -> int:
         aggregate_verdict(two_pass, 2, "real", False)
         == "incomplete_non_interactive"
     )
+    # Final verdict seam: functional real pass without
+    # provenance is incomplete, never pass/exit-0; mismatch
+    # fails; confirmed identity passes; virtual preparation
+    # label is preserved without provenance.
+    assert (
+        final_verdict(
+            "pass_pending_visual_review", "unverified_no_expected_sha"
+        )
+        == "incomplete_identity_unconfirmed"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "mismatch_expected_sha")
+        == "fail_identity_unconfirmed"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "confirmed_artifact")
+        == "pass_pending_visual_review"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "source_only_checkout")
+        == "incomplete_identity_unconfirmed"
+    )
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "unverified_no_expected_sha"
+        )
+        == "virtual_pass_not_real_proof"
+    )
+    # Supplied-but-mismatched identity fails even virtual.
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "mismatch_expected_sha"
+        )
+        == "fail_identity_unconfirmed"
+    )
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "mismatch_trusted_provenance"
+        )
+        == "fail_identity_unconfirmed"
+    )
+    assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
+
+    # Entry-point wiring, synthetic only (no real display
+    # claim): parse_args validation plus main() driving a
+    # fake shell through run_once into a stored manifest.
+    # A wiring regression (argument dropped, run not
+    # launched, manifest not written) fails here in CI
+    # instead of on the proof PC.
+    import contextlib
+    import io
+
+    parsed = parse_args(["--display-kind", "virtual"])
+    assert parsed.runs == 2 and parsed.display_kind == "virtual"
+    for bad_argv in (
+        [],
+        ["--display-kind", "hologram"],
+        ["--display-kind", "virtual", "--runs", "0"],
+        ["--display-kind", "virtual", "--expected-git-sha", "xyz"],
+    ):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                parse_args(bad_argv)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"parse_args accepted {bad_argv}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        suffix = ".exe" if platform.system() == "Windows" else ""
+        fake_shell = root / f"browser_shell{suffix}"
+        fake_renderer = root / f"tab_renderer{suffix}"
+        fake_shell.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "log = sys.argv[sys.argv.index('--evidence-log') + 1]\n"
+            "events = ['proof_started', 'window_created',"
+            " 'gpu_initialized', 'navigation_committed',"
+            " 'renderer_frame_received', 'first_surface_presented',"
+            " 'close_requested']\n"
+            "with open(log, 'w', encoding='utf-8') as handle:\n"
+            "    for name in events:\n"
+            "        handle.write(json.dumps({'event': name}) + '\\n')\n"
+            "    handle.write(json.dumps({'event': 'renderer_exited',"
+            " 'success': True, 'code': 0}) + '\\n')\n"
+            "    handle.write(json.dumps({'event': 'proof_finished',"
+            " 'bridge_done': True}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        fake_shell.chmod(0o755)
+        fake_renderer.write_bytes(b"fake-renderer")
+        out_dir = root / "evidence"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = main(
+                [
+                    "--shell-bin",
+                    str(fake_shell),
+                    "--out-dir",
+                    str(out_dir),
+                    "--runs",
+                    "1",
+                    "--display-kind",
+                    "virtual",
+                    "--screenshot-tool",
+                    "none",
+                    "--non-interactive",
+                ]
+            )
+        # Non-interactive synthetic wiring is preparation
+        # evidence only: incomplete verdict, exit 1, but the
+        # argument -> run -> manifest chain must be intact.
+        assert rc == 1, rc
+        manifest = json.loads(
+            (out_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["display_kind_operator_declared"] == "virtual"
+        assert manifest["runs_requested"] == 1
+        assert manifest["interactive"] is False
+        assert manifest["verdict"] == "incomplete_non_interactive", manifest
+        assert len(manifest["runs"]) == 1, manifest
+        run = manifest["runs"][0]
+        assert str(run["fixture_url"]).startswith("http://127.0.0.1"), run
+        assert run["exit_code"] == 0, run
+        assert run["shell_log_sha256_error"] is None, run
+        assert all(
+            record["matches_stage"] is True
+            for record in run["staged_identity"]
+        ), run
+        stored = json.loads(
+            (out_dir / "run-1" / "result.json").read_text(encoding="utf-8")
+        )
+        assert stored["fixture_url"] == run["fixture_url"], stored
+        environment = manifest["environment"]
+        assert environment["shell_sha256_error"] is None, environment
+        assert environment["source_identity"] == (
+            "unverified_no_expected_sha"
+        ), environment
+
+        # I/O error shapes are stored fails, never tracebacks
+        # and never a match: missing staged source, staged
+        # file deleted before launch, and a locked/unreadable
+        # file mid-hash (simulated OSError from the hasher).
+        missing_stage = stage_pair(
+            fake_shell, root / f"absent_renderer{suffix}", root / "stage-a"
+        )
+        assert missing_stage["errors"], missing_stage
+        assert missing_stage["renderer_sha256"] is None
+        assert "renderer" in str(missing_stage["errors"][0])
+        missing_record = staged_identity_record(missing_stage, 1, "before")
+        assert missing_record["matches_stage"] is False, missing_record
+        assert missing_record["renderer_matches_stage"] is False
+
+        ok_stage = stage_pair(fake_shell, fake_renderer, root / "stage-b")
+        assert ok_stage["errors"] == [], ok_stage
+        Path(str(ok_stage["renderer_bin"])).unlink()
+        deleted_record = staged_identity_record(ok_stage, 1, "before")
+        assert deleted_record["matches_stage"] is False, deleted_record
+        assert "missing" in str(deleted_record["renderer_sha256_error"])
+
+        real_sha256_file = sha256_file
+
+        def locked_sha256_file(path: Path) -> str:
+            if path.name == fake_shell.name:
+                raise PermissionError("locked by another process")
+            return real_sha256_file(path)
+
+        globals()["sha256_file"] = locked_sha256_file
+        try:
+            locked_record = staged_identity_record(
+                stage_pair(fake_shell, fake_renderer, root / "stage-c"),
+                1,
+                "before",
+            )
+            locked_probe = environment_probe(
+                fake_shell, "none", "a" * 40
+            )
+            locked_out = root / "evidence-locked"
+            with contextlib.redirect_stdout(io.StringIO()):
+                locked_rc = main(
+                    [
+                        "--shell-bin",
+                        str(fake_shell),
+                        "--out-dir",
+                        str(locked_out),
+                        "--runs",
+                        "1",
+                        "--display-kind",
+                        "virtual",
+                        "--screenshot-tool",
+                        "none",
+                        "--non-interactive",
+                    ]
+                )
+        finally:
+            globals()["sha256_file"] = real_sha256_file
+        assert locked_record["matches_stage"] is False, locked_record
+        assert "PermissionError" in str(
+            locked_record["shell_sha256_error"]
+        ), locked_record
+        assert locked_probe["shell_sha256"] is None, locked_probe
+        assert "PermissionError" in str(
+            locked_probe["shell_sha256_error"]
+        ), locked_probe
+        assert locked_probe["source_identity"] == (
+            "mismatch_expected_sha"
+        ), locked_probe
+        assert locked_rc == 1, locked_rc
+        locked_manifest = json.loads(
+            (locked_out / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert locked_manifest["verdict"] == "fail", locked_manifest
+        assert locked_manifest["runs"] == [], locked_manifest
+        assert "staged pair I/O error" in locked_manifest["error"]
     print("headed_proof self-test: pass")
     return 0
 
@@ -632,6 +1653,45 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=("auto", "none", "grim", "scrot", "import", "gnome-screenshot", "powershell"),
         default="auto",
     )
+    parser.add_argument(
+        "--expected-git-sha",
+        help=(
+            "independently obtained commit SHA the exe pair must "
+            "come from (e.g. merged main read from GitHub, never "
+            "copied from the artifact); a mismatch fails the run"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-run-id",
+        help=(
+            "GitHub Actions run id read independently from "
+            "GitHub metadata for the downloaded artifact; "
+            "required with --trusted-artifact-digest for "
+            "confirmed identity"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-artifact-digest",
+        help=(
+            "GitHub artifact digest (sha256:...) read "
+            "independently from GitHub metadata; the "
+            "downloaded archive is hashed against it, "
+            "required with --trusted-run-id and "
+            "--trusted-artifact-archive for confirmed identity"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-artifact-archive",
+        type=Path,
+        help=(
+            "downloaded GitHub artifact zip for the selected "
+            "run; the harness hashes it against "
+            "--trusted-artifact-digest and reads the pair and "
+            "manifest back from inside it. Required for "
+            "confirmed identity; metadata alone is pending "
+            "provenance verification"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -641,6 +1701,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--display-kind real|virtual is required")
     if not 1 <= args.runs <= 10:
         parser.error("--runs must be in 1..=10")
+    if args.expected_git_sha is not None:
+        args.expected_git_sha = args.expected_git_sha.strip().lower()
+        if not valid_git_sha(args.expected_git_sha):
+            parser.error("--expected-git-sha must be a full 40-hex SHA")
+    if args.trusted_run_id is not None:
+        args.trusted_run_id = args.trusted_run_id.strip()
+        if not args.trusted_run_id.isdigit():
+            parser.error("--trusted-run-id must be numeric")
+    if args.trusted_artifact_digest is not None:
+        args.trusted_artifact_digest = (
+            args.trusted_artifact_digest.strip().lower()
+        )
+        if not valid_artifact_digest(args.trusted_artifact_digest):
+            parser.error(
+                "--trusted-artifact-digest must be sha256:<64-hex>"
+            )
     return args
 
 
@@ -676,41 +1752,124 @@ def main(argv: list[str]) -> int:
         "Headed proof captures full-screen OS screenshots. "
         "Close or hide private windows; fixture is synthetic loopback only."
     )
+    # Stage and verify the pair BEFORE any launch: both
+    # attempts execute the same private staged copies, so a
+    # rebuild/re-extract at the operator paths between or
+    # after attempts cannot change what provenance describes.
+    staged = stage_pair(shell_bin, renderer_bin, out_dir / "staged-pair")
+    args.shell_bin = Path(str(staged["shell_bin"]))
+    trusted = None
+    if (
+        args.trusted_run_id
+        or args.trusted_artifact_digest
+        or args.trusted_artifact_archive
+    ):
+        trusted = {
+            "run_id": args.trusted_run_id,
+            "artifact_digest": args.trusted_artifact_digest,
+            "source": "operator_supplied_from_github_metadata",
+        }
+    trusted_archive = (
+        args.trusted_artifact_archive.expanduser().resolve()
+        if args.trusted_artifact_archive
+        else None
+    )
+    # Identity is probed on the staged pair before launch,
+    # never hashed from operator paths after the runs.
+    environment = environment_probe(
+        args.shell_bin,
+        args.screenshot_tool,
+        args.expected_git_sha,
+        trusted,
+        trusted_archive,
+    )
+    environment["staged_pair"] = staged
+    if staged.get("errors"):
+        # Staging I/O failure (missing/locked pair or
+        # manifest) is stored blocker evidence with a fail
+        # verdict, never a traceback and never a launch.
+        manifest = {
+            "harness": "headed_proof",
+            "issues": [135, 143],
+            "display_kind_operator_declared": args.display_kind,
+            "interactive": not args.non_interactive,
+            "runs_requested": args.runs,
+            "environment": environment,
+            "runs": [],
+            "verdict": "fail",
+            "error": "staged pair I/O error; not launched: "
+            + "; ".join(str(error) for error in staged["errors"]),
+        }
+        write_json(out_dir / "manifest.json", manifest)
+        print(f"manifest: {out_dir / 'manifest.json'}")
+        print("verdict: fail")
+        return 1
     runs = []
     for index in range(1, args.runs + 1):
         run_dir = out_dir / f"run-{index}"
         print(f"Run {index}/{args.runs}: {run_dir}")
-        try:
-            runs.append(run_once(args, run_dir))
-        except Exception as err:  # keep blocker evidence in the manifest
+        pre = staged_identity_record(staged, index, "before_launch")
+        if pre["matches_stage"] is not True:
             failure = {
+                "verdict": "fail",
+                "error": "staged pair changed before launch; not launched",
+                "staged_identity": [pre],
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_json(run_dir / "result.json", failure)
+            runs.append(failure)
+            continue
+        try:
+            result = run_once(args, run_dir)
+        except Exception as err:  # keep blocker evidence in the manifest
+            result = {
                 "verdict": "fail",
                 "error": f"{type(err).__name__}: {err}",
                 "shell_log": str(run_dir / "shell.jsonl"),
             }
             run_dir.mkdir(parents=True, exist_ok=True)
-            write_json(run_dir / "result.json", failure)
-            runs.append(failure)
-
+        post = staged_identity_record(staged, index, "after_run")
+        result["staged_identity"] = [pre, post]
+        if post["matches_stage"] is not True:
+            result["verdict"] = "fail"
+            result["error"] = "staged pair changed during run"
+        write_json(run_dir / "result.json", result)
+        runs.append(result)
     verdict = aggregate_verdict(
         runs,
         args.runs,
         args.display_kind,
         interactive=not args.non_interactive,
     )
+    verdict = final_verdict(verdict, str(environment["source_identity"]))
     manifest = {
         "harness": "headed_proof",
         "issues": [135, 143],
         "display_kind_operator_declared": args.display_kind,
         "interactive": not args.non_interactive,
         "runs_requested": args.runs,
-        "environment": environment_probe(shell_bin, args.screenshot_tool),
+        "environment": environment,
         "runs": runs,
         "verdict": verdict,
         "claim_boundary": (
             "Real-display H1/H2 proof only when display_kind_operator_declared=real, "
-            "interactive=true, every run passes, and screenshots are visually reviewed. "
-            "Virtual or non-interactive runs are preparation evidence only."
+            "interactive=true, every run passes, executable identity is confirmed "
+            "(environment.source_identity confirmed_artifact: manifest bytes "
+            "verified against an independently supplied --expected-git-sha "
+            "plus trusted GitHub provenance --trusted-run-id matching the "
+            "manifest workflow_run_id and the downloaded "
+            "--trusted-artifact-archive hashed against "
+            "--trusted-artifact-digest with the executed pair and manifest "
+            "read back from inside that archive; metadata without the "
+            "archive is pending_provenance_verification, never pending "
+            "visual review; local manifest self-agreement alone "
+            "is self_consistent_artifact_unprovenanced preparation; a bare "
+            "matching checkout is "
+            "source_only_checkout preparation), and screenshots "
+            "are visually reviewed. A real run without confirmed identity is "
+            "incomplete_identity_unconfirmed or fail_identity_unconfirmed, never "
+            "pass_pending_visual_review. Virtual or non-interactive runs are "
+            "preparation evidence only."
         ),
     }
     write_json(out_dir / "manifest.json", manifest)

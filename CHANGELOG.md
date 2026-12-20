@@ -7,6 +7,29 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Headed proof hashing I/O errors (missing/locked exe,
+  manifest, or archive mid-hash) now normalize into stored
+  fail manifest reasons instead of a traceback that loses
+  blocker evidence; an unreadable file never matches its
+  staged hash. The self-test also drives the entry point
+  end-to-end with a synthetic fake shell
+  (argument → run → manifest), so wiring regressions fail
+  in CI, not on the proof PC (Refs #135/#143,
+  preparation only).
+- Headed proof stages and verifies the exe pair in a
+  private run directory before launch; both attempts run
+  the same staged copies with per-attempt identity
+  records, and the trusted archive verifier hashes and
+  reads one stable open handle (Refs #135/#143,
+  preparation only).
+- Headed proof trusted provenance now binds the actual
+  downloaded artifact archive: `--trusted-artifact-archive`
+  is hashed against `--trusted-artifact-digest` and the
+  executed pair plus manifest are read back from inside
+  the zip before `confirmed_artifact`. Metadata alone is
+  `pending_provenance_verification`; an archive that does
+  not contain the executed pair fails closed (Refs
+  #135/#143, preparation only).
 - Headed proof `validate_run` now requires exactly one
   clean `renderer_exited` and one `proof_finished`
   terminal event; duplicate or conflicting terminal
@@ -14,6 +37,45 @@ move to a release section when merged via PR.
   the first (Refs #135/#143, preparation only).
 
 ### Added
+
+- Windows headed proof exe workflow
+  (`.github/workflows/windows-headed-proof-exe.yml`,
+  Refs #135/#143): `windows-latest` debug build of
+  `browser_shell.exe` + `tab_renderer.exe` (`--locked`,
+  `-D warnings`), uploaded as an artifact with `SHA256SUMS`
+  and a `manifest.json` binding the pair to the exact git
+  SHA, so a proof PC without a Rust toolchain can run the
+  headed proof. Build-only; CI is not real-display proof and
+  #135/#143 stay open, G-REAL HOLD. Also fixes the first
+  Windows-only `-D warnings` failure it exposed:
+  `owner_net` jar directory builder is `mut` only on unix,
+  where its mode is set. The headed harness environment
+  probe no longer requires Git: a missing git binary records
+  `git_status: unavailable` instead of crashing manifest
+  formation. Artifact metadata beside the exe pair only
+  proves `bytes_match`; provenance is `confirmed_artifact`
+  only against an independently supplied
+  `--expected-git-sha` (mismatch fails the run), and
+  malformed artifact metadata is invalid evidence, never a
+  crash (self-test covers all three). Artifact evidence
+  beside the exe pair is authoritative for the pair: a
+  matching checkout HEAD never overrides a stale or
+  discordant artifact manifest. A functional real-display
+  pass without confirmed executable identity is
+  `incomplete_identity_unconfirmed`, never
+  `pass_pending_visual_review`; virtual runs stay labeled
+  preparation evidence. A bare matching checkout is
+  `source_only_checkout` preparation, not confirmed
+  identity: stale `target/debug` binaries are not linked
+  to the checkout by HEAD alone. Local manifest
+  self-agreement (including a rewritten manifest around
+  repackaged old exes) is only
+  `self_consistent_artifact_unprovenanced`; confirmation
+  additionally requires trusted GitHub provenance
+  (`--trusted-run-id` matching the manifest
+  `workflow_run_id`, now recorded by the workflow, plus
+  `--trusted-artifact-digest` for reviewer verification).
+  A supplied identity mismatch fails even virtual runs.
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with
