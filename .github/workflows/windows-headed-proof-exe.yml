@@ -1,0 +1,85 @@
+name: Windows headed proof exe
+
+# Builds the Windows exe pair for the real-display headed proof
+# (#135/#143) so a proof PC without a Rust toolchain can run
+# scripts/headed_proof.py from a CI artifact instead of building
+# locally. This workflow is build-only: CI is not a real display
+# and a green run here is never H1/H2 proof (docs/headed-proof.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Never cancel a run that may be producing the artifact a proof
+# session is about to download; queue instead.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same strict 0-warnings gate as the Linux CI workflow.
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-windows-exe:
+    name: Build Windows headed proof exe pair
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      # Debug profile on purpose: it is the profile
+      # docs/headed-proof.md builds and the one
+      # scripts/headed_proof.py launches by default
+      # (target/debug/browser_shell.exe with tab_renderer.exe
+      # beside it). The proof is functional, not a perf gate.
+      - name: Build exe pair (locked, debug)
+        run: cargo build --locked -p browser_shell -p tab_renderer
+
+      - name: Stage artifact with hashes and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "artifact"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $names = @("browser_shell.exe", "tab_renderer.exe")
+          $files = foreach ($name in $names) {
+            $src = Join-Path "target/debug" $name
+            if (-not (Test-Path $src)) { throw "missing $src" }
+            Copy-Item $src (Join-Path $stage $name)
+            $hash = (Get-FileHash (Join-Path $stage $name) -Algorithm SHA256).Hash.ToLower()
+            [ordered]@{ name = $name; sha256 = $hash }
+          }
+          $files | ForEach-Object { "$($_.sha256)  $($_.name)" } |
+            Set-Content (Join-Path $stage "SHA256SUMS") -Encoding ascii
+          $manifest = [ordered]@{
+            git_sha = $env:GITHUB_SHA
+            ref = $env:GITHUB_REF
+            profile = "debug"
+            target = "x86_64-pc-windows-msvc"
+            rustc = (rustc --version)
+            files = @($files)
+          }
+          $manifest | ConvertTo-Json -Depth 4 |
+            Set-Content (Join-Path $stage "manifest.json") -Encoding ascii
+          Get-Content (Join-Path $stage "manifest.json")
+
+      - name: Upload exe pair artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-headed-proof-exe-${{ github.sha }}
+          path: artifact/
+          if-no-files-found: error

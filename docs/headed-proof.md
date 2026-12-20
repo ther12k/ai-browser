@@ -40,6 +40,16 @@ From the repository root:
 cargo build --locked -p browser_shell -p tab_renderer
 ```
 
+On a Windows proof PC without a Rust toolchain, use the
+`Windows headed proof exe` workflow artifact instead: download
+`windows-headed-proof-exe-<git-sha>` for the exact commit under
+proof, verify `browser_shell.exe` and `tab_renderer.exe`
+against `SHA256SUMS` and the `git_sha` in `manifest.json`,
+then place both exes in `target\debug\` (the harness default,
+renderer beside the shell). The CI build is not proof by
+itself; H1/H2 still requires the interactive real-display run
+below.
+
 ## Run on a real display
 
 Linux or Windows:

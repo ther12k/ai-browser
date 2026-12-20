@@ -15,6 +15,19 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Windows headed proof exe workflow
+  (`.github/workflows/windows-headed-proof-exe.yml`,
+  Refs #135/#143): `windows-latest` debug build of
+  `browser_shell.exe` + `tab_renderer.exe` (`--locked`,
+  `-D warnings`), uploaded as an artifact with `SHA256SUMS`
+  and a `manifest.json` binding the pair to the exact git
+  SHA, so a proof PC without a Rust toolchain can run the
+  headed proof. Build-only; CI is not real-display proof and
+  #135/#143 stay open, G-REAL HOLD. Also fixes the first
+  Windows-only `-D warnings` failure it exposed:
+  `owner_net` jar directory builder is `mut` only on unix,
+  where its mode is set.
+
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with
   sanitized JSONL evidence, plus

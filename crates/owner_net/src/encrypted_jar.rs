@@ -849,7 +849,12 @@ fn ensure_dir(dir: &Path, expected_uid: Uid) -> Result<(), JarStoreError> {
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|_| JarStoreError::WriteFailed)?;
     }
+    // `mut` only where the unix mode is set below; on Windows
+    // the builder is used as-is and `-D warnings` rejects it.
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
