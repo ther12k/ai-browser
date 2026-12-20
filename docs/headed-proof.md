@@ -75,7 +75,15 @@ the archive is `pending_provenance_verification`
 (`incomplete_pending_provenance_verification`, never
 pending visual review); a supplied archive that does not
 bind the executed pair fails as
-`fail_identity_unconfirmed`, and no expected SHA
+`fail_identity_unconfirmed`. The pair is staged into a
+private `staged-pair/` run directory and verified before
+any launch; both attempts execute the same staged copies
+with an explicit staged-identity record before and after
+each attempt, so rebuilding or re-extracting at the
+operator paths between or after attempts cannot change
+what provenance describes. The archive verifier hashes
+and reads one stable open handle, never reopening by
+path between the digest check and reading the pair. and no expected SHA
 is recorded as `unverified_no_expected_sha`. When artifact evidence is
 present beside the exe pair it is authoritative for the
 pair: a matching checkout HEAD never overrides a discordant

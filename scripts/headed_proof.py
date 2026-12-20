@@ -504,46 +504,58 @@ def trusted_artifact_verification(
         "manifest_match": False,
         "verified": False,
         "reason": "archive_not_supplied",
+        "single_open_handle": False,
     }
     if archive_path is None:
         return result
     if not valid_artifact_digest(digest):
         result["reason"] = "digest_malformed"
         return result
+    # One stable open handle for both steps: hash from the
+    # open file, then read zip entries from the same handle.
+    # Reopening by path would let a swapped archive make the
+    # digest describe different bytes than the pair read back.
     try:
-        archive_sha256 = sha256_file(archive_path)
+        handle = archive_path.open("rb")
     except OSError:
         result["reason"] = "archive_unreadable"
         return result
-    result["archive_sha256"] = archive_sha256
-    expected_digest = str(digest).removeprefix("sha256:")
-    if archive_sha256 != expected_digest:
-        result["reason"] = "archive_digest_mismatch"
-        return result
-    result["digest_match"] = True
-    try:
-        with zipfile.ZipFile(archive_path) as archive:
-            entries: dict[str, list[str]] = {}
-            for name in archive.namelist():
-                if name.endswith("/"):
-                    continue
-                entries.setdefault(Path(name).name, []).append(name)
-            wanted = (shell_name, renderer_name, "manifest.json")
-            if any(len(entries.get(name, [])) != 1 for name in wanted):
-                result["reason"] = "archive_entries_missing_or_ambiguous"
-                return result
-            archived_hashes = {
-                name: hashlib.sha256(
-                    archive.read(entries[name][0])
-                ).hexdigest()
-                for name in (shell_name, renderer_name)
-            }
-            manifest_data = json.loads(
-                archive.read(entries["manifest.json"][0]).decode("utf-8")
-            )
-    except (OSError, ValueError, zipfile.BadZipFile, KeyError):
-        result["reason"] = "archive_unreadable_or_malformed"
-        return result
+    with handle:
+        result["single_open_handle"] = True
+        digest_hash = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest_hash.update(chunk)
+        archive_sha256 = digest_hash.hexdigest()
+        result["archive_sha256"] = archive_sha256
+        expected_digest = str(digest).removeprefix("sha256:")
+        if archive_sha256 != expected_digest:
+            result["reason"] = "archive_digest_mismatch"
+            return result
+        result["digest_match"] = True
+        handle.seek(0)
+        try:
+            with zipfile.ZipFile(handle) as archive:
+                entries: dict[str, list[str]] = {}
+                for name in archive.namelist():
+                    if name.endswith("/"):
+                        continue
+                    entries.setdefault(Path(name).name, []).append(name)
+                wanted = (shell_name, renderer_name, "manifest.json")
+                if any(len(entries.get(name, [])) != 1 for name in wanted):
+                    result["reason"] = "archive_entries_missing_or_ambiguous"
+                    return result
+                archived_hashes = {
+                    name: hashlib.sha256(
+                        archive.read(entries[name][0])
+                    ).hexdigest()
+                    for name in (shell_name, renderer_name)
+                }
+                manifest_data = json.loads(
+                    archive.read(entries["manifest.json"][0]).decode("utf-8")
+                )
+        except (OSError, ValueError, zipfile.BadZipFile, KeyError):
+            result["reason"] = "archive_unreadable_or_malformed"
+            return result
     if (
         archived_hashes[shell_name] != shell_sha256
         or archived_hashes[renderer_name] != renderer_sha256
@@ -728,6 +740,73 @@ def environment_probe(
 def default_shell_bin() -> Path:
     suffix = ".exe" if platform.system() == "Windows" else ""
     return ROOT / "target" / "debug" / f"browser_shell{suffix}"
+
+
+def stage_pair(
+    shell_bin: Path, renderer_bin: Path, stage_dir: Path
+) -> dict[str, object]:
+    """Copy the pair into a private run directory pre-launch.
+
+    Hashing the operator's paths after the runs would let a
+    rebuild or re-extract between attempts (or after them)
+    make provenance describe a different pair than the one
+    that produced the evidence. Both attempts therefore
+    execute the same staged copies, hashed when staged and
+    re-hashed before and after every attempt.
+    """
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        stage_dir.chmod(0o700)
+    except OSError:
+        pass
+    staged: dict[str, object] = {"stage_dir": str(stage_dir)}
+    for key, source in (("shell", shell_bin), ("renderer", renderer_bin)):
+        target = stage_dir / source.name
+        shutil.copyfile(source, target)
+        try:
+            target.chmod(0o555)
+        except OSError:
+            pass
+        staged[f"{key}_bin"] = str(target)
+        staged[f"{key}_sha256"] = sha256_file(target)
+        staged[f"{key}_source"] = str(source)
+    manifest_source = shell_bin.parent / "manifest.json"
+    staged_manifest = stage_dir / "manifest.json"
+    if manifest_source.exists():
+        shutil.copyfile(manifest_source, staged_manifest)
+        try:
+            staged_manifest.chmod(0o444)
+        except OSError:
+            pass
+        staged["manifest_copied"] = True
+        staged["manifest_sha256"] = sha256_file(staged_manifest)
+    else:
+        staged["manifest_copied"] = False
+        staged["manifest_sha256"] = None
+    return staged
+
+
+def staged_identity_record(
+    staged: dict[str, object], attempt: int, phase: str
+) -> dict[str, object]:
+    """Explicit per-attempt identity of the staged pair."""
+    record: dict[str, object] = {"attempt": attempt, "phase": phase}
+    matches = True
+    for key in ("shell", "renderer"):
+        path = Path(str(staged[f"{key}_bin"]))
+        current = sha256_file(path) if path.exists() else None
+        record[f"{key}_sha256"] = current
+        record[f"{key}_matches_stage"] = current == staged[f"{key}_sha256"]
+        matches = matches and record[f"{key}_matches_stage"] is True
+    manifest = Path(str(staged["stage_dir"])) / "manifest.json"
+    current_manifest = sha256_file(manifest) if manifest.exists() else None
+    record["manifest_sha256"] = current_manifest
+    record["manifest_matches_stage"] = (
+        current_manifest == staged.get("manifest_sha256")
+    )
+    matches = matches and record["manifest_matches_stage"] is True
+    record["matches_stage"] = matches
+    return record
 
 
 def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
@@ -1123,6 +1202,56 @@ def self_test() -> int:
             mixup_verification["reason"] == "executed_pair_not_in_archive"
         ), mixup_verification
 
+        # TOCTOU staging: pair staged+verified before launch;
+        # swapping operator paths between attempts cannot
+        # change staged bytes, and tampering the staged copy
+        # is detected by the per-attempt identity record.
+        staged = stage_pair(shell_bin, renderer_bin, root / "staged-pair")
+        pre1 = staged_identity_record(staged, 1, "before_launch")
+        assert pre1["matches_stage"] is True, pre1
+        original_shell = shell_bin.read_bytes()
+        shell_bin.write_bytes(b"rebuilt-between-attempts")
+        pre2 = staged_identity_record(staged, 2, "before_launch")
+        assert pre2["matches_stage"] is True, pre2
+        assert pre2["shell_sha256"] == pre1["shell_sha256"]
+        shell_bin.write_bytes(original_shell)
+        staged_shell = Path(str(staged["shell_bin"]))
+        staged_shell.chmod(0o755)
+        staged_shell.write_bytes(b"tampered-staged")
+        tampered_stage = staged_identity_record(staged, 2, "before_launch")
+        assert tampered_stage["matches_stage"] is False, tampered_stage
+        # Archive swap between hashing and reading: verifier
+        # hashes and reads one stable open handle, so
+        # replacing the path mid-verification cannot change
+        # the bytes the digest describes.
+        real_zipfile = zipfile.ZipFile
+        swapped = root / "swapped.zip"
+        with real_zipfile(swapped, "w") as archive:
+            archive.writestr(shell_bin.name, b"swapped-shell")
+            archive.writestr(renderer_bin.name, b"swapped-renderer")
+            archive.writestr("manifest.json", "{}")
+
+        def swapping_zipfile(file, *a, **kw):  # type: ignore[no-untyped-def]
+            os.replace(swapped, archive_path)
+            return real_zipfile(file, *a, **kw)
+
+        zipfile.ZipFile = swapping_zipfile  # type: ignore[assignment]
+        try:
+            stable = trusted_artifact_verification(
+                archive_path,
+                archive_digest,
+                shell_bin.name,
+                renderer_bin.name,
+                sha256_file(shell_bin),
+                sha256_file(renderer_bin),
+                "a" * 40,
+                "12345",
+            )
+        finally:
+            zipfile.ZipFile = real_zipfile  # type: ignore[assignment]
+        assert stable["verified"] is True, stable
+        assert stable["single_open_handle"] is True, stable
+
         manifest["files"][0]["sha256"] = "0" * 64
         (root / "manifest.json").write_text(
             json.dumps(manifest), encoding="utf-8"
@@ -1380,28 +1509,12 @@ def main(argv: list[str]) -> int:
         "Headed proof captures full-screen OS screenshots. "
         "Close or hide private windows; fixture is synthetic loopback only."
     )
-    runs = []
-    for index in range(1, args.runs + 1):
-        run_dir = out_dir / f"run-{index}"
-        print(f"Run {index}/{args.runs}: {run_dir}")
-        try:
-            runs.append(run_once(args, run_dir))
-        except Exception as err:  # keep blocker evidence in the manifest
-            failure = {
-                "verdict": "fail",
-                "error": f"{type(err).__name__}: {err}",
-                "shell_log": str(run_dir / "shell.jsonl"),
-            }
-            run_dir.mkdir(parents=True, exist_ok=True)
-            write_json(run_dir / "result.json", failure)
-            runs.append(failure)
-
-    verdict = aggregate_verdict(
-        runs,
-        args.runs,
-        args.display_kind,
-        interactive=not args.non_interactive,
-    )
+    # Stage and verify the pair BEFORE any launch: both
+    # attempts execute the same private staged copies, so a
+    # rebuild/re-extract at the operator paths between or
+    # after attempts cannot change what provenance describes.
+    staged = stage_pair(shell_bin, renderer_bin, out_dir / "staged-pair")
+    args.shell_bin = Path(str(staged["shell_bin"]))
     trusted = None
     if (
         args.trusted_run_id
@@ -1418,12 +1531,52 @@ def main(argv: list[str]) -> int:
         if args.trusted_artifact_archive
         else None
     )
+    # Identity is probed on the staged pair before launch,
+    # never hashed from operator paths after the runs.
     environment = environment_probe(
-        shell_bin,
+        args.shell_bin,
         args.screenshot_tool,
         args.expected_git_sha,
         trusted,
         trusted_archive,
+    )
+    environment["staged_pair"] = staged
+    runs = []
+    for index in range(1, args.runs + 1):
+        run_dir = out_dir / f"run-{index}"
+        print(f"Run {index}/{args.runs}: {run_dir}")
+        pre = staged_identity_record(staged, index, "before_launch")
+        if pre["matches_stage"] is not True:
+            failure = {
+                "verdict": "fail",
+                "error": "staged pair changed before launch; not launched",
+                "staged_identity": [pre],
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_json(run_dir / "result.json", failure)
+            runs.append(failure)
+            continue
+        try:
+            result = run_once(args, run_dir)
+        except Exception as err:  # keep blocker evidence in the manifest
+            result = {
+                "verdict": "fail",
+                "error": f"{type(err).__name__}: {err}",
+                "shell_log": str(run_dir / "shell.jsonl"),
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+        post = staged_identity_record(staged, index, "after_run")
+        result["staged_identity"] = [pre, post]
+        if post["matches_stage"] is not True:
+            result["verdict"] = "fail"
+            result["error"] = "staged pair changed during run"
+        write_json(run_dir / "result.json", result)
+        runs.append(result)
+    verdict = aggregate_verdict(
+        runs,
+        args.runs,
+        args.display_kind,
+        interactive=not args.non_interactive,
     )
     verdict = final_verdict(verdict, str(environment["source_identity"]))
     manifest = {

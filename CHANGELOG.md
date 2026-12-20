@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Headed proof stages and verifies the exe pair in a
+  private run directory before launch; both attempts run
+  the same staged copies with per-attempt identity
+  records, and the trusted archive verifier hashes and
+  reads one stable open handle (Refs #135/#143,
+  preparation only).
 - Headed proof trusted provenance now binds the actual
   downloaded artifact archive: `--trusted-artifact-archive`
   is hashed against `--trusted-artifact-digest` and the
