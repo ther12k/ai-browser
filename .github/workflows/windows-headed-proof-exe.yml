@@ -71,6 +71,11 @@ jobs:
             git_sha = $env:GITHUB_SHA
             ref = $env:GITHUB_REF
             profile = "debug"
+            workflow_run_id = $env:GITHUB_RUN_ID
+            workflow_run_attempt = $env:GITHUB_RUN_ATTEMPT
+            workflow = $env:GITHUB_WORKFLOW
+            repository = $env:GITHUB_REPOSITORY
+            artifact_name = "windows-headed-proof-exe-$env:GITHUB_SHA"
             target = "x86_64-pc-windows-msvc"
             rustc = (rustc --version)
             files = @($files)

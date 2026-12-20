@@ -356,6 +356,13 @@ def final_verdict(verdict: str, source_identity_value: str) -> str:
     exit 0 described as needing only visual review. Virtual
     runs stay labeled preparation evidence without provenance.
     """
+    if verdict == "virtual_pass_not_real_proof":
+        # A supplied-but-mismatched identity fails even a
+        # virtual preparation run; only missing provenance
+        # keeps the preparation label.
+        if source_identity_value.startswith("mismatch_"):
+            return "fail_identity_unconfirmed"
+        return verdict
     if verdict != "pass_pending_visual_review":
         return verdict
     if source_identity_value.startswith("confirmed_"):
@@ -363,6 +370,7 @@ def final_verdict(verdict: str, source_identity_value: str) -> str:
     if source_identity_value in (
         "unverified_no_expected_sha",
         "source_only_checkout",
+        "self_consistent_artifact_unprovenanced",
     ):
         return "incomplete_identity_unconfirmed"
     return "fail_identity_unconfirmed"
@@ -404,6 +412,8 @@ def artifact_identity(
         "git_sha_valid": False,
         "ref": None,
         "profile": None,
+        "workflow_run_id": None,
+        "repository": None,
         "bytes_match": False,
     }
     try:
@@ -431,6 +441,8 @@ def artifact_identity(
     git_sha = data.get("git_sha")
     ref = data.get("ref")
     profile = data.get("profile")
+    run_id = data.get("workflow_run_id")
+    repository = data.get("repository")
     return {
         "path": str(manifest_path),
         "valid": True,
@@ -438,8 +450,24 @@ def artifact_identity(
         "git_sha_valid": valid_git_sha(git_sha),
         "ref": ref if isinstance(ref, str) else None,
         "profile": profile if isinstance(profile, str) else None,
+        "workflow_run_id": (
+            str(run_id)
+            if isinstance(run_id, (str, int))
+            and str(run_id).isdigit()
+            else None
+        ),
+        "repository": repository if isinstance(repository, str) else None,
         "bytes_match": bytes_match,
     }
+
+
+def valid_artifact_digest(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    digest = value.removeprefix("sha256:")
+    return len(digest) == 64 and all(
+        c in "0123456789abcdef" for c in digest
+    )
 
 
 def source_identity(
@@ -447,6 +475,7 @@ def source_identity(
     git_status: str,
     artifact: dict[str, object] | None,
     expected_git_sha: str | None,
+    trusted: dict[str, object] | None = None,
 ) -> str:
     """Provenance verdict, distinct from mere bytes agreement.
 
@@ -471,13 +500,24 @@ def source_identity(
     if expected_git_sha is None:
         return "unverified_no_expected_sha"
     if artifact is not None:
-        if (
+        if not (
             artifact.get("bytes_match") is True
             and artifact.get("git_sha_valid") is True
             and artifact.get("git_sha") == expected_git_sha
         ):
+            return "mismatch_expected_sha"
+        if not trusted:
+            return "self_consistent_artifact_unprovenanced"
+        run_id = trusted.get("run_id")
+        digest = trusted.get("artifact_digest")
+        if (
+            isinstance(run_id, str)
+            and run_id.isdigit()
+            and artifact.get("workflow_run_id") == run_id
+            and valid_artifact_digest(digest)
+        ):
             return "confirmed_artifact"
-        return "mismatch_expected_sha"
+        return "mismatch_trusted_provenance"
     if git_status == "ok" and git_sha == expected_git_sha:
         return "source_only_checkout"
     return "mismatch_expected_sha"
@@ -487,6 +527,7 @@ def environment_probe(
     shell_bin: Path,
     screenshot_tool: str,
     expected_git_sha: str | None = None,
+    trusted: dict[str, object] | None = None,
 ) -> dict[str, object]:
     # Git is optional evidence, never a prerequisite: the
     # proof PC may run from a CI artifact with no Git and no
@@ -531,8 +572,9 @@ def environment_probe(
         "git_status": git_status,
         "artifact_manifest": artifact,
         "expected_git_sha": expected_git_sha,
+        "trusted_provenance": trusted,
         "source_identity": source_identity(
-            git_sha, git_status, artifact, expected_git_sha
+            git_sha, git_status, artifact, expected_git_sha, trusted
         ),
         "shell_bin": str(shell_bin),
         "shell_sha256": shell_sha256,
@@ -781,6 +823,8 @@ def self_test() -> int:
             "git_sha": "a" * 40,
             "ref": "refs/heads/main",
             "profile": "debug",
+            "workflow_run_id": "12345",
+            "repository": "ther12k/ai-browser",
             "files": [
                 {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
                 {
@@ -799,7 +843,28 @@ def self_test() -> int:
 
         subprocess.run = no_git  # type: ignore[assignment]
         try:
-            probe = environment_probe(shell_bin, "auto", "a" * 40)
+            trusted = {
+                "run_id": "12345",
+                "artifact_digest": "sha256:" + "d" * 64,
+            }
+            probe = environment_probe(
+                shell_bin, "auto", "a" * 40, trusted
+            )
+            unprovenanced = environment_probe(
+                shell_bin, "auto", "a" * 40
+            )
+            wrong_run = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "99999", "artifact_digest": "sha256:" + "d" * 64},
+            )
+            bad_digest = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "12345", "artifact_digest": "sha256:nope"},
+            )
             no_expected = environment_probe(shell_bin, "auto")
             wrong_expected = environment_probe(shell_bin, "auto", "b" * 40)
         finally:
@@ -810,9 +875,30 @@ def self_test() -> int:
         assert isinstance(artifact, dict), probe
         assert artifact["git_sha"] == "a" * 40, artifact
         assert artifact["bytes_match"] is True, artifact
-        # Bytes agreement alone is not provenance: confirmed
-        # only against an independently supplied expected SHA.
+        # Bytes agreement alone is not provenance: a local
+        # manifest (even rewritten around repackaged old
+        # exes with recalculated checksums) is only
+        # self-consistent. Confirmed requires trusted
+        # GitHub run id matching the manifest plus a
+        # well-formed artifact digest.
         assert probe["source_identity"] == "confirmed_artifact", probe
+        assert (
+            unprovenanced["source_identity"]
+            == "self_consistent_artifact_unprovenanced"
+        ), unprovenanced
+        assert (
+            final_verdict(
+                "pass_pending_visual_review",
+                "self_consistent_artifact_unprovenanced",
+            )
+            == "incomplete_identity_unconfirmed"
+        )
+        assert (
+            wrong_run["source_identity"] == "mismatch_trusted_provenance"
+        ), wrong_run
+        assert (
+            bad_digest["source_identity"] == "mismatch_trusted_provenance"
+        ), bad_digest
         assert (
             no_expected["source_identity"] == "unverified_no_expected_sha"
         ), no_expected
@@ -949,6 +1035,19 @@ def self_test() -> int:
         )
         == "virtual_pass_not_real_proof"
     )
+    # Supplied-but-mismatched identity fails even virtual.
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "mismatch_expected_sha"
+        )
+        == "fail_identity_unconfirmed"
+    )
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "mismatch_trusted_provenance"
+        )
+        == "fail_identity_unconfirmed"
+    )
     assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
     print("headed_proof self-test: pass")
     return 0
@@ -973,6 +1072,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "copied from the artifact); a mismatch fails the run"
         ),
     )
+    parser.add_argument(
+        "--trusted-run-id",
+        help=(
+            "GitHub Actions run id read independently from "
+            "GitHub metadata for the downloaded artifact; "
+            "required with --trusted-artifact-digest for "
+            "confirmed identity"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-artifact-digest",
+        help=(
+            "GitHub artifact digest (sha256:...) read "
+            "independently from GitHub metadata; recorded "
+            "for reviewer verification, required with "
+            "--trusted-run-id for confirmed identity"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -986,6 +1103,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         args.expected_git_sha = args.expected_git_sha.strip().lower()
         if not valid_git_sha(args.expected_git_sha):
             parser.error("--expected-git-sha must be a full 40-hex SHA")
+    if args.trusted_run_id is not None:
+        args.trusted_run_id = args.trusted_run_id.strip()
+        if not args.trusted_run_id.isdigit():
+            parser.error("--trusted-run-id must be numeric")
+    if args.trusted_artifact_digest is not None:
+        args.trusted_artifact_digest = (
+            args.trusted_artifact_digest.strip().lower()
+        )
+        if not valid_artifact_digest(args.trusted_artifact_digest):
+            parser.error(
+                "--trusted-artifact-digest must be sha256:<64-hex>"
+            )
     return args
 
 
@@ -1043,8 +1172,15 @@ def main(argv: list[str]) -> int:
         args.display_kind,
         interactive=not args.non_interactive,
     )
+    trusted = None
+    if args.trusted_run_id or args.trusted_artifact_digest:
+        trusted = {
+            "run_id": args.trusted_run_id,
+            "artifact_digest": args.trusted_artifact_digest,
+            "source": "operator_supplied_from_github_metadata",
+        }
     environment = environment_probe(
-        shell_bin, args.screenshot_tool, args.expected_git_sha
+        shell_bin, args.screenshot_tool, args.expected_git_sha, trusted
     )
     verdict = final_verdict(verdict, str(environment["source_identity"]))
     manifest = {
@@ -1059,9 +1195,13 @@ def main(argv: list[str]) -> int:
         "claim_boundary": (
             "Real-display H1/H2 proof only when display_kind_operator_declared=real, "
             "interactive=true, every run passes, executable identity is confirmed "
-            "(environment.source_identity confirmed_artifact: a build-produced "
-            "manifest beside the pair, bytes verified, against an independently "
-            "supplied --expected-git-sha; a bare matching checkout is "
+            "(environment.source_identity confirmed_artifact: manifest bytes "
+            "verified against an independently supplied --expected-git-sha "
+            "plus trusted GitHub provenance --trusted-run-id matching the "
+            "manifest workflow_run_id and --trusted-artifact-digest recorded "
+            "for reviewer verification; local manifest self-agreement alone "
+            "is self_consistent_artifact_unprovenanced preparation; a bare "
+            "matching checkout is "
             "source_only_checkout preparation), and screenshots "
             "are visually reviewed. A real run without confirmed identity is "
             "incomplete_identity_unconfirmed or fail_identity_unconfirmed, never "

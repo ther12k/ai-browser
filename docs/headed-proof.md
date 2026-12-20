@@ -51,15 +51,22 @@ shell). Git is not required in this mode: the harness records
 `git_status: unavailable`. The artifact manifest beside the
 exes only proves `bytes_match` (adjacent metadata agrees
 with the exe bytes), not provenance. For real-display
-evidence pass `--expected-git-sha <merged-main-sha>` with
-the SHA obtained independently from GitHub (never copied
-from the artifact, and use the push-to-main artifact, not a
-PR merge-tree artifact): `source_identity` is
-`confirmed_artifact` only when the bytes match and the
-manifest `git_sha` is well-formed and equal to the expected
-SHA; a mismatch fails the run as
-`fail_identity_unconfirmed`, and no expected SHA is recorded
-as `unverified_no_expected_sha`. When artifact evidence is
+evidence pass `--expected-git-sha <merged-main-sha>` plus
+trusted GitHub provenance `--trusted-run-id <run-id>` and
+`--trusted-artifact-digest sha256:<digest>`, all obtained
+independently from GitHub metadata (never copied from the
+artifact; use the push-to-main artifact, not a PR
+merge-tree artifact). Local manifest self-agreement alone
+-- including a rewritten manifest around repackaged old
+exes with recalculated checksums -- is only
+`self_consistent_artifact_unprovenanced` preparation.
+`source_identity` is `confirmed_artifact` only when bytes
+match, manifest `git_sha` equals the expected SHA, the
+manifest `workflow_run_id` equals the trusted run id, and
+a well-formed artifact digest is recorded for reviewer
+verification against GitHub; mismatched trusted provenance
+fails as `fail_identity_unconfirmed`, and no expected SHA
+is recorded as `unverified_no_expected_sha`. When artifact evidence is
 present beside the exe pair it is authoritative for the
 pair: a matching checkout HEAD never overrides a discordant
 or stale artifact manifest, because checkout identity proves
@@ -70,9 +77,8 @@ confirmed executable identity: stale binaries left in
 `target/debug` from a previous build are not linked to the
 checkout by HEAD alone, so a functional real pass on that
 path is `incomplete_identity_unconfirmed`. Confirmation
-requires a build-produced record tying the exact pair to
-the SHA (the manifest beside the pair, bytes verified)
-checked against the independently supplied expected SHA.
+requires the trusted provenance binding above; a supplied
+identity mismatch fails even a virtual preparation run.
 Malformed artifact
 metadata is recorded as invalid evidence, never a crash. The CI build is not proof by
 itself; H1/H2 still requires the interactive real-display run
@@ -89,7 +95,7 @@ python3 scripts/headed_proof.py --display-kind real --runs 2
 Windows may use `py` instead of `python3`:
 
 ```powershell
-py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha>
+py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha> --trusted-run-id <actions-run-id> --trusted-artifact-digest sha256:<artifact-digest>
 ```
 
 For each run, keep the headed window visible and follow the
@@ -142,10 +148,12 @@ PASS for H1/H2 requires all of:
 - two runs, both `verdict: pass`
 - confirmed executable identity
   (`environment.source_identity` is `confirmed_artifact`:
-  a build-produced manifest beside the pair, bytes
-  verified, against an independently supplied
-  `--expected-git-sha`; a bare matching checkout is
-  `source_only_checkout` preparation only); omitting it makes a functional real
+  manifest bytes verified against an independently supplied
+  `--expected-git-sha` plus trusted run-id/digest binding;
+  local self-agreement alone is
+  `self_consistent_artifact_unprovenanced`, a bare matching
+  checkout is `source_only_checkout` preparation only);
+  omitting it makes a functional real
   pass `incomplete_identity_unconfirmed`, never
   `pass_pending_visual_review`
 - manifest `verdict: pass_pending_visual_review`

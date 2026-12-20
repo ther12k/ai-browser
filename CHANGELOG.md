@@ -44,10 +44,15 @@ move to a release section when merged via PR.
   preparation evidence. A bare matching checkout is
   `source_only_checkout` preparation, not confirmed
   identity: stale `target/debug` binaries are not linked
-  to the checkout by HEAD alone, so confirmation requires
-  a build-produced manifest beside the pair, bytes
-  verified, against the independently supplied expected
-  SHA.
+  to the checkout by HEAD alone. Local manifest
+  self-agreement (including a rewritten manifest around
+  repackaged old exes) is only
+  `self_consistent_artifact_unprovenanced`; confirmation
+  additionally requires trusted GitHub provenance
+  (`--trusted-run-id` matching the manifest
+  `workflow_run_id`, now recorded by the workflow, plus
+  `--trusted-artifact-digest` for reviewer verification).
+  A supplied identity mismatch fails even virtual runs.
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with
