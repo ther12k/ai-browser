@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -367,6 +368,8 @@ def final_verdict(verdict: str, source_identity_value: str) -> str:
         return verdict
     if source_identity_value.startswith("confirmed_"):
         return verdict
+    if source_identity_value == "pending_provenance_verification":
+        return "incomplete_pending_provenance_verification"
     if source_identity_value in (
         "unverified_no_expected_sha",
         "source_only_checkout",
@@ -470,6 +473,110 @@ def valid_artifact_digest(value: object) -> bool:
     )
 
 
+def trusted_artifact_verification(
+    archive_path: Path | None,
+    digest: object,
+    shell_name: str,
+    renderer_name: str,
+    shell_sha256: str | None,
+    renderer_sha256: str | None,
+    expected_git_sha: str | None,
+    trusted_run_id: object,
+) -> dict[str, object]:
+    """Bind the executed pair to the selected workflow artifact.
+
+    A digest string alone proves nothing about the local
+    bytes: an operator mix-up could pair correct GitHub
+    metadata with an extracted pair from another package.
+    Verification therefore hashes the actual downloaded
+    archive against the independently supplied digest, then
+    reads the pair and manifest from inside that archive and
+    compares them with the executed pair. Any missing or
+    mismatched piece fails closed (verified=False); the
+    caller decides pending vs mismatch from `supplied`.
+    """
+    result: dict[str, object] = {
+        "supplied": archive_path is not None,
+        "path": str(archive_path) if archive_path else None,
+        "archive_sha256": None,
+        "digest_match": False,
+        "pair_match": False,
+        "manifest_match": False,
+        "verified": False,
+        "reason": "archive_not_supplied",
+    }
+    if archive_path is None:
+        return result
+    if not valid_artifact_digest(digest):
+        result["reason"] = "digest_malformed"
+        return result
+    try:
+        archive_sha256 = sha256_file(archive_path)
+    except OSError:
+        result["reason"] = "archive_unreadable"
+        return result
+    result["archive_sha256"] = archive_sha256
+    expected_digest = str(digest).removeprefix("sha256:")
+    if archive_sha256 != expected_digest:
+        result["reason"] = "archive_digest_mismatch"
+        return result
+    result["digest_match"] = True
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            entries: dict[str, list[str]] = {}
+            for name in archive.namelist():
+                if name.endswith("/"):
+                    continue
+                entries.setdefault(Path(name).name, []).append(name)
+            wanted = (shell_name, renderer_name, "manifest.json")
+            if any(len(entries.get(name, [])) != 1 for name in wanted):
+                result["reason"] = "archive_entries_missing_or_ambiguous"
+                return result
+            archived_hashes = {
+                name: hashlib.sha256(
+                    archive.read(entries[name][0])
+                ).hexdigest()
+                for name in (shell_name, renderer_name)
+            }
+            manifest_data = json.loads(
+                archive.read(entries["manifest.json"][0]).decode("utf-8")
+            )
+    except (OSError, ValueError, zipfile.BadZipFile, KeyError):
+        result["reason"] = "archive_unreadable_or_malformed"
+        return result
+    if (
+        archived_hashes[shell_name] != shell_sha256
+        or archived_hashes[renderer_name] != renderer_sha256
+    ):
+        result["reason"] = "executed_pair_not_in_archive"
+        return result
+    result["pair_match"] = True
+    if not isinstance(manifest_data, dict):
+        result["reason"] = "archive_manifest_malformed"
+        return result
+    recorded: dict[str, str] = {}
+    files = manifest_data.get("files")
+    if isinstance(files, list):
+        for entry in files:
+            if isinstance(entry, dict):
+                name, sha = entry.get("name"), entry.get("sha256")
+                if isinstance(name, str) and isinstance(sha, str):
+                    recorded[name] = sha
+    run_id = manifest_data.get("workflow_run_id")
+    if (
+        manifest_data.get("git_sha") != expected_git_sha
+        or str(run_id) != str(trusted_run_id)
+        or recorded.get(shell_name) != shell_sha256
+        or recorded.get(renderer_name) != renderer_sha256
+    ):
+        result["reason"] = "archive_manifest_mismatch"
+        return result
+    result["manifest_match"] = True
+    result["verified"] = True
+    result["reason"] = "verified"
+    return result
+
+
 def source_identity(
     git_sha: str | None,
     git_status: str,
@@ -510,14 +617,31 @@ def source_identity(
             return "self_consistent_artifact_unprovenanced"
         run_id = trusted.get("run_id")
         digest = trusted.get("artifact_digest")
-        if (
+        if not (
             isinstance(run_id, str)
             and run_id.isdigit()
             and artifact.get("workflow_run_id") == run_id
             and valid_artifact_digest(digest)
         ):
+            return "mismatch_trusted_provenance"
+        # Run id + digest strings are metadata claims, not
+        # proof about these bytes. Confirmation additionally
+        # requires the downloaded archive itself, hashed
+        # against the digest, with the executed pair and
+        # manifest read back from inside it. Metadata without
+        # the archive is pending verification, never
+        # confirmed and never merely pending visual review;
+        # a supplied archive that does not bind fails closed.
+        verification = trusted.get("archive_verification")
+        if isinstance(verification, dict) and verification.get(
+            "verified"
+        ) is True:
             return "confirmed_artifact"
-        return "mismatch_trusted_provenance"
+        if isinstance(verification, dict) and verification.get(
+            "supplied"
+        ) is True:
+            return "mismatch_trusted_provenance"
+        return "pending_provenance_verification"
     if git_status == "ok" and git_sha == expected_git_sha:
         return "source_only_checkout"
     return "mismatch_expected_sha"
@@ -528,6 +652,7 @@ def environment_probe(
     screenshot_tool: str,
     expected_git_sha: str | None = None,
     trusted: dict[str, object] | None = None,
+    trusted_archive: Path | None = None,
 ) -> dict[str, object]:
     # Git is optional evidence, never a prerequisite: the
     # proof PC may run from a CI artifact with no Git and no
@@ -559,6 +684,18 @@ def environment_probe(
     artifact = artifact_identity(
         shell_bin, renderer_bin, shell_sha256, renderer_sha256
     )
+    if trusted is not None or trusted_archive is not None:
+        trusted = dict(trusted or {})
+        trusted["archive_verification"] = trusted_artifact_verification(
+            trusted_archive,
+            trusted.get("artifact_digest"),
+            shell_bin.name,
+            renderer_bin.name,
+            shell_sha256,
+            renderer_sha256,
+            expected_git_sha,
+            trusted.get("run_id"),
+        )
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -841,14 +978,34 @@ def self_test() -> int:
         def no_git(*_args: object, **_kwargs: object) -> object:
             raise FileNotFoundError("git")
 
+        # Real archive bytes: the downloaded workflow
+        # artifact zip containing the pair + manifest. Its
+        # sha256 is the trusted digest; a placeholder digest
+        # with no archive bytes must never confirm.
+        archive_path = root / "windows-headed-proof-exe.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.write(shell_bin, shell_bin.name)
+            archive.write(renderer_bin, renderer_bin.name)
+            archive.write(root / "manifest.json", "manifest.json")
+        archive_digest = "sha256:" + sha256_file(archive_path)
         subprocess.run = no_git  # type: ignore[assignment]
         try:
             trusted = {
                 "run_id": "12345",
-                "artifact_digest": "sha256:" + "d" * 64,
+                "artifact_digest": archive_digest,
             }
             probe = environment_probe(
+                shell_bin, "auto", "a" * 40, trusted, archive_path
+            )
+            pending = environment_probe(
                 shell_bin, "auto", "a" * 40, trusted
+            )
+            wrong_digest = environment_probe(
+                shell_bin,
+                "auto",
+                "a" * 40,
+                {"run_id": "12345", "artifact_digest": "sha256:" + "d" * 64},
+                archive_path,
             )
             unprovenanced = environment_probe(
                 shell_bin, "auto", "a" * 40
@@ -878,10 +1035,33 @@ def self_test() -> int:
         # Bytes agreement alone is not provenance: a local
         # manifest (even rewritten around repackaged old
         # exes with recalculated checksums) is only
-        # self-consistent. Confirmed requires trusted
-        # GitHub run id matching the manifest plus a
-        # well-formed artifact digest.
+        # self-consistent. Confirmed requires the actual
+        # downloaded archive hashed against the trusted
+        # digest with the executed pair read back from it.
         assert probe["source_identity"] == "confirmed_artifact", probe
+        verification = probe["trusted_provenance"]["archive_verification"]
+        assert verification["verified"] is True, verification
+        assert verification["digest_match"] is True, verification
+        assert verification["pair_match"] is True, verification
+        # Correct metadata without the archive bytes is
+        # pending provenance verification, never confirmed
+        # and never merely pending visual review.
+        assert (
+            pending["source_identity"] == "pending_provenance_verification"
+        ), pending
+        assert (
+            final_verdict(
+                "pass_pending_visual_review",
+                "pending_provenance_verification",
+            )
+            == "incomplete_pending_provenance_verification"
+        )
+        # Supplied archive whose bytes do not hash to the
+        # trusted digest fails closed.
+        assert (
+            wrong_digest["source_identity"]
+            == "mismatch_trusted_provenance"
+        ), wrong_digest
         assert (
             unprovenanced["source_identity"]
             == "self_consistent_artifact_unprovenanced"
@@ -905,6 +1085,43 @@ def self_test() -> int:
         assert (
             wrong_expected["source_identity"] == "mismatch_expected_sha"
         ), wrong_expected
+
+        # Operator mix-up: correct GitHub metadata and the
+        # genuine archive, but the executed pair came from
+        # another local package with its manifest rewritten
+        # to agree. The pair is not inside the trusted
+        # archive, so this must fail closed, not confirm.
+        other = root / "other-package"
+        other.mkdir()
+        other_shell = other / shell_bin.name
+        other_renderer = other / renderer_bin.name
+        other_shell.write_bytes(b"other-shell-bytes")
+        other_renderer.write_bytes(b"other-renderer-bytes")
+        other_manifest = {
+            **manifest,
+            "files": [
+                {"name": shell_bin.name, "sha256": sha256_file(other_shell)},
+                {
+                    "name": renderer_bin.name,
+                    "sha256": sha256_file(other_renderer),
+                },
+            ],
+        }
+        (other / "manifest.json").write_text(
+            json.dumps(other_manifest), encoding="utf-8"
+        )
+        mixup = environment_probe(
+            other_shell, "auto", "a" * 40, trusted, archive_path
+        )
+        assert (
+            mixup["source_identity"] == "mismatch_trusted_provenance"
+        ), mixup
+        mixup_verification = mixup["trusted_provenance"][
+            "archive_verification"
+        ]
+        assert (
+            mixup_verification["reason"] == "executed_pair_not_in_archive"
+        ), mixup_verification
 
         manifest["files"][0]["sha256"] = "0" * 64
         (root / "manifest.json").write_text(
@@ -1085,9 +1302,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--trusted-artifact-digest",
         help=(
             "GitHub artifact digest (sha256:...) read "
-            "independently from GitHub metadata; recorded "
-            "for reviewer verification, required with "
-            "--trusted-run-id for confirmed identity"
+            "independently from GitHub metadata; the "
+            "downloaded archive is hashed against it, "
+            "required with --trusted-run-id and "
+            "--trusted-artifact-archive for confirmed identity"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-artifact-archive",
+        type=Path,
+        help=(
+            "downloaded GitHub artifact zip for the selected "
+            "run; the harness hashes it against "
+            "--trusted-artifact-digest and reads the pair and "
+            "manifest back from inside it. Required for "
+            "confirmed identity; metadata alone is pending "
+            "provenance verification"
         ),
     )
     parser.add_argument("--non-interactive", action="store_true")
@@ -1173,14 +1403,27 @@ def main(argv: list[str]) -> int:
         interactive=not args.non_interactive,
     )
     trusted = None
-    if args.trusted_run_id or args.trusted_artifact_digest:
+    if (
+        args.trusted_run_id
+        or args.trusted_artifact_digest
+        or args.trusted_artifact_archive
+    ):
         trusted = {
             "run_id": args.trusted_run_id,
             "artifact_digest": args.trusted_artifact_digest,
             "source": "operator_supplied_from_github_metadata",
         }
+    trusted_archive = (
+        args.trusted_artifact_archive.expanduser().resolve()
+        if args.trusted_artifact_archive
+        else None
+    )
     environment = environment_probe(
-        shell_bin, args.screenshot_tool, args.expected_git_sha, trusted
+        shell_bin,
+        args.screenshot_tool,
+        args.expected_git_sha,
+        trusted,
+        trusted_archive,
     )
     verdict = final_verdict(verdict, str(environment["source_identity"]))
     manifest = {
@@ -1198,8 +1441,12 @@ def main(argv: list[str]) -> int:
             "(environment.source_identity confirmed_artifact: manifest bytes "
             "verified against an independently supplied --expected-git-sha "
             "plus trusted GitHub provenance --trusted-run-id matching the "
-            "manifest workflow_run_id and --trusted-artifact-digest recorded "
-            "for reviewer verification; local manifest self-agreement alone "
+            "manifest workflow_run_id and the downloaded "
+            "--trusted-artifact-archive hashed against "
+            "--trusted-artifact-digest with the executed pair and manifest "
+            "read back from inside that archive; metadata without the "
+            "archive is pending_provenance_verification, never pending "
+            "visual review; local manifest self-agreement alone "
             "is self_consistent_artifact_unprovenanced preparation; a bare "
             "matching checkout is "
             "source_only_checkout preparation), and screenshots "

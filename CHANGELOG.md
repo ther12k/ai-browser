@@ -7,6 +7,14 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Headed proof trusted provenance now binds the actual
+  downloaded artifact archive: `--trusted-artifact-archive`
+  is hashed against `--trusted-artifact-digest` and the
+  executed pair plus manifest are read back from inside
+  the zip before `confirmed_artifact`. Metadata alone is
+  `pending_provenance_verification`; an archive that does
+  not contain the executed pair fails closed (Refs
+  #135/#143, preparation only).
 - Headed proof `validate_run` now requires exactly one
   clean `renderer_exited` and one `proof_finished`
   terminal event; duplicate or conflicting terminal
