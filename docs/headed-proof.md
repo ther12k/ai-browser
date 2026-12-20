@@ -187,7 +187,12 @@ non-interactive launch do not close #135 or #143.
 
 ## Self-test
 
-The display-free harness logic is checked in CI:
+The display-free harness logic is checked in CI, including
+a synthetic entry-point wiring run (fake shell,
+argument → run → manifest; preparation evidence only) and
+stored-fail shapes for missing/locked files during
+staging or hashing — an I/O error writes a fail manifest
+with the reason instead of crashing with a traceback:
 
 ```sh
 python3 scripts/headed_proof.py --self-test

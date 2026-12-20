@@ -89,6 +89,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def sha256_file_or_error(path: Path) -> tuple[str | None, str | None]:
+    """Hash, or a stored reason instead of a traceback.
+
+    A file that vanishes or locks mid-hash is blocker
+    evidence: callers record the error in the manifest and
+    fail closed (digest None never matches), rather than
+    crashing and losing the whole proof record.
+    """
+    if not path.exists():
+        return None, f"missing: {path}"
+    try:
+        return sha256_file(path), None
+    except OSError as err:
+        return None, f"{type(err).__name__}: {err}"
+
+
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -523,8 +539,12 @@ def trusted_artifact_verification(
     with handle:
         result["single_open_handle"] = True
         digest_hash = hashlib.sha256()
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest_hash.update(chunk)
+        try:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest_hash.update(chunk)
+        except OSError:
+            result["reason"] = "archive_unreadable"
+            return result
         archive_sha256 = digest_hash.hexdigest()
         result["archive_sha256"] = archive_sha256
         expected_digest = str(digest).removeprefix("sha256:")
@@ -689,9 +709,9 @@ def environment_probe(
             git_status = "error"
     suffix = ".exe" if platform.system() == "Windows" else ""
     renderer_bin = shell_bin.parent / f"tab_renderer{suffix}"
-    shell_sha256 = sha256_file(shell_bin) if shell_bin.exists() else None
-    renderer_sha256 = (
-        sha256_file(renderer_bin) if renderer_bin.exists() else None
+    shell_sha256, shell_sha256_error = sha256_file_or_error(shell_bin)
+    renderer_sha256, renderer_sha256_error = sha256_file_or_error(
+        renderer_bin
     )
     artifact = artifact_identity(
         shell_bin, renderer_bin, shell_sha256, renderer_sha256
@@ -727,8 +747,10 @@ def environment_probe(
         ),
         "shell_bin": str(shell_bin),
         "shell_sha256": shell_sha256,
+        "shell_sha256_error": shell_sha256_error,
         "renderer_bin": str(renderer_bin),
         "renderer_sha256": renderer_sha256,
+        "renderer_sha256_error": renderer_sha256_error,
         "screenshot_tool_requested": screenshot_tool,
         "screenshot_tools_available": {
             tool: bool(shutil.which(tool))
@@ -760,29 +782,55 @@ def stage_pair(
     except OSError:
         pass
     staged: dict[str, object] = {"stage_dir": str(stage_dir)}
+    errors: list[str] = []
     for key, source in (("shell", shell_bin), ("renderer", renderer_bin)):
         target = stage_dir / source.name
-        shutil.copyfile(source, target)
+        staged[f"{key}_bin"] = str(target)
+        staged[f"{key}_source"] = str(source)
+        try:
+            shutil.copyfile(source, target)
+        except OSError as err:
+            # Missing/locked source is a stored fail, never a
+            # traceback before any manifest exists.
+            staged[f"{key}_sha256"] = None
+            staged[f"{key}_error"] = f"{type(err).__name__}: {err}"
+            errors.append(f"{key}: {staged[f'{key}_error']}")
+            continue
         try:
             target.chmod(0o555)
         except OSError:
             pass
-        staged[f"{key}_bin"] = str(target)
-        staged[f"{key}_sha256"] = sha256_file(target)
-        staged[f"{key}_source"] = str(source)
+        digest, error = sha256_file_or_error(target)
+        staged[f"{key}_sha256"] = digest
+        staged[f"{key}_error"] = error
+        if error is not None:
+            errors.append(f"{key}: {error}")
     manifest_source = shell_bin.parent / "manifest.json"
     staged_manifest = stage_dir / "manifest.json"
     if manifest_source.exists():
-        shutil.copyfile(manifest_source, staged_manifest)
         try:
-            staged_manifest.chmod(0o444)
-        except OSError:
-            pass
-        staged["manifest_copied"] = True
-        staged["manifest_sha256"] = sha256_file(staged_manifest)
+            shutil.copyfile(manifest_source, staged_manifest)
+        except OSError as err:
+            staged["manifest_copied"] = False
+            staged["manifest_sha256"] = None
+            staged["manifest_error"] = f"{type(err).__name__}: {err}"
+            errors.append(f"manifest: {staged['manifest_error']}")
+        else:
+            try:
+                staged_manifest.chmod(0o444)
+            except OSError:
+                pass
+            staged["manifest_copied"] = True
+            digest, error = sha256_file_or_error(staged_manifest)
+            staged["manifest_sha256"] = digest
+            staged["manifest_error"] = error
+            if error is not None:
+                errors.append(f"manifest: {error}")
     else:
         staged["manifest_copied"] = False
         staged["manifest_sha256"] = None
+        staged["manifest_error"] = None
+    staged["errors"] = errors
     return staged
 
 
@@ -794,16 +842,30 @@ def staged_identity_record(
     matches = True
     for key in ("shell", "renderer"):
         path = Path(str(staged[f"{key}_bin"]))
-        current = sha256_file(path) if path.exists() else None
+        current, error = sha256_file_or_error(path)
         record[f"{key}_sha256"] = current
-        record[f"{key}_matches_stage"] = current == staged[f"{key}_sha256"]
+        record[f"{key}_sha256_error"] = error
+        # An unreadable staged file never matches, even if
+        # staging also failed to hash it (None == None).
+        record[f"{key}_matches_stage"] = (
+            error is None and current == staged[f"{key}_sha256"]
+        )
         matches = matches and record[f"{key}_matches_stage"] is True
     manifest = Path(str(staged["stage_dir"])) / "manifest.json"
-    current_manifest = sha256_file(manifest) if manifest.exists() else None
+    if staged.get("manifest_copied") is True:
+        current_manifest, manifest_error = sha256_file_or_error(manifest)
+        record["manifest_matches_stage"] = (
+            manifest_error is None
+            and current_manifest == staged.get("manifest_sha256")
+        )
+    else:
+        current_manifest, manifest_error = None, None
+        record["manifest_matches_stage"] = (
+            staged.get("manifest_sha256") is None
+            and staged.get("manifest_error") is None
+        )
     record["manifest_sha256"] = current_manifest
-    record["manifest_matches_stage"] = (
-        current_manifest == staged.get("manifest_sha256")
-    )
+    record["manifest_sha256_error"] = manifest_error
     matches = matches and record["manifest_matches_stage"] is True
     record["matches_stage"] = matches
     return record
@@ -901,12 +963,22 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
             exit_code,
             interactive=not args.non_interactive,
         )
+        fixture_sha256, fixture_sha256_error = sha256_file_or_error(
+            run_dir / "fixture.html"
+        )
+        shell_log_sha256, shell_log_sha256_error = sha256_file_or_error(
+            shell_log
+        )
+        if fixture_sha256_error or shell_log_sha256_error:
+            result["verdict"] = "fail"
         result.update(
             {
                 "fixture_url": server.url,
-                "fixture_sha256": sha256_file(run_dir / "fixture.html"),
+                "fixture_sha256": fixture_sha256,
+                "fixture_sha256_error": fixture_sha256_error,
                 "shell_log": str(shell_log),
-                "shell_log_sha256": sha256_file(shell_log),
+                "shell_log_sha256": shell_log_sha256,
+                "shell_log_sha256_error": shell_log_sha256_error,
                 "requests": server.requests,
                 "screenshots": screenshots,
                 "exit_code": exit_code,
@@ -1395,6 +1467,177 @@ def self_test() -> int:
         == "fail_identity_unconfirmed"
     )
     assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
+
+    # Entry-point wiring, synthetic only (no real display
+    # claim): parse_args validation plus main() driving a
+    # fake shell through run_once into a stored manifest.
+    # A wiring regression (argument dropped, run not
+    # launched, manifest not written) fails here in CI
+    # instead of on the proof PC.
+    import contextlib
+    import io
+
+    parsed = parse_args(["--display-kind", "virtual"])
+    assert parsed.runs == 2 and parsed.display_kind == "virtual"
+    for bad_argv in (
+        [],
+        ["--display-kind", "hologram"],
+        ["--display-kind", "virtual", "--runs", "0"],
+        ["--display-kind", "virtual", "--expected-git-sha", "xyz"],
+    ):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                parse_args(bad_argv)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"parse_args accepted {bad_argv}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        suffix = ".exe" if platform.system() == "Windows" else ""
+        fake_shell = root / f"browser_shell{suffix}"
+        fake_renderer = root / f"tab_renderer{suffix}"
+        fake_shell.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "log = sys.argv[sys.argv.index('--evidence-log') + 1]\n"
+            "events = ['proof_started', 'window_created',"
+            " 'gpu_initialized', 'navigation_committed',"
+            " 'renderer_frame_received', 'first_surface_presented',"
+            " 'close_requested']\n"
+            "with open(log, 'w', encoding='utf-8') as handle:\n"
+            "    for name in events:\n"
+            "        handle.write(json.dumps({'event': name}) + '\\n')\n"
+            "    handle.write(json.dumps({'event': 'renderer_exited',"
+            " 'success': True, 'code': 0}) + '\\n')\n"
+            "    handle.write(json.dumps({'event': 'proof_finished',"
+            " 'bridge_done': True}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        fake_shell.chmod(0o755)
+        fake_renderer.write_bytes(b"fake-renderer")
+        out_dir = root / "evidence"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = main(
+                [
+                    "--shell-bin",
+                    str(fake_shell),
+                    "--out-dir",
+                    str(out_dir),
+                    "--runs",
+                    "1",
+                    "--display-kind",
+                    "virtual",
+                    "--screenshot-tool",
+                    "none",
+                    "--non-interactive",
+                ]
+            )
+        # Non-interactive synthetic wiring is preparation
+        # evidence only: incomplete verdict, exit 1, but the
+        # argument -> run -> manifest chain must be intact.
+        assert rc == 1, rc
+        manifest = json.loads(
+            (out_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["display_kind_operator_declared"] == "virtual"
+        assert manifest["runs_requested"] == 1
+        assert manifest["interactive"] is False
+        assert manifest["verdict"] == "incomplete_non_interactive", manifest
+        assert len(manifest["runs"]) == 1, manifest
+        run = manifest["runs"][0]
+        assert str(run["fixture_url"]).startswith("http://127.0.0.1"), run
+        assert run["exit_code"] == 0, run
+        assert run["shell_log_sha256_error"] is None, run
+        assert all(
+            record["matches_stage"] is True
+            for record in run["staged_identity"]
+        ), run
+        stored = json.loads(
+            (out_dir / "run-1" / "result.json").read_text(encoding="utf-8")
+        )
+        assert stored["fixture_url"] == run["fixture_url"], stored
+        environment = manifest["environment"]
+        assert environment["shell_sha256_error"] is None, environment
+        assert environment["source_identity"] == (
+            "unverified_no_expected_sha"
+        ), environment
+
+        # I/O error shapes are stored fails, never tracebacks
+        # and never a match: missing staged source, staged
+        # file deleted before launch, and a locked/unreadable
+        # file mid-hash (simulated OSError from the hasher).
+        missing_stage = stage_pair(
+            fake_shell, root / f"absent_renderer{suffix}", root / "stage-a"
+        )
+        assert missing_stage["errors"], missing_stage
+        assert missing_stage["renderer_sha256"] is None
+        assert "renderer" in str(missing_stage["errors"][0])
+        missing_record = staged_identity_record(missing_stage, 1, "before")
+        assert missing_record["matches_stage"] is False, missing_record
+        assert missing_record["renderer_matches_stage"] is False
+
+        ok_stage = stage_pair(fake_shell, fake_renderer, root / "stage-b")
+        assert ok_stage["errors"] == [], ok_stage
+        Path(str(ok_stage["renderer_bin"])).unlink()
+        deleted_record = staged_identity_record(ok_stage, 1, "before")
+        assert deleted_record["matches_stage"] is False, deleted_record
+        assert "missing" in str(deleted_record["renderer_sha256_error"])
+
+        real_sha256_file = sha256_file
+
+        def locked_sha256_file(path: Path) -> str:
+            if path.name == fake_shell.name:
+                raise PermissionError("locked by another process")
+            return real_sha256_file(path)
+
+        globals()["sha256_file"] = locked_sha256_file
+        try:
+            locked_record = staged_identity_record(
+                stage_pair(fake_shell, fake_renderer, root / "stage-c"),
+                1,
+                "before",
+            )
+            locked_probe = environment_probe(
+                fake_shell, "none", "a" * 40
+            )
+            locked_out = root / "evidence-locked"
+            with contextlib.redirect_stdout(io.StringIO()):
+                locked_rc = main(
+                    [
+                        "--shell-bin",
+                        str(fake_shell),
+                        "--out-dir",
+                        str(locked_out),
+                        "--runs",
+                        "1",
+                        "--display-kind",
+                        "virtual",
+                        "--screenshot-tool",
+                        "none",
+                        "--non-interactive",
+                    ]
+                )
+        finally:
+            globals()["sha256_file"] = real_sha256_file
+        assert locked_record["matches_stage"] is False, locked_record
+        assert "PermissionError" in str(
+            locked_record["shell_sha256_error"]
+        ), locked_record
+        assert locked_probe["shell_sha256"] is None, locked_probe
+        assert "PermissionError" in str(
+            locked_probe["shell_sha256_error"]
+        ), locked_probe
+        assert locked_probe["source_identity"] == (
+            "mismatch_expected_sha"
+        ), locked_probe
+        assert locked_rc == 1, locked_rc
+        locked_manifest = json.loads(
+            (locked_out / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert locked_manifest["verdict"] == "fail", locked_manifest
+        assert locked_manifest["runs"] == [], locked_manifest
+        assert "staged pair I/O error" in locked_manifest["error"]
     print("headed_proof self-test: pass")
     return 0
 
@@ -1541,6 +1784,26 @@ def main(argv: list[str]) -> int:
         trusted_archive,
     )
     environment["staged_pair"] = staged
+    if staged.get("errors"):
+        # Staging I/O failure (missing/locked pair or
+        # manifest) is stored blocker evidence with a fail
+        # verdict, never a traceback and never a launch.
+        manifest = {
+            "harness": "headed_proof",
+            "issues": [135, 143],
+            "display_kind_operator_declared": args.display_kind,
+            "interactive": not args.non_interactive,
+            "runs_requested": args.runs,
+            "environment": environment,
+            "runs": [],
+            "verdict": "fail",
+            "error": "staged pair I/O error; not launched: "
+            + "; ".join(str(error) for error in staged["errors"]),
+        }
+        write_json(out_dir / "manifest.json", manifest)
+        print(f"manifest: {out_dir / 'manifest.json'}")
+        print("verdict: fail")
+        return 1
     runs = []
     for index in range(1, args.runs + 1):
         run_dir = out_dir / f"run-{index}"

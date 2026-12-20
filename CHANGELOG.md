@@ -7,6 +7,15 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Headed proof hashing I/O errors (missing/locked exe,
+  manifest, or archive mid-hash) now normalize into stored
+  fail manifest reasons instead of a traceback that loses
+  blocker evidence; an unreadable file never matches its
+  staged hash. The self-test also drives the entry point
+  end-to-end with a synthetic fake shell
+  (argument → run → manifest), so wiring regressions fail
+  in CI, not on the proof PC (Refs #135/#143,
+  preparation only).
 - Headed proof stages and verifies the exe pair in a
   private run directory before launch; both attempts run
   the same staged copies with per-attempt identity
