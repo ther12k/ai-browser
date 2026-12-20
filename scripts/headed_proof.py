@@ -346,6 +346,28 @@ def aggregate_verdict(
     return "pass_pending_visual_review"
 
 
+def final_verdict(verdict: str, source_identity_value: str) -> str:
+    """Identity gate at the final verdict seam.
+
+    A real interactive pass is only pass_pending_visual_review
+    with confirmed executable identity. Omitting
+    --expected-git-sha makes it explicitly incomplete, and a
+    supplied-but-mismatched identity fails it; neither may
+    exit 0 described as needing only visual review. Virtual
+    runs stay labeled preparation evidence without provenance.
+    """
+    if verdict != "pass_pending_visual_review":
+        return verdict
+    if source_identity_value.startswith("confirmed_"):
+        return verdict
+    if source_identity_value in (
+        "unverified_no_expected_sha",
+        "source_only_checkout",
+    ):
+        return "incomplete_identity_unconfirmed"
+    return "fail_identity_unconfirmed"
+
+
 def valid_git_sha(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -435,10 +457,16 @@ def source_identity(
     the exe pair it is authoritative for the pair: a matching
     checkout HEAD proves the source tree, not stale binaries
     left in target/debug, so it never overrides a discordant
-    artifact manifest. Checkout identity confirms only the
-    local-build path, where no artifact manifest exists.
-    Anything else is explicitly unverified or a mismatch,
-    never silently accepted.
+    artifact manifest. A bare matching checkout is
+    source-only preparation, never confirmed executable
+    identity: stale binaries left in target/debug from a
+    previous build are not linked to the checkout bytes by
+    HEAD alone. Confirmation requires a build-produced
+    record tying the exact pair to the SHA (the manifest
+    beside the pair, bytes verified) checked against the
+    independently supplied expected SHA. Anything else is
+    explicitly unverified or a mismatch, never silently
+    accepted.
     """
     if expected_git_sha is None:
         return "unverified_no_expected_sha"
@@ -451,7 +479,7 @@ def source_identity(
             return "confirmed_artifact"
         return "mismatch_expected_sha"
     if git_status == "ok" and git_sha == expected_git_sha:
-        return "confirmed_checkout"
+        return "source_only_checkout"
     return "mismatch_expected_sha"
 
 
@@ -856,11 +884,18 @@ def self_test() -> int:
             source_identity("a" * 40, "ok", stale_bytes, "a" * 40)
             == "mismatch_expected_sha"
         )
-        # Local-build path: no artifact manifest, checkout
-        # identity alone confirms.
+        # Stale-pair path: matching checkout, no manifest
+        # beside the pair. HEAD proves the source tree, not
+        # that stale target/debug binaries were built from
+        # it, so this is source-only preparation and a real
+        # pass stays incomplete, never confirmed.
         assert (
             source_identity("a" * 40, "ok", None, "a" * 40)
-            == "confirmed_checkout"
+            == "source_only_checkout"
+        )
+        assert (
+            final_verdict("pass_pending_visual_review", "source_only_checkout")
+            == "incomplete_identity_unconfirmed"
         )
         (root / "manifest.json").write_text("{not json", encoding="utf-8")
         broken = artifact_identity(
@@ -886,6 +921,35 @@ def self_test() -> int:
         aggregate_verdict(two_pass, 2, "real", False)
         == "incomplete_non_interactive"
     )
+    # Final verdict seam: functional real pass without
+    # provenance is incomplete, never pass/exit-0; mismatch
+    # fails; confirmed identity passes; virtual preparation
+    # label is preserved without provenance.
+    assert (
+        final_verdict(
+            "pass_pending_visual_review", "unverified_no_expected_sha"
+        )
+        == "incomplete_identity_unconfirmed"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "mismatch_expected_sha")
+        == "fail_identity_unconfirmed"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "confirmed_artifact")
+        == "pass_pending_visual_review"
+    )
+    assert (
+        final_verdict("pass_pending_visual_review", "source_only_checkout")
+        == "incomplete_identity_unconfirmed"
+    )
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof", "unverified_no_expected_sha"
+        )
+        == "virtual_pass_not_real_proof"
+    )
+    assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
     print("headed_proof self-test: pass")
     return 0
 
@@ -982,15 +1046,7 @@ def main(argv: list[str]) -> int:
     environment = environment_probe(
         shell_bin, args.screenshot_tool, args.expected_git_sha
     )
-    # An independently supplied expected SHA is a hard gate:
-    # a genuine build of the wrong commit is not this proof.
-    if (
-        args.expected_git_sha is not None
-        and not str(environment["source_identity"]).startswith("confirmed_")
-        and verdict
-        in ("pass_pending_visual_review", "virtual_pass_not_real_proof")
-    ):
-        verdict = "fail_identity_unconfirmed"
+    verdict = final_verdict(verdict, str(environment["source_identity"]))
     manifest = {
         "harness": "headed_proof",
         "issues": [135, 143],
@@ -1002,8 +1058,15 @@ def main(argv: list[str]) -> int:
         "verdict": verdict,
         "claim_boundary": (
             "Real-display H1/H2 proof only when display_kind_operator_declared=real, "
-            "interactive=true, every run passes, and screenshots are visually reviewed. "
-            "Virtual or non-interactive runs are preparation evidence only."
+            "interactive=true, every run passes, executable identity is confirmed "
+            "(environment.source_identity confirmed_artifact: a build-produced "
+            "manifest beside the pair, bytes verified, against an independently "
+            "supplied --expected-git-sha; a bare matching checkout is "
+            "source_only_checkout preparation), and screenshots "
+            "are visually reviewed. A real run without confirmed identity is "
+            "incomplete_identity_unconfirmed or fail_identity_unconfirmed, never "
+            "pass_pending_visual_review. Virtual or non-interactive runs are "
+            "preparation evidence only."
         ),
     }
     write_json(out_dir / "manifest.json", manifest)

@@ -64,8 +64,16 @@ present beside the exe pair it is authoritative for the
 pair: a matching checkout HEAD never overrides a discordant
 or stale artifact manifest, because checkout identity proves
 the source tree, not the binaries actually run.
-`confirmed_checkout` is only the local-build path with no
-artifact manifest. Malformed artifact
+A bare matching checkout with no manifest beside the pair
+is `source_only_checkout` preparation evidence, never
+confirmed executable identity: stale binaries left in
+`target/debug` from a previous build are not linked to the
+checkout by HEAD alone, so a functional real pass on that
+path is `incomplete_identity_unconfirmed`. Confirmation
+requires a build-produced record tying the exact pair to
+the SHA (the manifest beside the pair, bytes verified)
+checked against the independently supplied expected SHA.
+Malformed artifact
 metadata is recorded as invalid evidence, never a crash. The CI build is not proof by
 itself; H1/H2 still requires the interactive real-display run
 below.
@@ -132,6 +140,14 @@ PASS for H1/H2 requires all of:
 - `--display-kind real`
 - interactive run, not `--non-interactive`
 - two runs, both `verdict: pass`
+- confirmed executable identity
+  (`environment.source_identity` is `confirmed_artifact`:
+  a build-produced manifest beside the pair, bytes
+  verified, against an independently supplied
+  `--expected-git-sha`; a bare matching checkout is
+  `source_only_checkout` preparation only); omitting it makes a functional real
+  pass `incomplete_identity_unconfirmed`, never
+  `pass_pending_visual_review`
 - manifest `verdict: pass_pending_visual_review`
 - screenshots visually reviewed
 - no `gpu_failed` or `navigation_failed` shell event

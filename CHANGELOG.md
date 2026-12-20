@@ -37,7 +37,17 @@ move to a release section when merged via PR.
   crash (self-test covers all three). Artifact evidence
   beside the exe pair is authoritative for the pair: a
   matching checkout HEAD never overrides a stale or
-  discordant artifact manifest.
+  discordant artifact manifest. A functional real-display
+  pass without confirmed executable identity is
+  `incomplete_identity_unconfirmed`, never
+  `pass_pending_visual_review`; virtual runs stay labeled
+  preparation evidence. A bare matching checkout is
+  `source_only_checkout` preparation, not confirmed
+  identity: stale `target/debug` binaries are not linked
+  to the checkout by HEAD alone, so confirmation requires
+  a build-produced manifest beside the pair, bytes
+  verified, against the independently supplied expected
+  SHA.
 
 - Headed proof preparation (ADR-0121, Refs #135/#143):
   loopback-only `browser_shell --headed-proof` mode with
