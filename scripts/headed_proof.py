@@ -1655,7 +1655,16 @@ def xdotool_checkpoints(
     time.sleep(0.5)
     shot("05-submitted.png")
 
-    _xdotool("windowclose", window_id)
+    # Close via the window manager (Alt+F4), falling back to
+    # WM_DELETE (windowclose). Either must produce the
+    # shell's close_requested + clean renderer exit; the
+    # harness wait afterwards enforces exit code 0.
+    _xdotool("key", "alt+F4")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and process.poll() is None:
+        time.sleep(0.25)
+    if process.poll() is None:
+        _xdotool("windowclose", window_id)
     return record
 
 
