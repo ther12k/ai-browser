@@ -99,23 +99,58 @@ pub fn rss_kib() -> Option<u64> {
 
 /// Build `count` JS reference cycles each retaining a ~64 KiB
 /// string, then drop the whole engine. Returns
-/// `(rss_before_kib, rss_after_drop_kib)`. Lumen has a cycle
-/// collector, but it only runs on allocation pressure (100k live
-/// objects) or explicit host request — never on engine drop — so
-/// dropping without collecting leaks the cycles; the retained
-/// delta quantifies that recycle hazard.
-pub fn cycle_retention_probe(count: usize) -> (Option<u64>, Option<u64>) {
+/// `(rss_before_kib, rss_after_drop_kib, built_count)`. The
+/// fixture completion is asserted: a failed eval must fail the
+/// probe, not silently produce a small RSS delta. Lumen has a
+/// cycle collector, but it only runs on allocation pressure
+/// (100k live objects) or explicit host request — never on
+/// engine drop — so dropping without collecting leaks the
+/// cycles; the retained delta quantifies that recycle hazard.
+pub fn cycle_retention_probe(count: usize) -> (Option<u64>, Option<u64>, usize) {
     let before = rss_kib();
-    {
+    let built = {
         let mut spike = LumenSpike::new("cycle-probe");
         let src = format!(
             "const keep=[]; for (let i=0;i<{count};i++) {{ \
                const a={{s:'x'.repeat(65536)+i}}; const b={{a}}; a.b=b; keep.push(a); }} \
              keep.length"
         );
-        let _ = spike.eval_string(&src);
-    }
-    (before, rss_kib())
+        let out = spike
+            .eval_string(&src)
+            .unwrap_or_else(|e| panic!("cycle fixture eval failed: {e}"));
+        let built: usize = out
+            .parse()
+            .unwrap_or_else(|_| panic!("cycle fixture count not numeric: {out}"));
+        assert_eq!(built, count, "cycle fixture built {built}, want {count}");
+        built
+    };
+    (before, rss_kib(), built)
+}
+
+/// Acyclic control for [`cycle_retention_probe`]: same count and
+/// string payload, plain objects in an array, no back-reference.
+/// Refcounting alone frees these on engine drop, so any retained
+/// delta here is allocator/engine overhead, not cycle leak —
+/// the comparison is what attributes the cycle delta.
+pub fn acyclic_retention_probe(count: usize) -> (Option<u64>, Option<u64>, usize) {
+    let before = rss_kib();
+    let built = {
+        let mut spike = LumenSpike::new("acyclic-probe");
+        let src = format!(
+            "const keep=[]; for (let i=0;i<{count};i++) {{ \
+               keep.push({{s:'x'.repeat(65536)+i}}); }} \
+             keep.length"
+        );
+        let out = spike
+            .eval_string(&src)
+            .unwrap_or_else(|e| panic!("acyclic fixture eval failed: {e}"));
+        let built: usize = out
+            .parse()
+            .unwrap_or_else(|_| panic!("acyclic fixture count not numeric: {out}"));
+        assert_eq!(built, count, "acyclic fixture built {built}, want {count}");
+        built
+    };
+    (before, rss_kib(), built)
 }
 
 /// Same cycles, but unreachable before drop (`keep` cleared) and
@@ -131,9 +166,16 @@ pub fn cycle_collect_probe(count: usize) -> (Option<u64>, Option<u64>, i64, Opti
         let src = format!(
             "let keep=[]; for (let i=0;i<{count};i++) {{ \
                const a={{s:'x'.repeat(65536)+i}}; const b={{a}}; a.b=b; keep.push(a); }} \
-             keep=null; 'cleared'"
+             const built=keep.length; keep=null; built"
         );
-        let _ = spike.eval_string(&src);
+        let out = spike
+            .eval_string(&src)
+            .unwrap_or_else(|e| panic!("cycle-collect fixture eval failed: {e}"));
+        assert_eq!(
+            out,
+            count.to_string(),
+            "cycle-collect fixture built {out}, want {count}"
+        );
         let reclaimed = spike.collect_garbage();
         (rss_kib(), reclaimed)
     };

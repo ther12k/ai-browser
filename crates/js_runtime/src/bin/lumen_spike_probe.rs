@@ -11,15 +11,27 @@
 //!   correct outcome today is that the parent must kill us; if a
 //!   future pin gains an interrupt, this prints `INTERRUPTED`.
 
-use js_runtime::lumen_spike::{cycle_collect_probe, cycle_retention_probe, LumenSpike};
+use std::io::Write;
+
+use js_runtime::lumen_spike::{
+    acyclic_retention_probe, cycle_collect_probe, cycle_retention_probe, LumenSpike,
+};
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
         "cycle-rss" => {
-            let (before, after) = cycle_retention_probe(512);
+            let (before, after, built) = cycle_retention_probe(512);
             println!(
-                "RSS before={} after={}",
+                "RSS before={} after={} built={built}",
+                before.map_or_else(|| "unknown".into(), |v| v.to_string()),
+                after.map_or_else(|| "unknown".into(), |v| v.to_string())
+            );
+        }
+        "acyclic-rss" => {
+            let (before, after, built) = acyclic_retention_probe(512);
+            println!(
+                "RSS before={} after={} built={built}",
                 before.map_or_else(|| "unknown".into(), |v| v.to_string()),
                 after.map_or_else(|| "unknown".into(), |v| v.to_string())
             );
@@ -37,6 +49,11 @@ fn main() {
         }
         "interrupt-loop" => {
             let mut spike = LumenSpike::new("interrupt-probe");
+            // Ready marker: parent starts its deadline only after
+            // this line, so an early crash/exit before eval is
+            // distinguishable from a running loop.
+            println!("READY");
+            std::io::stdout().flush().expect("flush READY");
             let out = spike.eval_string("while (true) {}");
             println!("INTERRUPTED {out:?}");
         }
