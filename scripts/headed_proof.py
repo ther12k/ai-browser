@@ -48,7 +48,7 @@ FIXTURE_HTML = """<!doctype html>
   body { font-family: sans-serif; margin: 32px; color: #111; }
   h1 { font-size: 36px; }
   #status { font-size: 24px; padding: 16px; background: #dff3ff; }
-  button, input { font-size: 24px; padding: 12px; margin: 8px 0; }
+  button, input { font-size: 24px; padding: 18px; margin: 8px 0; width: 420px; display: block; }
   #scroller { height: 220px; overflow-y: scroll; border: 3px solid #333; padding: 12px; }
   .tall { height: 900px; background: linear-gradient(#fff, #9fd); }
 </style>
@@ -1462,6 +1462,173 @@ def staged_identity_record(
     return record
 
 
+# --- Automated OS input driver (Linux virtual display only) ---
+# xdotool injects real X11 pointer/key events into the headed
+# window from outside the shell process. This is automated
+# input on a virtual display: preparation evidence only, it
+# can never be real-display H1/H2 proof, so parse_args
+# restricts it to --display-kind virtual on Linux.
+# Coordinates are renderer-space (920x760 viewport) targets
+# for the fixture controls; they are mapped through the
+# shell layout (1320x840 window, 360px right side panel, so
+# the viewport occupies the left 960x840) and the actual
+# window geometry reported by xdotool.
+XDOTOOL_TARGETS = {
+    "proof_button": (240, 205),
+    "type_input": (240, 340),
+    "submit_button": (240, 430),
+    "scroller": (460, 600),
+}
+SHELL_WINDOW = (1320, 840)
+SHELL_SIDE_PANEL = 360
+RENDERER_VIEWPORT = (920, 760)
+
+
+def xdotool_screen_point(
+    target: tuple[int, int],
+    window: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Map a renderer-space point to screen coordinates.
+
+    window is (x, y, width, height) from xdotool geometry.
+    The egui viewport is the window minus the right side
+    panel, stretched over the renderer viewport.
+    """
+    win_x, win_y, win_w, win_h = window
+    viewport_w = win_w * (SHELL_WINDOW[0] - SHELL_SIDE_PANEL) / SHELL_WINDOW[0]
+    return (
+        round(win_x + target[0] * viewport_w / RENDERER_VIEWPORT[0]),
+        round(win_y + target[1] * win_h / RENDERER_VIEWPORT[1]),
+    )
+
+
+def _xdotool(*args: str, timeout: float = 15.0) -> str:
+    completed = subprocess.run(
+        ["xdotool", *args],
+        check=False, capture_output=True, text=True, timeout=timeout,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"xdotool {' '.join(args)} failed rc={completed.returncode}: "
+            f"{completed.stderr.strip()[-300:]}"
+        )
+    return completed.stdout.strip()
+
+
+def xdotool_window_geometry(timeout: float = 30.0) -> tuple[str, tuple[int, int, int, int]]:
+    deadline = time.monotonic() + timeout
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            window_id = _xdotool(
+                "search", "--name", "AI Browser Headed Proof"
+            ).splitlines()[0]
+            geometry = _xdotool("getwindowgeometry", "--shell", window_id)
+            values = dict(
+                line.split("=", 1) for line in geometry.splitlines() if "=" in line
+            )
+            return window_id, (
+                int(values["X"]), int(values["Y"]),
+                int(values["WIDTH"]), int(values["HEIGHT"]),
+            )
+        except Exception as err:  # window may not be mapped yet
+            last_error = err
+            time.sleep(0.25)
+    raise RuntimeError(f"headed window not found via xdotool: {last_error}")
+
+
+def wait_for_input(
+    shell_log: Path, kind: str, count: int,
+    process: subprocess.Popen[bytes], timeout: float = 20.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        seen = sum(
+            1 for event in read_events(shell_log)
+            if event.get("event") == "human_input_forwarded"
+            and event.get("kind") == kind
+        )
+        if seen >= count:
+            return
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    raise RuntimeError(f"xdotool {kind} input not forwarded (wanted {count})")
+
+
+def xdotool_checkpoints(
+    args: argparse.Namespace,
+    run_dir: Path,
+    shell_log: Path,
+    process: subprocess.Popen[bytes],
+    server: FixtureServer,
+    screenshots: list[dict[str, object]],
+) -> dict[str, object]:
+    """Drive click/type/scroll/submit/close via X11 events."""
+    if not shutil.which("xdotool"):
+        raise RuntimeError("xdotool not installed")
+    window_id, window = xdotool_window_geometry()
+    _xdotool("windowactivate", "--sync", window_id)
+    _xdotool("windowfocus", "--sync", window_id)
+    time.sleep(0.5)
+    record: dict[str, object] = {
+        "driver": "xdotool",
+        "window_id": window_id,
+        "window_geometry": window,
+        "targets_renderer_space": XDOTOOL_TARGETS,
+    }
+
+    def click(target_name: str, button: str = "1") -> None:
+        x, y = xdotool_screen_point(XDOTOOL_TARGETS[target_name], window)
+        _xdotool("mousemove", "--sync", str(x), str(y))
+        time.sleep(0.2)
+        _xdotool("click", button)
+        time.sleep(0.5)
+
+    def shot(filename: str) -> None:
+        screenshots.append(
+            capture_screenshot(args.screenshot_tool, run_dir / filename)
+        )
+
+    click("proof_button")
+    wait_for_input(shell_log, "click", 1, process)
+    shot("02-clicked.png")
+
+    click("type_input")
+    wait_for_input(shell_log, "click", 2, process)
+    _xdotool("type", "--delay", "120", "proof")
+    wait_for_input(shell_log, "key", 5, process)
+    time.sleep(0.5)
+    shot("03-typed.png")
+
+    # Wheel-down over the scroll box (X11 button 5).
+    for _ in range(3):
+        click("scroller", button="5")
+    wait_for_input(shell_log, "scroll", 1, process)
+    shot("04-scrolled.png")
+
+    click("submit_button")
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if any(
+            request.get("path") == "/submitted"
+            and request.get("query") == {"q": ["proof"]}
+            for request in server.requests
+        ):
+            break
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("form submit not observed by fixture server")
+    time.sleep(0.5)
+    shot("05-submitted.png")
+
+    _xdotool("windowclose", window_id)
+    return record
+
+
+
 def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "fixture.html").write_text(FIXTURE_HTML, encoding="utf-8")
@@ -1501,7 +1668,12 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                 screenshots.append(
                     capture_screenshot(args.screenshot_tool, run_dir / "01-initial.png")
                 )
-                if not args.non_interactive:
+                input_record = None
+                if getattr(args, "input_driver", "operator") == "xdotool":
+                    input_record = xdotool_checkpoints(
+                        args, run_dir, shell_log, process, server, screenshots
+                    )
+                elif not args.non_interactive:
                     checkpoints = [
                         (
                             "02-clicked.png",
@@ -1573,6 +1745,8 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                 "requests": server.requests,
                 "screenshots": screenshots,
                 "exit_code": exit_code,
+                "input_driver": getattr(args, "input_driver", "operator"),
+                "input_record": input_record,
             }
         )
         write_json(run_dir / "result.json", result)
@@ -2525,6 +2699,11 @@ def self_test() -> int:
         assert locked_manifest["verdict"] == "fail", locked_manifest
         assert locked_manifest["runs"] == [], locked_manifest
         assert "staged pair I/O error" in locked_manifest["error"]
+    # xdotool mapping: window at origin, full shell size ->
+    # viewport is left 960px stretched over 920 renderer px.
+    assert xdotool_screen_point((0, 0), (0, 0, 1320, 840)) == (0, 0)
+    assert xdotool_screen_point((920, 760), (0, 0, 1320, 840)) == (960, 840)
+    assert xdotool_screen_point((460, 380), (10, 20, 1320, 840)) == (490, 440)
     print("headed_proof self-test: pass")
     return 0
 
@@ -2619,6 +2798,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "declared isolation flags alone never attest"
         ),
     )
+    parser.add_argument(
+        "--input-driver",
+        choices=("operator", "xdotool"),
+        default="operator",
+        help=(
+            "xdotool injects automated X11 input (Linux virtual "
+            "display only, preparation evidence, never H1/H2)"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -2626,6 +2814,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         return args
     if args.display_kind is None:
         parser.error("--display-kind real|virtual is required")
+    if args.input_driver == "xdotool" and (
+        args.display_kind != "virtual"
+        or platform.system() != "Linux"
+        or args.non_interactive
+    ):
+        parser.error(
+            "--input-driver xdotool requires Linux, "
+            "--display-kind virtual, and interactive checkpoints"
+        )
     if not 1 <= args.runs <= 10:
         parser.error("--runs must be in 1..=10")
     if args.expected_git_sha is not None:
@@ -2746,6 +2943,7 @@ def main(argv: list[str]) -> int:
             "issues": [135, 143],
             "display_kind_operator_declared": args.display_kind,
             "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
             "runs_requested": args.runs,
             "environment": environment,
             "runs": [],
@@ -2768,6 +2966,7 @@ def main(argv: list[str]) -> int:
             "issues": [135, 143],
             "display_kind_operator_declared": args.display_kind,
             "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
             "runs_requested": args.runs,
             "environment": environment,
             "runs": [],
@@ -2828,6 +3027,7 @@ def main(argv: list[str]) -> int:
         "issues": [135, 143],
         "display_kind_operator_declared": args.display_kind,
         "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
         "runs_requested": args.runs,
         "environment": environment,
         "runs": runs,
@@ -2855,7 +3055,9 @@ def main(argv: list[str]) -> int:
             "artifact (build_kind isolated_headed_proof_test_only, "
             "shipped=false); it is display/input evidence only, never "
             "sandbox/S1 confinement evidence. Virtual or non-interactive "
-            "runs are preparation evidence only."
+            "runs are preparation evidence only. Automated xdotool "
+            "input (input_driver=xdotool) is virtual-display "
+            "preparation evidence only, never human H1/H2 proof."
         ),
     }
     write_manifest(out_dir / "manifest.json", manifest)

@@ -327,6 +327,20 @@ Anything else is FAIL or preparation evidence. In particular,
 CI, headless PNG capture, a virtual display, and a
 non-interactive launch do not close #135 or #143.
 
+## Linux virtual-display CI proof (ADR-0124)
+
+`.github/workflows/linux-headed-proof.yml` runs the shipped
+pair (default features, real Linux OS sandbox) under Xvfb
+on every PR, driven by automated xdotool X11 input
+(`--input-driver xdotool`, Linux + virtual only) against
+the synthetic loopback fixture, twice, and uploads the
+manifest/JSONL/screenshots as an artifact. A pass is
+`virtual_pass_not_real_proof`: headed window, GPU
+(software GL), navigation, click/type/scroll/submit, and
+clean shutdown regression evidence — not H1/H2, not
+S1/G-REAL, and #135/#143 stay open until the real-display
+operator run above passes.
+
 ## Self-test
 
 The display-free harness logic is checked in CI, including
