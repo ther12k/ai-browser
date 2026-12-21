@@ -49,8 +49,21 @@ must not ship.
   sandbox-only profile store); an account name alone is
   not isolation proof, and any missing signal fails
   closed with no launch, so a host run cannot claim that
-  kind. A disposable VM cannot be verified from inside
-  the guest and is recorded as an operator attestation
+  kind. Guest signals prove guest type only
+  (`guest_detected`); they do not prove the access
+  boundary (networking, mapped folders), and declared
+  flags prove nothing. Attestation additionally requires
+  a host launcher record (`access_boundary_verified`):
+  `scripts/windows_sandbox_launcher.py` validates the
+  `.wsb` profile on the host, writes a record (config
+  SHA-256, restricted profile fields, challenge nonce)
+  into the read-only mapped bundle the guest cannot edit,
+  and launches that exact config; the harness probes the
+  record directory read-only and fails closed without it.
+  Declared-only or guest-only runs never launch the
+  test-only binary and never claim independent isolation.
+  A disposable VM likewise needs its launcher record and
+  stays operator-recorded
   (`independent_isolation_proof: false`), distinct from
   verified isolation, not independent proof.
 - **Evidence separation.** Display/input evidence is

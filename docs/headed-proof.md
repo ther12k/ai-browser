@@ -146,8 +146,18 @@ pass claim without it. Supported kinds:
   isolation proof and never attests; any missing signal
   fails closed and the harness does not launch, so a host
   run cannot claim this kind. The manifest records each
-  signal plus `verification_level: os_signals_verified` and
-  `independent_isolation_proof: true` only then. Use a `.wsb` configuration with networking
+  signal as `guest_detected` only: guest type does not
+  prove the access boundary. Attestation additionally
+  requires a host launcher record in the read-only bundle
+  (`access_boundary_verified`): run
+  `scripts/windows_sandbox_launcher.py --wsb <config.wsb>
+  --bundle-dir <host-bundle>` on the host; it validates
+  the profile, writes `launcher-record.json` (config
+  SHA-256, profile fields, challenge nonce) into the
+  bundle, and launches that exact config. The harness
+  probes the record directory read-only, records declared
+  vs verified claims distinctly, and fails closed
+  (declared-only/guest-only never launches). Use a `.wsb` configuration with networking
   and clipboard redirection disabled, vGPU enabled, the
   proof bundle mapped read-only, and only a dedicated
   empty evidence-outbox folder mapped writable. Do not
@@ -190,8 +200,10 @@ pass claim without it. Supported kinds:
   revert/delete the snapshot after the run. This cannot be
   verified from inside the guest, so it is an operator
   attestation only: `verification_level:
-  operator_attested`, `independent_isolation_proof: false`,
-  distinct from verified Windows Sandbox isolation.
+  operator_launcher_record` (a launcher record is still
+  required; declared flags alone never attest),
+  `independent_isolation_proof: false`, distinct from
+  verified Windows Sandbox isolation.
 
 GitHub-hosted Windows runners are build-only here: they
 have no real display for H1/H2 and are not an isolation
@@ -211,7 +223,7 @@ Windows, inside Windows Sandbox (adjust the boundary
 text; keep it generic, no user paths or secrets):
 
 ```powershell
-py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha> --trusted-run-id <actions-run-id> --trusted-artifact-digest sha256:<artifact-digest> --trusted-artifact-archive <downloaded-artifact.zip> --isolation-kind windows-sandbox --isolation-boundary "disposable Windows Sandbox; networking and clipboard disabled; read-only proof bundle; dedicated evidence outbox only" --isolation-no-user-files --isolation-no-credentials --isolation-synthetic-loopback-only
+py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha> --trusted-run-id <actions-run-id> --trusted-artifact-digest sha256:<artifact-digest> --trusted-artifact-archive <downloaded-artifact.zip> --isolation-kind windows-sandbox --isolation-boundary "disposable Windows Sandbox; networking and clipboard disabled; read-only proof bundle; dedicated evidence outbox only" --isolation-no-user-files --isolation-no-credentials --isolation-synthetic-loopback-only --isolation-launcher-record C:\proof-bundle\launcher-record.json
 ```
 
 For a disposable VM use `--isolation-kind disposable-vm`

@@ -551,10 +551,125 @@ def windows_sandbox_signals() -> dict[str, bool]:
     return signals
 
 
+def _launcher_profile_safe(profile: object) -> bool:
+    """Access-boundary profile fields from a launcher record.
+
+    Guest-type signals say what the guest looks like; they say
+    nothing about networking or mapped-folder configuration.
+    Only a host launcher record describing the profile it
+    actually launched can carry those claims, and only when
+    the profile is the restricted one: networking and
+    clipboard disabled, exactly one read-only bundle mapping
+    and one writable evidence-outbox mapping.
+    """
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("networking") != "Disable":
+        return False
+    if profile.get("clipboard_redirection") != "Disable":
+        return False
+    folders = profile.get("mapped_folders")
+    if not isinstance(folders, list) or len(folders) != 2:
+        return False
+    read_only = [f for f in folders if isinstance(f, dict)
+                 and f.get("read_only") is True]
+    writable = [f for f in folders if isinstance(f, dict)
+                and f.get("read_only") is False]
+    if len(read_only) != 1 or len(writable) != 1:
+        return False
+    sandbox_folders = []
+    for folder in folders:
+        target = folder.get("sandbox_folder")
+        if not isinstance(target, str) or len(target) < 4:
+            return False
+        # Absolute Windows path, not a drive root or profile.
+        if target[1:3] not in (":\\", ":/"):
+            return False
+        lowered = target.lower().replace("/", "\\")
+        if lowered.rstrip("\\") in ("c:",) or "\\users\\" in lowered:
+            return False
+        sandbox_folders.append(lowered.rstrip("\\"))
+    return len(set(sandbox_folders)) == 2
+
+
+def verify_launcher_record(
+    record: object,
+    kind: str | None,
+    record_readonly: bool,
+) -> dict[str, object]:
+    """Verify a host launcher record from inside the guest.
+
+    The record must sit in the read-only mapped bundle
+    (probed: the harness cannot write beside it), so the
+    guest cannot mint or edit it after launch. It binds the
+    launched .wsb config by SHA-256, carries the restricted
+    profile fields the host launcher validated, and a random
+    challenge nonce whose hash lands in the manifest so the
+    host can bind the returned evidence to this launch.
+    Anything missing or unsafe fails closed.
+    """
+    result: dict[str, object] = {
+        "present": isinstance(record, dict),
+        "record_readonly": record_readonly is True,
+        "profile_safe": False,
+        "verified": False,
+        "config_sha256": None,
+        "challenge_nonce_sha256": None,
+    }
+    if not isinstance(record, dict):
+        return result
+    config_sha = record.get("config_sha256")
+    nonce = record.get("challenge_nonce")
+    if isinstance(config_sha, str) and len(config_sha) == 64 and all(
+        c in "0123456789abcdef" for c in config_sha
+    ):
+        result["config_sha256"] = config_sha
+    if isinstance(nonce, str) and len(nonce) >= 32:
+        result["challenge_nonce_sha256"] = hashlib.sha256(
+            nonce.encode()
+        ).hexdigest()
+    result["profile_safe"] = _launcher_profile_safe(
+        record.get("profile")
+    )
+    result["verified"] = bool(
+        record.get("record_version") == 1
+        and record.get("kind") == kind
+        and record_readonly is True
+        and result["profile_safe"]
+        and result["config_sha256"]
+        and result["challenge_nonce_sha256"]
+    )
+    return result
+
+
+def load_launcher_record(
+    path: Path | None,
+) -> tuple[object, bool, str | None]:
+    """Load launcher record + probe its directory read-only."""
+    if path is None:
+        return None, False, None
+    try:
+        raw = path.read_bytes()
+        record = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, False, None
+    record_sha = hashlib.sha256(raw).hexdigest()
+    probe = path.parent / f".headed-proof-ro-probe-{os.getpid()}"
+    readonly = False
+    try:
+        probe.write_bytes(b"probe")
+        probe.unlink(missing_ok=True)
+    except Exception:
+        readonly = True
+    return record, readonly, record_sha
+
+
 def isolation_attestation(
     args: argparse.Namespace,
     system_name: str | None = None,
     sandbox_signals: dict[str, bool] | None = None,
+    launcher_record: object = None,
+    launcher_record_readonly: bool | None = None,
 ) -> dict[str, object]:
     """Disposable-isolation attestation for non-Linux proof.
 
@@ -563,14 +678,16 @@ def isolation_attestation(
     fail-closed and only the test-only build may run, inside
     a disposable isolated environment (ADR-0123).
 
-    `windows-sandbox` is attested only when every independent
-    OS signal in `windows_sandbox_signals()` agrees; an
-    account-name check alone never attests, and any missing
-    signal fails closed (no launch). `disposable-vm` cannot
-    be verified from inside the guest, so it stays an
-    operator attestation, recorded distinctly with
-    `independent_isolation_proof: false`, never as sandbox
-    or independently verified isolation evidence.
+    Guest signals prove guest type only (`guest_detected`);
+    they do not prove the access boundary (networking,
+    mapped folders), and operator declaration flags prove
+    nothing. Attestation additionally requires a verified
+    host launcher record in the read-only bundle
+    (`access_boundary_verified`, see `verify_launcher_record`);
+    declared-only or guest-only runs fail closed (no launch)
+    and never claim independent isolation. `disposable-vm`
+    stays operator-recorded, `independent_isolation_proof:
+    false`, distinct from verified Windows Sandbox.
     """
     system = system_name or platform.system()
     required = system != "Linux"
@@ -594,26 +711,50 @@ def isolation_attestation(
         name: sandbox_signals.get(name) is True
         for name in WINDOWS_SANDBOX_SIGNALS
     }
-    sandbox_verified = bool(
+    guest_detected = bool(
         system == "Windows" and all(signals.values())
     )
-    complete = bool(
+    declared_complete = bool(
         kind in ("windows-sandbox", "disposable-vm")
         and boundary
         and no_user_files
         and no_credentials
         and synthetic_loopback_only
     )
+    record_sha = None
+    if launcher_record is None and launcher_record_readonly is None:
+        record_path = getattr(args, "isolation_launcher_record", None)
+        if record_path is not None:
+            launcher_record, launcher_record_readonly, record_sha = (
+                load_launcher_record(Path(record_path))
+            )
+    launcher = verify_launcher_record(
+        launcher_record, kind, launcher_record_readonly is True
+    )
+    launcher["record_sha256"] = record_sha
+    access_boundary_verified = launcher["verified"] is True
+    # Declared flags alone never attest and never launch the
+    # test-only binary (Dot R3 P2): guest signals prove guest
+    # type only, declarations prove nothing, and the access
+    # boundary (networking, mapped folders) is verified only
+    # by the host launcher record in the read-only bundle.
     if kind == "windows-sandbox":
-        attested = bool(required and complete and sandbox_verified)
+        attested = bool(
+            required
+            and declared_complete
+            and guest_detected
+            and access_boundary_verified
+        )
         verification_level = (
-            "os_signals_verified" if attested else "unverified"
+            "launcher_verified_os_signals" if attested else "unverified"
         )
         independent = attested
     elif kind == "disposable-vm":
-        attested = bool(required and complete)
+        attested = bool(
+            required and declared_complete and access_boundary_verified
+        )
         verification_level = (
-            "operator_attested" if attested else "unverified"
+            "operator_launcher_record" if attested else "unverified"
         )
         independent = False
     else:
@@ -625,11 +766,15 @@ def isolation_attestation(
         verification_level = "linux_os_sandbox"
         independent = True
     elif attested and kind == "windows-sandbox":
-        status = "attested_os_signals_verified"
+        status = "attested_launcher_verified"
     elif attested:
-        status = "attested_operator"
-    elif complete and kind == "windows-sandbox":
+        status = "attested_operator_launcher_record"
+    elif declared_complete and kind == "windows-sandbox" and guest_detected:
+        status = "guest_detected_access_boundary_unverified"
+    elif declared_complete and kind == "windows-sandbox":
         status = "unverified_windows_sandbox_environment"
+    elif declared_complete:
+        status = "declared_only_access_boundary_unverified"
     elif kind or boundary or no_user_files or no_credentials:
         status = "incomplete"
     else:
@@ -639,10 +784,20 @@ def isolation_attestation(
         "status": status,
         "attested": attested,
         "kind": kind,
-        "boundary": boundary,
-        "no_user_files": no_user_files,
-        "no_credentials": no_credentials,
-        "synthetic_loopback_only": synthetic_loopback_only,
+        "guest_detected": guest_detected,
+        "access_boundary_verified": access_boundary_verified,
+        "declared": {
+            "boundary": boundary,
+            "no_user_files": no_user_files,
+            "no_credentials": no_credentials,
+            "synthetic_loopback_only": synthetic_loopback_only,
+        },
+        "verified": {
+            "no_user_files": access_boundary_verified,
+            "no_credentials": access_boundary_verified,
+            "synthetic_loopback_only": access_boundary_verified,
+        },
+        "launcher": launcher,
         "windows_sandbox_signals": signals,
         "verification_level": verification_level,
         "independent_isolation_proof": independent,
@@ -1905,12 +2060,63 @@ def self_test() -> int:
         isolation_synthetic_loopback_only=True,
     )
     full_signals = {name: True for name in WINDOWS_SANDBOX_SIGNALS}
+    launcher_record = {
+        "record_version": 1,
+        "kind": "windows-sandbox",
+        "config_sha256": "a" * 64,
+        "challenge_nonce": "b" * 64,
+        "profile": {
+            "networking": "Disable",
+            "clipboard_redirection": "Disable",
+            "mapped_folders": [
+                {"sandbox_folder": r"C:\proof-bundle",
+                 "read_only": True},
+                {"sandbox_folder": r"C:\proof-outbox",
+                 "read_only": False},
+            ],
+        },
+    }
     iso = isolation_attestation(
-        iso_args, system_name="Windows", sandbox_signals=full_signals
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=launcher_record,
+        launcher_record_readonly=True,
     )
     assert iso["attested"] is True, iso
-    assert iso["status"] == "attested_os_signals_verified", iso
+    assert iso["status"] == "attested_launcher_verified", iso
+    assert iso["guest_detected"] is True, iso
+    assert iso["access_boundary_verified"] is True, iso
     assert iso["independent_isolation_proof"] is True, iso
+    # Declared-only + full guest signals: guest type is not
+    # an access boundary (Dot R3 P2), never attests/launches.
+    declared_only = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals
+    )
+    assert declared_only["attested"] is False, declared_only
+    assert declared_only["guest_detected"] is True, declared_only
+    assert declared_only["access_boundary_verified"] is False
+    assert declared_only["independent_isolation_proof"] is False
+    assert (
+        declared_only["status"]
+        == "guest_detected_access_boundary_unverified"
+    ), declared_only
+    # Writable record dir: guest could mint it, rejected.
+    writable = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=launcher_record,
+        launcher_record_readonly=False,
+    )
+    assert writable["attested"] is False, writable
+    # Unsafe profile (networking enabled) rejected.
+    unsafe = {
+        **launcher_record,
+        "profile": {**launcher_record["profile"],
+                    "networking": "Enable"},
+    }
+    unsafe_iso = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=unsafe, launcher_record_readonly=True,
+    )
+    assert unsafe_iso["attested"] is False, unsafe_iso
     # Account-name-only host spoof: every other signal absent.
     name_only = {name: False for name in WINDOWS_SANDBOX_SIGNALS}
     name_only["token_username_wdag"] = True
@@ -1932,12 +2138,18 @@ def self_test() -> int:
     vm_args = argparse.Namespace(
         **{**vars(iso_args), "isolation_kind": "disposable-vm"}
     )
-    vm_iso = isolation_attestation(
+    vm_declared = isolation_attestation(
         vm_args, system_name="Windows", sandbox_signals=name_only
     )
+    assert vm_declared["attested"] is False, vm_declared
+    vm_record = {**launcher_record, "kind": "disposable-vm"}
+    vm_iso = isolation_attestation(
+        vm_args, system_name="Windows", sandbox_signals=name_only,
+        launcher_record=vm_record, launcher_record_readonly=True,
+    )
     assert vm_iso["attested"] is True, vm_iso
-    assert vm_iso["status"] == "attested_operator", vm_iso
-    assert vm_iso["verification_level"] == "operator_attested", vm_iso
+    assert vm_iso["status"] == "attested_operator_launcher_record"
+    assert vm_iso["verification_level"] == "operator_launcher_record"
     assert vm_iso["independent_isolation_proof"] is False, vm_iso
     linux_iso = isolation_attestation(
         argparse.Namespace(), system_name="Linux"
@@ -2251,6 +2463,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="attest only the synthetic loopback fixture is loaded",
     )
+    parser.add_argument(
+        "--isolation-launcher-record",
+        type=Path,
+        help=(
+            "host launcher record JSON inside the read-only "
+            "proof bundle (scripts/windows_sandbox_launcher.py); "
+            "declared isolation flags alone never attest"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -2282,13 +2503,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         args.isolation_no_user_files,
         args.isolation_no_credentials,
         args.isolation_synthetic_loopback_only,
+        args.isolation_launcher_record,
     )
     if any(isolation_values) and not all(isolation_values):
         parser.error(
             "--isolation-kind, --isolation-boundary, "
             "--isolation-no-user-files, "
             "--isolation-no-credentials and "
-            "--isolation-synthetic-loopback-only are required together"
+            "--isolation-synthetic-loopback-only and "
+            "--isolation-launcher-record are required together"
         )
     if args.isolation_boundary is not None:
         args.isolation_boundary = args.isolation_boundary.strip()
