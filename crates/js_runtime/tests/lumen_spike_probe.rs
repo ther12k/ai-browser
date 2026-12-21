@@ -27,8 +27,7 @@ fn run_rss_probe(mode: &str) -> (Option<u64>, Option<u64>, u64) {
             .find_map(|t| t.strip_prefix(key))
             .and_then(|v| v.parse().ok())
     };
-    let built = parse("built=")
-        .unwrap_or_else(|| panic!("missing built= in {stdout}"));
+    let built = parse("built=").unwrap_or_else(|| panic!("missing built= in {stdout}"));
     (parse("before="), parse("after="), built)
 }
 
@@ -44,10 +43,7 @@ fn cycle_retention_rss_measured() {
     let (a_before, a_after, a_built) = run_rss_probe("acyclic-rss");
     assert_eq!(a_built, 512, "acyclic fixture built {a_built}, want 512");
     if cfg!(target_os = "linux") {
-        let (before, after) = (
-            before.expect("linux before="),
-            after.expect("linux after="),
-        );
+        let (before, after) = (before.expect("linux before="), after.expect("linux after="));
         let retained = after.saturating_sub(before);
         let acyclic_retained = a_after
             .expect("linux acyclic after=")
