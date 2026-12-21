@@ -41,9 +41,16 @@ Host-side, no fork needed:
 1. Collect-on-recycle: before dropping/recycling an engine
    (navigation, tab close), clear host roots and call
    `collect_garbage_for_host()`. Prototyped as
-   `LumenSpike::collect_garbage` + `cycle_collect_probe`
-   (unreachable cycles, explicit collect, RSS before/after/
-   after-drop, reclaimed count asserted ≥1024 in CI probe).
+   `LumenSpike::collect_garbage` + `cycle_collect_probe`.
+   Measured (CI 50765118920, head `2aad8ae`): reclaimed
+   exactly 1024 cycle objects, but RSS stayed ~36.6MB after
+   collect and after drop (before 5.0MB) — objects are freed
+   to the allocator, arenas are not returned to the OS.
+   Collect bounds heap growth and makes memory reusable by
+   the next page; it does not shrink RSS. RSS recovery needs
+   allocator trim (mimalloc purge / `malloc_trim`, platform
+   specific) or renderer process recycle — decide with data
+   from a long-lived-page soak, not this probe.
 2. Long-lived page: rely on auto `gc_check`, but tune: the
    100k-object trigger with 2× re-arm can retain large string
    payloads between collections (objects counted, bytes not).
@@ -156,8 +163,10 @@ then Rizky decides. Boa stays default until then.
 
 ## Verification checklist (fork job + adoption)
 
-- [ ] Cycle-collect probe: reclaimed ≥1024, post-drop RSS
-      retention ≈ 0 (this branch, CI).
+- [x] Cycle-collect probe: reclaimed 1024 objects (CI
+      50765118920); post-drop RSS retention ≈31.5MB — freed
+      to allocator, not returned to OS (see above).
+- [ ] Allocator trim / process-recycle decision for RSS.
 - [ ] Fuel: `while(true){}` terminates uncatchably within
       budget in bytecode and interp tiers; `try/catch` cannot
       resume; generators/microtasks do not resurrect it.
