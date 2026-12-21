@@ -47,15 +47,32 @@ fn main() {
                 fmt(after_drop)
             );
         }
-        "interrupt-loop" => {
+        "interrupt-loop" | "eval-error" | "normal" => {
             let mut spike = LumenSpike::new("interrupt-probe");
             // Ready marker: parent starts its deadline only after
             // this line, so an early crash/exit before eval is
             // distinguishable from a running loop.
             println!("READY");
             std::io::stdout().flush().expect("flush READY");
-            let out = spike.eval_string("while (true) {}");
-            println!("INTERRUPTED {out:?}");
+            let src = match mode.as_str() {
+                "interrupt-loop" => "while (true) {}",
+                // Synthetic eval error: must classify as
+                // eval-error, never as termination/cancel.
+                "eval-error" => "throw new Error('synthetic probe error')",
+                _ => "1 + 2",
+            };
+            // Distinct outcome line + exit code per class, so a
+            // startup/eval error cannot masquerade as an engine
+            // termination: normal=0, eval-error=3. A future
+            // interrupt API would add cancel=4; supervisor-kill
+            // is the parent killing us with no OUTCOME line.
+            match spike.eval_string(src) {
+                Ok(out) => println!("OUTCOME normal {out}"),
+                Err(e) => {
+                    println!("OUTCOME eval-error {e}");
+                    std::process::exit(3);
+                }
+            }
         }
         other => {
             eprintln!("unknown mode: {other}");

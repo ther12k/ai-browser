@@ -85,13 +85,22 @@ fn cycle_collect_recycle_measured() {
     );
 }
 
-#[test]
-fn interrupt_loop_outcome_measured() {
+/// Termination classes, kept distinct so a startup/eval error
+/// can never be read as an engine termination/cancel.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Normal,
+    EvalError,
+    Cancel,
+    SupervisorKill,
+}
+
+fn classify_probe(mode: &str) -> Outcome {
     let mut child = Command::new(probe_bin())
-        .arg("interrupt-loop")
+        .arg(mode)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn interrupt-loop probe");
+        .unwrap_or_else(|e| panic!("spawn {mode} probe: {e}"));
     // Ready marker first: the 3s deadline counts from the child
     // actually entering eval, and an exit before READY is an
     // early error (probe/engine broken), not an outcome.
@@ -100,36 +109,60 @@ fn interrupt_loop_outcome_measured() {
     std::thread::spawn(move || {
         let mut lines = BufReader::new(stdout).lines();
         let _ = tx.send(lines.next());
-        // Drain the rest so the child never blocks on a full pipe.
-        for _ in lines {}
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        let _ = tx.send(Some(Ok(rest.join("\n"))));
     });
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Some(Ok(line))) if line.trim() == "READY" => {}
         other => {
             let _ = child.kill();
             let status = child.wait().expect("wait probe");
-            panic!("interrupt probe failed before READY: {other:?}, exit {status}");
+            panic!("{mode} probe failed before READY: {other:?}, exit {status}");
         }
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let outcome = loop {
+    loop {
         match child.try_wait().expect("try_wait") {
             Some(status) => {
-                // Exited after READY without being killed: the
-                // loop terminated on its own (future interrupt
-                // API) — only success counts as that evidence.
-                assert!(status.success(), "probe exited {status} after READY");
-                break format!("exited {status} after READY");
+                let rest = match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Some(Ok(s))) => s,
+                    other => panic!("{mode} probe outcome line missing: {other:?}"),
+                };
+                // Class comes from the OUTCOME line + exit code
+                // together; a bare exit is never a termination.
+                return match (status.code(), rest.trim()) {
+                    (Some(0), s) if s.starts_with("OUTCOME normal") => Outcome::Normal,
+                    (Some(3), s) if s.starts_with("OUTCOME eval-error") => Outcome::EvalError,
+                    (Some(4), s) if s.starts_with("OUTCOME cancel") => Outcome::Cancel,
+                    other => panic!("{mode} probe unclassified exit {status}: {other:?}"),
+                };
             }
             None if Instant::now() >= deadline => {
                 child.kill().expect("kill probe");
                 let _ = child.wait();
-                break "not interruptible within 3s of READY; parent kill required \
-                       (not an engine interrupt)"
-                    .to_string();
+                return Outcome::SupervisorKill;
             }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
-    };
-    println!("INTERRUPT {outcome}");
+    }
+}
+
+#[test]
+fn interrupt_loop_outcome_measured() {
+    // Today: no interrupt API at the pin, so the loop can only
+    // end by supervisor kill. A future pin with cancel would
+    // classify Cancel instead — either way, never Normal or
+    // EvalError for a running loop.
+    let outcome = classify_probe("interrupt-loop");
+    println!("INTERRUPT {outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::SupervisorKill | Outcome::Cancel),
+        "interrupt-loop classified {outcome:?}"
+    );
+}
+
+#[test]
+fn synthetic_eval_error_is_not_termination() {
+    assert_eq!(classify_probe("eval-error"), Outcome::EvalError);
+    assert_eq!(classify_probe("normal"), Outcome::Normal);
 }
