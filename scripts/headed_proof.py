@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,7 +49,7 @@ FIXTURE_HTML = """<!doctype html>
   body { font-family: sans-serif; margin: 32px; color: #111; }
   h1 { font-size: 36px; }
   #status { font-size: 24px; padding: 16px; background: #dff3ff; }
-  button, input { font-size: 24px; padding: 12px; margin: 8px 0; }
+  button, input { font-size: 24px; padding: 18px; margin: 8px 0; width: 420px; display: block; }
   #scroller { height: 220px; overflow-y: scroll; border: 3px solid #333; padding: 12px; }
   .tall { height: 900px; background: linear-gradient(#fff, #9fd); }
 </style>
@@ -61,15 +62,18 @@ FIXTURE_HTML = """<!doctype html>
 <form action="/submitted" method="get">
   <label for="q">Type proof</label><br>
   <input id="q" name="q" value="" autocomplete="off">
+  <input id="observed-clicks" name="clicks" type="hidden" value="0" style="display:none">
   <button id="submit" type="submit">Submit proof</button>
 </form>
 <div id="scroller"><div class="tall">Scroll inside this box</div></div>
+<div style="height:900px;background:linear-gradient(#fff,#fc9)"></div>
 <script>
   let clicks = 0;
   const status = document.getElementById('status');
   document.getElementById('proof-button').addEventListener('click', () => {
     clicks += 1;
     document.getElementById('counter').textContent = 'clicks: ' + clicks;
+    document.getElementById('observed-clicks').value = '' + clicks;
     status.textContent = 'status: clicked';
   });
   document.getElementById('q').addEventListener('input', (event) => {
@@ -308,6 +312,121 @@ def capture_screenshot(tool: str, output: Path) -> dict[str, object]:
     }
 
 
+def _decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
+    """Minimal 8-bit RGB/RGBA PNG decoder (stdlib only).
+
+    Returns (width, height, rgb_bytes) or None for anything
+    unsupported/corrupt: callers fail closed on None.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data.startswith(PNG_SIGNATURE):
+        return None
+    pos = len(PNG_SIGNATURE)
+    width = height = 0
+    color_type = -1
+    bit_depth = 0
+    interlace = 1
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if len(chunk) != length:
+            return None
+        if kind == b"IHDR" and length == 13:
+            width = int.from_bytes(chunk[0:4], "big")
+            height = int.from_bytes(chunk[4:8], "big")
+            bit_depth, color_type = chunk[8], chunk[9]
+            interlace = chunk[12]
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    channels = {2: 3, 6: 4}.get(color_type)
+    if (
+        not width or not height or channels is None
+        or bit_depth != 8 or interlace != 0
+    ):
+        return None
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return None
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        return None
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    for y in range(height):
+        row_start = y * (stride + 1)
+        filter_type = raw[row_start]
+        row = bytearray(raw[row_start + 1:row_start + 1 + stride])
+        if filter_type == 1:
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + (left + prev[i]) // 2) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xFF
+        elif filter_type != 0:
+            return None
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    if channels == 3:
+        return width, height, bytes(out)
+    rgb = bytearray(width * height * 3)
+    for i in range(width * height):
+        rgb[i * 3:i * 3 + 3] = out[i * 4:i * 4 + 3]
+    return width, height, bytes(rgb)
+
+
+def screenshot_moved_pixels(
+    before: Path, after: Path, max_x: int = 1000
+) -> int:
+    """Changed pixels in the page region between two shots.
+
+    The engine's scroll is paint-only (no JS scroll event /
+    scrollTop), so fixture-observed scroll movement is the
+    page content visibly shifting between the typed and
+    scrolled checkpoints. Undecodable/mismatched shots
+    count as zero movement (fail closed).
+    """
+    a = _decode_png_rgb(before)
+    b = _decode_png_rgb(after)
+    if a is None or b is None or a[0] != b[0] or a[1] != b[1]:
+        return 0
+    width, height, pa = a
+    pb = b[2]
+    limit_x = min(width, max_x)
+    moved = 0
+    for y in range(height):
+        row = y * width * 3
+        for x in range(limit_x):
+            i = row + x * 3
+            if (
+                abs(pa[i] - pb[i]) > 16
+                or abs(pa[i + 1] - pb[i + 1]) > 16
+                or abs(pa[i + 2] - pb[i + 2]) > 16
+            ):
+                moved += 1
+    return moved
+
+
 def validate_run(
     events: list[dict[str, object]],
     requests: list[dict[str, object]],
@@ -322,11 +441,57 @@ def validate_run(
         if event.get("event") == "human_input_forwarded"
     ]
     captured = [shot for shot in screenshots if shot.get("status") == "captured"]
-    submitted = any(
-        request.get("path") == "/submitted"
-        and request.get("query") == {"q": ["proof"]}
+    # Fixture-observed effects, not just forwarded counts:
+    # the click handler writes the live counter into a
+    # hidden form field, so the submitted request the
+    # fixture server records proves the button handler ran
+    # (clicks incremented from 0). Scroll is paint-only in
+    # this engine (no JS scroll event/scrollTop), so its
+    # fixture-observed effect is page content visibly
+    # shifting between the typed (03) and scrolled (04)
+    # checkpoint screenshots. Forwarded-but-ignored
+    # click/wheel input leaves clicks at 0 and the two
+    # screenshots pixel-identical (CI run 50741140824).
+    def observed_int(query: object, key: str) -> int:
+        if not isinstance(query, dict):
+            return 0
+        values = query.get(key)
+        if not isinstance(values, list) or len(values) != 1:
+            return 0
+        try:
+            return int(str(values[0]))
+        except ValueError:
+            return 0
+
+    submitted_queries = [
+        request.get("query")
         for request in requests
+        if request.get("path") == "/submitted"
+        and isinstance(request.get("query"), dict)
+        and request["query"].get("q") == ["proof"]  # type: ignore[union-attr]
+    ]
+    submitted = bool(submitted_queries)
+    by_name = {
+        Path(str(shot.get("path", ""))).name: shot
+        for shot in captured
+    }
+    typed_shot = by_name.get("03-typed.png")
+    scrolled_shot = by_name.get("04-scrolled.png")
+    scroll_moved_pixels = (
+        screenshot_moved_pixels(
+            Path(str(typed_shot["path"])),
+            Path(str(scrolled_shot["path"])),
+        )
+        if typed_shot is not None and scrolled_shot is not None
+        else 0
     )
+    fixture_observed = {
+        "clicks": max(
+            (observed_int(q, "clicks") for q in submitted_queries),
+            default=0,
+        ),
+        "scroll_moved_pixels": scroll_moved_pixels,
+    }
     # Terminal events are singular: a duplicate (clean or
     # conflicting, in either order) is ambiguous evidence,
     # so validate all of them, never just the first.
@@ -393,6 +558,13 @@ def validate_run(
         "click_forwarded": input_kinds.count("click") >= 2 if interactive else True,
         "key_forwarded": input_kinds.count("key") >= 5 if interactive else True,
         "scroll_forwarded": input_kinds.count("scroll") >= 1 if interactive else True,
+        "click_observed_by_fixture": (
+            fixture_observed["clicks"] >= 1 if interactive else True
+        ),
+        "scroll_observed_by_fixture": (
+            fixture_observed["scroll_moved_pixels"] >= 1000
+            if interactive else True
+        ),
         "form_submitted": submitted if interactive else True,
     }
     return {
@@ -400,6 +572,7 @@ def validate_run(
         "input_counts": {
             kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
         },
+        "fixture_observed": fixture_observed,
         "sandbox": {
             "mode": sandbox_mode,
             "os": sandbox_os,
@@ -1462,6 +1635,235 @@ def staged_identity_record(
     return record
 
 
+# --- Automated OS input driver (Linux virtual display only) ---
+# xdotool injects real X11 pointer/key events into the headed
+# window from outside the shell process. This is automated
+# input on a virtual display: preparation evidence only, it
+# can never be real-display H1/H2 proof, so parse_args
+# restricts it to --display-kind virtual on Linux.
+# Coordinates are renderer-space (920x760 viewport) targets
+# for the fixture controls; they are mapped through the
+# shell layout (1320x840 window, 360px right side panel, so
+# the viewport occupies the left 960x840) and the actual
+# window geometry reported by xdotool.
+# Calibrated from the first Xvfb CI screenshot (run
+# 50737474639): control boxes are large (420px wide), so
+# these centers have wide margins.
+XDOTOOL_TARGETS = {
+    "proof_button": (230, 181),
+    "type_input": (230, 305),
+    "submit_button": (230, 380),
+    "scroller": (700, 400),
+}
+SHELL_WINDOW = (1320, 840)
+SHELL_SIDE_PANEL = 360
+RENDERER_VIEWPORT = (920, 760)
+
+
+def xdotool_screen_point(
+    target: tuple[int, int],
+    window: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Map a renderer-space point to screen coordinates.
+
+    window is (x, y, width, height) from xdotool geometry.
+    The egui viewport is the window minus the right side
+    panel, stretched over the renderer viewport.
+    """
+    win_x, win_y, win_w, win_h = window
+    viewport_w = win_w * (SHELL_WINDOW[0] - SHELL_SIDE_PANEL) / SHELL_WINDOW[0]
+    return (
+        round(win_x + target[0] * viewport_w / RENDERER_VIEWPORT[0]),
+        round(win_y + target[1] * win_h / RENDERER_VIEWPORT[1]),
+    )
+
+
+def _xdotool(*args: str, timeout: float = 15.0) -> str:
+    completed = subprocess.run(
+        ["xdotool", *args],
+        check=False, capture_output=True, text=True, timeout=timeout,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"xdotool {' '.join(args)} failed rc={completed.returncode}: "
+            f"{completed.stderr.strip()[-300:]}"
+        )
+    return completed.stdout.strip()
+
+
+def xdotool_window_geometry(timeout: float = 30.0) -> tuple[str, tuple[int, int, int, int]]:
+    deadline = time.monotonic() + timeout
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            window_id = _xdotool(
+                "search", "--name", "AI Browser Headed Proof"
+            ).splitlines()[0]
+            geometry = _xdotool("getwindowgeometry", "--shell", window_id)
+            values = dict(
+                line.split("=", 1) for line in geometry.splitlines() if "=" in line
+            )
+            return window_id, (
+                int(values["X"]), int(values["Y"]),
+                int(values["WIDTH"]), int(values["HEIGHT"]),
+            )
+        except Exception as err:  # window may not be mapped yet
+            last_error = err
+            time.sleep(0.25)
+    raise RuntimeError(f"headed window not found via xdotool: {last_error}")
+
+
+def wait_for_input(
+    shell_log: Path, kind: str, count: int,
+    process: subprocess.Popen[bytes], timeout: float = 20.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        seen = sum(
+            1 for event in read_events(shell_log)
+            if event.get("event") == "human_input_forwarded"
+            and event.get("kind") == kind
+        )
+        if seen >= count:
+            return
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    raise RuntimeError(f"xdotool {kind} input not forwarded (wanted {count})")
+
+
+def xdotool_checkpoints(
+    args: argparse.Namespace,
+    run_dir: Path,
+    shell_log: Path,
+    process: subprocess.Popen[bytes],
+    server: FixtureServer,
+    screenshots: list[dict[str, object]],
+) -> dict[str, object]:
+    """Drive click/type/scroll/submit/close via X11 events."""
+    if not shutil.which("xdotool"):
+        raise RuntimeError("xdotool not installed")
+    window_id, window = xdotool_window_geometry()
+    # Activation needs a window manager; focus is the part
+    # input delivery depends on, so activation is best-effort
+    # (CI runs openbox, a bare Xvfb has no WM).
+    try:
+        _xdotool("windowactivate", "--sync", window_id)
+    except RuntimeError:
+        pass
+    _xdotool("windowfocus", "--sync", window_id)
+    time.sleep(0.5)
+    record: dict[str, object] = {
+        "driver": "xdotool",
+        "window_id": window_id,
+        "window_geometry": window,
+        "targets_renderer_space": XDOTOOL_TARGETS,
+    }
+
+    def click(target_name: str, button: str = "1") -> None:
+        x, y = xdotool_screen_point(XDOTOOL_TARGETS[target_name], window)
+        # Single xdotool invocation: move + click atomically,
+        # so the pointer cannot drift between processes.
+        _xdotool("mousemove", str(x), str(y), "click", button)
+        time.sleep(0.5)
+
+    def click_until_forwarded(
+        target_name: str, kind: str, count: int
+    ) -> None:
+        # X11 synthetic input under software GL can be dropped
+        # or delayed; retry the OS-level click a bounded number
+        # of times, each time requiring the shell's forwarded
+        # evidence event. Exhaustion is a hard failure with a
+        # debug screenshot, never a silent pass.
+        last_error: Exception | None = None
+        for _attempt in range(4):
+            click(target_name)
+            try:
+                wait_for_input(shell_log, kind, count, process, timeout=5.0)
+                return
+            except RuntimeError as err:
+                last_error = err
+        capture_screenshot(
+            args.screenshot_tool, run_dir / f"debug-{target_name}.png"
+        )
+        raise RuntimeError(
+            f"xdotool {kind} on {target_name} not forwarded "
+            f"after 4 attempts: {last_error}"
+        )
+
+    def shot(filename: str) -> None:
+        screenshots.append(
+            capture_screenshot(args.screenshot_tool, run_dir / filename)
+        )
+
+    click_until_forwarded("proof_button", "click", 1)
+    shot("02-clicked.png")
+
+    click_until_forwarded("type_input", "click", 2)
+    _xdotool("type", "--delay", "120", "proof")
+    wait_for_input(shell_log, "key", 5, process)
+    time.sleep(0.5)
+    shot("03-typed.png")
+
+    # Wheel-down over page background (X11 button 5): the
+    # document scrolls (tall spacer), shifting page content
+    # visibly between 03/04 screenshots. Wheel over the
+    # inner scroller would move only its paint, which this
+    # engine does not expose to JS or screenshots reliably.
+    for _ in range(3):
+        click("scroller", button="5")
+    wait_for_input(shell_log, "scroll", 1, process)
+    shot("04-scrolled.png")
+    # Restore scroll position so submit coordinates hold.
+    for _ in range(3):
+        click("scroller", button="4")
+    time.sleep(0.5)
+
+    click("submit_button")
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if any(
+            request.get("path") == "/submitted"
+            and isinstance(request.get("query"), dict)
+            and request["query"].get("q") == ["proof"]
+            for request in server.requests
+        ):
+            break
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("form submit not observed by fixture server")
+    # The submitted hidden fields are the fixture's own
+    # record of the click counter / scroller position;
+    # forwarded-but-ignored input fails here, not silently.
+    submitted_query = next(
+        request["query"]
+        for request in server.requests
+        if request.get("path") == "/submitted"
+        and isinstance(request.get("query"), dict)
+        and request["query"].get("q") == ["proof"]
+    )
+    record["fixture_observed"] = {
+        "clicks": submitted_query.get("clicks"),
+    }
+    time.sleep(0.5)
+    shot("05-submitted.png")
+
+    # Close via the window manager (Alt+F4), falling back to
+    # WM_DELETE (windowclose). Either must produce the
+    # shell's close_requested + clean renderer exit; the
+    # harness wait afterwards enforces exit code 0.
+    _xdotool("key", "alt+F4")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and process.poll() is None:
+        time.sleep(0.25)
+    if process.poll() is None:
+        _xdotool("windowclose", window_id)
+    return record
+
+
+
 def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "fixture.html").write_text(FIXTURE_HTML, encoding="utf-8")
@@ -1501,7 +1903,12 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                 screenshots.append(
                     capture_screenshot(args.screenshot_tool, run_dir / "01-initial.png")
                 )
-                if not args.non_interactive:
+                input_record = None
+                if getattr(args, "input_driver", "operator") == "xdotool":
+                    input_record = xdotool_checkpoints(
+                        args, run_dir, shell_log, process, server, screenshots
+                    )
+                elif not args.non_interactive:
                     checkpoints = [
                         (
                             "02-clicked.png",
@@ -1573,6 +1980,8 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                 "requests": server.requests,
                 "screenshots": screenshots,
                 "exit_code": exit_code,
+                "input_driver": getattr(args, "input_driver", "operator"),
+                "input_record": input_record,
             }
         )
         write_json(run_dir / "result.json", result)
@@ -1585,10 +1994,39 @@ def self_test() -> int:
     assert 'id="scroller"' in FIXTURE_HTML
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        def write_png(path: Path, rect_y: int) -> None:
+            width = height = 100
+            raw = bytearray()
+            for y in range(height):
+                raw.append(0)
+                for x in range(width):
+                    inside = 10 <= x < 90 and rect_y <= y < rect_y + 30
+                    raw.extend((0, 0, 0) if inside else (255, 255, 255))
+            def chunk(kind: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return (
+                    len(payload).to_bytes(4, "big") + kind + payload
+                    + crc.to_bytes(4, "big")
+                )
+            ihdr = (
+                width.to_bytes(4, "big") + height.to_bytes(4, "big")
+                + bytes([8, 2, 0, 0, 0])
+            )
+            path.write_bytes(
+                PNG_SIGNATURE + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw)))
+                + chunk(b"IEND", b"")
+            )
+
         screenshots = []
-        for index in range(5):
-            path = root / f"{index}.png"
-            path.write_bytes(PNG_SIGNATURE + bytes([index]))
+        shot_names = [
+            "01-initial.png", "02-clicked.png", "03-typed.png",
+            "04-scrolled.png", "05-submitted.png",
+        ]
+        for index, name in enumerate(shot_names):
+            path = root / name
+            # 04 content shifted down vs 03: scroll movement.
+            write_png(path, 40 if name == "04-scrolled.png" else 10 + index)
             screenshots.append(
                 {
                     "path": str(path),
@@ -1623,14 +2061,56 @@ def self_test() -> int:
         events += [{"event": "human_input_forwarded", "kind": "click"}] * 3
         events += [{"event": "human_input_forwarded", "kind": "key"}] * 5
         events += [{"event": "human_input_forwarded", "kind": "scroll"}]
+        observed_query = {"q": ["proof"], "clicks": ["2"]}
         result = validate_run(
             events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
         )
         assert result["verdict"] == "pass", result
+        assert result["fixture_observed"]["clicks"] == 2, result
+        assert result["fixture_observed"]["scroll_moved_pixels"] >= 1000, result
+
+        # Forwarded-but-ignored input: every forwarded count
+        # is present, but the fixture never observed the
+        # click increment or scroller movement (hidden
+        # fields absent, then explicitly zero) -> fail.
+        for ignored_query in (
+            {"q": ["proof"]},
+            {"q": ["proof"], "clicks": ["0"]},
+        ):
+            ignored = validate_run(
+                events,
+                [{"path": "/submitted", "query": ignored_query}],
+                screenshots,
+                0,
+                interactive=True,
+            )
+            assert ignored["verdict"] == "fail", ignored
+            assert ignored["checks"]["click_forwarded"] is True
+            assert ignored["checks"]["scroll_forwarded"] is True
+        # Wheel forwarded but page did not move: 04 identical
+        # to 03 -> scroll check fails despite forwarded count.
+        # Path name must stay 04 for lookup; copy bytes instead.
+        still_path = root / "still" / "04-scrolled.png"
+        still_path.parent.mkdir()
+        still_path.write_bytes((root / "03-typed.png").read_bytes())
+        still_shots = [
+            {**shot, "path": str(still_path)}
+            if Path(str(shot["path"])).name == "04-scrolled.png"
+            else shot
+            for shot in screenshots
+        ]
+        still = validate_run(
+            events,
+            [{"path": "/submitted", "query": observed_query}],
+            still_shots, 0, interactive=True,
+        )
+        assert still["verdict"] == "fail", still
+        assert still["checks"]["scroll_forwarded"] is True
+        assert still["checks"]["scroll_observed_by_fixture"] is False
 
         dirty_events = [
             {**event, "success": False}
@@ -1640,7 +2120,7 @@ def self_test() -> int:
         ]
         dirty = validate_run(
             dirty_events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1663,7 +2143,7 @@ def self_test() -> int:
         ):
             dup = validate_run(
                 events + [extra],
-                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                [{"path": "/submitted", "query": observed_query}],
                 screenshots,
                 0,
                 interactive=True,
@@ -1678,7 +2158,7 @@ def self_test() -> int:
         ] + [clean_exit]
         conflict = validate_run(
             conflict_first,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1709,7 +2189,7 @@ def self_test() -> int:
                 ISOLATED_TEST_ONLY_SANDBOX_MODE,
                 ISOLATED_TEST_ONLY_BUILD_KIND,
             ),
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1736,7 +2216,7 @@ def self_test() -> int:
         ):
             bad_sandbox = validate_run(
                 with_started(os_name, mode, build_kind),
-                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                [{"path": "/submitted", "query": observed_query}],
                 screenshots,
                 0,
                 interactive=True,
@@ -1749,7 +2229,7 @@ def self_test() -> int:
         failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
         failed = validate_run(
             failed_events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -2525,6 +3005,11 @@ def self_test() -> int:
         assert locked_manifest["verdict"] == "fail", locked_manifest
         assert locked_manifest["runs"] == [], locked_manifest
         assert "staged pair I/O error" in locked_manifest["error"]
+    # xdotool mapping: window at origin, full shell size ->
+    # viewport is left 960px stretched over 920 renderer px.
+    assert xdotool_screen_point((0, 0), (0, 0, 1320, 840)) == (0, 0)
+    assert xdotool_screen_point((920, 760), (0, 0, 1320, 840)) == (960, 840)
+    assert xdotool_screen_point((460, 380), (10, 20, 1320, 840)) == (490, 440)
     print("headed_proof self-test: pass")
     return 0
 
@@ -2619,6 +3104,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "declared isolation flags alone never attest"
         ),
     )
+    parser.add_argument(
+        "--input-driver",
+        choices=("operator", "xdotool"),
+        default="operator",
+        help=(
+            "xdotool injects automated X11 input (Linux virtual "
+            "display only, preparation evidence, never H1/H2)"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -2626,6 +3120,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         return args
     if args.display_kind is None:
         parser.error("--display-kind real|virtual is required")
+    if args.input_driver == "xdotool" and (
+        args.display_kind != "virtual"
+        or platform.system() != "Linux"
+        or args.non_interactive
+    ):
+        parser.error(
+            "--input-driver xdotool requires Linux, "
+            "--display-kind virtual, and interactive checkpoints"
+        )
     if not 1 <= args.runs <= 10:
         parser.error("--runs must be in 1..=10")
     if args.expected_git_sha is not None:
@@ -2746,6 +3249,7 @@ def main(argv: list[str]) -> int:
             "issues": [135, 143],
             "display_kind_operator_declared": args.display_kind,
             "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
             "runs_requested": args.runs,
             "environment": environment,
             "runs": [],
@@ -2768,6 +3272,7 @@ def main(argv: list[str]) -> int:
             "issues": [135, 143],
             "display_kind_operator_declared": args.display_kind,
             "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
             "runs_requested": args.runs,
             "environment": environment,
             "runs": [],
@@ -2828,6 +3333,7 @@ def main(argv: list[str]) -> int:
         "issues": [135, 143],
         "display_kind_operator_declared": args.display_kind,
         "interactive": not args.non_interactive,
+            "input_driver": args.input_driver,
         "runs_requested": args.runs,
         "environment": environment,
         "runs": runs,
@@ -2855,7 +3361,9 @@ def main(argv: list[str]) -> int:
             "artifact (build_kind isolated_headed_proof_test_only, "
             "shipped=false); it is display/input evidence only, never "
             "sandbox/S1 confinement evidence. Virtual or non-interactive "
-            "runs are preparation evidence only."
+            "runs are preparation evidence only. Automated xdotool "
+            "input (input_driver=xdotool) is virtual-display "
+            "preparation evidence only, never human H1/H2 proof."
         ),
     }
     write_manifest(out_dir / "manifest.json", manifest)

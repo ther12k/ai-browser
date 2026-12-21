@@ -265,6 +265,15 @@ The harness captures `01-initial.png` through
 `05-submitted.png`, records the fixture requests, validates at
 least two forwarded clicks, five forwarded keys, one scroll,
 the submitted `q=proof` request, changed screenshots, clean
+exit — and, beyond forwarded counts, the fixture-observed
+effects: submitted `clicks>=1` (click handler wrote the
+incremented counter into a hidden form field) and page
+content visibly shifting between the `03-typed.png` and
+`04-scrolled.png` checkpoints (>=1000 changed pixels in
+the page region; engine scroll is paint-only, with no JS
+scroll event/`scrollTop` to observe). Forwarded-but-
+ignored click/wheel input leaves `clicks` at 0 and the
+two screenshots pixel-identical, and fails.
 shell exit, renderer exit, and proof completion.
 
 ## Virtual-display preparation run
@@ -326,6 +335,20 @@ PASS for H1/H2 requires all of:
 Anything else is FAIL or preparation evidence. In particular,
 CI, headless PNG capture, a virtual display, and a
 non-interactive launch do not close #135 or #143.
+
+## Linux virtual-display CI proof (ADR-0124)
+
+`.github/workflows/linux-headed-proof.yml` runs the shipped
+pair (default features, real Linux OS sandbox) under Xvfb
+on every PR, driven by automated xdotool X11 input
+(`--input-driver xdotool`, Linux + virtual only) against
+the synthetic loopback fixture, twice, and uploads the
+manifest/JSONL/screenshots as an artifact. A pass is
+`virtual_pass_not_real_proof`: headed window, GPU
+(software GL), navigation, click/type/scroll/submit, and
+clean shutdown regression evidence — not H1/H2, not
+S1/G-REAL, and #135/#143 stay open until the real-display
+operator run above passes.
 
 ## Self-test
 

@@ -1,0 +1,160 @@
+name: Linux Headed Proof (virtual)
+
+# Virtual-display headed proof (#135/#143 preparation
+# evidence): shipped browser_shell + tab_renderer (default
+# features, real Linux OS sandbox, no test-only exception)
+# under Xvfb, driven by automated xdotool X11 input against
+# the synthetic loopback fixture, twice. This is NOT
+# real-display H1/H2 proof and does not close #135/#143;
+# the manifest verdict is virtual_pass_not_real_proof.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  linux-headed-proof:
+    name: Linux headed proof (Xvfb, xdotool, runs=2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GUI build + virtual display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libdbus-1-dev \
+            xvfb \
+            xdotool \
+            scrot \
+            mesa-utils \
+            openbox \
+            fonts-liberation \
+            libgl1-mesa-dri
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+
+      - name: Headed proof harness self-test (gate)
+        run: python3 scripts/headed_proof.py --self-test
+
+      # Shipped pair: default features only. The isolated
+      # test-only feature must not be enabled; on Linux the
+      # renderer applies the real OS sandbox.
+      - name: Build shipped pair (locked, default features)
+        run: cargo build --locked -p browser_shell -p tab_renderer
+
+      - name: Record pair identity manifest beside binaries
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          stage = pathlib.Path("target/debug")
+          files = []
+          for name in ("browser_shell", "tab_renderer"):
+              data = (stage / name).read_bytes()
+              files.append({"name": name, "sha256": hashlib.sha256(data).hexdigest()})
+          manifest = {
+              "git_sha": os.environ["GITHUB_SHA"],
+              "ref": os.environ["GITHUB_REF"],
+              "profile": "debug",
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "build_kind": "shipped",
+              "shipped": True,
+              "cargo_features": [],
+              "files": files,
+          }
+          (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Run Linux headed proof under Xvfb (runs=2)
+        env:
+          DISPLAY: ":99"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WGPU_BACKEND: "gl"
+        run: |
+          Xvfb :99 -screen 0 1400x900x24 -nolisten tcp &
+          XVFB_PID=$!
+          trap 'kill $XVFB_PID 2>/dev/null || true' EXIT
+          sleep 1
+          openbox &
+          sleep 1
+          for i in $(seq 1 50); do
+            xdotool getdisplaygeometry && break
+            sleep 0.2
+          done
+          glxinfo -B || true
+          python3 scripts/headed_proof.py \
+            --shell-bin target/debug/browser_shell \
+            --out-dir target/linux-headed-proof \
+            --runs 2 \
+            --display-kind virtual \
+            --input-driver xdotool \
+            --screenshot-tool scrot \
+            --expected-git-sha "$GITHUB_SHA"
+
+      - name: Show proof manifest verdict
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          path = pathlib.Path("target/linux-headed-proof/manifest.json")
+          if not path.exists():
+              print("no manifest produced")
+              raise SystemExit(0)
+          manifest = json.loads(path.read_text())
+          print("verdict:", manifest.get("verdict"))
+          print("display:", manifest.get("display_kind_operator_declared"),
+                "input_driver:", manifest.get("input_driver"))
+          for run in manifest.get("runs", []):
+              print("run verdict:", run.get("verdict"),
+                    "checks:", run.get("checks"),
+                    "input:", run.get("input_counts"),
+                    "sandbox:", run.get("sandbox"),
+                    "error:", run.get("error"))
+          PY
+
+      - name: Upload headed proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-headed-proof-evidence
+          path: |
+            target/linux-headed-proof/manifest.json
+            target/linux-headed-proof/run-1
+            target/linux-headed-proof/run-2
+          if-no-files-found: warn
+          retention-days: 14
