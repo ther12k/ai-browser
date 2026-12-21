@@ -41,6 +41,29 @@ fn cycle_retention_rss_measured() {
 }
 
 #[test]
+fn cycle_collect_recycle_measured() {
+    let out = Command::new(probe_bin())
+        .arg("cycle-collect-rss")
+        .output()
+        .expect("spawn cycle-collect-rss probe");
+    assert!(out.status.success(), "probe failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("CYCLE-COLLECT {stdout}");
+    // Recycle prototype: unreachable cycles + explicit host
+    // collect must reclaim the cycle objects (512 cycles x 2
+    // objects, plus array/string holders) before engine drop.
+    let reclaimed: i64 = stdout
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("reclaimed="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("missing reclaimed= in {stdout}"));
+    assert!(
+        reclaimed >= 1024,
+        "expected >=1024 cycle objects reclaimed, got {reclaimed}: {stdout}"
+    );
+}
+
+#[test]
 fn interrupt_loop_outcome_measured() {
     let mut child = Command::new(probe_bin())
         .arg("interrupt-loop")

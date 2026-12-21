@@ -11,7 +11,7 @@
 //!   correct outcome today is that the parent must kill us; if a
 //!   future pin gains an interrupt, this prints `INTERRUPTED`.
 
-use js_runtime::lumen_spike::{cycle_retention_probe, LumenSpike};
+use js_runtime::lumen_spike::{cycle_collect_probe, cycle_retention_probe, LumenSpike};
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
@@ -22,6 +22,17 @@ fn main() {
                 "RSS before={} after={}",
                 before.map_or_else(|| "unknown".into(), |v| v.to_string()),
                 after.map_or_else(|| "unknown".into(), |v| v.to_string())
+            );
+        }
+        "cycle-collect-rss" => {
+            let (before, after_collect, reclaimed, after_drop) = cycle_collect_probe(512);
+            let fmt = |v: Option<u64>| v.map_or_else(|| "unknown".into(), |v| v.to_string());
+            println!(
+                "RSS before={} after_collect={} reclaimed={} after_drop={}",
+                fmt(before),
+                fmt(after_collect),
+                reclaimed,
+                fmt(after_drop)
             );
         }
         "interrupt-loop" => {

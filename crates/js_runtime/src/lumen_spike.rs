@@ -64,6 +64,17 @@ impl LumenSpike {
         }
     }
 
+    /// Run Lumen's refcount cycle collector now; returns the
+    /// number of heap objects reclaimed. The collector exists at
+    /// the pin (`Interp::gc_collect`, trial-deletion over the
+    /// allocation registry) and auto-runs past 100k live objects,
+    /// but nothing collects on engine drop — a host that recycles
+    /// engines per navigation must call this (or an upstream
+    /// drop-time collect) before dropping, or cycles leak.
+    pub fn collect_garbage(&mut self) -> i64 {
+        self.engine.ctx().collect_garbage_for_host()
+    }
+
     pub fn host_calls(&mut self) -> u64 {
         self.engine
             .ctx()
@@ -88,10 +99,11 @@ pub fn rss_kib() -> Option<u64> {
 
 /// Build `count` JS reference cycles each retaining a ~64 KiB
 /// string, then drop the whole engine. Returns
-/// `(rss_before_kib, rss_after_drop_kib)`. Lumen objects are
-/// `Rc<RefCell<_>>` with no cycle collector (admitted upstream),
-/// so a large retained delta after drop is the expected leak
-/// signal; the caller records it rather than asserting a fix.
+/// `(rss_before_kib, rss_after_drop_kib)`. Lumen has a cycle
+/// collector, but it only runs on allocation pressure (100k live
+/// objects) or explicit host request — never on engine drop — so
+/// dropping without collecting leaks the cycles; the retained
+/// delta quantifies that recycle hazard.
 pub fn cycle_retention_probe(count: usize) -> (Option<u64>, Option<u64>) {
     let before = rss_kib();
     {
@@ -104,6 +116,28 @@ pub fn cycle_retention_probe(count: usize) -> (Option<u64>, Option<u64>) {
         let _ = spike.eval_string(&src);
     }
     (before, rss_kib())
+}
+
+/// Same cycles, but unreachable before drop (`keep` cleared) and
+/// the host collects explicitly. Returns
+/// `(rss_before, rss_after_collect, reclaimed_objects,
+/// rss_after_drop)`. This is the recycle strategy prototype:
+/// collect-on-recycle should reclaim the cycle objects and keep
+/// post-drop retention near zero.
+pub fn cycle_collect_probe(count: usize) -> (Option<u64>, Option<u64>, i64, Option<u64>) {
+    let before = rss_kib();
+    let (after_collect, reclaimed) = {
+        let mut spike = LumenSpike::new("cycle-collect-probe");
+        let src = format!(
+            "let keep=[]; for (let i=0;i<{count};i++) {{ \
+               const a={{s:'x'.repeat(65536)+i}}; const b={{a}}; a.b=b; keep.push(a); }} \
+             keep=null; 'cleared'"
+        );
+        let _ = spike.eval_string(&src);
+        let reclaimed = spike.collect_garbage();
+        (rss_kib(), reclaimed)
+    };
+    (before, after_collect, reclaimed, rss_kib())
 }
 
 #[cfg(test)]

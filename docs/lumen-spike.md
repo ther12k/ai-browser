@@ -23,8 +23,13 @@ Status: **spike only, not adopted.** Default build is unchanged
 4. Cycle retention: child-process probe builds 512 reference
    cycles retaining ~64 KiB strings each, drops the engine,
    prints RSS before/after (`CYCLE retained_kib=...`). Lumen
-   objects are `Rc<RefCell<_>>` with no cycle collector
-   (admitted upstream), so retained growth is the leak signal.
+   has a trial-deletion cycle collector, but it runs only on
+   allocation pressure (100k live objects) or explicit host
+   request — never on engine drop — so retained growth after
+   drop is the recycle hazard. The collect-on-recycle
+   prototype (`cycle-collect-rss`, reclaimed count + RSS) is
+   the proposed host strategy; see
+   `docs/lumen-improve-plan.md`.
 5. Interruptibility: child-process probe evaluates
    `while (true) {}`; the pinned embed surface exposes no
    interrupt/fuel API, so the expected outcome is parent kill
