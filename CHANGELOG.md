@@ -21,7 +21,12 @@ move to a release section when merged via PR.
   read-only bundle, guest response in the outbox, host
   completion consuming the nonce against host-owned state
   outside mapped folders; prepared/dry-run/stale/replayed
-  evidence never verifies. Display/input proof only, not
+  evidence never verifies. Sandbox is launched from a
+  host-owned sealed read-only copy of the validated
+  profile in the state dir, never the editable source
+  path, and completion re-validates that sealed copy
+  against the recorded canonical mappings.
+  Display/input proof only, not
   sandbox/S1 evidence; G-REAL HOLD.
 
 ### Fixed

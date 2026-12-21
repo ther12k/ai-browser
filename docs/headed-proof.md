@@ -156,7 +156,11 @@ pass claim without it. Supported kinds:
   canonical bundle SHA-256, expiry) in the host-owned
   state dir outside every mapped folder, writes the
   challenge `launcher-record.json` into the bundle, and
-  launches that exact config. The harness probes the
+  launches a host-owned sealed read-only copy of the
+  validated bytes from the state dir, never the editable
+  source path (Dot R5 TOCTOU); completion re-validates
+  the sealed copy against the recorded canonical
+  mappings and rejects drift. The harness probes the
   bundle read-only, checks challenge freshness and bundle
   hash, and fails closed (declared-only, guest-only,
   dry-run, stale, or bundle-mismatch never launches).

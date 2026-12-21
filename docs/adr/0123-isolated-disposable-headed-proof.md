@@ -58,7 +58,14 @@ must not ship.
   launch state (nonce, exact config + canonical bundle
   SHA-256, expiry, consumption) in a host-owned state dir
   outside every mapped folder, writes the challenge into
-  the read-only bundle, and launches that exact config.
+  the read-only bundle, and launches a host-owned sealed
+  read-only copy of the validated bytes from the state
+  dir, never the editable source path, so a host edit
+  between validation and Sandbox load cannot change the
+  launched revision (Dot R5 TOCTOU). Host state records
+  the sealed digest and canonical mappings of that exact
+  launch; completion re-reads and re-validates the sealed
+  copy and rejects drift.
   The guest checks freshness/bundle hash and answers in
   the outbox, but guest claims stay unverified; only host
   completion consuming the nonce once against host state
