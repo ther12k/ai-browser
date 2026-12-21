@@ -265,6 +265,11 @@ The harness captures `01-initial.png` through
 `05-submitted.png`, records the fixture requests, validates at
 least two forwarded clicks, five forwarded keys, one scroll,
 the submitted `q=proof` request, changed screenshots, clean
+exit — and, beyond forwarded counts, the fixture-observed
+effects the click/scroll handlers write into hidden form
+fields: submitted `clicks>=1` (counter incremented) and
+`scroll_top>0` (scroller actually moved). Forwarded-but-
+ignored click/wheel input leaves both at 0 and fails.
 shell exit, renderer exit, and proof completion.
 
 ## Virtual-display preparation run

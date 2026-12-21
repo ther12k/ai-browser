@@ -61,6 +61,8 @@ FIXTURE_HTML = """<!doctype html>
 <form action="/submitted" method="get">
   <label for="q">Type proof</label><br>
   <input id="q" name="q" value="" autocomplete="off">
+  <input id="observed-clicks" name="clicks" type="hidden" value="0">
+  <input id="observed-scroll-top" name="scroll_top" type="hidden" value="0">
   <button id="submit" type="submit">Submit proof</button>
 </form>
 <div id="scroller"><div class="tall">Scroll inside this box</div></div>
@@ -70,13 +72,16 @@ FIXTURE_HTML = """<!doctype html>
   document.getElementById('proof-button').addEventListener('click', () => {
     clicks += 1;
     document.getElementById('counter').textContent = 'clicks: ' + clicks;
+    document.getElementById('observed-clicks').value = '' + clicks;
     status.textContent = 'status: clicked';
   });
   document.getElementById('q').addEventListener('input', (event) => {
     status.textContent = 'status: typed ' + event.target.value;
   });
   document.getElementById('scroller').addEventListener('scroll', (event) => {
-    status.textContent = 'status: scrolled ' + Math.round(event.target.scrollTop);
+    const top = Math.round(event.target.scrollTop);
+    document.getElementById('observed-scroll-top').value = '' + top;
+    status.textContent = 'status: scrolled ' + top;
   });
 </script>
 </body>
@@ -322,11 +327,42 @@ def validate_run(
         if event.get("event") == "human_input_forwarded"
     ]
     captured = [shot for shot in screenshots if shot.get("status") == "captured"]
-    submitted = any(
-        request.get("path") == "/submitted"
-        and request.get("query") == {"q": ["proof"]}
+    # Fixture-observed effects, not just forwarded counts:
+    # the click/scroll handlers write the live counter and
+    # scroller scrollTop into hidden form fields, so the
+    # submitted request the fixture server records proves
+    # the button handler ran (clicks incremented from 0)
+    # and the scroller actually moved (scroll_top > 0).
+    # Forwarded-but-ignored input leaves both at 0/absent.
+    def observed_int(query: object, key: str) -> int:
+        if not isinstance(query, dict):
+            return 0
+        values = query.get(key)
+        if not isinstance(values, list) or len(values) != 1:
+            return 0
+        try:
+            return int(str(values[0]))
+        except ValueError:
+            return 0
+
+    submitted_queries = [
+        request.get("query")
         for request in requests
-    )
+        if request.get("path") == "/submitted"
+        and isinstance(request.get("query"), dict)
+        and request["query"].get("q") == ["proof"]  # type: ignore[union-attr]
+    ]
+    submitted = bool(submitted_queries)
+    fixture_observed = {
+        "clicks": max(
+            (observed_int(q, "clicks") for q in submitted_queries),
+            default=0,
+        ),
+        "scroll_top": max(
+            (observed_int(q, "scroll_top") for q in submitted_queries),
+            default=0,
+        ),
+    }
     # Terminal events are singular: a duplicate (clean or
     # conflicting, in either order) is ambiguous evidence,
     # so validate all of them, never just the first.
@@ -393,6 +429,12 @@ def validate_run(
         "click_forwarded": input_kinds.count("click") >= 2 if interactive else True,
         "key_forwarded": input_kinds.count("key") >= 5 if interactive else True,
         "scroll_forwarded": input_kinds.count("scroll") >= 1 if interactive else True,
+        "click_observed_by_fixture": (
+            fixture_observed["clicks"] >= 1 if interactive else True
+        ),
+        "scroll_observed_by_fixture": (
+            fixture_observed["scroll_top"] > 0 if interactive else True
+        ),
         "form_submitted": submitted if interactive else True,
     }
     return {
@@ -400,6 +442,7 @@ def validate_run(
         "input_counts": {
             kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
         },
+        "fixture_observed": fixture_observed,
         "sandbox": {
             "mode": sandbox_mode,
             "os": sandbox_os,
@@ -1643,7 +1686,8 @@ def xdotool_checkpoints(
     while time.monotonic() < deadline:
         if any(
             request.get("path") == "/submitted"
-            and request.get("query") == {"q": ["proof"]}
+            and isinstance(request.get("query"), dict)
+            and request["query"].get("q") == ["proof"]
             for request in server.requests
         ):
             break
@@ -1652,6 +1696,20 @@ def xdotool_checkpoints(
         time.sleep(0.1)
     else:
         raise RuntimeError("form submit not observed by fixture server")
+    # The submitted hidden fields are the fixture's own
+    # record of the click counter / scroller position;
+    # forwarded-but-ignored input fails here, not silently.
+    submitted_query = next(
+        request["query"]
+        for request in server.requests
+        if request.get("path") == "/submitted"
+        and isinstance(request.get("query"), dict)
+        and request["query"].get("q") == ["proof"]
+    )
+    record["fixture_observed"] = {
+        "clicks": submitted_query.get("clicks"),
+        "scroll_top": submitted_query.get("scroll_top"),
+    }
     time.sleep(0.5)
     shot("05-submitted.png")
 
@@ -1837,14 +1895,55 @@ def self_test() -> int:
         events += [{"event": "human_input_forwarded", "kind": "click"}] * 3
         events += [{"event": "human_input_forwarded", "kind": "key"}] * 5
         events += [{"event": "human_input_forwarded", "kind": "scroll"}]
+        observed_query = {
+            "q": ["proof"], "clicks": ["2"], "scroll_top": ["120"],
+        }
         result = validate_run(
             events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
         )
         assert result["verdict"] == "pass", result
+        assert result["fixture_observed"] == {
+            "clicks": 2, "scroll_top": 120,
+        }, result
+
+        # Forwarded-but-ignored input: every forwarded count
+        # is present, but the fixture never observed the
+        # click increment or scroller movement (hidden
+        # fields absent, then explicitly zero) -> fail.
+        for ignored_query in (
+            {"q": ["proof"]},
+            {"q": ["proof"], "clicks": ["0"], "scroll_top": ["0"]},
+            {"q": ["proof"], "clicks": ["1"], "scroll_top": ["0"]},
+            {"q": ["proof"], "clicks": ["0"], "scroll_top": ["64"]},
+        ):
+            ignored = validate_run(
+                events,
+                [{"path": "/submitted", "query": ignored_query}],
+                screenshots,
+                0,
+                interactive=True,
+            )
+            assert ignored["verdict"] == "fail", ignored
+            assert ignored["checks"]["click_forwarded"] is True
+            assert ignored["checks"]["scroll_forwarded"] is True
+        assert validate_run(
+            events,
+            [{"path": "/submitted", "query": {
+                "q": ["proof"], "clicks": ["1"], "scroll_top": ["0"],
+            }}],
+            screenshots, 0, interactive=True,
+        )["checks"]["scroll_observed_by_fixture"] is False
+        assert validate_run(
+            events,
+            [{"path": "/submitted", "query": {
+                "q": ["proof"], "clicks": ["0"], "scroll_top": ["64"],
+            }}],
+            screenshots, 0, interactive=True,
+        )["checks"]["click_observed_by_fixture"] is False
 
         dirty_events = [
             {**event, "success": False}
@@ -1854,7 +1953,7 @@ def self_test() -> int:
         ]
         dirty = validate_run(
             dirty_events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1877,7 +1976,7 @@ def self_test() -> int:
         ):
             dup = validate_run(
                 events + [extra],
-                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                [{"path": "/submitted", "query": observed_query}],
                 screenshots,
                 0,
                 interactive=True,
@@ -1892,7 +1991,7 @@ def self_test() -> int:
         ] + [clean_exit]
         conflict = validate_run(
             conflict_first,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1923,7 +2022,7 @@ def self_test() -> int:
                 ISOLATED_TEST_ONLY_SANDBOX_MODE,
                 ISOLATED_TEST_ONLY_BUILD_KIND,
             ),
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
@@ -1950,7 +2049,7 @@ def self_test() -> int:
         ):
             bad_sandbox = validate_run(
                 with_started(os_name, mode, build_kind),
-                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                [{"path": "/submitted", "query": observed_query}],
                 screenshots,
                 0,
                 interactive=True,
@@ -1963,7 +2062,7 @@ def self_test() -> int:
         failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
         failed = validate_run(
             failed_events,
-            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            [{"path": "/submitted", "query": observed_query}],
             screenshots,
             0,
             interactive=True,
