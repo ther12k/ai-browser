@@ -20,6 +20,17 @@ display, twice, and the screenshots are visually reviewed.
 - A virtual display is preparation evidence only. The harness
   records `--display-kind` as an operator declaration and
   returns `virtual_pass_not_real_proof` for virtual runs.
+- Sandbox mode is recorded, never assumed (ADR-0122): on
+  Linux the renderer applies the real OS sandbox
+  (`sandbox_mode: os_sandbox`). On non-Linux (e.g. Windows)
+  headed proof uses the explicit headed-proof-only exception
+  for the loopback fixture and records
+  `sandbox_mode: headed_proof_exception_no_os_sandbox` plus
+  the exception reason in `shell.jsonl` (`proof_started`) and
+  per run in the manifest (`runs[].sandbox`). That exception
+  proves display/input behaviour only — it is not sandbox/S1
+  confinement evidence, does not close #136, and G-REAL stays
+  HOLD. Normal browsing remains fail-closed `required`.
 
 ## Prerequisites
 

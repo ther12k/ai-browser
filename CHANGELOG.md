@@ -5,7 +5,28 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- Headed-proof-only sandbox exception (ADR-0122, Refs
+  #135/#143/#136): only explicit `--headed-proof` mode may
+  declare it, only for the exact loopback fixture origin,
+  and only on non-Linux where no OS sandbox exists; Linux
+  still applies the real sandbox and normal browsing stays
+  fail-closed. The mode
+  (`headed_proof_exception_no_os_sandbox`) and reason are
+  recorded in `shell.jsonl` and per run in the evidence
+  manifest; a non-Linux run claiming `os_sandbox` fails
+  validation. Display/input proof only, not sandbox/S1
+  evidence; G-REAL HOLD.
+
 ### Fixed
+
+- Headed proof archive rewind and manifest path probes now
+  run inside the I/O catch (stored fail reason, never a
+  traceback), and a manifest appearing in the stage dir
+  after staging recorded none (absent -> present) is a
+  staged-identity mismatch with presence + digest recorded
+  (Refs #135/#143, preparation only).
 
 - Headed proof hashing I/O errors (missing/locked exe,
   manifest, or archive mid-hash) now normalize into stored

@@ -300,6 +300,30 @@ def validate_run(
     # Terminal events are singular: a duplicate (clean or
     # conflicting, in either order) is ambiguous evidence,
     # so validate all of them, never just the first.
+    # ADR-0122: exactly one proof_started recording the
+    # sandbox mode, consistent with the OS: Linux applies the
+    # real OS sandbox; non-Linux headed proof is the explicit
+    # exception and must never claim sandboxed confinement.
+    proof_started = [
+        event for event in events if event.get("event") == "proof_started"
+    ]
+    sandbox_mode = (
+        proof_started[0].get("sandbox_mode")
+        if len(proof_started) == 1
+        else None
+    )
+    sandbox_os = (
+        proof_started[0].get("os") if len(proof_started) == 1 else None
+    )
+    sandbox_mode_recorded = (
+        (sandbox_os == "linux" and sandbox_mode == "os_sandbox")
+        or (
+            isinstance(sandbox_os, str)
+            and sandbox_os != "linux"
+            and sandbox_mode
+            == "headed_proof_exception_no_os_sandbox"
+        )
+    )
     renderer_exited = [
         event for event in events if event.get("event") == "renderer_exited"
     ]
@@ -317,6 +341,7 @@ def validate_run(
         and renderer_exited[0].get("success") is True,
         "proof_finished_bridge_done": len(proof_finished) == 1
         and proof_finished[0].get("bridge_done") is True,
+        "sandbox_mode_recorded": sandbox_mode_recorded,
         "no_failure_events": not {"gpu_failed", "navigation_failed"} & set(names),
         "shell_exit_zero": exit_code == 0,
         "screenshots_captured": len(captured) >= (5 if interactive else 1),
@@ -334,6 +359,15 @@ def validate_run(
         "checks": checks,
         "input_counts": {
             kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
+        },
+        "sandbox": {
+            "mode": sandbox_mode,
+            "os": sandbox_os,
+            "exception_reason": (
+                proof_started[0].get("sandbox_exception_reason")
+                if len(proof_started) == 1
+                else None
+            ),
         },
         "terminal_event_counts": {
             "renderer_exited": len(renderer_exited),
@@ -552,8 +586,11 @@ def trusted_artifact_verification(
             result["reason"] = "archive_digest_mismatch"
             return result
         result["digest_match"] = True
-        handle.seek(0)
         try:
+            # Rewind inside the I/O catch: a seek failure is a
+            # stored unreadable/malformed reason, never a
+            # traceback that loses the manifest.
+            handle.seek(0)
             with zipfile.ZipFile(handle) as archive:
                 entries: dict[str, list[str]] = {}
                 for name in archive.namelist():
@@ -807,7 +844,17 @@ def stage_pair(
             errors.append(f"{key}: {error}")
     manifest_source = shell_bin.parent / "manifest.json"
     staged_manifest = stage_dir / "manifest.json"
-    if manifest_source.exists():
+    try:
+        manifest_present = manifest_source.exists()
+    except OSError as err:
+        # Path probe failure is a stored fail, not a crash.
+        staged["manifest_copied"] = False
+        staged["manifest_sha256"] = None
+        staged["manifest_error"] = f"{type(err).__name__}: {err}"
+        errors.append(f"manifest: {staged['manifest_error']}")
+        staged["errors"] = errors
+        return staged
+    if manifest_present:
         try:
             shutil.copyfile(manifest_source, staged_manifest)
         except OSError as err:
@@ -853,15 +900,35 @@ def staged_identity_record(
         matches = matches and record[f"{key}_matches_stage"] is True
     manifest = Path(str(staged["stage_dir"])) / "manifest.json"
     if staged.get("manifest_copied") is True:
+        record["manifest_present"] = True
         current_manifest, manifest_error = sha256_file_or_error(manifest)
         record["manifest_matches_stage"] = (
             manifest_error is None
             and current_manifest == staged.get("manifest_sha256")
         )
     else:
-        current_manifest, manifest_error = None, None
+        # No manifest was staged: a manifest appearing in the
+        # stage dir afterwards (absent -> present) is a
+        # mismatch, never a silent match. Presence + digest
+        # are compared, and a probe/hash error also fails.
+        try:
+            manifest_present = manifest.exists()
+        except OSError as err:
+            manifest_present = True
+            current_manifest = None
+            manifest_error = f"{type(err).__name__}: {err}"
+        else:
+            if manifest_present:
+                current_manifest, manifest_error = (
+                    sha256_file_or_error(manifest)
+                )
+            else:
+                current_manifest, manifest_error = None, None
+        record["manifest_present"] = manifest_present
         record["manifest_matches_stage"] = (
-            staged.get("manifest_sha256") is None
+            not manifest_present
+            and manifest_error is None
+            and staged.get("manifest_sha256") is None
             and staged.get("manifest_error") is None
         )
     record["manifest_sha256"] = current_manifest
@@ -1016,6 +1083,14 @@ def self_test() -> int:
                 "close_requested",
             )
         ]
+        events = [
+            {
+                "event": "proof_started",
+                "os": "linux",
+                "sandbox_mode": "os_sandbox",
+                "sandbox_exception_reason": None,
+            }
+        ] + events
         events += [
             {"event": "renderer_exited", "success": True, "code": 0},
             {"event": "proof_finished", "bridge_done": True},
@@ -1085,6 +1160,53 @@ def self_test() -> int:
         )
         assert conflict["verdict"] == "fail", conflict
         assert conflict["terminal_event_counts"]["renderer_exited"] == 2
+
+        # ADR-0122 sandbox record: non-Linux exception passes
+        # only when recorded as the exception; claiming
+        # os_sandbox on non-Linux (or omitting the record)
+        # fails closed.
+        def with_started(os_name, mode):  # type: ignore[no-untyped-def]
+            return [
+                {
+                    "event": "proof_started",
+                    "os": os_name,
+                    "sandbox_mode": mode,
+                    "sandbox_exception_reason": "test",
+                }
+                if event.get("event") == "proof_started"
+                else event
+                for event in events
+            ]
+
+        exc = validate_run(
+            with_started(
+                "windows", "headed_proof_exception_no_os_sandbox"
+            ),
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert exc["verdict"] == "pass", exc
+        assert exc["sandbox"]["mode"] == (
+            "headed_proof_exception_no_os_sandbox"
+        ), exc
+        for os_name, mode in (
+            ("windows", "os_sandbox"),
+            ("linux", "headed_proof_exception_no_os_sandbox"),
+            ("windows", None),
+        ):
+            bad_sandbox = validate_run(
+                with_started(os_name, mode),
+                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                screenshots,
+                0,
+                interactive=True,
+            )
+            assert bad_sandbox["verdict"] == "fail", bad_sandbox
+            assert (
+                bad_sandbox["checks"]["sandbox_mode_recorded"] is False
+            ), bad_sandbox
 
         failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
         failed = validate_run(
@@ -1292,6 +1414,37 @@ def self_test() -> int:
         staged_shell.write_bytes(b"tampered-staged")
         tampered_stage = staged_identity_record(staged, 2, "before_launch")
         assert tampered_stage["matches_stage"] is False, tampered_stage
+        # P3: no manifest staged, then one appears in the
+        # stage dir (absent -> present) must mismatch, with
+        # presence + digest recorded; removing it matches
+        # again only if staging recorded no manifest error.
+        no_manifest_stage = stage_pair(
+            shell_bin, renderer_bin, root / "staged-no-manifest"
+        )
+        # root/manifest.json exists in this fixture, so build
+        # the absent record explicitly from the staged shape.
+        no_manifest_stage["manifest_copied"] = False
+        no_manifest_stage["manifest_sha256"] = None
+        no_manifest_stage["manifest_error"] = None
+        staged_manifest_path = (
+            Path(str(no_manifest_stage["stage_dir"])) / "manifest.json"
+        )
+        if staged_manifest_path.exists():
+            staged_manifest_path.chmod(0o644)
+            staged_manifest_path.unlink()
+        absent_record = staged_identity_record(
+            no_manifest_stage, 1, "before_launch"
+        )
+        assert absent_record["manifest_present"] is False, absent_record
+        assert absent_record["matches_stage"] is True, absent_record
+        staged_manifest_path.write_text("{}", encoding="utf-8")
+        present_record = staged_identity_record(
+            no_manifest_stage, 1, "before_launch"
+        )
+        assert present_record["manifest_present"] is True, present_record
+        assert present_record["manifest_sha256"] is not None
+        assert present_record["manifest_matches_stage"] is False
+        assert present_record["matches_stage"] is False, present_record
         # Archive swap between hashing and reading: verifier
         # hashes and reads one stable open handle, so
         # replacing the path mid-verification cannot change
@@ -1501,11 +1654,14 @@ def self_test() -> int:
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "log = sys.argv[sys.argv.index('--evidence-log') + 1]\n"
-            "events = ['proof_started', 'window_created',"
+            "events = ['window_created',"
             " 'gpu_initialized', 'navigation_committed',"
             " 'renderer_frame_received', 'first_surface_presented',"
             " 'close_requested']\n"
             "with open(log, 'w', encoding='utf-8') as handle:\n"
+            "    handle.write(json.dumps({'event': 'proof_started',"
+            " 'os': 'linux', 'sandbox_mode': 'os_sandbox',"
+            " 'sandbox_exception_reason': None}) + '\\n')\n"
             "    for name in events:\n"
             "        handle.write(json.dumps({'event': name}) + '\\n')\n"
             "    handle.write(json.dumps({'event': 'renderer_exited',"

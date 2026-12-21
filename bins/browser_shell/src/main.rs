@@ -1267,13 +1267,19 @@ async fn run_ipc_bridge(
         }
     };
     let mut command = tokio::process::Command::new(&renderer_exe);
-    ai_bridge::sandbox::configure_renderer_command(
+    // ADR-0122: only explicit --headed-proof mode declares the
+    // sandbox exception (loopback fixture; renderer still
+    // applies the real sandbox on Linux and refuses a
+    // non-loopback origin). Normal headed browsing stays
+    // `required`, fail-closed.
+    ai_bridge::sandbox::configure_renderer_command_with_sandbox_mode(
         &mut command,
         &addr.to_string(),
         1,
         &shm_dir,
         Some(&operator_origin),
         None,
+        proof.is_some(),
     );
     let mut child = match command.kill_on_drop(true).spawn() {
         Ok(c) => c,
@@ -1533,6 +1539,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "url": args.url,
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
+                    // ADR-0122: evidence must state the sandbox
+                    // mode explicitly; the exception never
+                    // proves sandbox/S1 confinement.
+                    "sandbox_mode": if cfg!(target_os = "linux") {
+                        "os_sandbox"
+                    } else {
+                        "headed_proof_exception_no_os_sandbox"
+                    },
+                    "sandbox_exception_reason": if cfg!(target_os = "linux") {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(
+                            "renderer OS sandbox is Linux-only; headed proof loopback fixture exception (ADR-0122)"
+                        )
+                    },
                 }),
             );
             Some((args, logger))

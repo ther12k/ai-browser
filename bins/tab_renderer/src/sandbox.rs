@@ -14,9 +14,16 @@
 //! with TSYNC for the same reason.
 //!
 //! Fail-closed: any unavailable protection (non-Linux, Landlock ABI
-//! < 4, unknown architecture, syscall failure) refuses launch. There
-//! is no unsandboxed mode in the shipped binary; spawn sites always
-//! set `AI_BROWSER_SANDBOX=required` and scrub the environment.
+//! < 4, unknown architecture, syscall failure) refuses launch.
+//! Spawn sites set `AI_BROWSER_SANDBOX=required` and scrub the
+//! environment. Sole exception (ADR-0122): the shell's explicit
+//! `--headed-proof` mode may declare
+//! `AI_BROWSER_SANDBOX=headed-proof-exception`; that is honoured
+//! only with a loopback fixture origin and only on non-Linux
+//! (where no OS sandbox exists), is recorded in evidence as
+//! `headed_proof_exception_no_os_sandbox`, and never proves
+//! sandbox/S1 confinement. On Linux the real sandbox still
+//! applies. Page/renderer input cannot set the scrubbed env.
 
 use std::path::Path;
 
@@ -28,10 +35,23 @@ pub const ENV_SANDBOX: &str = "AI_BROWSER_SANDBOX";
 /// Production GUI/headless declare none: connect is 80/443/IPC only.
 pub const ENV_CONNECT_PORTS: &str = "AI_BROWSER_CONNECT_PORTS";
 pub const SANDBOX_REQUIRED: &str = "required";
+/// ADR-0122 headed-proof-only exception declaration. Only the
+/// shell's explicit `--headed-proof` CLI mode sets this (spawn
+/// env is scrubbed); see `decide_launch`.
+pub const SANDBOX_HEADED_PROOF_EXCEPTION: &str = "headed-proof-exception";
+/// Evidence label when the exception actually waived the OS
+/// sandbox (non-Linux headed proof). Proof must never claim
+/// sandboxed confinement under this mode.
+pub const MODE_HEADED_PROOF_EXCEPTION: &str = "headed_proof_exception_no_os_sandbox";
+/// Evidence label when the real OS sandbox was applied.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const MODE_OS_SANDBOX: &str = "os_sandbox";
 
 /// What confinement was established, for startup logging/evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxReport {
+    /// `os_sandbox` or `headed_proof_exception_no_os_sandbox`.
+    pub mode: &'static str,
     pub landlock_abi: i32,
     /// Human-readable TCP connect allowlist for startup logging.
     pub connect_ports: String,
@@ -40,13 +60,89 @@ pub struct SandboxReport {
     pub bounding_set_dropped: bool,
 }
 
-/// Refuse launch unless the owner explicitly required the sandbox,
-/// then apply it. `ipc_addr` is `host:port`; its port joins 80/443
-/// as the only TCP connect destinations Landlock permits.
+/// Launch decision, pure for tests. `declared` is the scrubbed
+/// spawn-env value, `allowed_origin` the owner-declared origin,
+/// `is_linux` whether an OS sandbox implementation exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchDecision {
+    /// Apply the real OS sandbox (refuse if unavailable).
+    ApplyOsSandbox,
+    /// ADR-0122: headed proof on non-Linux with a loopback
+    /// fixture; launch without OS sandbox, recorded as such.
+    HeadedProofException,
+    /// Refuse launch (fail-closed default).
+    Refuse,
+}
+
+pub fn decide_launch(
+    declared: Option<&str>,
+    allowed_origin: Option<&str>,
+    is_linux: bool,
+) -> LaunchDecision {
+    match declared {
+        Some(SANDBOX_REQUIRED) => LaunchDecision::ApplyOsSandbox,
+        Some(SANDBOX_HEADED_PROOF_EXCEPTION) => {
+            // The exception is bound to the synthetic loopback
+            // fixture: any other (or missing) origin refuses,
+            // so it cannot become a general unsandboxed mode.
+            if !allowed_origin.is_some_and(is_loopback_http_origin) {
+                return LaunchDecision::Refuse;
+            }
+            if is_linux {
+                // Linux unchanged: a real sandbox exists, so
+                // the exception waives nothing there.
+                LaunchDecision::ApplyOsSandbox
+            } else {
+                LaunchDecision::HeadedProofException
+            }
+        }
+        _ => LaunchDecision::Refuse,
+    }
+}
+
+/// Exact loopback HTTP origin: `http://127.0.0.1:<port>`,
+/// `http://localhost:<port>`, or `http://[::1]:<port>`, with
+/// no userinfo, path, query, or fragment.
+fn is_loopback_http_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let (host, port) = if let Some(port) = authority.strip_prefix("[::1]:") {
+        ("[::1]", port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, port)
+    } else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// Refuse launch unless the owner explicitly required the sandbox
+/// (or declared the ADR-0122 headed-proof exception), then apply
+/// it. `ipc_addr` is `host:port`; its port joins 80/443 as the
+/// only TCP connect destinations Landlock permits.
 pub fn require_and_apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
-    match std::env::var(ENV_SANDBOX) {
-        Ok(value) if value == SANDBOX_REQUIRED => apply(shm_dir, ipc_addr),
-        _ => Err(format!(
+    let declared = std::env::var(ENV_SANDBOX).ok();
+    let allowed_origin = std::env::var("AI_BROWSER_ALLOWED_ORIGIN").ok();
+    match decide_launch(
+        declared.as_deref(),
+        allowed_origin.as_deref(),
+        cfg!(target_os = "linux"),
+    ) {
+        LaunchDecision::ApplyOsSandbox => apply(shm_dir, ipc_addr),
+        LaunchDecision::HeadedProofException => Ok(SandboxReport {
+            mode: MODE_HEADED_PROOF_EXCEPTION,
+            landlock_abi: 0,
+            connect_ports: "headed-proof loopback fixture only".to_string(),
+            capabilities_zero: false,
+            euid: 0,
+            bounding_set_dropped: false,
+        }),
+        LaunchDecision::Refuse => Err(format!(
             "{ENV_SANDBOX}={SANDBOX_REQUIRED} is mandatory; refusing unsandboxed launch"
         )),
     }
@@ -197,6 +293,7 @@ mod imp {
         let ports = landlock_restrict(shm_dir, ipc_port, extra_ports, abi)?;
         seccomp_restrict()?;
         Ok(SandboxReport {
+            mode: super::MODE_OS_SANDBOX,
             landlock_abi: abi,
             connect_ports: ports,
             capabilities_zero: true,
@@ -1119,5 +1216,86 @@ mod proof_tests {
             "allowed listener never accepted the positive control"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    const LOOPBACK: Option<&str> = Some("http://127.0.0.1:43123");
+
+    #[test]
+    fn headed_proof_exception_allowed_only_non_linux_loopback() {
+        // Headed proof + non-Linux + loopback fixture: the
+        // ADR-0122 exception, recorded as no-OS-sandbox.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_HEADED_PROOF_EXCEPTION), LOOPBACK, false),
+            LaunchDecision::HeadedProofException
+        );
+        assert_eq!(
+            decide_launch(
+                Some(SANDBOX_HEADED_PROOF_EXCEPTION),
+                Some("http://[::1]:43123"),
+                false
+            ),
+            LaunchDecision::HeadedProofException
+        );
+    }
+
+    #[test]
+    fn non_headed_and_non_loopback_refuse_fail_closed() {
+        // No declaration / unknown value: refuse everywhere.
+        for declared in [None, Some(""), Some("off"), Some("required ")] {
+            assert_eq!(
+                decide_launch(declared, LOOPBACK, false),
+                LaunchDecision::Refuse,
+                "{declared:?}"
+            );
+            assert_eq!(
+                decide_launch(declared, LOOPBACK, true),
+                LaunchDecision::Refuse,
+                "{declared:?}"
+            );
+        }
+        // Exception without a loopback fixture origin refuses:
+        // it must not become a general unsandboxed mode.
+        for origin in [
+            None,
+            Some(""),
+            Some("https://127.0.0.1:43123"),
+            Some("http://example.com:43123"),
+            Some("http://127.0.0.1.evil.example:43123"),
+            Some("http://user@127.0.0.1:43123"),
+            Some("http://127.0.0.1:43123/path"),
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:0"),
+        ] {
+            assert_eq!(
+                decide_launch(Some(SANDBOX_HEADED_PROOF_EXCEPTION), origin, false),
+                LaunchDecision::Refuse,
+                "{origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_unchanged_real_sandbox_still_applies() {
+        // Linux: required and headed-proof both apply the
+        // real sandbox; the exception waives nothing there.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_REQUIRED), LOOPBACK, true),
+            LaunchDecision::ApplyOsSandbox
+        );
+        assert_eq!(
+            decide_launch(Some(SANDBOX_HEADED_PROOF_EXCEPTION), LOOPBACK, true),
+            LaunchDecision::ApplyOsSandbox
+        );
+        // Non-Linux required still applies (and the non-Linux
+        // stub refuses): default behaviour unchanged.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_REQUIRED), LOOPBACK, false),
+            LaunchDecision::ApplyOsSandbox
+        );
     }
 }
