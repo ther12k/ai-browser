@@ -1589,22 +1589,44 @@ def xdotool_checkpoints(
 
     def click(target_name: str, button: str = "1") -> None:
         x, y = xdotool_screen_point(XDOTOOL_TARGETS[target_name], window)
-        _xdotool("mousemove", "--sync", str(x), str(y))
-        time.sleep(0.2)
-        _xdotool("click", button)
+        # Single xdotool invocation: move + click atomically,
+        # so the pointer cannot drift between processes.
+        _xdotool("mousemove", "--sync", str(x), str(y), "click", button)
         time.sleep(0.5)
+
+    def click_until_forwarded(
+        target_name: str, kind: str, count: int
+    ) -> None:
+        # X11 synthetic input under software GL can be dropped
+        # or delayed; retry the OS-level click a bounded number
+        # of times, each time requiring the shell's forwarded
+        # evidence event. Exhaustion is a hard failure with a
+        # debug screenshot, never a silent pass.
+        last_error: Exception | None = None
+        for _attempt in range(4):
+            click(target_name)
+            try:
+                wait_for_input(shell_log, kind, count, process, timeout=5.0)
+                return
+            except RuntimeError as err:
+                last_error = err
+        capture_screenshot(
+            args.screenshot_tool, run_dir / f"debug-{target_name}.png"
+        )
+        raise RuntimeError(
+            f"xdotool {kind} on {target_name} not forwarded "
+            f"after 4 attempts: {last_error}"
+        )
 
     def shot(filename: str) -> None:
         screenshots.append(
             capture_screenshot(args.screenshot_tool, run_dir / filename)
         )
 
-    click("proof_button")
-    wait_for_input(shell_log, "click", 1, process)
+    click_until_forwarded("proof_button", "click", 1)
     shot("02-clicked.png")
 
-    click("type_input")
-    wait_for_input(shell_log, "click", 2, process)
+    click_until_forwarded("type_input", "click", 2)
     _xdotool("type", "--delay", "120", "proof")
     wait_for_input(shell_log, "key", 5, process)
     time.sleep(0.5)
