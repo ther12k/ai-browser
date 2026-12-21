@@ -25,7 +25,10 @@ move to a release section when merged via PR.
   host-owned sealed read-only copy of the validated
   profile in the state dir, never the editable source
   path, and completion re-validates that sealed copy
-  against the recorded canonical mappings.
+  against the recorded canonical mappings and derives
+  the evidence output scope from the stored canonical
+  writable mapping of the sealed launch, never from the
+  editable source profile.
   Display/input proof only, not
   sandbox/S1 evidence; G-REAL HOLD.
 

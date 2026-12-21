@@ -171,7 +171,13 @@ pass claim without it. Supported kinds:
   --bundle-dir <host-bundle> --state-dir <host-state>
   --verify-manifest <outbox>/manifest.json` consumes the
   nonce exactly once against host state and only then
-  writes verified `host-completion.json`. Prepared-only,
+  writes verified `host-completion.json`. Completion
+  derives the evidence output scope from the stored
+  canonical writable mapping of the sealed launch, never
+  from the editable source profile, so editing the source
+  after launch cannot reject valid evidence in the
+  original outbox or widen scope to another folder
+  (Dot R6). Prepared-only,
   dry-run, stale, and replayed evidence never verify. Use a `.wsb` configuration with networking
   and clipboard redirection disabled, vGPU enabled, the
   proof bundle mapped read-only, and only a dedicated

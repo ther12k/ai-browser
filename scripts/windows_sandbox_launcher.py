@@ -31,6 +31,12 @@ launch to the returned evidence (Dot R4 P2):
    state records the sealed copy digest and the canonical
    mappings of that exact launch; completion re-reads and
    re-validates the sealed copy and rejects any drift.
+5. Completion derives the evidence output scope from the
+   stored canonical writable mapping of the sealed launch,
+   never from the operator's editable source profile, so
+   editing the source after launch can neither reject valid
+   evidence in the original outbox nor widen the scope to
+   another folder (Dot R6).
 """
 
 from __future__ import annotations
@@ -187,14 +193,17 @@ def _write_sealed(path: Path, raw: bytes) -> None:
 def complete_manifest(
     state_dir: Path,
     manifest_path: Path,
-    outbox_dir: Path,
     now: datetime | None = None,
 ) -> tuple[bool, str]:
     """Host completion: consume nonce once, then verify.
 
     Prepared/dry-run/stale/replayed evidence has no live
     unconsumed host state and is rejected here; this is the
-    only step that may call the evidence verified.
+    only step that may call the evidence verified. The
+    evidence output scope comes from the stored canonical
+    writable mapping of the sealed launch (validated
+    against the sealed profile below), never from the
+    editable source profile (Dot R6).
     """
     now = now or datetime.now(timezone.utc)
     try:
@@ -226,6 +235,19 @@ def complete_manifest(
         return False, "stale launch state"
     sealed_path = _sealed_path(state_dir, launcher.get("launch_id"))
     sealed_ok = False
+    # Output scope is the stored canonical writable mapping
+    # of this exact sealed launch; exactly one must exist
+    # and it must match the sealed profile's mappings.
+    stored_mappings = state.get("canonical_mappings")
+    writable = [
+        m for m in stored_mappings
+        if isinstance(m, dict) and m.get("read_only") is False
+        and isinstance(m.get("host_folder"), str)
+    ] if isinstance(stored_mappings, list) else []
+    outbox_scope = (
+        Path(writable[0]["host_folder"])
+        if len(writable) == 1 else None
+    )
     if sealed_path is not None and sealed_path.exists():
         try:
             sealed_raw = sealed_path.read_bytes()
@@ -236,7 +258,8 @@ def complete_manifest(
                 == state.get("sealed_config_sha256")
                 and _canonical_mappings(
                     sealed_profile.pop("_host_folders"))
-                == state.get("canonical_mappings")
+                == stored_mappings
+                and outbox_scope is not None
             )
         except Exception:
             sealed_ok = False
@@ -260,7 +283,8 @@ def complete_manifest(
         is False and launcher.get("verified") is False,
         "response_manifest": response.get("manifest_sha256")
         == manifest_sha,
-        "outbox_scope": _inside(manifest_path, outbox_dir),
+        "outbox_scope": outbox_scope is not None
+        and _inside(manifest_path, outbox_scope),
         "sealed_config": sealed_ok,
     }
     failed = [name for name, ok in checks.items() if not ok]
@@ -292,10 +316,11 @@ def complete_manifest(
 def self_test() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        bundle, outbox, state_dir = (
-            root / "bundle", root / "outbox", root / "state",
+        bundle, outbox, other, state_dir = (
+            root / "bundle", root / "outbox", root / "other",
+            root / "state",
         )
-        for folder in (bundle, outbox, state_dir):
+        for folder in (bundle, outbox, other, state_dir):
             folder.mkdir()
         (bundle / "proof.txt").write_text("bundle")
         wsb = root / "config.wsb"
@@ -344,14 +369,12 @@ def self_test() -> int:
                     path.read_bytes()).hexdigest(),
             })
             return path
-        ok, why = complete_manifest(
-            state_dir, manifest_for(challenge), outbox)
+        ok, why = complete_manifest(state_dir, manifest_for(challenge))
         assert not ok, why  # dry-run rejected
         # Prepared-only: forged challenge, no host state.
         forged = {**challenge, "launch_id": "f" * 32,
                   "dry_run": False}
-        ok, why = complete_manifest(
-            state_dir, manifest_for(forged), outbox)
+        ok, why = complete_manifest(state_dir, manifest_for(forged))
         assert not ok, why
         # Real launch state via the launch path with the
         # sandbox exe stubbed out by --no-launch's opposite:
@@ -386,14 +409,14 @@ def self_test() -> int:
         wsb.write_bytes(validated.replace(
             b"<Networking>Disable</Networking>",
             b"<Networking>Enable</Networking>"))
-        ok, why = complete_manifest(state_dir, manifest_path, outbox)
+        ok, why = complete_manifest(state_dir, manifest_path)
         assert ok, why
         wsb.write_bytes(validated)
         completion = json.loads(
             (outbox / COMPLETION_NAME).read_text())
         assert completion["verified"] is True, completion
         # Replay: same evidence, nonce already consumed.
-        ok, why = complete_manifest(state_dir, manifest_path, outbox)
+        ok, why = complete_manifest(state_dir, manifest_path)
         assert not ok and "consumed" in why, why
         # Sealed drift: fresh launch, sealed copy tampered
         # (chmod back writable, as a host edit would need),
@@ -410,9 +433,39 @@ def self_test() -> int:
         sealed.write_bytes(sealed.read_bytes().replace(
             b"<Networking>Disable</Networking>",
             b"<Networking>Enable</Networking>"))
-        ok, why = complete_manifest(
-            state_dir, manifest_for(challenge), outbox)
+        ok, why = complete_manifest(state_dir, manifest_for(challenge))
         assert not ok and "sealed_config" in why, why
+        # Output scope (Dot R6): editing only the source
+        # profile's writable mapping after launch must not
+        # reject valid evidence in the original outbox, and
+        # evidence in the newly named folder must not verify
+        # for this launch. Scope is the stored canonical
+        # writable mapping of the sealed launch.
+        with mock.patch.object(subprocess, "Popen"):
+            assert main(base + ["--state-dir", str(state_dir)]) == 0
+        challenge = json.loads(
+            (bundle / CHALLENGE_NAME).read_text()
+        )
+        manifest_path = manifest_for(challenge)
+        wsb.write_bytes(validated.replace(
+            str(outbox).encode(), str(other).encode()))
+        assert main(base + [
+            "--state-dir", str(state_dir),
+            "--verify-manifest", str(manifest_path)]) == 0
+        wsb.write_bytes(validated)
+        with mock.patch.object(subprocess, "Popen"):
+            assert main(base + ["--state-dir", str(state_dir)]) == 0
+        challenge = json.loads(
+            (bundle / CHALLENGE_NAME).read_text()
+        )
+        manifest_path = manifest_for(challenge)
+        for name in ("manifest.json", RESPONSE_NAME):
+            (other / name).write_bytes((outbox / name).read_bytes())
+        ok, why = complete_manifest(
+            state_dir, other / "manifest.json")
+        assert not ok and "outbox_scope" in why, why
+        ok, why = complete_manifest(state_dir, manifest_path)
+        assert ok, why
         # Stale: fresh launch, completion after expiry.
         with mock.patch.object(subprocess, "Popen"):
             assert main(base + ["--state-dir", str(state_dir)]) == 0
@@ -422,7 +475,7 @@ def self_test() -> int:
         later = datetime.now(timezone.utc) + MAX_AGE + timedelta(
             minutes=1)
         ok, why = complete_manifest(
-            state_dir, manifest_for(challenge), outbox, now=later)
+            state_dir, manifest_for(challenge), now=later)
         assert not ok and "stale" in why, why
         # State dir inside a mapped folder is refused.
         assert main(base + ["--state-dir", str(bundle / "s")]) == 2
@@ -449,6 +502,21 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.verify_manifest:
+        # Completion binds to the stored sealed launch
+        # state only; the editable source profile is not
+        # consulted, so post-launch source edits cannot
+        # move the evidence scope (Dot R6). --wsb and
+        # --bundle-dir stay accepted for operator habit
+        # but are ignored here.
+        if args.state_dir is None:
+            print("--state-dir required for host completion",
+                  file=sys.stderr)
+            return 2
+        ok, why = complete_manifest(
+            args.state_dir, args.verify_manifest)
+        print(why)
+        return 0 if ok else 1
     if args.wsb is None or args.bundle_dir is None:
         parser.error("--wsb and --bundle-dir are required")
     raw = args.wsb.read_bytes()
@@ -462,19 +530,6 @@ def main(argv: list[str]) -> int:
         print("bundle-dir must be the read-only mapped folder",
               file=sys.stderr)
         return 2
-    outbox_dir = Path(next(
-        f["host_folder"] for f in host_folders
-        if not f["read_only"]
-    ))
-    if args.verify_manifest:
-        if args.state_dir is None:
-            print("--state-dir required for host completion",
-                  file=sys.stderr)
-            return 2
-        ok, why = complete_manifest(
-            args.state_dir, args.verify_manifest, outbox_dir)
-        print(why)
-        return 0 if ok else 1
     if not args.no_launch and args.state_dir is None:
         print("--state-dir required to launch (host-owned, "
               "outside mapped folders)", file=sys.stderr)

@@ -69,7 +69,10 @@ must not ship.
   The guest checks freshness/bundle hash and answers in
   the outbox, but guest claims stay unverified; only host
   completion consuming the nonce once against host state
-  verifies evidence. Prepared-only, dry-run, stale, and
+  verifies evidence. Completion derives the evidence
+  output scope from the stored canonical writable mapping
+  of the sealed launch, never from the editable source
+  profile (Dot R6). Prepared-only, dry-run, stale, and
   replayed evidence never verify (Dot R4).
   Declared-only or guest-only runs never launch the
   test-only binary and never claim independent isolation.
