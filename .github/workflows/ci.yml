@@ -98,9 +98,9 @@ jobs:
       # path unchanged. --nocapture so BENCH/CYCLE/INTERRUPT
       # measurements land in the run log as evidence.
       - name: Lumen spike tests (backend-lumen feature)
-        run: >-
-          cargo test --locked -p js_runtime
-          --features backend-lumen -- --nocapture lumen cycle interrupt
+        run: |
+          cargo test --locked -p js_runtime --features backend-lumen --lib -- --nocapture lumen
+          cargo test --locked -p js_runtime --features backend-lumen --test lumen_spike_probe -- --nocapture
 
       # ADR-0123: the isolated test-only feature must compile
       # and pass its decision/env tests, while the default
