@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,10 +63,10 @@ FIXTURE_HTML = """<!doctype html>
   <label for="q">Type proof</label><br>
   <input id="q" name="q" value="" autocomplete="off">
   <input id="observed-clicks" name="clicks" type="hidden" value="0" style="display:none">
-  <input id="observed-scroll-top" name="scroll_top" type="hidden" value="0" style="display:none">
   <button id="submit" type="submit">Submit proof</button>
 </form>
 <div id="scroller"><div class="tall">Scroll inside this box</div></div>
+<div style="height:900px;background:linear-gradient(#fff,#fc9)"></div>
 <script>
   let clicks = 0;
   const status = document.getElementById('status');
@@ -79,9 +80,7 @@ FIXTURE_HTML = """<!doctype html>
     status.textContent = 'status: typed ' + event.target.value;
   });
   document.getElementById('scroller').addEventListener('scroll', (event) => {
-    const top = Math.round(event.target.scrollTop);
-    document.getElementById('observed-scroll-top').value = '' + top;
-    status.textContent = 'status: scrolled ' + top;
+    status.textContent = 'status: scrolled ' + Math.round(event.target.scrollTop);
   });
 </script>
 </body>
@@ -313,6 +312,121 @@ def capture_screenshot(tool: str, output: Path) -> dict[str, object]:
     }
 
 
+def _decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
+    """Minimal 8-bit RGB/RGBA PNG decoder (stdlib only).
+
+    Returns (width, height, rgb_bytes) or None for anything
+    unsupported/corrupt: callers fail closed on None.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data.startswith(PNG_SIGNATURE):
+        return None
+    pos = len(PNG_SIGNATURE)
+    width = height = 0
+    color_type = -1
+    bit_depth = 0
+    interlace = 1
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if len(chunk) != length:
+            return None
+        if kind == b"IHDR" and length == 13:
+            width = int.from_bytes(chunk[0:4], "big")
+            height = int.from_bytes(chunk[4:8], "big")
+            bit_depth, color_type = chunk[8], chunk[9]
+            interlace = chunk[12]
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    channels = {2: 3, 6: 4}.get(color_type)
+    if (
+        not width or not height or channels is None
+        or bit_depth != 8 or interlace != 0
+    ):
+        return None
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return None
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        return None
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    for y in range(height):
+        row_start = y * (stride + 1)
+        filter_type = raw[row_start]
+        row = bytearray(raw[row_start + 1:row_start + 1 + stride])
+        if filter_type == 1:
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + (left + prev[i]) // 2) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xFF
+        elif filter_type != 0:
+            return None
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    if channels == 3:
+        return width, height, bytes(out)
+    rgb = bytearray(width * height * 3)
+    for i in range(width * height):
+        rgb[i * 3:i * 3 + 3] = out[i * 4:i * 4 + 3]
+    return width, height, bytes(rgb)
+
+
+def screenshot_moved_pixels(
+    before: Path, after: Path, max_x: int = 1000
+) -> int:
+    """Changed pixels in the page region between two shots.
+
+    The engine's scroll is paint-only (no JS scroll event /
+    scrollTop), so fixture-observed scroll movement is the
+    page content visibly shifting between the typed and
+    scrolled checkpoints. Undecodable/mismatched shots
+    count as zero movement (fail closed).
+    """
+    a = _decode_png_rgb(before)
+    b = _decode_png_rgb(after)
+    if a is None or b is None or a[0] != b[0] or a[1] != b[1]:
+        return 0
+    width, height, pa = a
+    pb = b[2]
+    limit_x = min(width, max_x)
+    moved = 0
+    for y in range(height):
+        row = y * width * 3
+        for x in range(limit_x):
+            i = row + x * 3
+            if (
+                abs(pa[i] - pb[i]) > 16
+                or abs(pa[i + 1] - pb[i + 1]) > 16
+                or abs(pa[i + 2] - pb[i + 2]) > 16
+            ):
+                moved += 1
+    return moved
+
+
 def validate_run(
     events: list[dict[str, object]],
     requests: list[dict[str, object]],
@@ -328,12 +442,16 @@ def validate_run(
     ]
     captured = [shot for shot in screenshots if shot.get("status") == "captured"]
     # Fixture-observed effects, not just forwarded counts:
-    # the click/scroll handlers write the live counter and
-    # scroller scrollTop into hidden form fields, so the
-    # submitted request the fixture server records proves
-    # the button handler ran (clicks incremented from 0)
-    # and the scroller actually moved (scroll_top > 0).
-    # Forwarded-but-ignored input leaves both at 0/absent.
+    # the click handler writes the live counter into a
+    # hidden form field, so the submitted request the
+    # fixture server records proves the button handler ran
+    # (clicks incremented from 0). Scroll is paint-only in
+    # this engine (no JS scroll event/scrollTop), so its
+    # fixture-observed effect is page content visibly
+    # shifting between the typed (03) and scrolled (04)
+    # checkpoint screenshots. Forwarded-but-ignored
+    # click/wheel input leaves clicks at 0 and the two
+    # screenshots pixel-identical (CI run 50741140824).
     def observed_int(query: object, key: str) -> int:
         if not isinstance(query, dict):
             return 0
@@ -353,15 +471,26 @@ def validate_run(
         and request["query"].get("q") == ["proof"]  # type: ignore[union-attr]
     ]
     submitted = bool(submitted_queries)
+    by_name = {
+        Path(str(shot.get("path", ""))).name: shot
+        for shot in captured
+    }
+    typed_shot = by_name.get("03-typed.png")
+    scrolled_shot = by_name.get("04-scrolled.png")
+    scroll_moved_pixels = (
+        screenshot_moved_pixels(
+            Path(str(typed_shot["path"])),
+            Path(str(scrolled_shot["path"])),
+        )
+        if typed_shot is not None and scrolled_shot is not None
+        else 0
+    )
     fixture_observed = {
         "clicks": max(
             (observed_int(q, "clicks") for q in submitted_queries),
             default=0,
         ),
-        "scroll_top": max(
-            (observed_int(q, "scroll_top") for q in submitted_queries),
-            default=0,
-        ),
+        "scroll_moved_pixels": scroll_moved_pixels,
     }
     # Terminal events are singular: a duplicate (clean or
     # conflicting, in either order) is ambiguous evidence,
@@ -433,7 +562,8 @@ def validate_run(
             fixture_observed["clicks"] >= 1 if interactive else True
         ),
         "scroll_observed_by_fixture": (
-            fixture_observed["scroll_top"] > 0 if interactive else True
+            fixture_observed["scroll_moved_pixels"] >= 1000
+            if interactive else True
         ),
         "form_submitted": submitted if interactive else True,
     }
@@ -1523,7 +1653,7 @@ XDOTOOL_TARGETS = {
     "proof_button": (230, 181),
     "type_input": (230, 305),
     "submit_button": (230, 380),
-    "scroller": (441, 507),
+    "scroller": (700, 400),
 }
 SHELL_WINDOW = (1320, 840)
 SHELL_SIDE_PANEL = 360
@@ -1675,11 +1805,19 @@ def xdotool_checkpoints(
     time.sleep(0.5)
     shot("03-typed.png")
 
-    # Wheel-down over the scroll box (X11 button 5).
+    # Wheel-down over page background (X11 button 5): the
+    # document scrolls (tall spacer), shifting page content
+    # visibly between 03/04 screenshots. Wheel over the
+    # inner scroller would move only its paint, which this
+    # engine does not expose to JS or screenshots reliably.
     for _ in range(3):
         click("scroller", button="5")
     wait_for_input(shell_log, "scroll", 1, process)
     shot("04-scrolled.png")
+    # Restore scroll position so submit coordinates hold.
+    for _ in range(3):
+        click("scroller", button="4")
+    time.sleep(0.5)
 
     click("submit_button")
     deadline = time.monotonic() + 20.0
@@ -1708,7 +1846,6 @@ def xdotool_checkpoints(
     )
     record["fixture_observed"] = {
         "clicks": submitted_query.get("clicks"),
-        "scroll_top": submitted_query.get("scroll_top"),
     }
     time.sleep(0.5)
     shot("05-submitted.png")
@@ -1857,10 +1994,39 @@ def self_test() -> int:
     assert 'id="scroller"' in FIXTURE_HTML
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        def write_png(path: Path, rect_y: int) -> None:
+            width = height = 100
+            raw = bytearray()
+            for y in range(height):
+                raw.append(0)
+                for x in range(width):
+                    inside = 10 <= x < 90 and rect_y <= y < rect_y + 30
+                    raw.extend((0, 0, 0) if inside else (255, 255, 255))
+            def chunk(kind: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return (
+                    len(payload).to_bytes(4, "big") + kind + payload
+                    + crc.to_bytes(4, "big")
+                )
+            ihdr = (
+                width.to_bytes(4, "big") + height.to_bytes(4, "big")
+                + bytes([8, 2, 0, 0, 0])
+            )
+            path.write_bytes(
+                PNG_SIGNATURE + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw)))
+                + chunk(b"IEND", b"")
+            )
+
         screenshots = []
-        for index in range(5):
-            path = root / f"{index}.png"
-            path.write_bytes(PNG_SIGNATURE + bytes([index]))
+        shot_names = [
+            "01-initial.png", "02-clicked.png", "03-typed.png",
+            "04-scrolled.png", "05-submitted.png",
+        ]
+        for index, name in enumerate(shot_names):
+            path = root / name
+            # 04 content shifted down vs 03: scroll movement.
+            write_png(path, 40 if name == "04-scrolled.png" else 10 + index)
             screenshots.append(
                 {
                     "path": str(path),
@@ -1895,9 +2061,7 @@ def self_test() -> int:
         events += [{"event": "human_input_forwarded", "kind": "click"}] * 3
         events += [{"event": "human_input_forwarded", "kind": "key"}] * 5
         events += [{"event": "human_input_forwarded", "kind": "scroll"}]
-        observed_query = {
-            "q": ["proof"], "clicks": ["2"], "scroll_top": ["120"],
-        }
+        observed_query = {"q": ["proof"], "clicks": ["2"]}
         result = validate_run(
             events,
             [{"path": "/submitted", "query": observed_query}],
@@ -1906,9 +2070,8 @@ def self_test() -> int:
             interactive=True,
         )
         assert result["verdict"] == "pass", result
-        assert result["fixture_observed"] == {
-            "clicks": 2, "scroll_top": 120,
-        }, result
+        assert result["fixture_observed"]["clicks"] == 2, result
+        assert result["fixture_observed"]["scroll_moved_pixels"] >= 1000, result
 
         # Forwarded-but-ignored input: every forwarded count
         # is present, but the fixture never observed the
@@ -1916,9 +2079,7 @@ def self_test() -> int:
         # fields absent, then explicitly zero) -> fail.
         for ignored_query in (
             {"q": ["proof"]},
-            {"q": ["proof"], "clicks": ["0"], "scroll_top": ["0"]},
-            {"q": ["proof"], "clicks": ["1"], "scroll_top": ["0"]},
-            {"q": ["proof"], "clicks": ["0"], "scroll_top": ["64"]},
+            {"q": ["proof"], "clicks": ["0"]},
         ):
             ignored = validate_run(
                 events,
@@ -1930,20 +2091,26 @@ def self_test() -> int:
             assert ignored["verdict"] == "fail", ignored
             assert ignored["checks"]["click_forwarded"] is True
             assert ignored["checks"]["scroll_forwarded"] is True
-        assert validate_run(
+        # Wheel forwarded but page did not move: 04 identical
+        # to 03 -> scroll check fails despite forwarded count.
+        # Path name must stay 04 for lookup; copy bytes instead.
+        still_path = root / "still" / "04-scrolled.png"
+        still_path.parent.mkdir()
+        still_path.write_bytes((root / "03-typed.png").read_bytes())
+        still_shots = [
+            {**shot, "path": str(still_path)}
+            if Path(str(shot["path"])).name == "04-scrolled.png"
+            else shot
+            for shot in screenshots
+        ]
+        still = validate_run(
             events,
-            [{"path": "/submitted", "query": {
-                "q": ["proof"], "clicks": ["1"], "scroll_top": ["0"],
-            }}],
-            screenshots, 0, interactive=True,
-        )["checks"]["scroll_observed_by_fixture"] is False
-        assert validate_run(
-            events,
-            [{"path": "/submitted", "query": {
-                "q": ["proof"], "clicks": ["0"], "scroll_top": ["64"],
-            }}],
-            screenshots, 0, interactive=True,
-        )["checks"]["click_observed_by_fixture"] is False
+            [{"path": "/submitted", "query": observed_query}],
+            still_shots, 0, interactive=True,
+        )
+        assert still["verdict"] == "fail", still
+        assert still["checks"]["scroll_forwarded"] is True
+        assert still["checks"]["scroll_observed_by_fixture"] is False
 
         dirty_events = [
             {**event, "success": False}

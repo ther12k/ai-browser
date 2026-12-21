@@ -266,10 +266,14 @@ The harness captures `01-initial.png` through
 least two forwarded clicks, five forwarded keys, one scroll,
 the submitted `q=proof` request, changed screenshots, clean
 exit — and, beyond forwarded counts, the fixture-observed
-effects the click/scroll handlers write into hidden form
-fields: submitted `clicks>=1` (counter incremented) and
-`scroll_top>0` (scroller actually moved). Forwarded-but-
-ignored click/wheel input leaves both at 0 and fails.
+effects: submitted `clicks>=1` (click handler wrote the
+incremented counter into a hidden form field) and page
+content visibly shifting between the `03-typed.png` and
+`04-scrolled.png` checkpoints (>=1000 changed pixels in
+the page region; engine scroll is paint-only, with no JS
+scroll event/`scrollTop` to observe). Forwarded-but-
+ignored click/wheel input leaves `clicks` at 0 and the
+two screenshots pixel-identical, and fails.
 shell exit, renderer exit, and proof completion.
 
 ## Virtual-display preparation run
