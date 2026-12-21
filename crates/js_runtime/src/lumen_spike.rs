@@ -46,11 +46,9 @@ impl LumenSpike {
         });
         engine.define_global("__hostAdd", 2, host_add);
         let document = Value::Obj(engine.ctx().new_object());
-        let _ = engine.ctx().set_member(
-            &document,
-            "title",
-            Value::from_string(title.to_string()),
-        );
+        let _ = engine
+            .ctx()
+            .set_member(&document, "title", Value::from_string(title.to_string()));
         let global = engine.global_this();
         let _ = engine.ctx().set_member(&global, "document", document);
         Self { engine }
