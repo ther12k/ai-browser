@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test-only isolated headed-proof build (ADR-0123); not shipped.
+# Without this feature the renderer is fail-closed on non-Linux
+# in every mode, including --headed-proof.
+isolated-headed-proof-test-only = []
+
 [dependencies]
 ipc_proto.workspace = true
 net.workspace = true

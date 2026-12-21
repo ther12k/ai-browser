@@ -4006,7 +4006,10 @@ impl RendererState {
 /// Synchronous entry: the OS sandbox (ADR-0096) must be applied
 /// before the Tokio runtime spawns worker threads, because Landlock
 /// restricts the calling thread and is inherited only by threads
-/// created afterwards. Fail-closed: no sandbox, no launch.
+/// created afterwards. Fail-closed in every shipped mode: no
+/// sandbox, no launch. Only the non-shipped ADR-0123 test-only
+/// build may launch on non-Linux for a loopback fixture inside
+/// a disposable isolated environment, recorded in the log.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_addr = env::var("AI_BROWSER_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:41990".into());
     let tab_id = TabId(
@@ -4026,12 +4029,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         tab_id = tab_id.0,
         %ipc_addr,
+        sandbox_mode = report.mode,
         landlock_abi = report.landlock_abi,
         euid = report.euid,
         bounding_set_dropped = report.bounding_set_dropped,
         connect_ports = ?report.connect_ports,
-        "tab_renderer starting (OS-sandboxed worker)"
+        "tab_renderer starting"
     );
+    if report.mode == sandbox::MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX {
+        // ADR-0123: never let this test-only run be mistaken
+        // for sandboxed confinement evidence.
+        tracing::warn!(
+            "isolated test-only proof: renderer launched WITHOUT OS sandbox (disposable isolated environment, loopback fixture only)"
+        );
+    }
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

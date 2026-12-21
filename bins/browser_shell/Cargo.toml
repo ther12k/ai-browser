@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test-only isolated headed-proof build (ADR-0123); not shipped.
+isolated-headed-proof-test-only = [
+    "ai_bridge/isolated-headed-proof-test-only",
+]
+
 [dependencies]
 ipc_proto.workspace = true
 compositor = { workspace = true, features = ["gpu"] }

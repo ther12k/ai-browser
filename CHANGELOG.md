@@ -5,7 +5,41 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- Isolated disposable headed proof (ADR-0123, superseding
+  ADR-0122 before merge; Refs #135/#143/#136): the shipped
+  renderer is fail-closed on non-Linux in every mode,
+  including `--headed-proof`. Non-Linux proof uses a
+  separate test-only build
+  (`isolated-headed-proof-test-only` feature, never
+  shipped) inside Windows Sandbox or a disposable VM,
+  with harness isolation attestation (kind, boundary,
+  no user files/credentials, synthetic loopback only;
+  Windows Sandbox account probe) recorded in the manifest.
+  Host launch binding: one-time nonce challenge in the
+  read-only bundle, guest response in the outbox, host
+  completion consuming the nonce against host-owned state
+  outside mapped folders; prepared/dry-run/stale/replayed
+  evidence never verifies. Sandbox is launched from a
+  host-owned sealed read-only copy of the validated
+  profile in the state dir, never the editable source
+  path, and completion re-validates that sealed copy
+  against the recorded canonical mappings and derives
+  the evidence output scope from the stored canonical
+  writable mapping of the sealed launch, never from the
+  editable source profile.
+  Display/input proof only, not
+  sandbox/S1 evidence; G-REAL HOLD.
+
 ### Fixed
+
+- Headed proof archive rewind and manifest path probes now
+  run inside the I/O catch (stored fail reason, never a
+  traceback), and a manifest appearing in the stage dir
+  after staging recorded none (absent -> present) is a
+  staged-identity mismatch with presence + digest recorded
+  (Refs #135/#143, preparation only).
 
 - Headed proof hashing I/O errors (missing/locked exe,
   manifest, or archive mid-hash) now normalize into stored

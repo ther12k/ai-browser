@@ -35,6 +35,9 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+ISOLATED_TEST_ONLY_BUILD_KIND = "isolated_headed_proof_test_only"
+ISOLATED_TEST_ONLY_FEATURE = "isolated-headed-proof-test-only"
+ISOLATED_TEST_ONLY_SANDBOX_MODE = "isolated_test_only_no_os_sandbox"
 
 FIXTURE_HTML = """<!doctype html>
 <html lang="en">
@@ -79,6 +82,33 @@ FIXTURE_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+def write_manifest(path: Path, manifest: dict) -> None:
+    """Write evidence manifest + guest isolation response.
+
+    The response (outbox, beside the manifest) binds the
+    host challenge nonce/config/bundle hashes to the exact
+    manifest bytes. It proves nothing by itself: only host
+    completion consuming the one-time nonce against
+    host-owned state may call the evidence verified.
+    """
+    write_json(path, manifest)
+    launcher = (
+        manifest.get("environment", {})
+        .get("isolation", {})
+        .get("launcher", {})
+    )
+    if launcher.get("challenge_verified") is True:
+        write_json(path.parent / "isolation-response.json", {
+            "launch_id": launcher.get("launch_id"),
+            "challenge_nonce_sha256": launcher.get(
+                "challenge_nonce_sha256"),
+            "config_sha256": launcher.get("config_sha256"),
+            "bundle_sha256": launcher.get("bundle_sha256"),
+            "manifest_sha256": hashlib.sha256(
+                path.read_bytes()).hexdigest(),
+            "host_completion_verified": False,
+        })
 
 
 def sha256_file(path: Path) -> str:
@@ -300,6 +330,40 @@ def validate_run(
     # Terminal events are singular: a duplicate (clean or
     # conflicting, in either order) is ambiguous evidence,
     # so validate all of them, never just the first.
+    # ADR-0123: exactly one proof_started recording build
+    # and sandbox mode, consistent with the OS: Linux applies
+    # the real OS sandbox; non-Linux proof is only the
+    # isolated test-only build and must never claim sandboxed
+    # confinement. A shipped non-Linux build is fail-closed.
+    proof_started = [
+        event for event in events if event.get("event") == "proof_started"
+    ]
+    sandbox_mode = (
+        proof_started[0].get("sandbox_mode")
+        if len(proof_started) == 1
+        else None
+    )
+    sandbox_os = (
+        proof_started[0].get("os") if len(proof_started) == 1 else None
+    )
+    build_kind = (
+        proof_started[0].get("build_kind")
+        if len(proof_started) == 1
+        else None
+    )
+    sandbox_mode_recorded = (
+        (
+            sandbox_os == "linux"
+            and sandbox_mode == "os_sandbox"
+            and build_kind in ("shipped", ISOLATED_TEST_ONLY_BUILD_KIND)
+        )
+        or (
+            isinstance(sandbox_os, str)
+            and sandbox_os != "linux"
+            and sandbox_mode == ISOLATED_TEST_ONLY_SANDBOX_MODE
+            and build_kind == ISOLATED_TEST_ONLY_BUILD_KIND
+        )
+    )
     renderer_exited = [
         event for event in events if event.get("event") == "renderer_exited"
     ]
@@ -317,6 +381,7 @@ def validate_run(
         and renderer_exited[0].get("success") is True,
         "proof_finished_bridge_done": len(proof_finished) == 1
         and proof_finished[0].get("bridge_done") is True,
+        "sandbox_mode_recorded": sandbox_mode_recorded,
         "no_failure_events": not {"gpu_failed", "navigation_failed"} & set(names),
         "shell_exit_zero": exit_code == 0,
         "screenshots_captured": len(captured) >= (5 if interactive else 1),
@@ -334,6 +399,17 @@ def validate_run(
         "checks": checks,
         "input_counts": {
             kind: input_kinds.count(kind) for kind in ("click", "key", "scroll")
+        },
+        "sandbox": {
+            "mode": sandbox_mode,
+            "os": sandbox_os,
+            "build_kind": build_kind,
+            "isolation_reason": (
+                proof_started[0].get("sandbox_isolation_reason")
+                if len(proof_started) == 1
+                else None
+            ),
+            "sandbox_evidence_claimed": False,
         },
         "terminal_event_counts": {
             "renderer_exited": len(renderer_exited),
@@ -363,15 +439,22 @@ def aggregate_verdict(
     return "pass_pending_visual_review"
 
 
-def final_verdict(verdict: str, source_identity_value: str) -> str:
-    """Identity gate at the final verdict seam.
+def final_verdict(
+    verdict: str,
+    source_identity_value: str,
+    isolation_gate: str = "not_required",
+) -> str:
+    """Identity + isolation gates at the final verdict seam.
 
     A real interactive pass is only pass_pending_visual_review
-    with confirmed executable identity. Omitting
-    --expected-git-sha makes it explicitly incomplete, and a
-    supplied-but-mismatched identity fails it; neither may
-    exit 0 described as needing only visual review. Virtual
-    runs stay labeled preparation evidence without provenance.
+    with confirmed executable identity and, on non-Linux, an
+    attested disposable isolated environment running the
+    test-only build (ADR-0123). Omitting --expected-git-sha
+    makes it explicitly incomplete, and a supplied-but-
+    mismatched identity fails it; neither may exit 0 described
+    as needing only visual review. Virtual runs stay labeled
+    preparation evidence without provenance, but a non-Linux
+    virtual pass still needs isolation attestation.
     """
     if verdict == "virtual_pass_not_real_proof":
         # A supplied-but-mismatched identity fails even a
@@ -379,9 +462,17 @@ def final_verdict(verdict: str, source_identity_value: str) -> str:
         # keeps the preparation label.
         if source_identity_value.startswith("mismatch_"):
             return "fail_identity_unconfirmed"
+        if isolation_gate == "missing":
+            return "incomplete_isolation_unattested"
+        if isolation_gate.startswith("mismatch_"):
+            return "fail_isolation_unattested"
         return verdict
     if verdict != "pass_pending_visual_review":
         return verdict
+    if isolation_gate == "missing":
+        return "incomplete_isolation_unattested"
+    if isolation_gate.startswith("mismatch_"):
+        return "fail_isolation_unattested"
     if source_identity_value.startswith("confirmed_"):
         return verdict
     if source_identity_value == "pending_provenance_verification":
@@ -393,6 +484,458 @@ def final_verdict(verdict: str, source_identity_value: str) -> str:
     ):
         return "incomplete_identity_unconfirmed"
     return "fail_identity_unconfirmed"
+
+
+WINDOWS_SANDBOX_SIGNALS = (
+    "token_username_wdag",
+    "profile_dir_wdag",
+    "hyperv_guest_parameters",
+    "virtual_bios",
+    "only_sandbox_profiles",
+)
+
+
+def windows_sandbox_signals() -> dict[str, bool]:
+    """Independent OS signals for a Windows Sandbox guest.
+
+    An account name alone is not isolation proof: a host
+    operator can create/rename an account or set environment
+    variables. Every signal below must agree, probed from OS
+    state (token, registry, profile store), never from
+    operator-supplied flags or environment variables. Any
+    probe error is a failed signal (fail closed).
+    """
+    signals = {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+    if platform.system() != "Windows":
+        return signals
+    try:
+        import ctypes
+
+        size = ctypes.c_ulong(256)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.advapi32.GetUserNameW(
+            buffer, ctypes.byref(size)
+        ):
+            signals["token_username_wdag"] = (
+                buffer.value == "WDAGUtilityAccount"
+            )
+    except Exception:
+        pass
+    try:
+        signals["profile_dir_wdag"] = (
+            Path.home().name == "WDAGUtilityAccount"
+        )
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters",
+        ):
+            signals["hyperv_guest_parameters"] = True
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\BIOS",
+        ) as key:
+            manufacturer = str(
+                winreg.QueryValueEx(key, "SystemManufacturer")[0]
+            )
+            product = str(
+                winreg.QueryValueEx(key, "SystemProductName")[0]
+            )
+        signals["virtual_bios"] = (
+            "microsoft" in manufacturer.lower()
+            and "virtual" in product.lower()
+        )
+    except Exception:
+        pass
+    try:
+        allowed = {
+            "wdagutilityaccount",
+            "default",
+            "default user",
+            "public",
+            "all users",
+            "desktop.ini",
+        }
+        profiles = {
+            entry.name.lower()
+            for entry in Path("C:/Users").iterdir()
+        }
+        signals["only_sandbox_profiles"] = bool(profiles) and (
+            profiles <= allowed
+            and "wdagutilityaccount" in profiles
+        )
+    except Exception:
+        pass
+    return signals
+
+
+def _launcher_profile_safe(profile: object) -> bool:
+    """Access-boundary profile fields from a launcher record.
+
+    Guest-type signals say what the guest looks like; they say
+    nothing about networking or mapped-folder configuration.
+    Only a host launcher record describing the profile it
+    actually launched can carry those claims, and only when
+    the profile is the restricted one: networking and
+    clipboard disabled, exactly one read-only bundle mapping
+    and one writable evidence-outbox mapping.
+    """
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("networking") != "Disable":
+        return False
+    if profile.get("clipboard_redirection") != "Disable":
+        return False
+    folders = profile.get("mapped_folders")
+    if not isinstance(folders, list) or len(folders) != 2:
+        return False
+    read_only = [f for f in folders if isinstance(f, dict)
+                 and f.get("read_only") is True]
+    writable = [f for f in folders if isinstance(f, dict)
+                and f.get("read_only") is False]
+    if len(read_only) != 1 or len(writable) != 1:
+        return False
+    sandbox_folders = []
+    for folder in folders:
+        target = folder.get("sandbox_folder")
+        if not isinstance(target, str) or len(target) < 4:
+            return False
+        # Absolute Windows path, not a drive root or profile.
+        if target[1:3] not in (":\\", ":/"):
+            return False
+        lowered = target.lower().replace("/", "\\")
+        if lowered.rstrip("\\") in ("c:",) or "\\users\\" in lowered:
+            return False
+        sandbox_folders.append(lowered.rstrip("\\"))
+    return len(set(sandbox_folders)) == 2
+
+
+def bundle_sha256(bundle_dir: Path) -> str | None:
+    """Canonical bundle hash, challenge record excluded.
+
+    Must match scripts/windows_sandbox_launcher.py: sorted
+    relative POSIX paths framed path NUL size NUL bytes.
+    Symlinks or unreadable files fail closed (None).
+    """
+    try:
+        digest = hashlib.sha256()
+        for path in sorted(bundle_dir.rglob("*")):
+            rel = path.relative_to(bundle_dir).as_posix()
+            if rel == "launcher-record.json":
+                continue
+            if path.is_symlink():
+                return None
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            digest.update(rel.encode())
+            digest.update(b"\0")
+            digest.update(str(len(data)).encode())
+            digest.update(b"\0")
+            digest.update(data)
+        return digest.hexdigest()
+    except Exception:
+        return None
+
+
+def _is_hex(value: object, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def verify_launcher_record(
+    record: object,
+    kind: str | None,
+    record_readonly: bool,
+    bundle_dir: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Verify a host launcher challenge from inside the guest.
+
+    Guest-side checks only establish that a well-formed,
+    fresh, non-dry-run challenge sits in the read-only
+    bundle and binds this exact bundle by hash. They do
+    NOT authenticate the host launch: anyone can prepare a
+    challenge-shaped record. Evidence is verified only by
+    host completion after the run (one-time nonce consumed
+    against host-owned state outside the mapped folders,
+    see windows_sandbox_launcher.py), so `verified` and
+    `host_completion_verified` stay False in the guest
+    manifest (Dot R4 P2). Prepared/dry-run/stale challenges
+    do not even reach challenge_verified.
+    """
+    result: dict[str, object] = {
+        "present": isinstance(record, dict),
+        "record_readonly": record_readonly is True,
+        "profile_safe": False,
+        "challenge_verified": False,
+        "host_completion_verified": False,
+        "verified": False,
+        "launch_id": None,
+        "config_sha256": None,
+        "bundle_sha256": None,
+        "challenge_nonce_sha256": None,
+        "dry_run": None,
+        "fresh": False,
+    }
+    if not isinstance(record, dict):
+        return result
+    if _is_hex(record.get("launch_id"), 32):
+        result["launch_id"] = record["launch_id"]
+    if _is_hex(record.get("config_sha256"), 64):
+        result["config_sha256"] = record["config_sha256"]
+    if _is_hex(record.get("bundle_sha256"), 64):
+        result["bundle_sha256"] = record["bundle_sha256"]
+    nonce = record.get("challenge_nonce")
+    if isinstance(nonce, str) and len(nonce) >= 32:
+        result["challenge_nonce_sha256"] = hashlib.sha256(
+            nonce.encode()
+        ).hexdigest()
+    result["dry_run"] = record.get("dry_run") is True
+    now = now or datetime.now(timezone.utc)
+    try:
+        issued = datetime.fromisoformat(str(record["issued_at"]))
+        expires = datetime.fromisoformat(str(record["expires_at"]))
+        result["fresh"] = bool(
+            issued.timestamp() - 600 <= now.timestamp()
+            <= expires.timestamp()
+        )
+    except Exception:
+        result["fresh"] = False
+    bundle_matches = bool(
+        bundle_dir is not None
+        and result["bundle_sha256"]
+        and bundle_sha256(bundle_dir) == result["bundle_sha256"]
+    )
+    result["bundle_matches"] = bundle_matches
+    result["profile_safe"] = _launcher_profile_safe(
+        record.get("profile")
+    )
+    result["challenge_verified"] = bool(
+        record.get("record_version") == 2
+        and record.get("kind") == kind
+        and record_readonly is True
+        and result["profile_safe"]
+        and result["launch_id"]
+        and result["config_sha256"]
+        and result["challenge_nonce_sha256"]
+        and result["dry_run"] is False
+        and result["fresh"]
+        and bundle_matches
+    )
+    return result
+
+
+def load_launcher_record(
+    path: Path | None,
+) -> tuple[object, bool, str | None]:
+    """Load launcher record + probe its directory read-only."""
+    if path is None:
+        return None, False, None
+    try:
+        raw = path.read_bytes()
+        record = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, False, None
+    record_sha = hashlib.sha256(raw).hexdigest()
+    probe = path.parent / f".headed-proof-ro-probe-{os.getpid()}"
+    readonly = False
+    try:
+        probe.write_bytes(b"probe")
+        probe.unlink(missing_ok=True)
+    except Exception:
+        readonly = True
+    return record, readonly, record_sha
+
+
+def isolation_attestation(
+    args: argparse.Namespace,
+    system_name: str | None = None,
+    sandbox_signals: dict[str, bool] | None = None,
+    launcher_record: object = None,
+    launcher_record_readonly: bool | None = None,
+) -> dict[str, object]:
+    """Disposable-isolation attestation for non-Linux proof.
+
+    Linux uses the real renderer OS sandbox, so isolation is
+    not required there. On non-Linux the shipped renderer is
+    fail-closed and only the test-only build may run, inside
+    a disposable isolated environment (ADR-0123).
+
+    Guest signals prove guest type only (`guest_detected`);
+    they do not prove the access boundary (networking,
+    mapped folders), and operator declaration flags prove
+    nothing. Launch additionally requires a fresh non-dry-run
+    host launcher challenge in the read-only bundle bound to
+    this bundle's hash; declared-only or guest-only runs fail
+    closed (no launch). Guest attestation is pending host
+    completion: `access_boundary_verified` and independent
+    isolation stay False until the host consumes the
+    one-time nonce (Dot R4 P2). `disposable-vm`
+    stays operator-recorded, `independent_isolation_proof:
+    false`, distinct from verified Windows Sandbox.
+    """
+    system = system_name or platform.system()
+    required = system != "Linux"
+    kind = getattr(args, "isolation_kind", None)
+    boundary = getattr(args, "isolation_boundary", None)
+    boundary = boundary.strip() if isinstance(boundary, str) else None
+    no_user_files = bool(getattr(args, "isolation_no_user_files", False))
+    no_credentials = bool(
+        getattr(args, "isolation_no_credentials", False)
+    )
+    synthetic_loopback_only = bool(
+        getattr(args, "isolation_synthetic_loopback_only", False)
+    )
+    if sandbox_signals is None:
+        sandbox_signals = (
+            windows_sandbox_signals()
+            if system == "Windows"
+            else {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+        )
+    signals = {
+        name: sandbox_signals.get(name) is True
+        for name in WINDOWS_SANDBOX_SIGNALS
+    }
+    guest_detected = bool(
+        system == "Windows" and all(signals.values())
+    )
+    declared_complete = bool(
+        kind in ("windows-sandbox", "disposable-vm")
+        and boundary
+        and no_user_files
+        and no_credentials
+        and synthetic_loopback_only
+    )
+    record_sha = None
+    if launcher_record is None and launcher_record_readonly is None:
+        record_path = getattr(args, "isolation_launcher_record", None)
+        if record_path is not None:
+            launcher_record, launcher_record_readonly, record_sha = (
+                load_launcher_record(Path(record_path))
+            )
+    bundle_dir = getattr(args, "isolation_bundle_dir", None)
+    record_path = getattr(args, "isolation_launcher_record", None)
+    if record_path is not None:
+        bundle_dir = Path(record_path).parent
+    launcher = verify_launcher_record(
+        launcher_record, kind, launcher_record_readonly is True,
+        bundle_dir=bundle_dir,
+    )
+    launcher["record_sha256"] = record_sha
+    challenge_verified = launcher["challenge_verified"] is True
+    # Guest cannot verify the access boundary or the host
+    # launch; only host completion after the run can.
+    access_boundary_verified = False
+    # Declared flags alone never attest and never launch the
+    # test-only binary (Dot R3 P2): guest signals prove guest
+    # type only, declarations prove nothing, and the access
+    # boundary claims stay pending host completion.
+    if kind == "windows-sandbox":
+        attested = bool(
+            required
+            and declared_complete
+            and guest_detected
+            and challenge_verified
+        )
+        verification_level = (
+            "launcher_challenge_pending_host_completion"
+            if attested else "unverified"
+        )
+        independent = False
+    elif kind == "disposable-vm":
+        attested = bool(
+            required and declared_complete and challenge_verified
+        )
+        verification_level = (
+            "operator_launcher_record" if attested else "unverified"
+        )
+        independent = False
+    else:
+        attested = False
+        verification_level = "unverified"
+        independent = False
+    if not required:
+        status = "not_required_linux_os_sandbox"
+        verification_level = "linux_os_sandbox"
+        independent = True
+    elif attested and kind == "windows-sandbox":
+        status = "attested_pending_host_completion"
+    elif attested:
+        status = "attested_operator_launcher_record"
+    elif declared_complete and kind == "windows-sandbox" and guest_detected:
+        status = "guest_detected_access_boundary_unverified"
+    elif declared_complete and kind == "windows-sandbox":
+        status = "unverified_windows_sandbox_environment"
+    elif declared_complete:
+        status = "declared_only_access_boundary_unverified"
+    elif kind or boundary or no_user_files or no_credentials:
+        status = "incomplete"
+    else:
+        status = "missing"
+    return {
+        "required": required,
+        "status": status,
+        "attested": attested,
+        "kind": kind,
+        "guest_detected": guest_detected,
+        "access_boundary_verified": access_boundary_verified,
+        "access_boundary_challenge_verified": challenge_verified,
+        "host_completion_verified": False,
+        "declared": {
+            "boundary": boundary,
+            "no_user_files": no_user_files,
+            "no_credentials": no_credentials,
+            "synthetic_loopback_only": synthetic_loopback_only,
+        },
+        "verified": {
+            "no_user_files": False,
+            "no_credentials": False,
+            "synthetic_loopback_only": False,
+        },
+        "challenge_claims_pending_host_completion": {
+            "no_user_files": challenge_verified,
+            "no_credentials": challenge_verified,
+            "synthetic_loopback_only": challenge_verified,
+        },
+        "launcher": launcher,
+        "windows_sandbox_signals": signals,
+        "verification_level": verification_level,
+        "independent_isolation_proof": independent,
+        "sandbox_evidence_claimed": False,
+    }
+
+def isolation_gate(environment: dict[str, object]) -> str:
+    """Final-verdict isolation gate from the probed environment."""
+    isolation = environment.get("isolation")
+    if not isinstance(isolation, dict) or not isolation.get("required"):
+        return "not_required"
+    if isolation.get("attested") is not True:
+        return "missing"
+    artifact = environment.get("artifact_manifest")
+    if not isinstance(artifact, dict):
+        return "mismatch_test_only_artifact"
+    features = artifact.get("cargo_features")
+    if not (
+        artifact.get("build_kind") == ISOLATED_TEST_ONLY_BUILD_KIND
+        and artifact.get("shipped") is False
+        and isinstance(features, list)
+        and ISOLATED_TEST_ONLY_FEATURE in features
+    ):
+        return "mismatch_test_only_artifact"
+    return "attested"
 
 
 def valid_git_sha(value: object) -> bool:
@@ -433,6 +976,9 @@ def artifact_identity(
         "profile": None,
         "workflow_run_id": None,
         "repository": None,
+        "build_kind": None,
+        "shipped": None,
+        "cargo_features": None,
         "bytes_match": False,
     }
     try:
@@ -462,6 +1008,9 @@ def artifact_identity(
     profile = data.get("profile")
     run_id = data.get("workflow_run_id")
     repository = data.get("repository")
+    build_kind = data.get("build_kind")
+    shipped = data.get("shipped")
+    cargo_features = data.get("cargo_features")
     return {
         "path": str(manifest_path),
         "valid": True,
@@ -476,6 +1025,13 @@ def artifact_identity(
             else None
         ),
         "repository": repository if isinstance(repository, str) else None,
+        "build_kind": build_kind if isinstance(build_kind, str) else None,
+        "shipped": shipped if isinstance(shipped, bool) else None,
+        "cargo_features": (
+            [item for item in cargo_features if isinstance(item, str)]
+            if isinstance(cargo_features, list)
+            else None
+        ),
         "bytes_match": bytes_match,
     }
 
@@ -552,8 +1108,11 @@ def trusted_artifact_verification(
             result["reason"] = "archive_digest_mismatch"
             return result
         result["digest_match"] = True
-        handle.seek(0)
         try:
+            # Rewind inside the I/O catch: a seek failure is a
+            # stored unreadable/malformed reason, never a
+            # traceback that loses the manifest.
+            handle.seek(0)
             with zipfile.ZipFile(handle) as archive:
                 entries: dict[str, list[str]] = {}
                 for name in archive.namelist():
@@ -685,6 +1244,7 @@ def environment_probe(
     expected_git_sha: str | None = None,
     trusted: dict[str, object] | None = None,
     trusted_archive: Path | None = None,
+    isolation: dict[str, object] | None = None,
 ) -> dict[str, object]:
     # Git is optional evidence, never a prerequisite: the
     # proof PC may run from a CI artifact with no Git and no
@@ -740,6 +1300,7 @@ def environment_probe(
         "git_sha": git_sha,
         "git_status": git_status,
         "artifact_manifest": artifact,
+        "isolation": isolation,
         "expected_git_sha": expected_git_sha,
         "trusted_provenance": trusted,
         "source_identity": source_identity(
@@ -807,7 +1368,17 @@ def stage_pair(
             errors.append(f"{key}: {error}")
     manifest_source = shell_bin.parent / "manifest.json"
     staged_manifest = stage_dir / "manifest.json"
-    if manifest_source.exists():
+    try:
+        manifest_present = manifest_source.exists()
+    except OSError as err:
+        # Path probe failure is a stored fail, not a crash.
+        staged["manifest_copied"] = False
+        staged["manifest_sha256"] = None
+        staged["manifest_error"] = f"{type(err).__name__}: {err}"
+        errors.append(f"manifest: {staged['manifest_error']}")
+        staged["errors"] = errors
+        return staged
+    if manifest_present:
         try:
             shutil.copyfile(manifest_source, staged_manifest)
         except OSError as err:
@@ -853,15 +1424,35 @@ def staged_identity_record(
         matches = matches and record[f"{key}_matches_stage"] is True
     manifest = Path(str(staged["stage_dir"])) / "manifest.json"
     if staged.get("manifest_copied") is True:
+        record["manifest_present"] = True
         current_manifest, manifest_error = sha256_file_or_error(manifest)
         record["manifest_matches_stage"] = (
             manifest_error is None
             and current_manifest == staged.get("manifest_sha256")
         )
     else:
-        current_manifest, manifest_error = None, None
+        # No manifest was staged: a manifest appearing in the
+        # stage dir afterwards (absent -> present) is a
+        # mismatch, never a silent match. Presence + digest
+        # are compared, and a probe/hash error also fails.
+        try:
+            manifest_present = manifest.exists()
+        except OSError as err:
+            manifest_present = True
+            current_manifest = None
+            manifest_error = f"{type(err).__name__}: {err}"
+        else:
+            if manifest_present:
+                current_manifest, manifest_error = (
+                    sha256_file_or_error(manifest)
+                )
+            else:
+                current_manifest, manifest_error = None, None
+        record["manifest_present"] = manifest_present
         record["manifest_matches_stage"] = (
-            staged.get("manifest_sha256") is None
+            not manifest_present
+            and manifest_error is None
+            and staged.get("manifest_sha256") is None
             and staged.get("manifest_error") is None
         )
     record["manifest_sha256"] = current_manifest
@@ -1016,6 +1607,15 @@ def self_test() -> int:
                 "close_requested",
             )
         ]
+        events = [
+            {
+                "event": "proof_started",
+                "os": "linux",
+                "build_kind": "shipped",
+                "sandbox_mode": "os_sandbox",
+                "sandbox_isolation_reason": None,
+            }
+        ] + events
         events += [
             {"event": "renderer_exited", "success": True, "code": 0},
             {"event": "proof_finished", "bridge_done": True},
@@ -1086,6 +1686,66 @@ def self_test() -> int:
         assert conflict["verdict"] == "fail", conflict
         assert conflict["terminal_event_counts"]["renderer_exited"] == 2
 
+        # ADR-0123 sandbox record: non-Linux passes only as
+        # the isolated test-only build; shipped fail-closed,
+        # claiming os_sandbox, or omitting the record fails.
+        def with_started(os_name, mode, build_kind):  # type: ignore[no-untyped-def]
+            return [
+                {
+                    "event": "proof_started",
+                    "os": os_name,
+                    "build_kind": build_kind,
+                    "sandbox_mode": mode,
+                    "sandbox_isolation_reason": "test",
+                }
+                if event.get("event") == "proof_started"
+                else event
+                for event in events
+            ]
+
+        exc = validate_run(
+            with_started(
+                "windows",
+                ISOLATED_TEST_ONLY_SANDBOX_MODE,
+                ISOLATED_TEST_ONLY_BUILD_KIND,
+            ),
+            [{"path": "/submitted", "query": {"q": ["proof"]}}],
+            screenshots,
+            0,
+            interactive=True,
+        )
+        assert exc["verdict"] == "pass", exc
+        assert exc["sandbox"]["mode"] == (
+            ISOLATED_TEST_ONLY_SANDBOX_MODE
+        ), exc
+        assert exc["sandbox"]["sandbox_evidence_claimed"] is False
+        for os_name, mode, build_kind in (
+            ("windows", "os_sandbox", ISOLATED_TEST_ONLY_BUILD_KIND),
+            (
+                "windows",
+                "shipped_fail_closed_no_os_sandbox",
+                "shipped",
+            ),
+            (
+                "windows",
+                ISOLATED_TEST_ONLY_SANDBOX_MODE,
+                "shipped",
+            ),
+            ("linux", ISOLATED_TEST_ONLY_SANDBOX_MODE, "shipped"),
+            ("windows", None, None),
+        ):
+            bad_sandbox = validate_run(
+                with_started(os_name, mode, build_kind),
+                [{"path": "/submitted", "query": {"q": ["proof"]}}],
+                screenshots,
+                0,
+                interactive=True,
+            )
+            assert bad_sandbox["verdict"] == "fail", bad_sandbox
+            assert (
+                bad_sandbox["checks"]["sandbox_mode_recorded"] is False
+            ), bad_sandbox
+
         failed_events = events + [{"event": "gpu_failed", "error": "no adapter"}]
         failed = validate_run(
             failed_events,
@@ -1113,6 +1773,9 @@ def self_test() -> int:
             "profile": "debug",
             "workflow_run_id": "12345",
             "repository": "ther12k/ai-browser",
+            "build_kind": ISOLATED_TEST_ONLY_BUILD_KIND,
+            "shipped": False,
+            "cargo_features": [ISOLATED_TEST_ONLY_FEATURE],
             "files": [
                 {"name": shell_bin.name, "sha256": sha256_file(shell_bin)},
                 {
@@ -1292,6 +1955,37 @@ def self_test() -> int:
         staged_shell.write_bytes(b"tampered-staged")
         tampered_stage = staged_identity_record(staged, 2, "before_launch")
         assert tampered_stage["matches_stage"] is False, tampered_stage
+        # P3: no manifest staged, then one appears in the
+        # stage dir (absent -> present) must mismatch, with
+        # presence + digest recorded; removing it matches
+        # again only if staging recorded no manifest error.
+        no_manifest_stage = stage_pair(
+            shell_bin, renderer_bin, root / "staged-no-manifest"
+        )
+        # root/manifest.json exists in this fixture, so build
+        # the absent record explicitly from the staged shape.
+        no_manifest_stage["manifest_copied"] = False
+        no_manifest_stage["manifest_sha256"] = None
+        no_manifest_stage["manifest_error"] = None
+        staged_manifest_path = (
+            Path(str(no_manifest_stage["stage_dir"])) / "manifest.json"
+        )
+        if staged_manifest_path.exists():
+            staged_manifest_path.chmod(0o644)
+            staged_manifest_path.unlink()
+        absent_record = staged_identity_record(
+            no_manifest_stage, 1, "before_launch"
+        )
+        assert absent_record["manifest_present"] is False, absent_record
+        assert absent_record["matches_stage"] is True, absent_record
+        staged_manifest_path.write_text("{}", encoding="utf-8")
+        present_record = staged_identity_record(
+            no_manifest_stage, 1, "before_launch"
+        )
+        assert present_record["manifest_present"] is True, present_record
+        assert present_record["manifest_sha256"] is not None
+        assert present_record["manifest_matches_stage"] is False
+        assert present_record["matches_stage"] is False, present_record
         # Archive swap between hashing and reading: verifier
         # hashes and reads one stable open handle, so
         # replacing the path mid-verification cannot change
@@ -1467,6 +2161,187 @@ def self_test() -> int:
         == "fail_identity_unconfirmed"
     )
     assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
+    # ADR-0123 isolation gate: non-Linux real/virtual pass
+    # claims need attested disposable isolation + test-only
+    # artifact; Windows Sandbox needs every OS signal, an
+    # account name alone never attests (Dot R2 P2).
+    iso_args = argparse.Namespace(
+        isolation_kind="windows-sandbox",
+        isolation_boundary="disposable sandbox; read-only proof bundle; dedicated evidence outbox only",
+        isolation_no_user_files=True,
+        isolation_no_credentials=True,
+        isolation_synthetic_loopback_only=True,
+    )
+    full_signals = {name: True for name in WINDOWS_SANDBOX_SIGNALS}
+    # Host challenge v2 bound to a real bundle dir hash.
+    import tempfile as _tf
+    _bundle = Path(_tf.mkdtemp(prefix="headed-proof-bundle-"))
+    (_bundle / "proof.txt").write_text("bundle")
+    _now = datetime.now(timezone.utc)
+    from datetime import timedelta as _td
+    launcher_record = {
+        "record_version": 2,
+        "kind": "windows-sandbox",
+        "launch_id": "c" * 32,
+        "issued_at": _now.isoformat(),
+        "expires_at": (_now + _td(hours=6)).isoformat(),
+        "dry_run": False,
+        "config_sha256": "a" * 64,
+        "bundle_sha256": bundle_sha256(_bundle),
+        "challenge_nonce": "b" * 64,
+        "profile": {
+            "networking": "Disable",
+            "clipboard_redirection": "Disable",
+            "mapped_folders": [
+                {"sandbox_folder": r"C:\proof-bundle",
+                 "read_only": True},
+                {"sandbox_folder": r"C:\proof-outbox",
+                 "read_only": False},
+            ],
+        },
+    }
+    iso_args.isolation_bundle_dir = _bundle
+    iso = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=launcher_record,
+        launcher_record_readonly=True,
+    )
+    assert iso["attested"] is True, iso
+    assert iso["status"] == "attested_pending_host_completion", iso
+    assert iso["guest_detected"] is True, iso
+    # Guest never verifies boundary/host launch (Dot R4 P2):
+    # prepared challenge-shaped records cannot qualify as
+    # verified evidence; host completion decides later.
+    assert iso["access_boundary_verified"] is False, iso
+    assert iso["access_boundary_challenge_verified"] is True, iso
+    assert iso["host_completion_verified"] is False, iso
+    assert iso["launcher"]["verified"] is False, iso
+    assert iso["independent_isolation_proof"] is False, iso
+    # Dry-run, stale, bundle-mismatch, and v1 prepared
+    # records do not even reach challenge attestation.
+    for bad in (
+        {**launcher_record, "dry_run": True},
+        {**launcher_record,
+         "expires_at": (_now - _td(minutes=1)).isoformat()},
+        {**launcher_record, "bundle_sha256": "d" * 64},
+        {**launcher_record, "record_version": 1},
+    ):
+        bad_iso = isolation_attestation(
+            iso_args, system_name="Windows",
+            sandbox_signals=full_signals,
+            launcher_record=bad, launcher_record_readonly=True,
+        )
+        assert bad_iso["attested"] is False, bad_iso
+    # Declared-only + full guest signals: guest type is not
+    # an access boundary (Dot R3 P2), never attests/launches.
+    declared_only = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals
+    )
+    assert declared_only["attested"] is False, declared_only
+    assert declared_only["guest_detected"] is True, declared_only
+    assert declared_only["access_boundary_verified"] is False
+    assert declared_only["access_boundary_challenge_verified"] is False
+    assert declared_only["independent_isolation_proof"] is False
+    assert (
+        declared_only["status"]
+        == "guest_detected_access_boundary_unverified"
+    ), declared_only
+    # Writable record dir: guest could mint it, rejected.
+    writable = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=launcher_record,
+        launcher_record_readonly=False,
+    )
+    assert writable["attested"] is False, writable
+    # Unsafe profile (networking enabled) rejected.
+    unsafe = {
+        **launcher_record,
+        "profile": {**launcher_record["profile"],
+                    "networking": "Enable"},
+    }
+    unsafe_iso = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=full_signals,
+        launcher_record=unsafe, launcher_record_readonly=True,
+    )
+    assert unsafe_iso["attested"] is False, unsafe_iso
+    # Account-name-only host spoof: every other signal absent.
+    name_only = {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+    name_only["token_username_wdag"] = True
+    host_iso = isolation_attestation(
+        iso_args, system_name="Windows", sandbox_signals=name_only
+    )
+    assert host_iso["attested"] is False, host_iso
+    assert (
+        host_iso["status"]
+        == "unverified_windows_sandbox_environment"
+    ), host_iso
+    # Each single missing signal fails closed.
+    for missing in WINDOWS_SANDBOX_SIGNALS:
+        partial = {**full_signals, missing: False}
+        partial_iso = isolation_attestation(
+            iso_args, system_name="Windows", sandbox_signals=partial
+        )
+        assert partial_iso["attested"] is False, (missing, partial_iso)
+    vm_args = argparse.Namespace(
+        **{**vars(iso_args), "isolation_kind": "disposable-vm"}
+    )
+    vm_declared = isolation_attestation(
+        vm_args, system_name="Windows", sandbox_signals=name_only
+    )
+    assert vm_declared["attested"] is False, vm_declared
+    vm_record = {**launcher_record, "kind": "disposable-vm"}
+    vm_iso = isolation_attestation(
+        vm_args, system_name="Windows", sandbox_signals=name_only,
+        launcher_record=vm_record, launcher_record_readonly=True,
+    )
+    assert vm_iso["attested"] is True, vm_iso
+    assert vm_iso["status"] == "attested_operator_launcher_record"
+    assert vm_iso["verification_level"] == "operator_launcher_record"
+    assert vm_iso["independent_isolation_proof"] is False, vm_iso
+    linux_iso = isolation_attestation(
+        argparse.Namespace(), system_name="Linux"
+    )
+    assert linux_iso["required"] is False, linux_iso
+    test_env = {
+        "isolation": iso,
+        "artifact_manifest": {
+            "build_kind": ISOLATED_TEST_ONLY_BUILD_KIND,
+            "shipped": False,
+            "cargo_features": [ISOLATED_TEST_ONLY_FEATURE],
+        },
+    }
+    assert isolation_gate(test_env) == "attested"
+    shipped_env = {
+        "isolation": iso,
+        "artifact_manifest": {
+            "build_kind": "shipped",
+            "shipped": True,
+            "cargo_features": [],
+        },
+    }
+    assert isolation_gate(shipped_env).startswith("mismatch_")
+    assert (
+        final_verdict(
+            "pass_pending_visual_review", "confirmed_artifact", "missing"
+        )
+        == "incomplete_isolation_unattested"
+    )
+    assert (
+        final_verdict(
+            "pass_pending_visual_review",
+            "confirmed_artifact",
+            "mismatch_test_only_artifact",
+        )
+        == "fail_isolation_unattested"
+    )
+    assert (
+        final_verdict(
+            "virtual_pass_not_real_proof",
+            "unverified_no_expected_sha",
+            "missing",
+        )
+        == "incomplete_isolation_unattested"
+    )
 
     # Entry-point wiring, synthetic only (no real display
     # claim): parse_args validation plus main() driving a
@@ -1484,6 +2359,12 @@ def self_test() -> int:
         ["--display-kind", "hologram"],
         ["--display-kind", "virtual", "--runs", "0"],
         ["--display-kind", "virtual", "--expected-git-sha", "xyz"],
+        [
+            "--display-kind",
+            "real",
+            "--isolation-kind",
+            "windows-sandbox",
+        ],
     ):
         with contextlib.redirect_stderr(io.StringIO()):
             try:
@@ -1501,11 +2382,15 @@ def self_test() -> int:
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "log = sys.argv[sys.argv.index('--evidence-log') + 1]\n"
-            "events = ['proof_started', 'window_created',"
+            "events = ['window_created',"
             " 'gpu_initialized', 'navigation_committed',"
             " 'renderer_frame_received', 'first_surface_presented',"
             " 'close_requested']\n"
             "with open(log, 'w', encoding='utf-8') as handle:\n"
+            "    handle.write(json.dumps({'event': 'proof_started',"
+            " 'os': 'linux', 'build_kind': 'shipped',"
+            " 'sandbox_mode': 'os_sandbox',"
+            " 'sandbox_isolation_reason': None}) + '\\n')\n"
             "    for name in events:\n"
             "        handle.write(json.dumps({'event': name}) + '\\n')\n"
             "    handle.write(json.dumps({'event': 'renderer_exited',"
@@ -1562,6 +2447,8 @@ def self_test() -> int:
         assert environment["source_identity"] == (
             "unverified_no_expected_sha"
         ), environment
+        if platform.system() == "Linux":
+            assert environment["isolation"]["required"] is False
 
         # I/O error shapes are stored fails, never tracebacks
         # and never a match: missing staged source, staged
@@ -1692,6 +2579,46 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "provenance verification"
         ),
     )
+    parser.add_argument(
+        "--isolation-kind",
+        choices=("windows-sandbox", "disposable-vm"),
+        help=(
+            "non-Linux proof only: disposable isolated "
+            "environment kind (ADR-0123); required with the "
+            "other --isolation-* attestations"
+        ),
+    )
+    parser.add_argument(
+        "--isolation-boundary",
+        help=(
+            "generic isolation boundary description (no user "
+            "paths/secrets), e.g. mapped folders and disposal"
+        ),
+    )
+    parser.add_argument(
+        "--isolation-no-user-files",
+        action="store_true",
+        help="attest no host user files are accessible",
+    )
+    parser.add_argument(
+        "--isolation-no-credentials",
+        action="store_true",
+        help="attest no credentials/accounts are accessible",
+    )
+    parser.add_argument(
+        "--isolation-synthetic-loopback-only",
+        action="store_true",
+        help="attest only the synthetic loopback fixture is loaded",
+    )
+    parser.add_argument(
+        "--isolation-launcher-record",
+        type=Path,
+        help=(
+            "host launcher record JSON inside the read-only "
+            "proof bundle (scripts/windows_sandbox_launcher.py); "
+            "declared isolation flags alone never attest"
+        ),
+    )
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -1716,6 +2643,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         if not valid_artifact_digest(args.trusted_artifact_digest):
             parser.error(
                 "--trusted-artifact-digest must be sha256:<64-hex>"
+            )
+    isolation_values = (
+        args.isolation_kind,
+        args.isolation_boundary,
+        args.isolation_no_user_files,
+        args.isolation_no_credentials,
+        args.isolation_synthetic_loopback_only,
+        args.isolation_launcher_record,
+    )
+    if any(isolation_values) and not all(isolation_values):
+        parser.error(
+            "--isolation-kind, --isolation-boundary, "
+            "--isolation-no-user-files, "
+            "--isolation-no-credentials and "
+            "--isolation-synthetic-loopback-only and "
+            "--isolation-launcher-record are required together"
+        )
+    if args.isolation_boundary is not None:
+        args.isolation_boundary = args.isolation_boundary.strip()
+        if not args.isolation_boundary or len(
+            args.isolation_boundary
+        ) > 500:
+            parser.error(
+                "--isolation-boundary must be 1..=500 characters"
             )
     return args
 
@@ -1776,12 +2727,14 @@ def main(argv: list[str]) -> int:
     )
     # Identity is probed on the staged pair before launch,
     # never hashed from operator paths after the runs.
+    isolation = isolation_attestation(args)
     environment = environment_probe(
         args.shell_bin,
         args.screenshot_tool,
         args.expected_git_sha,
         trusted,
         trusted_archive,
+        isolation,
     )
     environment["staged_pair"] = staged
     if staged.get("errors"):
@@ -1800,7 +2753,31 @@ def main(argv: list[str]) -> int:
             "error": "staged pair I/O error; not launched: "
             + "; ".join(str(error) for error in staged["errors"]),
         }
-        write_json(out_dir / "manifest.json", manifest)
+        write_manifest(out_dir / "manifest.json", manifest)
+        print(f"manifest: {out_dir / 'manifest.json'}")
+        print("verdict: fail")
+        return 1
+    gate = isolation_gate(environment)
+    if gate not in ("not_required", "attested"):
+        # ADR-0123: never launch a non-Linux proof on the
+        # host or with a shipped/unattested pair. The shipped
+        # renderer is fail-closed; the test-only build may
+        # run only inside attested disposable isolation.
+        manifest = {
+            "harness": "headed_proof",
+            "issues": [135, 143],
+            "display_kind_operator_declared": args.display_kind,
+            "interactive": not args.non_interactive,
+            "runs_requested": args.runs,
+            "environment": environment,
+            "runs": [],
+            "verdict": "fail",
+            "error": (
+                "isolation gate not satisfied; not launched: "
+                f"{gate} (status={isolation.get('status')})"
+            ),
+        }
+        write_manifest(out_dir / "manifest.json", manifest)
         print(f"manifest: {out_dir / 'manifest.json'}")
         print("verdict: fail")
         return 1
@@ -1841,7 +2818,11 @@ def main(argv: list[str]) -> int:
         args.display_kind,
         interactive=not args.non_interactive,
     )
-    verdict = final_verdict(verdict, str(environment["source_identity"]))
+    verdict = final_verdict(
+        verdict,
+        str(environment["source_identity"]),
+        isolation_gate(environment),
+    )
     manifest = {
         "harness": "headed_proof",
         "issues": [135, 143],
@@ -1868,11 +2849,16 @@ def main(argv: list[str]) -> int:
             "source_only_checkout preparation), and screenshots "
             "are visually reviewed. A real run without confirmed identity is "
             "incomplete_identity_unconfirmed or fail_identity_unconfirmed, never "
-            "pass_pending_visual_review. Virtual or non-interactive runs are "
-            "preparation evidence only."
+            "pass_pending_visual_review. On non-Linux, proof additionally "
+            "requires attested disposable isolation "
+            "(environment.isolation attested) and the isolated test-only "
+            "artifact (build_kind isolated_headed_proof_test_only, "
+            "shipped=false); it is display/input evidence only, never "
+            "sandbox/S1 confinement evidence. Virtual or non-interactive "
+            "runs are preparation evidence only."
         ),
     }
-    write_json(out_dir / "manifest.json", manifest)
+    write_manifest(out_dir / "manifest.json", manifest)
     print(f"manifest: {out_dir / 'manifest.json'}")
     print(f"verdict: {verdict}")
     return (

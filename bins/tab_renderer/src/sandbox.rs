@@ -14,9 +14,19 @@
 //! with TSYNC for the same reason.
 //!
 //! Fail-closed: any unavailable protection (non-Linux, Landlock ABI
-//! < 4, unknown architecture, syscall failure) refuses launch. There
-//! is no unsandboxed mode in the shipped binary; spawn sites always
-//! set `AI_BROWSER_SANDBOX=required` and scrub the environment.
+//! < 4, unknown architecture, syscall failure) refuses launch in
+//! every shipped mode, including `--headed-proof` (ADR-0123,
+//! superseding ADR-0122). Spawn sites set
+//! `AI_BROWSER_SANDBOX=required` and scrub the environment.
+//! Only a test-only build compiled with
+//! `isolated-headed-proof-test-only` may honour
+//! `AI_BROWSER_SANDBOX=isolated-headed-proof-test-only`, only
+//! with a loopback fixture origin and only on non-Linux inside
+//! a disposable isolated environment; it is recorded as
+//! `isolated_test_only_no_os_sandbox` and never proves
+//! sandbox/S1 confinement. That build is never shipped. On
+//! Linux the real sandbox still applies. Page/renderer input
+//! cannot set the scrubbed env.
 
 use std::path::Path;
 
@@ -28,10 +38,23 @@ pub const ENV_SANDBOX: &str = "AI_BROWSER_SANDBOX";
 /// Production GUI/headless declare none: connect is 80/443/IPC only.
 pub const ENV_CONNECT_PORTS: &str = "AI_BROWSER_CONNECT_PORTS";
 pub const SANDBOX_REQUIRED: &str = "required";
+/// ADR-0123 isolated test-only declaration. A shipped build
+/// refuses it; only the test-only feature build may honour it
+/// for a loopback fixture. See `decide_launch`.
+pub const SANDBOX_ISOLATED_TEST_ONLY: &str = "isolated-headed-proof-test-only";
+/// Evidence label when a test-only build launched without an
+/// OS sandbox inside a disposable isolated environment.
+/// Proof must never claim sandboxed confinement here.
+pub const MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX: &str = "isolated_test_only_no_os_sandbox";
+/// Evidence label when the real OS sandbox was applied.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const MODE_OS_SANDBOX: &str = "os_sandbox";
 
 /// What confinement was established, for startup logging/evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxReport {
+    /// `os_sandbox` or `isolated_test_only_no_os_sandbox`.
+    pub mode: &'static str,
     pub landlock_abi: i32,
     /// Human-readable TCP connect allowlist for startup logging.
     pub connect_ports: String,
@@ -40,13 +63,97 @@ pub struct SandboxReport {
     pub bounding_set_dropped: bool,
 }
 
-/// Refuse launch unless the owner explicitly required the sandbox,
-/// then apply it. `ipc_addr` is `host:port`; its port joins 80/443
-/// as the only TCP connect destinations Landlock permits.
+/// Launch decision, pure for tests. `declared` is the scrubbed
+/// spawn-env value, `allowed_origin` the owner-declared origin,
+/// `is_linux` whether an OS sandbox implementation exists, and
+/// `isolated_test_only_build` whether this binary was compiled
+/// with the non-shipped test-only feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchDecision {
+    /// Apply the real OS sandbox (refuse if unavailable).
+    ApplyOsSandbox,
+    /// ADR-0123: test-only build on non-Linux with a loopback
+    /// fixture inside a disposable isolated environment;
+    /// launch without OS sandbox, recorded as such.
+    IsolatedTestOnlyNoOsSandbox,
+    /// Refuse launch (fail-closed default).
+    Refuse,
+}
+
+pub fn decide_launch(
+    declared: Option<&str>,
+    allowed_origin: Option<&str>,
+    is_linux: bool,
+    isolated_test_only_build: bool,
+) -> LaunchDecision {
+    match declared {
+        Some(SANDBOX_REQUIRED) => LaunchDecision::ApplyOsSandbox,
+        Some(SANDBOX_ISOLATED_TEST_ONLY) => {
+            // Shipped builds refuse this declaration in every
+            // mode. A test-only build is additionally bound to
+            // the synthetic loopback fixture: any other (or
+            // missing) origin refuses, so it cannot become a
+            // general unsandboxed mode.
+            if !isolated_test_only_build || !allowed_origin.is_some_and(is_loopback_http_origin) {
+                return LaunchDecision::Refuse;
+            }
+            if is_linux {
+                // Linux unchanged: a real sandbox exists, so
+                // the test-only declaration waives nothing.
+                LaunchDecision::ApplyOsSandbox
+            } else {
+                LaunchDecision::IsolatedTestOnlyNoOsSandbox
+            }
+        }
+        _ => LaunchDecision::Refuse,
+    }
+}
+
+/// Exact loopback HTTP origin: `http://127.0.0.1:<port>`,
+/// `http://localhost:<port>`, or `http://[::1]:<port>`, with
+/// no userinfo, path, query, or fragment.
+fn is_loopback_http_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let (host, port) = if let Some(port) = authority.strip_prefix("[::1]:") {
+        ("[::1]", port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, port)
+    } else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// Refuse launch unless the owner explicitly required the
+/// sandbox, then apply it. The ADR-0123 test-only declaration
+/// is honoured only by a test-only build. `ipc_addr` is
+/// `host:port`; its port joins 80/443 as the only TCP connect
+/// destinations Landlock permits.
 pub fn require_and_apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
-    match std::env::var(ENV_SANDBOX) {
-        Ok(value) if value == SANDBOX_REQUIRED => apply(shm_dir, ipc_addr),
-        _ => Err(format!(
+    let declared = std::env::var(ENV_SANDBOX).ok();
+    let allowed_origin = std::env::var("AI_BROWSER_ALLOWED_ORIGIN").ok();
+    match decide_launch(
+        declared.as_deref(),
+        allowed_origin.as_deref(),
+        cfg!(target_os = "linux"),
+        cfg!(feature = "isolated-headed-proof-test-only"),
+    ) {
+        LaunchDecision::ApplyOsSandbox => apply(shm_dir, ipc_addr),
+        LaunchDecision::IsolatedTestOnlyNoOsSandbox => Ok(SandboxReport {
+            mode: MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX,
+            landlock_abi: 0,
+            connect_ports: "isolated test-only loopback fixture only".to_string(),
+            capabilities_zero: false,
+            euid: 0,
+            bounding_set_dropped: false,
+        }),
+        LaunchDecision::Refuse => Err(format!(
             "{ENV_SANDBOX}={SANDBOX_REQUIRED} is mandatory; refusing unsandboxed launch"
         )),
     }
@@ -197,6 +304,7 @@ mod imp {
         let ports = landlock_restrict(shm_dir, ipc_port, extra_ports, abi)?;
         seccomp_restrict()?;
         Ok(SandboxReport {
+            mode: super::MODE_OS_SANDBOX,
             landlock_abi: abi,
             connect_ports: ports,
             capabilities_zero: true,
@@ -1119,5 +1227,96 @@ mod proof_tests {
             "allowed listener never accepted the positive control"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    const LOOPBACK: Option<&str> = Some("http://127.0.0.1:43123");
+
+    #[test]
+    fn isolated_test_only_allowed_only_test_build_non_linux_loopback() {
+        // Test-only build + non-Linux + loopback fixture:
+        // ADR-0123 isolated proof, recorded no-OS-sandbox.
+        // The shipped build refuses the same declaration.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_ISOLATED_TEST_ONLY), LOOPBACK, false, true),
+            LaunchDecision::IsolatedTestOnlyNoOsSandbox
+        );
+        assert_eq!(
+            decide_launch(
+                Some(SANDBOX_ISOLATED_TEST_ONLY),
+                Some("http://[::1]:43123"),
+                false,
+                true
+            ),
+            LaunchDecision::IsolatedTestOnlyNoOsSandbox
+        );
+        assert_eq!(
+            decide_launch(Some(SANDBOX_ISOLATED_TEST_ONLY), LOOPBACK, false, false),
+            LaunchDecision::Refuse
+        );
+        assert_eq!(
+            decide_launch(Some(SANDBOX_ISOLATED_TEST_ONLY), LOOPBACK, true, false),
+            LaunchDecision::Refuse
+        );
+    }
+
+    #[test]
+    fn non_headed_and_non_loopback_refuse_fail_closed() {
+        // No declaration / unknown value: refuse everywhere.
+        for declared in [None, Some(""), Some("off"), Some("required ")] {
+            assert_eq!(
+                decide_launch(declared, LOOPBACK, false, true),
+                LaunchDecision::Refuse,
+                "{declared:?}"
+            );
+            assert_eq!(
+                decide_launch(declared, LOOPBACK, true, true),
+                LaunchDecision::Refuse,
+                "{declared:?}"
+            );
+        }
+        // Test-only declaration without a loopback fixture
+        // origin refuses: no general unsandboxed mode.
+        for origin in [
+            None,
+            Some(""),
+            Some("https://127.0.0.1:43123"),
+            Some("http://example.com:43123"),
+            Some("http://127.0.0.1.evil.example:43123"),
+            Some("http://user@127.0.0.1:43123"),
+            Some("http://127.0.0.1:43123/path"),
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:0"),
+        ] {
+            assert_eq!(
+                decide_launch(Some(SANDBOX_ISOLATED_TEST_ONLY), origin, false, true),
+                LaunchDecision::Refuse,
+                "{origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_unchanged_real_sandbox_still_applies() {
+        // Linux: required and test-only proof both apply
+        // the real sandbox; nothing is waived there.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_REQUIRED), LOOPBACK, true, false),
+            LaunchDecision::ApplyOsSandbox
+        );
+        assert_eq!(
+            decide_launch(Some(SANDBOX_ISOLATED_TEST_ONLY), LOOPBACK, true, true),
+            LaunchDecision::ApplyOsSandbox
+        );
+        // Non-Linux required still applies (and the non-Linux
+        // stub refuses): default behaviour unchanged.
+        assert_eq!(
+            decide_launch(Some(SANDBOX_REQUIRED), LOOPBACK, false, false),
+            LaunchDecision::ApplyOsSandbox
+        );
     }
 }
