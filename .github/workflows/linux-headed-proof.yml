@@ -147,6 +147,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-headed-proof-evidence
-          path: target/linux-headed-proof
+          path: |
+            target/linux-headed-proof/manifest.json
+            target/linux-headed-proof/run-1
+            target/linux-headed-proof/run-2
           if-no-files-found: warn
           retention-days: 14

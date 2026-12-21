@@ -432,6 +432,11 @@ struct BrowserShellApp {
     pending_frame: Option<ShmFrameDescriptor>,
     proof_logger: Option<HeadedProofLogger>,
     surface_present_count: u64,
+    /// First renderer frame already logged as proof evidence.
+    /// The shell presents an (empty) surface immediately on
+    /// window creation, before navigation, so gating frame
+    /// evidence on surface_present_count == 0 loses it.
+    proof_frame_logged: bool,
     /// Owner-side credentialed fetch + cookie jar (#141,
     /// ADR-0095/0100). Custody lives here in the shell process;
     /// the renderer never links `owner_net`. Navigation routing
@@ -467,6 +472,7 @@ impl BrowserShellApp {
             pending_frame: None,
             proof_logger,
             surface_present_count: 0,
+            proof_frame_logged: false,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
         }
     }
@@ -826,7 +832,8 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 }
             }
             ShellWakeEvent::FramePresented { frame, .. } => {
-                if self.pending_frame.is_none() && self.surface_present_count == 0 {
+                if !self.proof_frame_logged {
+                    self.proof_frame_logged = true;
                     if let Some(logger) = &self.proof_logger {
                         logger.event(
                             "renderer_frame_received",
@@ -1373,13 +1380,27 @@ async fn run_ipc_bridge(
             session.allowed_origins.insert(proof_args.operator_origin());
             let mut policy = PolicyEngine::new(session);
             match proof_client.navigate(&mut policy, &proof_args.url).await {
-                Ok(envelope) => proof_logger.event(
-                    "navigation_snapshot",
-                    serde_json::json!({
-                        "dom_epoch": envelope.epochs().dom.0,
-                        "layout_epoch": envelope.epochs().layout.0,
-                    }),
-                ),
+                Ok(envelope) => {
+                    // navigate() only returns Ok after the
+                    // renderer answered NavigationCommitted
+                    // (consumed as the RPC response, never a
+                    // push), so log the commit here from the
+                    // snapshot envelope identity.
+                    proof_logger.event(
+                        "navigation_committed",
+                        serde_json::json!({
+                            "url": envelope.url,
+                            "dom_epoch": envelope.epochs().dom.0,
+                        }),
+                    );
+                    proof_logger.event(
+                        "navigation_snapshot",
+                        serde_json::json!({
+                            "dom_epoch": envelope.epochs().dom.0,
+                            "layout_epoch": envelope.epochs().layout.0,
+                        }),
+                    );
+                }
                 Err(err) => {
                     proof_logger.event("navigation_failed", serde_json::json!({ "error": err }))
                 }
