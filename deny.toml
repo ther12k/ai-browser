@@ -51,4 +51,7 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# SPIKE (branch spike/backend-lumen only): Lumen is not on
+# crates.io; the optional backend-lumen feature pins the exact
+# evaluated rev. Remove with the spike if not adopted.
+allow-git = ["https://github.com/lucid-softworks/lumen"]

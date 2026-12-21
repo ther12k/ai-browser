@@ -11,3 +11,22 @@ ipc_proto.workspace = true
 thiserror.workspace = true
 boa_engine.workspace = true
 url.workspace = true
+
+[features]
+# SPIKE ONLY, default off: Lumen JS engine evaluation. Pin is the
+# exact evaluated upstream HEAD e77da3a (2026-12-21), not the
+# older v0.1.8 release commit 59198706. No adoption/merge to
+# main without Rizky; see docs/lumen-spike.md.
+backend-lumen = ["dep:lumen"]
+
+[dependencies.lumen]
+git = "https://github.com/lucid-softworks/lumen"
+rev = "e77da3afbfa25b17a82f64f9845715607fb3dfe5"
+default-features = false
+features = ["embed"]
+optional = true
+
+[[bin]]
+name = "lumen_spike_probe"
+path = "src/bin/lumen_spike_probe.rs"
+required-features = ["backend-lumen"]
