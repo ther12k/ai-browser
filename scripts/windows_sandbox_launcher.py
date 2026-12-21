@@ -4,14 +4,25 @@
 Runs on the Windows host, never inside the guest. Validates
 the .wsb profile (networking/clipboard disabled, exactly one
 read-only bundle mapping and one writable evidence-outbox
-mapping, no user/profile folders), writes a launcher record
-into the bundle folder (mapped read-only into the guest, so
-the guest cannot mint or edit it), then launches Windows
-Sandbox with that exact config. The record binds the config
-by SHA-256 and carries a random challenge nonce; after the
-run, `--verify-manifest` binds the returned evidence
-manifest to this launch. Declared isolation flags in the
-guest harness alone never attest (Dot R3 P2).
+mapping, no user/profile folders), then binds one exact
+launch to the returned evidence (Dot R4 P2):
+
+1. Host-owned launch state lives in `--state-dir`, which
+   must be outside every mapped folder, so the guest can
+   neither read nor mint it. It records the one-time nonce,
+   the exact config SHA-256, the canonical bundle SHA-256,
+   issue/expiry, and consumption.
+2. A challenge record carrying the nonce is written into
+   the bundle folder (mapped read-only into the guest).
+   The guest answers in the outbox manifest +
+   `isolation-response.json`, bound to config/bundle hashes.
+3. `--verify-manifest` is the host completion step: it
+   checks the unconsumed, unexpired host state against the
+   manifest/response, consumes the nonce exactly once, and
+   only then writes a verified host-completion record.
+   Prepared-only, dry-run (`--no-launch` writes no host
+   state), stale, and replayed evidence never verify.
+   Guest-side manifest claims stay unverified until then.
 """
 
 from __future__ import annotations
@@ -22,9 +33,40 @@ import json
 import secrets
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+CHALLENGE_NAME = "launcher-record.json"
+RESPONSE_NAME = "isolation-response.json"
+COMPLETION_NAME = "host-completion.json"
+MAX_AGE = timedelta(hours=6)
+
+
+def bundle_sha256(bundle_dir: Path) -> str:
+    """Canonical hash of bundle contents, challenge excluded.
+
+    Must match `bundle_sha256` in scripts/headed_proof.py:
+    sorted relative POSIX paths, each framed as
+    path NUL size NUL bytes. Symlinks fail closed.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(bundle_dir.rglob("*")):
+        rel = path.relative_to(bundle_dir).as_posix()
+        if rel == CHALLENGE_NAME:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"symlink in bundle: {rel}")
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        digest.update(rel.encode())
+        digest.update(b"\0")
+        digest.update(str(len(data)).encode())
+        digest.update(b"\0")
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def validate_wsb(raw: bytes) -> dict[str, object]:
@@ -72,16 +114,235 @@ def validate_wsb(raw: bytes) -> dict[str, object]:
     }
 
 
+def _inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _state_path(state_dir: Path, launch_id: object) -> Path | None:
+    if not isinstance(launch_id, str) or len(launch_id) != 32:
+        return None
+    if any(c not in "0123456789abcdef" for c in launch_id):
+        return None
+    return state_dir / f"launch-{launch_id}.json"
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def complete_manifest(
+    state_dir: Path,
+    manifest_path: Path,
+    outbox_dir: Path,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Host completion: consume nonce once, then verify.
+
+    Prepared/dry-run/stale/replayed evidence has no live
+    unconsumed host state and is rejected here; this is the
+    only step that may call the evidence verified.
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        manifest_raw = manifest_path.read_bytes()
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+        response = json.loads(
+            (manifest_path.parent / RESPONSE_NAME).read_text()
+        )
+    except Exception as err:
+        return False, f"manifest/response unreadable: {err}"
+    launcher = (
+        manifest.get("environment", {})
+        .get("isolation", {})
+        .get("launcher", {})
+    )
+    state_path = _state_path(state_dir, launcher.get("launch_id"))
+    if state_path is None or not state_path.exists():
+        return False, "no host launch state (prepared/dry-run?)"
+    state = json.loads(state_path.read_text())
+    if state.get("consumed") is True:
+        return False, "nonce already consumed (replay)"
+    if state.get("dry_run") is not False:
+        return False, "dry-run launch state never verifies"
+    try:
+        expires = datetime.fromisoformat(state["expires_at"])
+    except Exception:
+        return False, "host state expiry unreadable"
+    if now > expires:
+        return False, "stale launch state"
+    nonce_hash = hashlib.sha256(
+        state["challenge_nonce"].encode()
+    ).hexdigest()
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    checks = {
+        "launch_id": launcher.get("launch_id") == state["launch_id"]
+        and response.get("launch_id") == state["launch_id"],
+        "nonce": launcher.get("challenge_nonce_sha256") == nonce_hash
+        and response.get("challenge_nonce_sha256") == nonce_hash,
+        "config": launcher.get("config_sha256")
+        == state["config_sha256"]
+        and response.get("config_sha256") == state["config_sha256"],
+        "bundle": launcher.get("bundle_sha256")
+        == state["bundle_sha256"]
+        and response.get("bundle_sha256") == state["bundle_sha256"],
+        "challenge": launcher.get("challenge_verified") is True,
+        "guest_unverified": launcher.get("host_completion_verified")
+        is False and launcher.get("verified") is False,
+        "response_manifest": response.get("manifest_sha256")
+        == manifest_sha,
+        "outbox_scope": _inside(manifest_path, outbox_dir),
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        return False, "binding mismatch: " + ",".join(failed)
+    completion = {
+        "verified": True,
+        "verification": "host_completion_one_time_nonce",
+        "launch_id": state["launch_id"],
+        "config_sha256": state["config_sha256"],
+        "bundle_sha256": state["bundle_sha256"],
+        "manifest_sha256": manifest_sha,
+        "completed_at": now.isoformat(),
+    }
+    state["consumed"] = True
+    state["consumed_at"] = now.isoformat()
+    state["manifest_sha256"] = manifest_sha
+    _write_json(state_path, state)
+    _write_json(
+        state_dir / f"completion-{state['launch_id']}.json",
+        completion,
+    )
+    _write_json(manifest_path.parent / COMPLETION_NAME, completion)
+    return True, "host completion verified; nonce consumed"
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bundle, outbox, state_dir = (
+            root / "bundle", root / "outbox", root / "state",
+        )
+        for folder in (bundle, outbox, state_dir):
+            folder.mkdir()
+        (bundle / "proof.txt").write_text("bundle")
+        wsb = root / "config.wsb"
+        wsb.write_text(
+            "<Configuration><Networking>Disable</Networking>"
+            "<ClipboardRedirection>Disable</ClipboardRedirection>"
+            "<MappedFolders>"
+            f"<MappedFolder><HostFolder>{bundle}</HostFolder>"
+            "<SandboxFolder>C:\\proof-bundle</SandboxFolder>"
+            "<ReadOnly>true</ReadOnly></MappedFolder>"
+            f"<MappedFolder><HostFolder>{outbox}</HostFolder>"
+            "<SandboxFolder>C:\\proof-outbox</SandboxFolder>"
+            "<ReadOnly>false</ReadOnly></MappedFolder>"
+            "</MappedFolders></Configuration>"
+        )
+        base = ["--wsb", str(wsb), "--bundle-dir", str(bundle)]
+        # Dry run: challenge written, no host state, and a
+        # manifest answering it can never complete.
+        assert main(base + ["--no-launch"]) == 0
+        challenge = json.loads(
+            (bundle / CHALLENGE_NAME).read_text()
+        )
+        assert challenge["dry_run"] is True, challenge
+        assert not list(state_dir.glob("launch-*.json"))
+        def manifest_for(ch: dict) -> Path:
+            launcher = {
+                "launch_id": ch["launch_id"],
+                "challenge_nonce_sha256": hashlib.sha256(
+                    ch["challenge_nonce"].encode()
+                ).hexdigest(),
+                "config_sha256": ch["config_sha256"],
+                "bundle_sha256": ch["bundle_sha256"],
+                "challenge_verified": True,
+                "host_completion_verified": False,
+                "verified": False,
+            }
+            manifest = {"environment": {"isolation": {
+                "launcher": launcher}}}
+            path = outbox / "manifest.json"
+            _write_json(path, manifest)
+            _write_json(outbox / RESPONSE_NAME, {
+                **{k: launcher[k] for k in (
+                    "launch_id", "challenge_nonce_sha256",
+                    "config_sha256", "bundle_sha256")},
+                "manifest_sha256": hashlib.sha256(
+                    path.read_bytes()).hexdigest(),
+            })
+            return path
+        ok, why = complete_manifest(
+            state_dir, manifest_for(challenge), outbox)
+        assert not ok, why  # dry-run rejected
+        # Prepared-only: forged challenge, no host state.
+        forged = {**challenge, "launch_id": "f" * 32,
+                  "dry_run": False}
+        ok, why = complete_manifest(
+            state_dir, manifest_for(forged), outbox)
+        assert not ok, why
+        # Real launch state via the launch path with the
+        # sandbox exe stubbed out by --no-launch's opposite:
+        # emulate by calling main with Popen patched.
+        import unittest.mock as mock
+        with mock.patch.object(subprocess, "Popen") as popen:
+            assert main(base + ["--state-dir", str(state_dir)]) == 0
+            assert popen.called
+        challenge = json.loads(
+            (bundle / CHALLENGE_NAME).read_text()
+        )
+        assert challenge["dry_run"] is False, challenge
+        manifest_path = manifest_for(challenge)
+        ok, why = complete_manifest(state_dir, manifest_path, outbox)
+        assert ok, why
+        completion = json.loads(
+            (outbox / COMPLETION_NAME).read_text())
+        assert completion["verified"] is True, completion
+        # Replay: same evidence, nonce already consumed.
+        ok, why = complete_manifest(state_dir, manifest_path, outbox)
+        assert not ok and "consumed" in why, why
+        # Stale: fresh launch, completion after expiry.
+        with mock.patch.object(subprocess, "Popen"):
+            assert main(base + ["--state-dir", str(state_dir)]) == 0
+        challenge = json.loads(
+            (bundle / CHALLENGE_NAME).read_text()
+        )
+        later = datetime.now(timezone.utc) + MAX_AGE + timedelta(
+            minutes=1)
+        ok, why = complete_manifest(
+            state_dir, manifest_for(challenge), outbox, now=later)
+        assert not ok and "stale" in why, why
+        # State dir inside a mapped folder is refused.
+        assert main(base + ["--state-dir", str(bundle / "s")]) == 2
+    print("windows_sandbox_launcher self-test: ok")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wsb", type=Path, required=True)
-    parser.add_argument("--bundle-dir", type=Path, required=True,
+    parser.add_argument("--wsb", type=Path)
+    parser.add_argument("--bundle-dir", type=Path,
                         help="host bundle folder mapped read-only")
+    parser.add_argument("--state-dir", type=Path,
+                        help="host-owned launch state, outside "
+                             "every mapped folder (required to "
+                             "launch or verify)")
     parser.add_argument("--no-launch", action="store_true",
-                        help="write record only (dry run)")
+                        help="dry run: challenge only, no host "
+                             "state, evidence can never verify")
     parser.add_argument("--verify-manifest", type=Path,
-                        help="evidence manifest to bind to record")
+                        help="host completion: bind returned "
+                             "evidence to the one-time launch")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.wsb is None or args.bundle_dir is None:
+        parser.error("--wsb and --bundle-dir are required")
     raw = args.wsb.read_bytes()
     profile = validate_wsb(raw)
     host_folders = profile.pop("_host_folders")
@@ -93,42 +354,73 @@ def main(argv: list[str]) -> int:
         print("bundle-dir must be the read-only mapped folder",
               file=sys.stderr)
         return 2
-    record_path = args.bundle_dir / "launcher-record.json"
+    outbox_dir = Path(next(
+        f["host_folder"] for f in host_folders
+        if not f["read_only"]
+    ))
     if args.verify_manifest:
-        record = json.loads(record_path.read_text())
-        manifest = json.loads(args.verify_manifest.read_text())
-        launcher = (
-            manifest.get("environment", {})
-            .get("isolation", {})
-            .get("launcher", {})
-        )
-        nonce_hash = hashlib.sha256(
-            record["challenge_nonce"].encode()
-        ).hexdigest()
-        ok = (
-            launcher.get("challenge_nonce_sha256") == nonce_hash
-            and launcher.get("config_sha256")
-            == record["config_sha256"]
-            and launcher.get("verified") is True
-        )
-        print("manifest bound to launch" if ok else "MISMATCH")
+        if args.state_dir is None:
+            print("--state-dir required for host completion",
+                  file=sys.stderr)
+            return 2
+        ok, why = complete_manifest(
+            args.state_dir, args.verify_manifest, outbox_dir)
+        print(why)
         return 0 if ok else 1
-    record = {
-        "record_version": 1,
+    if not args.no_launch and args.state_dir is None:
+        print("--state-dir required to launch (host-owned, "
+              "outside mapped folders)", file=sys.stderr)
+        return 2
+    if args.state_dir is not None:
+        for folder in host_folders:
+            host = Path(folder["host_folder"])
+            if _inside(args.state_dir, host) or _inside(
+                host, args.state_dir
+            ):
+                print("state-dir must be outside mapped folders",
+                      file=sys.stderr)
+                return 2
+    now = datetime.now(timezone.utc)
+    challenge = {
+        "record_version": 2,
         "launcher": "windows_sandbox_launcher",
         "kind": "windows-sandbox",
-        "issued_at": datetime.now(timezone.utc).isoformat(),
+        "launch_id": secrets.token_hex(16),
+        "issued_at": now.isoformat(),
+        "expires_at": (now + MAX_AGE).isoformat(),
+        "dry_run": bool(args.no_launch),
         "config_sha256": hashlib.sha256(raw).hexdigest(),
+        "bundle_sha256": bundle_sha256(args.bundle_dir),
         "challenge_nonce": secrets.token_hex(32),
         "profile": profile,
     }
-    record_path.write_text(json.dumps(record, indent=2) + "\n")
-    print(f"launcher record: {record_path}")
-    print(f"config sha256: {record['config_sha256']}")
+    if not args.no_launch:
+        # Host state first: a challenge without live state
+        # is prepared-only and can never complete.
+        _write_json(
+            args.state_dir / f"launch-{challenge['launch_id']}.json",
+            {**challenge, "consumed": False},
+        )
+    _write_json(args.bundle_dir / CHALLENGE_NAME, challenge)
+    print(f"launcher challenge: {args.bundle_dir / CHALLENGE_NAME}")
+    print(f"config sha256: {challenge['config_sha256']}")
+    print(f"bundle sha256: {challenge['bundle_sha256']}")
     if args.no_launch:
+        print("dry run: no host state; evidence cannot verify")
         return 0
-    # WindowsSandbox.exe takes the .wsb path as its argument.
-    subprocess.Popen(["WindowsSandbox.exe", str(args.wsb.resolve())])
+    try:
+        # WindowsSandbox.exe takes the .wsb path as argument.
+        subprocess.Popen(
+            ["WindowsSandbox.exe", str(args.wsb.resolve())])
+    except Exception:
+        state_path = (
+            args.state_dir / f"launch-{challenge['launch_id']}.json"
+        )
+        state = json.loads(state_path.read_text())
+        state["consumed"] = True
+        state["launch_failed"] = True
+        _write_json(state_path, state)
+        raise
     return 0
 
 

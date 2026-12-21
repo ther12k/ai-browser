@@ -73,6 +73,8 @@ jobs:
       # never be claimed as real-display H1/H2 proof.
       - name: Headed proof harness self-test (gate)
         run: python3 scripts/headed_proof.py --self-test
+      - name: Windows sandbox launcher self-test
+        run: python3 scripts/windows_sandbox_launcher.py --self-test
 
       - name: Clippy (gate, zero warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

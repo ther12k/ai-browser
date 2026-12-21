@@ -17,8 +17,12 @@ move to a release section when merged via PR.
   with harness isolation attestation (kind, boundary,
   no user files/credentials, synthetic loopback only;
   Windows Sandbox account probe) recorded in the manifest.
-  Display/input proof only, not sandbox/S1 evidence;
-  G-REAL HOLD.
+  Host launch binding: one-time nonce challenge in the
+  read-only bundle, guest response in the outbox, host
+  completion consuming the nonce against host-owned state
+  outside mapped folders; prepared/dry-run/stale/replayed
+  evidence never verifies. Display/input proof only, not
+  sandbox/S1 evidence; G-REAL HOLD.
 
 ### Fixed
 

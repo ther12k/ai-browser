@@ -52,17 +52,21 @@ must not ship.
   kind. Guest signals prove guest type only
   (`guest_detected`); they do not prove the access
   boundary (networking, mapped folders), and declared
-  flags prove nothing. Attestation additionally requires
-  a host launcher record (`access_boundary_verified`):
-  `scripts/windows_sandbox_launcher.py` validates the
-  `.wsb` profile on the host, writes a record (config
-  SHA-256, restricted profile fields, challenge nonce)
-  into the read-only mapped bundle the guest cannot edit,
-  and launches that exact config; the harness probes the
-  record directory read-only and fails closed without it.
+  flags prove nothing. Launch additionally requires a
+  fresh host launcher challenge: `windows_sandbox_launcher.py`
+  validates the `.wsb` profile on the host, keeps one-time
+  launch state (nonce, exact config + canonical bundle
+  SHA-256, expiry, consumption) in a host-owned state dir
+  outside every mapped folder, writes the challenge into
+  the read-only bundle, and launches that exact config.
+  The guest checks freshness/bundle hash and answers in
+  the outbox, but guest claims stay unverified; only host
+  completion consuming the nonce once against host state
+  verifies evidence. Prepared-only, dry-run, stale, and
+  replayed evidence never verify (Dot R4).
   Declared-only or guest-only runs never launch the
   test-only binary and never claim independent isolation.
-  A disposable VM likewise needs its launcher record and
+  A disposable VM likewise needs its launcher challenge and
   stays operator-recorded
   (`independent_isolation_proof: false`), distinct from
   verified isolation, not independent proof.

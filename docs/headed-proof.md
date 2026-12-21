@@ -147,17 +147,28 @@ pass claim without it. Supported kinds:
   fails closed and the harness does not launch, so a host
   run cannot claim this kind. The manifest records each
   signal as `guest_detected` only: guest type does not
-  prove the access boundary. Attestation additionally
-  requires a host launcher record in the read-only bundle
-  (`access_boundary_verified`): run
-  `scripts/windows_sandbox_launcher.py --wsb <config.wsb>
-  --bundle-dir <host-bundle>` on the host; it validates
-  the profile, writes `launcher-record.json` (config
-  SHA-256, profile fields, challenge nonce) into the
-  bundle, and launches that exact config. The harness
-  probes the record directory read-only, records declared
-  vs verified claims distinctly, and fails closed
-  (declared-only/guest-only never launches). Use a `.wsb` configuration with networking
+  prove the access boundary. Launch additionally requires
+  a fresh host launcher challenge in the read-only bundle:
+  run `scripts/windows_sandbox_launcher.py --wsb
+  <config.wsb> --bundle-dir <host-bundle> --state-dir
+  <host-state>` on the host; it validates the profile,
+  records one-time launch state (nonce, exact config and
+  canonical bundle SHA-256, expiry) in the host-owned
+  state dir outside every mapped folder, writes the
+  challenge `launcher-record.json` into the bundle, and
+  launches that exact config. The harness probes the
+  bundle read-only, checks challenge freshness and bundle
+  hash, and fails closed (declared-only, guest-only,
+  dry-run, stale, or bundle-mismatch never launches).
+  Guest evidence stays unverified
+  (`host_completion_verified: false`): after the run,
+  host completion
+  `windows_sandbox_launcher.py --wsb <config.wsb>
+  --bundle-dir <host-bundle> --state-dir <host-state>
+  --verify-manifest <outbox>/manifest.json` consumes the
+  nonce exactly once against host state and only then
+  writes verified `host-completion.json`. Prepared-only,
+  dry-run, stale, and replayed evidence never verify. Use a `.wsb` configuration with networking
   and clipboard redirection disabled, vGPU enabled, the
   proof bundle mapped read-only, and only a dedicated
   empty evidence-outbox folder mapped writable. Do not
@@ -200,8 +211,9 @@ pass claim without it. Supported kinds:
   revert/delete the snapshot after the run. This cannot be
   verified from inside the guest, so it is an operator
   attestation only: `verification_level:
-  operator_launcher_record` (a launcher record is still
-  required; declared flags alone never attest),
+  operator_launcher_record` (a launcher challenge is still
+  required; declared flags alone never attest; host
+  completion still decides verified evidence),
   `independent_isolation_proof: false`, distinct from
   verified Windows Sandbox isolation.
 

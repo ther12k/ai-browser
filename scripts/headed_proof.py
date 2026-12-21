@@ -83,6 +83,33 @@ FIXTURE_HTML = """<!doctype html>
 </html>
 """
 
+def write_manifest(path: Path, manifest: dict) -> None:
+    """Write evidence manifest + guest isolation response.
+
+    The response (outbox, beside the manifest) binds the
+    host challenge nonce/config/bundle hashes to the exact
+    manifest bytes. It proves nothing by itself: only host
+    completion consuming the one-time nonce against
+    host-owned state may call the evidence verified.
+    """
+    write_json(path, manifest)
+    launcher = (
+        manifest.get("environment", {})
+        .get("isolation", {})
+        .get("launcher", {})
+    )
+    if launcher.get("challenge_verified") is True:
+        write_json(path.parent / "isolation-response.json", {
+            "launch_id": launcher.get("launch_id"),
+            "challenge_nonce_sha256": launcher.get(
+                "challenge_nonce_sha256"),
+            "config_sha256": launcher.get("config_sha256"),
+            "bundle_sha256": launcher.get("bundle_sha256"),
+            "manifest_sha256": hashlib.sha256(
+                path.read_bytes()).hexdigest(),
+            "host_completion_verified": False,
+        })
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -592,52 +619,121 @@ def _launcher_profile_safe(profile: object) -> bool:
     return len(set(sandbox_folders)) == 2
 
 
+def bundle_sha256(bundle_dir: Path) -> str | None:
+    """Canonical bundle hash, challenge record excluded.
+
+    Must match scripts/windows_sandbox_launcher.py: sorted
+    relative POSIX paths framed path NUL size NUL bytes.
+    Symlinks or unreadable files fail closed (None).
+    """
+    try:
+        digest = hashlib.sha256()
+        for path in sorted(bundle_dir.rglob("*")):
+            rel = path.relative_to(bundle_dir).as_posix()
+            if rel == "launcher-record.json":
+                continue
+            if path.is_symlink():
+                return None
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            digest.update(rel.encode())
+            digest.update(b"\0")
+            digest.update(str(len(data)).encode())
+            digest.update(b"\0")
+            digest.update(data)
+        return digest.hexdigest()
+    except Exception:
+        return None
+
+
+def _is_hex(value: object, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
 def verify_launcher_record(
     record: object,
     kind: str | None,
     record_readonly: bool,
+    bundle_dir: Path | None = None,
+    now: datetime | None = None,
 ) -> dict[str, object]:
-    """Verify a host launcher record from inside the guest.
+    """Verify a host launcher challenge from inside the guest.
 
-    The record must sit in the read-only mapped bundle
-    (probed: the harness cannot write beside it), so the
-    guest cannot mint or edit it after launch. It binds the
-    launched .wsb config by SHA-256, carries the restricted
-    profile fields the host launcher validated, and a random
-    challenge nonce whose hash lands in the manifest so the
-    host can bind the returned evidence to this launch.
-    Anything missing or unsafe fails closed.
+    Guest-side checks only establish that a well-formed,
+    fresh, non-dry-run challenge sits in the read-only
+    bundle and binds this exact bundle by hash. They do
+    NOT authenticate the host launch: anyone can prepare a
+    challenge-shaped record. Evidence is verified only by
+    host completion after the run (one-time nonce consumed
+    against host-owned state outside the mapped folders,
+    see windows_sandbox_launcher.py), so `verified` and
+    `host_completion_verified` stay False in the guest
+    manifest (Dot R4 P2). Prepared/dry-run/stale challenges
+    do not even reach challenge_verified.
     """
     result: dict[str, object] = {
         "present": isinstance(record, dict),
         "record_readonly": record_readonly is True,
         "profile_safe": False,
+        "challenge_verified": False,
+        "host_completion_verified": False,
         "verified": False,
+        "launch_id": None,
         "config_sha256": None,
+        "bundle_sha256": None,
         "challenge_nonce_sha256": None,
+        "dry_run": None,
+        "fresh": False,
     }
     if not isinstance(record, dict):
         return result
-    config_sha = record.get("config_sha256")
+    if _is_hex(record.get("launch_id"), 32):
+        result["launch_id"] = record["launch_id"]
+    if _is_hex(record.get("config_sha256"), 64):
+        result["config_sha256"] = record["config_sha256"]
+    if _is_hex(record.get("bundle_sha256"), 64):
+        result["bundle_sha256"] = record["bundle_sha256"]
     nonce = record.get("challenge_nonce")
-    if isinstance(config_sha, str) and len(config_sha) == 64 and all(
-        c in "0123456789abcdef" for c in config_sha
-    ):
-        result["config_sha256"] = config_sha
     if isinstance(nonce, str) and len(nonce) >= 32:
         result["challenge_nonce_sha256"] = hashlib.sha256(
             nonce.encode()
         ).hexdigest()
+    result["dry_run"] = record.get("dry_run") is True
+    now = now or datetime.now(timezone.utc)
+    try:
+        issued = datetime.fromisoformat(str(record["issued_at"]))
+        expires = datetime.fromisoformat(str(record["expires_at"]))
+        result["fresh"] = bool(
+            issued.timestamp() - 600 <= now.timestamp()
+            <= expires.timestamp()
+        )
+    except Exception:
+        result["fresh"] = False
+    bundle_matches = bool(
+        bundle_dir is not None
+        and result["bundle_sha256"]
+        and bundle_sha256(bundle_dir) == result["bundle_sha256"]
+    )
+    result["bundle_matches"] = bundle_matches
     result["profile_safe"] = _launcher_profile_safe(
         record.get("profile")
     )
-    result["verified"] = bool(
-        record.get("record_version") == 1
+    result["challenge_verified"] = bool(
+        record.get("record_version") == 2
         and record.get("kind") == kind
         and record_readonly is True
         and result["profile_safe"]
+        and result["launch_id"]
         and result["config_sha256"]
         and result["challenge_nonce_sha256"]
+        and result["dry_run"] is False
+        and result["fresh"]
+        and bundle_matches
     )
     return result
 
@@ -681,11 +777,13 @@ def isolation_attestation(
     Guest signals prove guest type only (`guest_detected`);
     they do not prove the access boundary (networking,
     mapped folders), and operator declaration flags prove
-    nothing. Attestation additionally requires a verified
-    host launcher record in the read-only bundle
-    (`access_boundary_verified`, see `verify_launcher_record`);
-    declared-only or guest-only runs fail closed (no launch)
-    and never claim independent isolation. `disposable-vm`
+    nothing. Launch additionally requires a fresh non-dry-run
+    host launcher challenge in the read-only bundle bound to
+    this bundle's hash; declared-only or guest-only runs fail
+    closed (no launch). Guest attestation is pending host
+    completion: `access_boundary_verified` and independent
+    isolation stay False until the host consumes the
+    one-time nonce (Dot R4 P2). `disposable-vm`
     stays operator-recorded, `independent_isolation_proof:
     false`, distinct from verified Windows Sandbox.
     """
@@ -728,30 +826,38 @@ def isolation_attestation(
             launcher_record, launcher_record_readonly, record_sha = (
                 load_launcher_record(Path(record_path))
             )
+    bundle_dir = getattr(args, "isolation_bundle_dir", None)
+    record_path = getattr(args, "isolation_launcher_record", None)
+    if record_path is not None:
+        bundle_dir = Path(record_path).parent
     launcher = verify_launcher_record(
-        launcher_record, kind, launcher_record_readonly is True
+        launcher_record, kind, launcher_record_readonly is True,
+        bundle_dir=bundle_dir,
     )
     launcher["record_sha256"] = record_sha
-    access_boundary_verified = launcher["verified"] is True
+    challenge_verified = launcher["challenge_verified"] is True
+    # Guest cannot verify the access boundary or the host
+    # launch; only host completion after the run can.
+    access_boundary_verified = False
     # Declared flags alone never attest and never launch the
     # test-only binary (Dot R3 P2): guest signals prove guest
     # type only, declarations prove nothing, and the access
-    # boundary (networking, mapped folders) is verified only
-    # by the host launcher record in the read-only bundle.
+    # boundary claims stay pending host completion.
     if kind == "windows-sandbox":
         attested = bool(
             required
             and declared_complete
             and guest_detected
-            and access_boundary_verified
+            and challenge_verified
         )
         verification_level = (
-            "launcher_verified_os_signals" if attested else "unverified"
+            "launcher_challenge_pending_host_completion"
+            if attested else "unverified"
         )
-        independent = attested
+        independent = False
     elif kind == "disposable-vm":
         attested = bool(
-            required and declared_complete and access_boundary_verified
+            required and declared_complete and challenge_verified
         )
         verification_level = (
             "operator_launcher_record" if attested else "unverified"
@@ -766,7 +872,7 @@ def isolation_attestation(
         verification_level = "linux_os_sandbox"
         independent = True
     elif attested and kind == "windows-sandbox":
-        status = "attested_launcher_verified"
+        status = "attested_pending_host_completion"
     elif attested:
         status = "attested_operator_launcher_record"
     elif declared_complete and kind == "windows-sandbox" and guest_detected:
@@ -786,6 +892,8 @@ def isolation_attestation(
         "kind": kind,
         "guest_detected": guest_detected,
         "access_boundary_verified": access_boundary_verified,
+        "access_boundary_challenge_verified": challenge_verified,
+        "host_completion_verified": False,
         "declared": {
             "boundary": boundary,
             "no_user_files": no_user_files,
@@ -793,9 +901,14 @@ def isolation_attestation(
             "synthetic_loopback_only": synthetic_loopback_only,
         },
         "verified": {
-            "no_user_files": access_boundary_verified,
-            "no_credentials": access_boundary_verified,
-            "synthetic_loopback_only": access_boundary_verified,
+            "no_user_files": False,
+            "no_credentials": False,
+            "synthetic_loopback_only": False,
+        },
+        "challenge_claims_pending_host_completion": {
+            "no_user_files": challenge_verified,
+            "no_credentials": challenge_verified,
+            "synthetic_loopback_only": challenge_verified,
         },
         "launcher": launcher,
         "windows_sandbox_signals": signals,
@@ -2060,10 +2173,21 @@ def self_test() -> int:
         isolation_synthetic_loopback_only=True,
     )
     full_signals = {name: True for name in WINDOWS_SANDBOX_SIGNALS}
+    # Host challenge v2 bound to a real bundle dir hash.
+    import tempfile as _tf
+    _bundle = Path(_tf.mkdtemp(prefix="headed-proof-bundle-"))
+    (_bundle / "proof.txt").write_text("bundle")
+    _now = datetime.now(timezone.utc)
+    from datetime import timedelta as _td
     launcher_record = {
-        "record_version": 1,
+        "record_version": 2,
         "kind": "windows-sandbox",
+        "launch_id": "c" * 32,
+        "issued_at": _now.isoformat(),
+        "expires_at": (_now + _td(hours=6)).isoformat(),
+        "dry_run": False,
         "config_sha256": "a" * 64,
+        "bundle_sha256": bundle_sha256(_bundle),
         "challenge_nonce": "b" * 64,
         "profile": {
             "networking": "Disable",
@@ -2076,16 +2200,38 @@ def self_test() -> int:
             ],
         },
     }
+    iso_args.isolation_bundle_dir = _bundle
     iso = isolation_attestation(
         iso_args, system_name="Windows", sandbox_signals=full_signals,
         launcher_record=launcher_record,
         launcher_record_readonly=True,
     )
     assert iso["attested"] is True, iso
-    assert iso["status"] == "attested_launcher_verified", iso
+    assert iso["status"] == "attested_pending_host_completion", iso
     assert iso["guest_detected"] is True, iso
-    assert iso["access_boundary_verified"] is True, iso
-    assert iso["independent_isolation_proof"] is True, iso
+    # Guest never verifies boundary/host launch (Dot R4 P2):
+    # prepared challenge-shaped records cannot qualify as
+    # verified evidence; host completion decides later.
+    assert iso["access_boundary_verified"] is False, iso
+    assert iso["access_boundary_challenge_verified"] is True, iso
+    assert iso["host_completion_verified"] is False, iso
+    assert iso["launcher"]["verified"] is False, iso
+    assert iso["independent_isolation_proof"] is False, iso
+    # Dry-run, stale, bundle-mismatch, and v1 prepared
+    # records do not even reach challenge attestation.
+    for bad in (
+        {**launcher_record, "dry_run": True},
+        {**launcher_record,
+         "expires_at": (_now - _td(minutes=1)).isoformat()},
+        {**launcher_record, "bundle_sha256": "d" * 64},
+        {**launcher_record, "record_version": 1},
+    ):
+        bad_iso = isolation_attestation(
+            iso_args, system_name="Windows",
+            sandbox_signals=full_signals,
+            launcher_record=bad, launcher_record_readonly=True,
+        )
+        assert bad_iso["attested"] is False, bad_iso
     # Declared-only + full guest signals: guest type is not
     # an access boundary (Dot R3 P2), never attests/launches.
     declared_only = isolation_attestation(
@@ -2094,6 +2240,7 @@ def self_test() -> int:
     assert declared_only["attested"] is False, declared_only
     assert declared_only["guest_detected"] is True, declared_only
     assert declared_only["access_boundary_verified"] is False
+    assert declared_only["access_boundary_challenge_verified"] is False
     assert declared_only["independent_isolation_proof"] is False
     assert (
         declared_only["status"]
@@ -2606,7 +2753,7 @@ def main(argv: list[str]) -> int:
             "error": "staged pair I/O error; not launched: "
             + "; ".join(str(error) for error in staged["errors"]),
         }
-        write_json(out_dir / "manifest.json", manifest)
+        write_manifest(out_dir / "manifest.json", manifest)
         print(f"manifest: {out_dir / 'manifest.json'}")
         print("verdict: fail")
         return 1
@@ -2630,7 +2777,7 @@ def main(argv: list[str]) -> int:
                 f"{gate} (status={isolation.get('status')})"
             ),
         }
-        write_json(out_dir / "manifest.json", manifest)
+        write_manifest(out_dir / "manifest.json", manifest)
         print(f"manifest: {out_dir / 'manifest.json'}")
         print("verdict: fail")
         return 1
@@ -2711,7 +2858,7 @@ def main(argv: list[str]) -> int:
             "runs are preparation evidence only."
         ),
     }
-    write_json(out_dir / "manifest.json", manifest)
+    write_manifest(out_dir / "manifest.json", manifest)
     print(f"manifest: {out_dir / 'manifest.json'}")
     print(f"verdict: {verdict}")
     return (
