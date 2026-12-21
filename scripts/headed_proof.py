@@ -1591,7 +1591,7 @@ def xdotool_checkpoints(
         x, y = xdotool_screen_point(XDOTOOL_TARGETS[target_name], window)
         # Single xdotool invocation: move + click atomically,
         # so the pointer cannot drift between processes.
-        _xdotool("mousemove", "--sync", str(x), str(y), "click", button)
+        _xdotool("mousemove", str(x), str(y), "click", button)
         time.sleep(0.5)
 
     def click_until_forwarded(
