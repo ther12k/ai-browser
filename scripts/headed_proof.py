@@ -1473,11 +1473,14 @@ def staged_identity_record(
 # shell layout (1320x840 window, 360px right side panel, so
 # the viewport occupies the left 960x840) and the actual
 # window geometry reported by xdotool.
+# Calibrated from the first Xvfb CI screenshot (run
+# 50737474639): control boxes are large (420px wide), so
+# these centers have wide margins.
 XDOTOOL_TARGETS = {
-    "proof_button": (240, 205),
-    "type_input": (240, 340),
-    "submit_button": (240, 430),
-    "scroller": (460, 600),
+    "proof_button": (230, 181),
+    "type_input": (230, 305),
+    "submit_button": (230, 380),
+    "scroller": (441, 507),
 }
 SHELL_WINDOW = (1320, 840)
 SHELL_SIDE_PANEL = 360
@@ -1568,7 +1571,13 @@ def xdotool_checkpoints(
     if not shutil.which("xdotool"):
         raise RuntimeError("xdotool not installed")
     window_id, window = xdotool_window_geometry()
-    _xdotool("windowactivate", "--sync", window_id)
+    # Activation needs a window manager; focus is the part
+    # input delivery depends on, so activation is best-effort
+    # (CI runs openbox, a bare Xvfb has no WM).
+    try:
+        _xdotool("windowactivate", "--sync", window_id)
+    except RuntimeError:
+        pass
     _xdotool("windowfocus", "--sync", window_id)
     time.sleep(0.5)
     record: dict[str, object] = {

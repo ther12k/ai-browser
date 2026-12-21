@@ -53,6 +53,8 @@ jobs:
             xdotool \
             scrot \
             mesa-utils \
+            openbox \
+            fonts-liberation \
             libgl1-mesa-dri
 
       - name: Install Rust toolchain
@@ -107,6 +109,9 @@ jobs:
           Xvfb :99 -screen 0 1400x900x24 -nolisten tcp &
           XVFB_PID=$!
           trap 'kill $XVFB_PID 2>/dev/null || true' EXIT
+          sleep 1
+          openbox &
+          sleep 1
           for i in $(seq 1 50); do
             xdotool getdisplaygeometry && break
             sleep 0.2
