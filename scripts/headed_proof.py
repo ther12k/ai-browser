@@ -61,8 +61,8 @@ FIXTURE_HTML = """<!doctype html>
 <form action="/submitted" method="get">
   <label for="q">Type proof</label><br>
   <input id="q" name="q" value="" autocomplete="off">
-  <input id="observed-clicks" name="clicks" type="hidden" value="0">
-  <input id="observed-scroll-top" name="scroll_top" type="hidden" value="0">
+  <input id="observed-clicks" name="clicks" type="hidden" value="0" style="display:none">
+  <input id="observed-scroll-top" name="scroll_top" type="hidden" value="0" style="display:none">
   <button id="submit" type="submit">Submit proof</button>
 </form>
 <div id="scroller"><div class="tall">Scroll inside this box</div></div>
