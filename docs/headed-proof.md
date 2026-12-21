@@ -139,8 +139,15 @@ pass claim without it. Supported kinds:
 
 - **Windows Sandbox** (preferred on Windows Pro/Enterprise/
   Education): the harness additionally requires the
-  `WDAGUtilityAccount` probe, so the host cannot claim
-  this kind. Use a `.wsb` configuration with networking
+  every independent OS signal to agree (token username
+  `WDAGUtilityAccount` via `GetUserNameW`, its profile dir,
+  Hyper-V guest parameters, Microsoft virtual BIOS, and no
+  non-sandbox user profiles). An account name alone is not
+  isolation proof and never attests; any missing signal
+  fails closed and the harness does not launch, so a host
+  run cannot claim this kind. The manifest records each
+  signal plus `verification_level: os_signals_verified` and
+  `independent_isolation_proof: true` only then. Use a `.wsb` configuration with networking
   and clipboard redirection disabled, vGPU enabled, the
   proof bundle mapped read-only, and only a dedicated
   empty evidence-outbox folder mapped writable. Do not
@@ -180,8 +187,11 @@ pass claim without it. Supported kinds:
 - **Disposable VM**: a fresh VM snapshot with no host
   user files, credentials, or shared folders except a
   read-only proof bundle and a dedicated evidence outbox;
-  revert/delete the snapshot after the run. This is an
-  operator attestation, recorded as such.
+  revert/delete the snapshot after the run. This cannot be
+  verified from inside the guest, so it is an operator
+  attestation only: `verification_level:
+  operator_attested`, `independent_isolation_proof: false`,
+  distinct from verified Windows Sandbox isolation.
 
 GitHub-hosted Windows runners are build-only here: they
 have no real display for H1/H2 and are not an isolation

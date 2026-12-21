@@ -44,9 +44,15 @@ must not ship.
   boundary description, and explicit no-user-files,
   no-credentials, and synthetic-loopback-only
   attestations. Windows Sandbox additionally requires
-  the `WDAGUtilityAccount` probe, so a host run cannot
-  claim that kind. A disposable VM is recorded as an
-  operator attestation, not independent proof.
+  every independent OS signal to agree (token username,
+  profile dir, Hyper-V guest parameters, virtual BIOS,
+  sandbox-only profile store); an account name alone is
+  not isolation proof, and any missing signal fails
+  closed with no launch, so a host run cannot claim that
+  kind. A disposable VM cannot be verified from inside
+  the guest and is recorded as an operator attestation
+  (`independent_isolation_proof: false`), distinct from
+  verified isolation, not independent proof.
 - **Evidence separation.** Display/input evidence is
   recorded separately from sandbox evidence:
   `proof_started` carries `build_kind` and

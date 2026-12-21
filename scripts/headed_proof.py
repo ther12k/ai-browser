@@ -16,7 +16,6 @@ real-display proof.
 from __future__ import annotations
 
 import argparse
-import getpass
 import hashlib
 import html
 import json
@@ -460,20 +459,118 @@ def final_verdict(
     return "fail_identity_unconfirmed"
 
 
+WINDOWS_SANDBOX_SIGNALS = (
+    "token_username_wdag",
+    "profile_dir_wdag",
+    "hyperv_guest_parameters",
+    "virtual_bios",
+    "only_sandbox_profiles",
+)
+
+
+def windows_sandbox_signals() -> dict[str, bool]:
+    """Independent OS signals for a Windows Sandbox guest.
+
+    An account name alone is not isolation proof: a host
+    operator can create/rename an account or set environment
+    variables. Every signal below must agree, probed from OS
+    state (token, registry, profile store), never from
+    operator-supplied flags or environment variables. Any
+    probe error is a failed signal (fail closed).
+    """
+    signals = {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+    if platform.system() != "Windows":
+        return signals
+    try:
+        import ctypes
+
+        size = ctypes.c_ulong(256)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.advapi32.GetUserNameW(
+            buffer, ctypes.byref(size)
+        ):
+            signals["token_username_wdag"] = (
+                buffer.value == "WDAGUtilityAccount"
+            )
+    except Exception:
+        pass
+    try:
+        signals["profile_dir_wdag"] = (
+            Path.home().name == "WDAGUtilityAccount"
+        )
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters",
+        ):
+            signals["hyperv_guest_parameters"] = True
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\BIOS",
+        ) as key:
+            manufacturer = str(
+                winreg.QueryValueEx(key, "SystemManufacturer")[0]
+            )
+            product = str(
+                winreg.QueryValueEx(key, "SystemProductName")[0]
+            )
+        signals["virtual_bios"] = (
+            "microsoft" in manufacturer.lower()
+            and "virtual" in product.lower()
+        )
+    except Exception:
+        pass
+    try:
+        allowed = {
+            "wdagutilityaccount",
+            "default",
+            "default user",
+            "public",
+            "all users",
+            "desktop.ini",
+        }
+        profiles = {
+            entry.name.lower()
+            for entry in Path("C:/Users").iterdir()
+        }
+        signals["only_sandbox_profiles"] = bool(profiles) and (
+            profiles <= allowed
+            and "wdagutilityaccount" in profiles
+        )
+    except Exception:
+        pass
+    return signals
+
+
 def isolation_attestation(
     args: argparse.Namespace,
     system_name: str | None = None,
-    username: str | None = None,
+    sandbox_signals: dict[str, bool] | None = None,
 ) -> dict[str, object]:
     """Disposable-isolation attestation for non-Linux proof.
 
     Linux uses the real renderer OS sandbox, so isolation is
     not required there. On non-Linux the shipped renderer is
     fail-closed and only the test-only build may run, inside
-    a disposable isolated environment (ADR-0123). Windows
-    Sandbox additionally requires the WDAGUtilityAccount
-    probe; a disposable VM is an operator attestation and is
-    recorded as such, never as sandbox evidence.
+    a disposable isolated environment (ADR-0123).
+
+    `windows-sandbox` is attested only when every independent
+    OS signal in `windows_sandbox_signals()` agrees; an
+    account-name check alone never attests, and any missing
+    signal fails closed (no launch). `disposable-vm` cannot
+    be verified from inside the guest, so it stays an
+    operator attestation, recorded distinctly with
+    `independent_isolation_proof: false`, never as sandbox
+    or independently verified isolation evidence.
     """
     system = system_name or platform.system()
     required = system != "Linux"
@@ -487,13 +584,18 @@ def isolation_attestation(
     synthetic_loopback_only = bool(
         getattr(args, "isolation_synthetic_loopback_only", False)
     )
-    if username is None:
-        try:
-            username = getpass.getuser()
-        except Exception:
-            username = None
-    windows_sandbox_account = (
-        username == "WDAGUtilityAccount" if system == "Windows" else None
+    if sandbox_signals is None:
+        sandbox_signals = (
+            windows_sandbox_signals()
+            if system == "Windows"
+            else {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+        )
+    signals = {
+        name: sandbox_signals.get(name) is True
+        for name in WINDOWS_SANDBOX_SIGNALS
+    }
+    sandbox_verified = bool(
+        system == "Windows" and all(signals.values())
     )
     complete = bool(
         kind in ("windows-sandbox", "disposable-vm")
@@ -502,16 +604,32 @@ def isolation_attestation(
         and no_credentials
         and synthetic_loopback_only
     )
-    probe_ok = kind != "windows-sandbox" or (
-        system == "Windows" and windows_sandbox_account is True
-    )
-    attested = bool(required and complete and probe_ok)
+    if kind == "windows-sandbox":
+        attested = bool(required and complete and sandbox_verified)
+        verification_level = (
+            "os_signals_verified" if attested else "unverified"
+        )
+        independent = attested
+    elif kind == "disposable-vm":
+        attested = bool(required and complete)
+        verification_level = (
+            "operator_attested" if attested else "unverified"
+        )
+        independent = False
+    else:
+        attested = False
+        verification_level = "unverified"
+        independent = False
     if not required:
         status = "not_required_linux_os_sandbox"
+        verification_level = "linux_os_sandbox"
+        independent = True
+    elif attested and kind == "windows-sandbox":
+        status = "attested_os_signals_verified"
     elif attested:
-        status = "attested"
-    elif complete and not probe_ok:
-        status = "invalid_windows_sandbox_probe"
+        status = "attested_operator"
+    elif complete and kind == "windows-sandbox":
+        status = "unverified_windows_sandbox_environment"
     elif kind or boundary or no_user_files or no_credentials:
         status = "incomplete"
     else:
@@ -525,10 +643,11 @@ def isolation_attestation(
         "no_user_files": no_user_files,
         "no_credentials": no_credentials,
         "synthetic_loopback_only": synthetic_loopback_only,
-        "windows_sandbox_account_probe": windows_sandbox_account,
+        "windows_sandbox_signals": signals,
+        "verification_level": verification_level,
+        "independent_isolation_proof": independent,
         "sandbox_evidence_claimed": False,
     }
-
 
 def isolation_gate(environment: dict[str, object]) -> str:
     """Final-verdict isolation gate from the probed environment."""
@@ -1776,7 +1895,8 @@ def self_test() -> int:
     assert final_verdict("fail", "unverified_no_expected_sha") == "fail"
     # ADR-0123 isolation gate: non-Linux real/virtual pass
     # claims need attested disposable isolation + test-only
-    # artifact; Windows Sandbox needs its account probe.
+    # artifact; Windows Sandbox needs every OS signal, an
+    # account name alone never attests (Dot R2 P2).
     iso_args = argparse.Namespace(
         isolation_kind="windows-sandbox",
         isolation_boundary="disposable sandbox; read-only proof bundle; dedicated evidence outbox only",
@@ -1784,24 +1904,43 @@ def self_test() -> int:
         isolation_no_credentials=True,
         isolation_synthetic_loopback_only=True,
     )
+    full_signals = {name: True for name in WINDOWS_SANDBOX_SIGNALS}
     iso = isolation_attestation(
-        iso_args, system_name="Windows", username="WDAGUtilityAccount"
+        iso_args, system_name="Windows", sandbox_signals=full_signals
     )
-    assert iso["attested"] is True and iso["status"] == "attested", iso
+    assert iso["attested"] is True, iso
+    assert iso["status"] == "attested_os_signals_verified", iso
+    assert iso["independent_isolation_proof"] is True, iso
+    # Account-name-only host spoof: every other signal absent.
+    name_only = {name: False for name in WINDOWS_SANDBOX_SIGNALS}
+    name_only["token_username_wdag"] = True
     host_iso = isolation_attestation(
-        iso_args, system_name="Windows", username="operator"
+        iso_args, system_name="Windows", sandbox_signals=name_only
     )
     assert host_iso["attested"] is False, host_iso
-    assert host_iso["status"] == "invalid_windows_sandbox_probe"
+    assert (
+        host_iso["status"]
+        == "unverified_windows_sandbox_environment"
+    ), host_iso
+    # Each single missing signal fails closed.
+    for missing in WINDOWS_SANDBOX_SIGNALS:
+        partial = {**full_signals, missing: False}
+        partial_iso = isolation_attestation(
+            iso_args, system_name="Windows", sandbox_signals=partial
+        )
+        assert partial_iso["attested"] is False, (missing, partial_iso)
     vm_args = argparse.Namespace(
         **{**vars(iso_args), "isolation_kind": "disposable-vm"}
     )
     vm_iso = isolation_attestation(
-        vm_args, system_name="Windows", username="operator"
+        vm_args, system_name="Windows", sandbox_signals=name_only
     )
     assert vm_iso["attested"] is True, vm_iso
+    assert vm_iso["status"] == "attested_operator", vm_iso
+    assert vm_iso["verification_level"] == "operator_attested", vm_iso
+    assert vm_iso["independent_isolation_proof"] is False, vm_iso
     linux_iso = isolation_attestation(
-        argparse.Namespace(), system_name="Linux", username="operator"
+        argparse.Namespace(), system_name="Linux"
     )
     assert linux_iso["required"] is False, linux_iso
     test_env = {
