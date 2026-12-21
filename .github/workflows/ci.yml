@@ -100,7 +100,7 @@ jobs:
       - name: Lumen spike tests (backend-lumen feature)
         run: >-
           cargo test --locked -p js_runtime
-          --features backend-lumen lumen -- --nocapture
+          --features backend-lumen -- --nocapture lumen cycle interrupt
 
       # ADR-0123: the isolated test-only feature must compile
       # and pass its decision/env tests, while the default
