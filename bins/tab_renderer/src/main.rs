@@ -4006,9 +4006,10 @@ impl RendererState {
 /// Synchronous entry: the OS sandbox (ADR-0096) must be applied
 /// before the Tokio runtime spawns worker threads, because Landlock
 /// restricts the calling thread and is inherited only by threads
-/// created afterwards. Fail-closed: no sandbox, no launch --
-/// except the ADR-0122 headed-proof-only exception on non-Linux
-/// with a loopback fixture, recorded in the startup log.
+/// created afterwards. Fail-closed in every shipped mode: no
+/// sandbox, no launch. Only the non-shipped ADR-0123 test-only
+/// build may launch on non-Linux for a loopback fixture inside
+/// a disposable isolated environment, recorded in the log.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ipc_addr = env::var("AI_BROWSER_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:41990".into());
     let tab_id = TabId(
@@ -4035,11 +4036,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         connect_ports = ?report.connect_ports,
         "tab_renderer starting"
     );
-    if report.mode == sandbox::MODE_HEADED_PROOF_EXCEPTION {
-        // ADR-0122: never let this run be mistaken for
-        // sandboxed confinement evidence.
+    if report.mode == sandbox::MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX {
+        // ADR-0123: never let this test-only run be mistaken
+        // for sandboxed confinement evidence.
         tracing::warn!(
-            "headed-proof sandbox exception: renderer launched WITHOUT OS sandbox (non-Linux loopback fixture only)"
+            "isolated test-only proof: renderer launched WITHOUT OS sandbox (disposable isolated environment, loopback fixture only)"
         );
     }
 

@@ -7,17 +7,18 @@ move to a release section when merged via PR.
 
 ### Added
 
-- Headed-proof-only sandbox exception (ADR-0122, Refs
-  #135/#143/#136): only explicit `--headed-proof` mode may
-  declare it, only for the exact loopback fixture origin,
-  and only on non-Linux where no OS sandbox exists; Linux
-  still applies the real sandbox and normal browsing stays
-  fail-closed. The mode
-  (`headed_proof_exception_no_os_sandbox`) and reason are
-  recorded in `shell.jsonl` and per run in the evidence
-  manifest; a non-Linux run claiming `os_sandbox` fails
-  validation. Display/input proof only, not sandbox/S1
-  evidence; G-REAL HOLD.
+- Isolated disposable headed proof (ADR-0123, superseding
+  ADR-0122 before merge; Refs #135/#143/#136): the shipped
+  renderer is fail-closed on non-Linux in every mode,
+  including `--headed-proof`. Non-Linux proof uses a
+  separate test-only build
+  (`isolated-headed-proof-test-only` feature, never
+  shipped) inside Windows Sandbox or a disposable VM,
+  with harness isolation attestation (kind, boundary,
+  no user files/credentials, synthetic loopback only;
+  Windows Sandbox account probe) recorded in the manifest.
+  Display/input proof only, not sandbox/S1 evidence;
+  G-REAL HOLD.
 
 ### Fixed
 

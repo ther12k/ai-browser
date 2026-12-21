@@ -91,6 +91,15 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # ADR-0123: the isolated test-only feature must compile
+      # and pass its decision/env tests, while the default
+      # workspace build above proves shipped fail-closed.
+      - name: Isolated headed-proof test-only feature tests
+        run: >-
+          cargo test --locked -p ai_bridge -p tab_renderer
+          --features ai_bridge/isolated-headed-proof-test-only,tab_renderer/isolated-headed-proof-test-only
+          sandbox
+
       # IPC fuzz corpus + tamper gate (ADR-0097, #137): the
       # deterministic seeded mutation harness, the committed
       # regression corpus, and the tamper suite, named

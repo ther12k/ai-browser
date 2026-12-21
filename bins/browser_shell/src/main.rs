@@ -1267,12 +1267,13 @@ async fn run_ipc_bridge(
         }
     };
     let mut command = tokio::process::Command::new(&renderer_exe);
-    // ADR-0122: only explicit --headed-proof mode declares the
-    // sandbox exception (loopback fixture; renderer still
-    // applies the real sandbox on Linux and refuses a
-    // non-loopback origin). Normal headed browsing stays
-    // `required`, fail-closed.
-    ai_bridge::sandbox::configure_renderer_command_with_sandbox_mode(
+    // ADR-0123: explicit --headed-proof mode asks for the
+    // isolated test-only declaration, but a shipped build
+    // still emits `required` and remains fail-closed on
+    // non-Linux. Only the non-shipped test-only feature build
+    // may declare it, for the loopback fixture inside a
+    // disposable isolated environment.
+    ai_bridge::sandbox::configure_renderer_command_with_isolated_test_only_proof(
         &mut command,
         &addr.to_string(),
         1,
@@ -1539,19 +1540,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "url": args.url,
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
-                    // ADR-0122: evidence must state the sandbox
-                    // mode explicitly; the exception never
-                    // proves sandbox/S1 confinement.
+                    // ADR-0123: evidence must state build and
+                    // sandbox mode explicitly; isolated
+                    // test-only proof never proves sandbox/S1
+                    // confinement, and a shipped non-Linux
+                    // build remains fail-closed.
+                    "build_kind": if cfg!(feature = "isolated-headed-proof-test-only") {
+                        "isolated_headed_proof_test_only"
+                    } else {
+                        "shipped"
+                    },
                     "sandbox_mode": if cfg!(target_os = "linux") {
                         "os_sandbox"
+                    } else if cfg!(feature = "isolated-headed-proof-test-only") {
+                        "isolated_test_only_no_os_sandbox"
                     } else {
-                        "headed_proof_exception_no_os_sandbox"
+                        "shipped_fail_closed_no_os_sandbox"
                     },
-                    "sandbox_exception_reason": if cfg!(target_os = "linux") {
+                    "sandbox_isolation_reason": if cfg!(target_os = "linux") {
                         serde_json::Value::Null
+                    } else if cfg!(feature = "isolated-headed-proof-test-only") {
+                        serde_json::json!(
+                            "test-only build inside disposable isolated environment; renderer OS sandbox is Linux-only (ADR-0123)"
+                        )
                     } else {
                         serde_json::json!(
-                            "renderer OS sandbox is Linux-only; headed proof loopback fixture exception (ADR-0122)"
+                            "shipped renderer is fail-closed on non-Linux in every mode (ADR-0123)"
                         )
                     },
                 }),

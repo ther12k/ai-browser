@@ -20,23 +20,30 @@ display, twice, and the screenshots are visually reviewed.
 - A virtual display is preparation evidence only. The harness
   records `--display-kind` as an operator declaration and
   returns `virtual_pass_not_real_proof` for virtual runs.
-- Sandbox mode is recorded, never assumed (ADR-0122): on
-  Linux the renderer applies the real OS sandbox
-  (`sandbox_mode: os_sandbox`). On non-Linux (e.g. Windows)
-  headed proof uses the explicit headed-proof-only exception
-  for the loopback fixture and records
-  `sandbox_mode: headed_proof_exception_no_os_sandbox` plus
-  the exception reason in `shell.jsonl` (`proof_started`) and
-  per run in the manifest (`runs[].sandbox`). That exception
-  proves display/input behaviour only — it is not sandbox/S1
-  confinement evidence, does not close #136, and G-REAL stays
-  HOLD. Normal browsing remains fail-closed `required`.
+- Sandbox mode is recorded, never assumed (ADR-0123,
+  superseding ADR-0122): on Linux the renderer applies the
+  real OS sandbox (`sandbox_mode: os_sandbox`). The shipped
+  renderer is fail-closed on non-Linux in every mode,
+  including `--headed-proof`. Non-Linux proof uses a
+  separate test-only build
+  (`isolated-headed-proof-test-only` Cargo feature, never
+  shipped) inside a disposable isolated environment
+  (Windows Sandbox or a disposable VM) and records
+  `build_kind: isolated_headed_proof_test_only`,
+  `sandbox_mode: isolated_test_only_no_os_sandbox`, and
+  `environment.isolation` attestation in the manifest.
+  That proves display/input behaviour only — it is not
+  sandbox/S1 confinement evidence, does not close #136,
+  and G-REAL stays HOLD.
 
 ## Prerequisites
 
-- A real display for H1/H2. Close or hide private windows:
-  screenshots are full-screen.
-- Rust toolchain and Python 3.
+- A real display for H1/H2. On non-Linux, a disposable
+  isolated environment (below) with no host user files or
+  credentials accessible; screenshots are full-screen
+  inside that environment.
+- Rust toolchain and Python 3, or the test-only CI
+  artifact on Windows.
 - Linux screenshot tool, one of `grim`, `scrot`, ImageMagick
   `import`, or `gnome-screenshot`. Windows uses built-in
   PowerShell + System.Drawing.
@@ -47,13 +54,24 @@ display, twice, and the screenshots are visually reviewed.
 
 From the repository root:
 
+Linux (shipped build, real OS sandbox):
+
 ```sh
 cargo build --locked -p browser_shell -p tab_renderer
 ```
 
+Non-Linux test-only build (never ship this artifact):
+
+```sh
+cargo build --locked -p browser_shell -p tab_renderer \
+  --features browser_shell/isolated-headed-proof-test-only,tab_renderer/isolated-headed-proof-test-only
+```
+
 On a Windows proof PC without a Rust toolchain, use the
-`Windows headed proof exe` workflow artifact instead: download
-`windows-headed-proof-exe-<git-sha>` for the exact commit under
+`Windows isolated headed proof test-only exe` workflow
+artifact instead: download
+`windows-isolated-headed-proof-test-only-exe-<git-sha>`
+for the exact commit under
 proof, verify `browser_shell.exe` and `tab_renderer.exe`
 against `SHA256SUMS` and the `git_sha` in `manifest.json`,
 then place both exes plus `manifest.json` and `SHA256SUMS`
@@ -113,19 +131,82 @@ metadata is recorded as invalid evidence, never a crash. The CI build is not pro
 itself; H1/H2 still requires the interactive real-display run
 below.
 
+## Isolated environment on non-Linux (required)
+
+The harness refuses to launch a non-Linux proof without a
+complete isolation attestation, and refuses a real-display
+pass claim without it. Supported kinds:
+
+- **Windows Sandbox** (preferred on Windows Pro/Enterprise/
+  Education): the harness additionally requires the
+  `WDAGUtilityAccount` probe, so the host cannot claim
+  this kind. Use a `.wsb` configuration with networking
+  and clipboard redirection disabled, vGPU enabled, the
+  proof bundle mapped read-only, and only a dedicated
+  empty evidence-outbox folder mapped writable. Do not
+  map user/profile folders. Example shape (adjust the two
+  host folders; keep them dedicated and empty of user
+  data):
+
+  ```xml
+  <Configuration>
+    <VGpu>Enable</VGpu>
+    <Networking>Disable</Networking>
+    <ClipboardRedirection>Disable</ClipboardRedirection>
+    <MappedFolders>
+      <MappedFolder>
+        <HostFolder>C:\ai-browser-proof-bundle</HostFolder>
+        <SandboxFolder>C:\proof-bundle</SandboxFolder>
+        <ReadOnly>true</ReadOnly>
+      </MappedFolder>
+      <MappedFolder>
+        <HostFolder>C:\ai-browser-proof-outbox</HostFolder>
+        <SandboxFolder>C:\proof-outbox</SandboxFolder>
+        <ReadOnly>false</ReadOnly>
+      </MappedFolder>
+    </MappedFolders>
+  </Configuration>
+  ```
+
+  Copy the test-only exe pair, artifact `manifest.json`,
+  downloaded artifact zip, and this script into the bundle
+  before starting the sandbox; run the harness inside the
+  sandbox with `--out-dir C:\proof-outbox\evidence`, then
+  close the sandbox to dispose of it. If the Windows
+  Sandbox feature is off or the edition does not support
+  it, stop: enabling the feature / rebooting needs
+  explicit operator approval, never do it from the
+  harness.
+- **Disposable VM**: a fresh VM snapshot with no host
+  user files, credentials, or shared folders except a
+  read-only proof bundle and a dedicated evidence outbox;
+  revert/delete the snapshot after the run. This is an
+  operator attestation, recorded as such.
+
+GitHub-hosted Windows runners are build-only here: they
+have no real display for H1/H2 and are not an isolation
+kind for a real-display claim. A separate restricted
+user/AppContainer on the host is not accepted as
+disposable isolation for this proof.
+
 ## Run on a real display
 
-Linux or Windows:
+Linux:
 
 ```sh
 python3 scripts/headed_proof.py --display-kind real --runs 2
 ```
 
-Windows may use `py` instead of `python3`:
+Windows, inside Windows Sandbox (adjust the boundary
+text; keep it generic, no user paths or secrets):
 
 ```powershell
-py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha> --trusted-run-id <actions-run-id> --trusted-artifact-digest sha256:<artifact-digest> --trusted-artifact-archive <downloaded-artifact.zip>
+py scripts\headed_proof.py --display-kind real --runs 2 --expected-git-sha <merged-main-sha> --trusted-run-id <actions-run-id> --trusted-artifact-digest sha256:<artifact-digest> --trusted-artifact-archive <downloaded-artifact.zip> --isolation-kind windows-sandbox --isolation-boundary "disposable Windows Sandbox; networking and clipboard disabled; read-only proof bundle; dedicated evidence outbox only" --isolation-no-user-files --isolation-no-credentials --isolation-synthetic-loopback-only
 ```
+
+For a disposable VM use `--isolation-kind disposable-vm`
+with a boundary describing snapshot disposal and the
+bundle/outbox mapping.
 
 For each run, keep the headed window visible and follow the
 terminal checkpoints exactly:
@@ -188,6 +269,12 @@ PASS for H1/H2 requires all of:
   omitting it makes a functional real
   pass `incomplete_identity_unconfirmed`, never
   `pass_pending_visual_review`
+- on non-Linux: `environment.isolation.attested: true`,
+  test-only artifact (`build_kind:
+  isolated_headed_proof_test_only`, `shipped: false`),
+  and every run `sandbox_mode:
+  isolated_test_only_no_os_sandbox` with
+  `sandbox_evidence_claimed: false`
 - manifest `verdict: pass_pending_visual_review`
 - screenshots visually reviewed
 - no `gpu_failed` or `navigation_failed` shell event

@@ -1,10 +1,12 @@
-name: Windows headed proof exe
+name: Windows isolated headed proof test-only exe
 
-# Builds the Windows exe pair for the real-display headed proof
-# (#135/#143) so a proof PC without a Rust toolchain can run
-# scripts/headed_proof.py from a CI artifact instead of building
-# locally. This workflow is build-only: CI is not a real display
-# and a green run here is never H1/H2 proof (docs/headed-proof.md).
+# Builds the TEST-ONLY Windows exe pair for isolated real-display
+# headed proof (#135/#143, ADR-0123) so a proof PC without a Rust
+# toolchain can run scripts/headed_proof.py inside Windows Sandbox
+# or a disposable VM. This is never a shipped artifact: the
+# shipped renderer is fail-closed on non-Linux in every mode.
+# Build-only: CI is not a real display and a green run here is
+# never H1/H2 proof (docs/headed-proof.md).
 
 on:
   push:
@@ -31,7 +33,7 @@ env:
 
 jobs:
   build-windows-exe:
-    name: Build Windows headed proof exe pair
+    name: Build Windows isolated headed proof test-only exe pair
     runs-on: windows-latest
 
     steps:
@@ -43,13 +45,14 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      # Debug profile on purpose: it is the profile
-      # docs/headed-proof.md builds and the one
-      # scripts/headed_proof.py launches by default
-      # (target/debug/browser_shell.exe with tab_renderer.exe
-      # beside it). The proof is functional, not a perf gate.
-      - name: Build exe pair (locked, debug)
-        run: cargo build --locked -p browser_shell -p tab_renderer
+      # Debug profile on purpose: functional proof, not a
+      # perf gate. The isolated test-only feature is explicit
+      # and recorded in the artifact manifest; default/shipped
+      # builds never enable it.
+      - name: Build test-only exe pair (locked, debug)
+        run: >-
+          cargo build --locked -p browser_shell -p tab_renderer
+          --features browser_shell/isolated-headed-proof-test-only,tab_renderer/isolated-headed-proof-test-only
 
       - name: Stage artifact with hashes and manifest
         shell: pwsh
@@ -75,8 +78,13 @@ jobs:
             workflow_run_attempt = $env:GITHUB_RUN_ATTEMPT
             workflow = $env:GITHUB_WORKFLOW
             repository = $env:GITHUB_REPOSITORY
-            artifact_name = "windows-headed-proof-exe-$env:GITHUB_SHA"
+            artifact_name = "windows-isolated-headed-proof-test-only-exe-$env:GITHUB_SHA"
             target = "x86_64-pc-windows-msvc"
+            build_kind = "isolated_headed_proof_test_only"
+            shipped = $false
+            cargo_features = @("isolated-headed-proof-test-only")
+            isolation_required = "windows-sandbox-or-disposable-vm"
+            sandbox_evidence_claimed = $false
             rustc = (rustc --version)
             files = @($files)
           }
@@ -87,6 +95,6 @@ jobs:
       - name: Upload exe pair artifact
         uses: actions/upload-artifact@v4
         with:
-          name: windows-headed-proof-exe-${{ github.sha }}
+          name: windows-isolated-headed-proof-test-only-exe-${{ github.sha }}
           path: artifact/
           if-no-files-found: error
