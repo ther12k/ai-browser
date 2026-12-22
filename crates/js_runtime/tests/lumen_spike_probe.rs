@@ -154,7 +154,11 @@ fn interrupt_loop_outcome_measured() {
     // upstream-pin outcome); never Normal/EvalError either.
     let outcome = classify_probe("interrupt-loop");
     println!("INTERRUPT {outcome:?}");
-    assert_eq!(outcome, Outcome::Cancel, "interrupt-loop classified {outcome:?}");
+    assert_eq!(
+        outcome,
+        Outcome::Cancel,
+        "interrupt-loop classified {outcome:?}"
+    );
 }
 
 #[test]

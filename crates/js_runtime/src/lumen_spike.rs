@@ -252,10 +252,7 @@ mod tests {
     #[test]
     fn fuel_terminates_loop_uncatchable_and_engine_reusable() {
         let mut spike = LumenSpike::new("fuel");
-        assert_eq!(
-            spike.eval_string_bounded("1 + 2", 100_000).unwrap(),
-            "3"
-        );
+        assert_eq!(spike.eval_string_bounded("1 + 2", 100_000).unwrap(), "3");
         assert_eq!(
             spike
                 .eval_string_bounded(
@@ -265,10 +262,7 @@ mod tests {
                 .unwrap_err(),
             "terminated: fuel-exhausted"
         );
-        assert_eq!(
-            spike.eval_string_bounded("6 * 7", 100_000).unwrap(),
-            "42"
-        );
+        assert_eq!(spike.eval_string_bounded("6 * 7", 100_000).unwrap(), "42");
     }
 
     /// Fixture benchmark: fixed compute script, both backends,
