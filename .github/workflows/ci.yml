@@ -75,6 +75,10 @@ jobs:
         run: python3 scripts/headed_proof.py --self-test
       - name: Windows sandbox launcher self-test
         run: python3 scripts/windows_sandbox_launcher.py --self-test
+      # Demo harness exit precedence (#202): stub-cargo
+      # wrapper regression, display-free, no build.
+      - name: Reliability demo exit regression
+        run: bash scripts/test_reliability_demo_exit.sh
 
       - name: Clippy (gate, zero warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
