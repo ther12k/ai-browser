@@ -6,10 +6,10 @@
 //! Modes:
 //! - `cycle-rss`: build reference cycles, drop the engine, print
 //!   `RSS before=<kib> after=<kib>`.
-//! - `interrupt-loop`: evaluate `while (true) {}`. There is no
-//!   interrupt/fuel API in the pinned Lumen embed surface, so a
-//!   correct outcome today is that the parent must kill us; if a
-//!   future pin gains an interrupt, this prints `INTERRUPTED`.
+//! - `interrupt-loop`: evaluate `while (true) {}` under the
+//!   fork pin's bounded-execution fuel. Correct outcome is an
+//!   in-process fuel termination (`OUTCOME cancel`, exit 4),
+//!   never a supervisor kill.
 
 use std::io::Write;
 
@@ -63,11 +63,16 @@ fn main() {
             };
             // Distinct outcome line + exit code per class, so a
             // startup/eval error cannot masquerade as an engine
-            // termination: normal=0, eval-error=3. A future
-            // interrupt API would add cancel=4; supervisor-kill
-            // is the parent killing us with no OUTCOME line.
-            match spike.eval_string(src) {
+            // termination: normal=0, eval-error=3, cancel=4
+            // (fuel termination, host outcome not a JS throw);
+            // supervisor-kill is the parent killing us with no
+            // OUTCOME line.
+            match spike.eval_string_bounded(src, 100_000) {
                 Ok(out) => println!("OUTCOME normal {out}"),
+                Err(e) if e.starts_with("terminated:") => {
+                    println!("OUTCOME cancel {e}");
+                    std::process::exit(4);
+                }
                 Err(e) => {
                     println!("OUTCOME eval-error {e}");
                     std::process::exit(3);

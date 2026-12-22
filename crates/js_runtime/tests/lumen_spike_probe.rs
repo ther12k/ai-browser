@@ -149,16 +149,12 @@ fn classify_probe(mode: &str) -> Outcome {
 
 #[test]
 fn interrupt_loop_outcome_measured() {
-    // Today: no interrupt API at the pin, so the loop can only
-    // end by supervisor kill. A future pin with cancel would
-    // classify Cancel instead — either way, never Normal or
-    // EvalError for a running loop.
+    // Fork pin Phase A: fuel must stop the loop in-process.
+    // SupervisorKill is now a failure (parent-kill was the
+    // upstream-pin outcome); never Normal/EvalError either.
     let outcome = classify_probe("interrupt-loop");
     println!("INTERRUPT {outcome:?}");
-    assert!(
-        matches!(outcome, Outcome::SupervisorKill | Outcome::Cancel),
-        "interrupt-loop classified {outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::Cancel, "interrupt-loop classified {outcome:?}");
 }
 
 #[test]

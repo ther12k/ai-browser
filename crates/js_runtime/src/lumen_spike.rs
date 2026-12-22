@@ -7,12 +7,15 @@
 //! retention, interruptibility) before any adoption decision.
 //!
 //! Pin reconciliation: the evaluation read upstream HEAD
-//! `e77da3afbfa2` (2026-12-21); the latest release tag commit is
-//! `591987060dd3` (v0.1.8). This spike pins the evaluated HEAD
-//! exactly, per brief, not the older release.
+//! `e77da3afbfa2` (2026-12-21). This spike now pins our fork
+//! `zulcoding/lumen` at `702e8f78ddb2`, which adds bounded-
+//! execution fuel + host interrupt + collect-on-drop on that
+//! evaluated HEAD, so Phase A safety is measured in the
+//! A Browser context. Still spike only: Boa is the shipped
+//! default and nothing here is wired into the engine path.
 
 use lumen::embed::{Ctx, Value};
-use lumen::{Completion, Engine};
+use lumen::{Completion, Engine, Termination};
 
 /// Host state reached by native functions through `Ctx::op_state`
 /// (Lumen native fns are bare `fn` pointers and cannot capture).
@@ -64,6 +67,23 @@ impl LumenSpike {
         }
     }
 
+    /// Evaluate under a bounded-execution fuel budget (fork
+    /// Phase A patch). Exhaustion is a host outcome, never a JS
+    /// throw: `Err("terminated: fuel-exhausted")`, uncatchable
+    /// by page `try/catch/finally`. Ordinary completion and
+    /// thrown errors keep the `eval_string` contract. Re-arming
+    /// fuel clears the previous termination record, so the
+    /// engine stays usable for the next script.
+    pub fn eval_string_bounded(&mut self, src: &str, fuel: u64) -> Result<String, String> {
+        self.engine.set_fuel(Some(fuel));
+        let out = self.eval_string(src);
+        match self.engine.terminated() {
+            Some(Termination::FuelExhausted) => Err("terminated: fuel-exhausted".to_string()),
+            Some(Termination::Interrupted) => Err("terminated: interrupted".to_string()),
+            None => out,
+        }
+    }
+
     /// Run Lumen's refcount cycle collector now; returns the
     /// number of heap objects reclaimed. The collector exists at
     /// the pin (`Interp::gc_collect`, trial-deletion over the
@@ -102,10 +122,9 @@ pub fn rss_kib() -> Option<u64> {
 /// `(rss_before_kib, rss_after_drop_kib, built_count)`. The
 /// fixture completion is asserted: a failed eval must fail the
 /// probe, not silently produce a small RSS delta. Lumen has a
-/// cycle collector, but it only runs on allocation pressure
-/// (100k live objects) or explicit host request — never on
-/// engine drop — so dropping without collecting leaks the
-/// cycles; the retained delta quantifies that recycle hazard.
+/// cycle collector; the fork pin also collects on engine
+/// drop, so the retained delta measures allocator RSS
+/// retention after collect, not a live cycle leak.
 pub fn cycle_retention_probe(count: usize) -> (Option<u64>, Option<u64>, usize) {
     let before = rss_kib();
     let built = {
@@ -225,6 +244,31 @@ mod tests {
                 .to_std_string_escaped();
             assert_eq!(lumen_out, boa_out, "script: {src}");
         }
+    }
+
+    /// Phase A: fuel stops an infinite loop in-process (no
+    /// supervisor kill), JS cannot catch it, and the engine
+    /// remains usable after re-arming.
+    #[test]
+    fn fuel_terminates_loop_uncatchable_and_engine_reusable() {
+        let mut spike = LumenSpike::new("fuel");
+        assert_eq!(
+            spike.eval_string_bounded("1 + 2", 100_000).unwrap(),
+            "3"
+        );
+        assert_eq!(
+            spike
+                .eval_string_bounded(
+                    "try { while (true) {} } catch (e) { 'caught' } finally { 'fin' }",
+                    100_000
+                )
+                .unwrap_err(),
+            "terminated: fuel-exhausted"
+        );
+        assert_eq!(
+            spike.eval_string_bounded("6 * 7", 100_000).unwrap(),
+            "42"
+        );
     }
 
     /// Fixture benchmark: fixed compute script, both backends,

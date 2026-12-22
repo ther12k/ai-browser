@@ -2243,7 +2243,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "lumen"
 version = "0.1.8"
-source = "git+https://github.com/lucid-softworks/lumen?rev=e77da3afbfa25b17a82f64f9845715607fb3dfe5#e77da3afbfa25b17a82f64f9845715607fb3dfe5"
+source = "git+https://github.com/zulcoding/lumen?rev=702e8f78ddb224aef59e676f688160267c30b2c1#702e8f78ddb224aef59e676f688160267c30b2c1"
 
 [[package]]
 name = "lru-slab"

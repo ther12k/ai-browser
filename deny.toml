@@ -54,4 +54,4 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # SPIKE (branch spike/backend-lumen only): Lumen is not on
 # crates.io; the optional backend-lumen feature pins the exact
 # evaluated rev. Remove with the spike if not adopted.
-allow-git = ["https://github.com/lucid-softworks/lumen"]
+allow-git = ["https://github.com/zulcoding/lumen"]

@@ -9,7 +9,11 @@ Status: **spike only, not adopted.** Default build is unchanged
   (2026-12-21, "run sync generators on the bytecode VM").
 - Latest release commit: `591987060dd3987300376047ac1bfbc2d1373d4d`
   (v0.1.8), older than the evaluated HEAD.
-- This spike pins the evaluated HEAD exactly, per brief.
+- This spike now pins our fork `zulcoding/lumen` at
+  `702e8f78ddb224aef59e676f688160267c30b2c1`: bounded-execution
+  fuel + host interrupt + collect-on-drop on the evaluated
+  HEAD (fork PR #1, Dot R3 84 CI-cap-only; macOS runner proof
+  unavailable, scope update sent to Dot 2026-12-22).
   `default-features = false` (no Intl/Temporal) + `embed`.
 
 ## What is measured (CI, `--features backend-lumen`)
@@ -23,17 +27,17 @@ Status: **spike only, not adopted.** Default build is unchanged
 4. Cycle retention: child-process probe builds 512 reference
    cycles retaining ~64 KiB strings each, drops the engine,
    prints RSS before/after (`CYCLE retained_kib=...`). Lumen
-   has a trial-deletion cycle collector, but it runs only on
-   allocation pressure (100k live objects) or explicit host
-   request — never on engine drop — so retained growth after
-   drop is the recycle hazard. The collect-on-recycle
+   has a trial-deletion cycle collector; the fork pin also
+   collects on engine drop, so retained growth after drop is
+   allocator RSS retention. The collect-on-recycle
    prototype (`cycle-collect-rss`, reclaimed count + RSS) is
    the proposed host strategy; see
    `docs/lumen-improve-plan.md`.
 5. Interruptibility: child-process probe evaluates
-   `while (true) {}`; the pinned embed surface exposes no
-   interrupt/fuel API, so the expected outcome is parent kill
-   (`INTERRUPT not interruptible within 3s...`).
+   `while (true) {}` under fork fuel (100k units). Expected:
+   in-process uncatchable termination, `OUTCOME cancel`
+   exit 4, classified `Cancel` — supervisor kill is now a
+   failure. Unit test also pins engine reuse after re-arm.
 
 ## Follow-up jobs folded in (not done here)
 
