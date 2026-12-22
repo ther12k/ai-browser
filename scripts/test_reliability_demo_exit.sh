@@ -25,6 +25,12 @@ check() {
   # check <name> <oracle_rc> <agents_rc> <want_exit> <want_verdict>
   local name="$1" oracle_rc="$2" agents_rc="$3"
   local want_exit="$4" want_verdict="$5"
+  # No stale report may satisfy this case's verdict assert.
+  rm -f "$TMP/target/demo-report.json" || {
+    echo "FAIL $name: cannot remove stale report" >&2
+    failures=$((failures + 1))
+    return
+  }
   ORACLE_STUB_RC="$oracle_rc" AGENTS_STUB_RC="$agents_rc" \
     PATH="$TMP/bin:$PATH" \
     bash "$TMP/scripts/reliability_demo.sh" 1 >/dev/null 2>&1
@@ -50,6 +56,9 @@ check pass-plus-fail 0 101 101 fail
 # Failure also wins when it is the oracle stage that fails.
 check fail-plus-skip 1 3 1 fail
 check fail-plus-pass 1 0 1 fail
+check pass-plus-skip 0 3 3 skipped
+check skip-plus-skip 3 3 3 skipped
+check fail-plus-fail 1 101 1 fail
 
 if [ "$failures" -ne 0 ]; then
   echo "reliability_demo exit regression: $failures failure(s)" >&2
