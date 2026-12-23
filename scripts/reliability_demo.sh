@@ -63,5 +63,17 @@ if [ "$REPORT_RC" -ne 0 ]; then
   exit 2
 fi
 echo "demo artifact: target/demo-report.json"
-if [ "$ORACLE_RC" -ne 0 ]; then exit "$ORACLE_RC"; fi
-exit "$AGENTS_RC"
+# Exit status follows the combined verdict (#202): failure
+# takes precedence over skip, so an oracle skip (3) can
+# never mask a failed two-agent stage. Exit 0 requires
+# both stages to pass; report-write errors stay exit 2.
+if [ "$ORACLE_RC" -ne 0 ] && [ "$ORACLE_RC" -ne 3 ]; then
+  exit "$ORACLE_RC"
+fi
+if [ "$AGENTS_RC" -ne 0 ] && [ "$AGENTS_RC" -ne 3 ]; then
+  exit "$AGENTS_RC"
+fi
+if [ "$ORACLE_RC" -eq 3 ] || [ "$AGENTS_RC" -eq 3 ]; then
+  exit 3
+fi
+exit 0

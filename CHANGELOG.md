@@ -34,6 +34,12 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Demo harness exit status now follows the combined
+  verdict: failure takes precedence over skip, so an
+  oracle skip (exit 3) can no longer mask a failed
+  two-agent stage; exit 0 requires both stages to pass
+  (Refs #202/#155). Stub-cargo wrapper regression in CI.
+
 - Headed proof archive rewind and manifest path probes now
   run inside the I/O catch (stored fail reason, never a
   traceback), and a manifest appearing in the stage dir
