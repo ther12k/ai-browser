@@ -11,8 +11,11 @@ handles a page. The default renderer dependency graph does not compile Lumen
 `js_runtime` separates VM evaluation (`VmBackend`, internal) from the page
 contract (`JsEngine`). Boa runs the same VM adapter for page scripts and fixture
 scripts. The fixture API accepts a typed startup selection and has no document,
-policy, IPC, network, filesystem or module loader. The only injected native
-function is `hostAdd(number, number)`. Both adapters check the same source-size
+policy, IPC, network, filesystem or module loader. The Boa fixture
+context is built explicitly with Boa's `IdleModuleLoader` (the page
+context keeps Boa's default loader), so fixture scripts cannot load
+filesystem modules. The only injected
+native function is `hostAdd(number, number)`. Both adapters check the same source-size
 cap, ignore completion values, and do not drain promise jobs. Each keeps one
 realm across calls. The same numeric fuel value is **not** a performance or
 resource equivalence: Boa caps each loop's iterations, recursion and VM stack;
