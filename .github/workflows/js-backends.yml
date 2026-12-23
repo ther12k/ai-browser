@@ -1,0 +1,40 @@
+name: JS backends (trusted fixtures)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  js-backend-contract:
+    name: JS backend contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify default renderer dependency graph excludes Lumen
+        run: |
+          cargo tree --locked -p tab_renderer -e normal,build --prefix none > renderer-tree.txt
+          if grep -E '^lumen v' renderer-tree.txt; then
+            echo 'Default renderer graph unexpectedly selects Lumen' >&2
+            exit 1
+          fi
+      - name: Check opt-in build (zero warnings)
+        run: cargo clippy --locked -p js_runtime --all-targets --features backend-lumen -- -D warnings
+      - name: Run identical Boa and Lumen fixture contracts and Boa browser regressions
+        run: cargo test --locked -p js_runtime --features backend-lumen

@@ -67,10 +67,11 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use boa_engine::property::Attribute;
-use boa_engine::{js_string, Context, JsNativeErrorKind, JsValue, Source};
+use boa_engine::{js_string, Context, JsValue, Source};
 use dom_css::{Document, DomNodeId};
 use ipc_proto::types::AgentNodeId;
 
+mod backend;
 mod bridge;
 mod dataset;
 mod document;
@@ -80,6 +81,9 @@ mod history;
 #[cfg(test)]
 mod tests;
 
+pub use backend::{FixtureRuntime, JsBackend, JsBackendError};
+
+use backend::{check_script_size, run_script, BoaVm};
 use bridge::{DocBindingGuard, HostBridge};
 use document::build_document_object;
 use element::build_element_object;
@@ -285,9 +289,11 @@ pub enum PendingPageRequest {
 /// The host-facing JavaScript engine surface.
 ///
 /// `tab_renderer` holds a `Box<dyn JsEngine>` so the concrete engine
-/// (currently Boa, via [`JsRuntime`]) can be swapped without touching
-/// host code. The trait deliberately exposes only document-in /
-/// report-out operations — no policy, taint, epoch, or ref-table
+/// (currently Boa, via [`JsRuntime`]) can eventually be swapped without
+/// touching host code. [`FixtureRuntime`] tests VM interchangeability
+/// without granting an experimental backend access to page documents.
+/// This trait exposes only document-in / report-out operations —
+/// no policy, taint, epoch, or ref-table
 /// handles cross it (see the module-level host-owned boundary docs).
 /// [`JsRuntime`] keeps its inherent methods with identical
 /// signatures; this impl delegates to them, so behavior is unchanged
@@ -411,17 +417,15 @@ impl JsEngine for JsRuntime {
 /// defined by a page's `<script>` blocks survive into later scripts and
 /// onclick handlers on the same document. Every eval applies a
 /// loop-iteration limit (the runtime's fuel budget) and a recursion
-/// limit of 64, so a hostile or broken script can abort with
-/// [`JsError::FuelExhausted`] but can never hang or stack-overflow the
-/// renderer, and can never reach the shell. [`JsRuntime::reset_for_navigation`]
-/// replaces the context on navigation, so no JS globals leak across
-/// navigations or origins.
+/// limit of 64. Boa reports a VM limit as [`JsError::FuelExhausted`];
+/// these limits are not a general deadline or heap cap. This runtime
+/// has no shell access. [`JsRuntime::reset_for_navigation`] replaces
+/// the context on navigation so JS globals do not persist across it.
 pub struct JsRuntime {
-    fuel_limit: u64,
     // Declared before `bridge`: struct fields drop in declaration order,
     // so the `Context` — whose host closures reference the bridge — is
     // always dropped before the bridge it points at.
-    context: Context,
+    vm: BoaVm,
     bridge: Rc<HostBridge>,
     microtasks: VecDeque<String>,
     microtask_bytes: usize,
@@ -455,8 +459,7 @@ impl JsRuntime {
         });
         let context = Self::build_context(fuel_limit, &bridge);
         Self {
-            fuel_limit,
-            context,
+            vm: BoaVm::new(context, fuel_limit),
             bridge,
             microtasks: VecDeque::new(),
             microtask_bytes: 0,
@@ -467,14 +470,7 @@ impl JsRuntime {
     /// applied and the `document` host object registered once. Called by
     /// `new` and by `reset_for_navigation`.
     fn build_context(fuel_limit: u64, bridge: &Rc<HostBridge>) -> Context {
-        let mut context = Context::default();
-        context
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(fuel_limit);
-        context.runtime_limits_mut().set_recursion_limit(64);
-        context
-            .runtime_limits_mut()
-            .set_stack_size_limit(MAX_JS_STACK_SIZE);
+        let mut context = BoaVm::bounded_context(fuel_limit);
         // Capture the intrinsic `Proxy` constructor before any
         // page script can overwrite the global (Task 48); the
         // `dataset` getter builds its proxy through this handle.
@@ -581,7 +577,7 @@ impl JsRuntime {
         *self.bridge.history_state.borrow_mut() = None;
         self.bridge.history_event_budget.set(None);
         self.bridge.listener_count.set(0);
-        self.context = Self::build_context(self.fuel_limit, &self.bridge);
+        self.vm.context = Self::build_context(self.vm.fuel_limit(), &self.bridge);
     }
 
     /// Queues a microtask, enforcing [`MAX_MICROTASK_QUEUE_LEN`]
@@ -611,8 +607,8 @@ impl JsRuntime {
         while let Some(task) = self.microtasks.pop_front() {
             self.microtask_bytes = self.microtask_bytes.saturating_sub(task.len());
             fuel_used += task.len() as u64 + 1;
-            if fuel_used > self.fuel_limit {
-                return Err(JsError::FuelExhausted(self.fuel_limit));
+            if fuel_used > self.vm.fuel_limit() {
+                return Err(JsError::FuelExhausted(self.vm.fuel_limit()));
             }
             executed += 1;
         }
@@ -625,13 +621,12 @@ impl JsRuntime {
     /// here and in later onclick handlers.
     ///
     /// Returns `Ok(dom_mutated)`: whether any `document` host call mutated
-    /// the DOM. A script that exceeds the loop-iteration or recursion limit
+    /// the DOM. A script that exceeds a Boa VM limit
     /// fails with [`JsError::FuelExhausted`]; any other script error is
     /// reported as [`JsError::ScriptError`]. The runtime stays usable
     /// after a fuel abort: the loop counter is per-frame, and the RAII
     /// guard below always clears the bound document pointer.
     pub fn eval_script(&mut self, doc: &mut Document, source: &str) -> Result<bool, JsError> {
-        Self::check_script_size(source)?;
         // Bind the active document for the duration of this synchronous
         // eval. The guard clears the pointer when it drops, even if the
         // script errors or panics, so the persistent Context never
@@ -640,45 +635,8 @@ impl JsRuntime {
         let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
 
-        match self.context.eval(Source::from_bytes(source)) {
-            Ok(_) => Ok(self.bridge.mutated.get()),
-            Err(err) => Err(Self::map_eval_error(
-                &mut self.context,
-                self.fuel_limit,
-                err,
-            )),
-        }
-    }
-
-    /// Rejects oversized script source before Boa parses or runs
-    /// any of it, so an over-cap script has zero side effects.
-    fn check_script_size(source: &str) -> Result<(), JsError> {
-        if source.len() > MAX_SCRIPT_BYTES {
-            return Err(JsError::ResourceLimitExceeded(format!(
-                "script of {} bytes exceeds {MAX_SCRIPT_BYTES}",
-                source.len()
-            )));
-        }
-        Ok(())
-    }
-
-    /// Classifies a Boa eval/call error exactly as `eval_script` does:
-    /// runtime-limit errors (loop/recursion fuel) become
-    /// [`JsError::FuelExhausted`]; anything else becomes
-    /// [`JsError::ScriptError`]. Shared by `eval_script` and
-    /// `eval_inline_handler` so the two paths can never drift apart.
-    fn map_eval_error(context: &mut Context, fuel_limit: u64, err: boa_engine::JsError) -> JsError {
-        let is_runtime_limit = err
-            .try_native(context)
-            .map(|native| native.kind == JsNativeErrorKind::RuntimeLimit)
-            .unwrap_or(false)
-            || format!("{err}").contains("Maximum loop iteration limit")
-            || format!("{err}").contains("Maximum recursion limit");
-        if is_runtime_limit {
-            JsError::FuelExhausted(fuel_limit)
-        } else {
-            JsError::ScriptError(format!("{err}"))
-        }
+        run_script(&mut self.vm, source)?;
+        Ok(self.bridge.mutated.get())
     }
 
     /// Evaluates an inline `onclick` / `onsubmit` attribute string with
@@ -702,35 +660,25 @@ impl JsRuntime {
         target: DomNodeId,
         code: &str,
     ) -> Result<bool, JsError> {
-        Self::check_script_size(code)?;
+        check_script_size(code)?;
         let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
         let target_handle =
-            build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
+            build_element_object(&mut self.vm.context, Rc::as_ptr(&self.bridge), target);
         let wrapped = format!("(function() {{ {code} }})");
-        let func_value = match self.context.eval(Source::from_bytes(wrapped.as_bytes())) {
-            Ok(value) => value,
-            Err(err) => {
-                return Err(Self::map_eval_error(
-                    &mut self.context,
-                    self.fuel_limit,
-                    err,
-                ));
-            }
-        };
+        let func_value = self
+            .vm
+            .context
+            .eval(Source::from_bytes(wrapped.as_bytes()))
+            .map_err(|err| self.vm.eval_error(err))?;
         let Some(func) = func_value.as_object() else {
             return Err(JsError::ScriptError(
                 "inline handler did not evaluate to a function".to_string(),
             ));
         };
-        match func.call(&JsValue::from(target_handle), &[], &mut self.context) {
-            Ok(_) => Ok(self.bridge.mutated.get()),
-            Err(err) => Err(Self::map_eval_error(
-                &mut self.context,
-                self.fuel_limit,
-                err,
-            )),
-        }
+        func.call(&JsValue::from(target_handle), &[], &mut self.vm.context)
+            .map_err(|err| self.vm.eval_error(err))?;
+        Ok(self.bridge.mutated.get())
     }
 
     /// Dispatches a synthetic DOM event originating from `PerformAction` or human input.

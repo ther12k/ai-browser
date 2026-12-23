@@ -242,11 +242,11 @@ impl JsRuntime {
             // e.currentTarget`; arrow functions lexically
             // ignore `this`, standard JS behavior. Task 24.
             let target_handle =
-                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), event_target);
+                build_element_object(&mut self.vm.context, Rc::as_ptr(&self.bridge), event_target);
             let current_target_handle =
-                build_element_object(&mut self.context, Rc::as_ptr(&self.bridge), target);
+                build_element_object(&mut self.vm.context, Rc::as_ptr(&self.bridge), target);
             let event = build_event_object_key(
-                &mut self.context,
+                &mut self.vm.context,
                 Rc::as_ptr(&self.bridge),
                 event_type,
                 target_handle,
@@ -257,7 +257,7 @@ impl JsRuntime {
                 .call(
                     &JsValue::from(current_target_handle),
                     &[JsValue::from(event)],
-                    &mut self.context,
+                    &mut self.vm.context,
                 )
                 .is_ok()
             {

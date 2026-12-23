@@ -11,3 +11,18 @@ ipc_proto.workspace = true
 thiserror.workspace = true
 boa_engine.workspace = true
 url.workspace = true
+
+[features]
+# Trusted fixtures only; page JavaScript remains on Boa.
+backend-lumen = ["dep:lumen"]
+
+[dependencies.lumen]
+git = "https://github.com/zulcoding/lumen"
+rev = "702e8f78ddb224aef59e676f688160267c30b2c1"
+default-features = false
+features = ["embed"]
+optional = true
+
+[[test]]
+name = "backend_contract"
+harness = false
