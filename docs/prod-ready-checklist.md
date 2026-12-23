@@ -10,7 +10,7 @@ Weakest first. Each percentage is a rough **estimate** of readiness for that are
 
 The [epic #156 evidence manifest](epic-156-evidence-manifest.md) records synthetic work, not real-account clearance. [ADR-0095](adr/0095-trust-boundaries-process-custody.md#g-real) defines the gate.
 
-- [ ] All mandatory proofs ([#136](https://github.com/ther12k/ai-browser/issues/136), [#137](https://github.com/ther12k/ai-browser/issues/137), [#138](https://github.com/ther12k/ai-browser/issues/138), [#146](https://github.com/ther12k/ai-browser/issues/146), [#147](https://github.com/ther12k/ai-browser/issues/147), and the [#153](https://github.com/ther12k/ai-browser/issues/153) integrated corpus) pass on the **same candidate revision and supported configuration**. Record Rizky's explicit authorization for that revision, configuration, and capability set. Reassess affected proofs and renew authorization after relevant boundary changes. Neither headed proof nor the two-agent demo substitutes for this gate.
+- [ ] All mandatory proofs ([#136](https://github.com/ther12k/ai-browser/issues/136), [#137](https://github.com/ther12k/ai-browser/issues/137), [#138](https://github.com/ther12k/ai-browser/issues/138), [#146](https://github.com/ther12k/ai-browser/issues/146), [#147](https://github.com/ther12k/ai-browser/issues/147), and the [#153](https://github.com/ther12k/ai-browser/issues/153) integrated corpus) pass on the **same candidate revision and supported configuration**. Record Rizky's explicit authorization for that revision, configuration, and capability set. After relevant boundary changes, rerun affected proofs, require them to pass, and renew authorization before restoring access. Neither headed proof nor the two-agent demo substitutes for this gate.
 
 ### 2. Release packaging — 20% estimate · HOLD
 
@@ -48,13 +48,13 @@ The [epic #156 evidence manifest](epic-156-evidence-manifest.md) records synthet
 
 [#151](https://github.com/ther12k/ai-browser/issues/151) has a [synthetic headless two-agent E2E](two-agents-e2e.md) and [Tier 3 manual renderer respawn evidence](https://github.com/ther12k/ai-browser/pull/199). The [evidence manifest](epic-156-evidence-manifest.md) lists live shell integration, headed screenshots, automatic owner recovery, and session restoration as unproven.
 
-- [ ] Demonstrate two synthetic accounts and agents in one live headed shell with isolated tabs, independent server assertions and reviewed screenshots for both dashboards. Verify live shell/renderer wiring and the remaining recovery and session-restoration criteria; manual respawn is not automatic recovery.
+- [ ] Demonstrate two synthetic accounts and agents in one live headed shell with isolated tabs, independent server assertions and reviewed screenshots for both dashboards. Require all [12 #151 acceptance criteria](two-agents-e2e.md#the-12-astra-criteria) to pass and record 20 consecutive end-to-end passes on the same candidate. Verify live shell/renderer wiring, recovery, and session restoration; manual respawn is not automatic recovery.
 
 ### 8. Reliability demo — 75% estimate · headed composition pending
 
 [#155](https://github.com/ther12k/ai-browser/issues/155) has a [repeat oracle](adr/0119-reliability-harness.md) and a [one-command headless demo](adr/0120-demo-harness-composition.md). The [wrapper](../scripts/reliability_demo.sh) still reports headed proof blocked on #135/#143. PR #212 fixes the exit verdict bug; it does not add headed coverage.
 
-- [ ] Compose the headed stage with the fixture, two-agent checks and artifact reporting on the declared candidate. Record consecutive results with no hidden retries, preserve classified failures and fresh artifacts, and do not report a pass if a required stage is skipped.
+- [ ] Compose the headed stage with the fixture, two-agent checks and artifact reporting on the declared candidate. Record consecutive results with no hidden retries, preserve classified failures and fresh, sanitized artifacts, and do not report a pass if a required stage is skipped.
 
 ### 9. Docs and evidence index — 80% estimate · partial
 
