@@ -4612,6 +4612,11 @@ async fn run(
 mod tests {
     use super::*;
     use ipc_proto::framing::read_frame;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::{oneshot, Notify};
+    use tokio::task::JoinHandle;
 
     #[test]
     fn nav_history_push_back_forward_truncates_forward_branch() {
@@ -4696,23 +4701,202 @@ mod tests {
     /// the stream on navigation, which these tests never
     /// trigger. No network, no fixed sleeps.
     async fn state_with_html(name: &str, html: &str) -> (RendererState, TcpStream, PathBuf) {
+        let (stream, shm_dir) = renderer_test_io(name).await;
+        let mut state = RendererState::new(TabId(1), shm_dir.clone());
+        state.doc = Document::parse_simple_html("https://example.test/", html);
+        state.relayout_and_commit();
+        (state, stream, shm_dir)
+    }
+
+    async fn renderer_test_io(name: &str) -> (TcpStream, PathBuf) {
         let shm_dir = std::env::temp_dir().join(format!(
             "ai_browser_actionability_{name}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&shm_dir);
         std::fs::create_dir_all(&shm_dir).expect("create shm dir");
-        let mut state = RendererState::new(TabId(1), shm_dir.clone());
-        state.doc = Document::parse_simple_html("https://example.test/", html);
-        state.relayout_and_commit();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
         let addr = listener.local_addr().expect("listener addr");
         let client = TcpStream::connect(addr).await.expect("connect loopback");
         let (stream, _) = listener.accept().await.expect("accept loopback");
         drop(client);
-        (state, stream, shm_dir)
+        (stream, shm_dir)
+    }
+
+    async fn navigation_http_fixture(
+        mut slow_gate: Option<(oneshot::Sender<()>, Arc<Notify>)>,
+    ) -> (String, oneshot::Sender<()>, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTP fixture");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture addr"));
+        let (shutdown, stopped) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            let serve = async {
+                let mut saw_a = false;
+                loop {
+                    let (socket, _) = listener.accept().await.expect("accept HTTP request");
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    loop {
+                        let bytes = socket.read_line(&mut request).await.expect("read request");
+                        assert_ne!(bytes, 0, "EOF before end of request headers");
+                        if request.ends_with("\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1))
+                        .expect("request path");
+                    paths.push(path.to_owned());
+                    let title = match path {
+                        "/a" if !saw_a => {
+                            saw_a = true;
+                            "A1"
+                        }
+                        "/a" => "A2",
+                        "/b" => "B",
+                        "/slow" => {
+                            let (received, release) = slow_gate.take().expect("one gated request");
+                            let _ = received.send(());
+                            release.notified().await;
+                            "Slow"
+                        }
+                        _ => panic!("unexpected fixture path: {path}"),
+                    };
+                    let body = format!(
+                        "<html><head><title>{title}</title></head><body>{title}</body></html>"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    // The cancelled client may already have closed its socket.
+                    let _ = socket.get_mut().write_all(response.as_bytes()).await;
+                }
+            };
+            // Dropping the sender also stops the server, even at the slow gate.
+            tokio::select! {
+                _ = stopped => {}
+                _ = serve => {}
+            }
+            paths
+        });
+        (origin, shutdown, server)
+    }
+
+    #[tokio::test]
+    async fn renderer_navigation_a_b_a_commits_in_order() {
+        let (origin, shutdown, server) = navigation_http_fixture(None).await;
+        let (mut stream, shm_dir) = renderer_test_io("navigation_a_b_a").await;
+        let mut state = RendererState::new_restricted(TabId(1), shm_dir.clone(), &origin)
+            .expect("restricted renderer");
+        let a = format!("{origin}/a");
+        let b = format!("{origin}/b");
+        let mut navigation_id = state.navigation_id;
+        let mut epoch = state.epoch;
+
+        // Returning to /a still installs a fresh generation (ADR-0075).
+        for (url, title) in [(&a, "A1"), (&b, "B"), (&a, "A2")] {
+            let committed = state
+                .navigate_to(&mut stream, url, None, None, HistoryMode::Push)
+                .await
+                .expect("navigation commits");
+            assert_eq!(&state.doc.url, url);
+            assert_eq!(state.doc.title, title);
+            assert_eq!(state.navigation_id.0, navigation_id.0 + 1);
+            assert_eq!(committed.0, epoch.0 + 1);
+            assert_eq!(state.epoch, committed);
+            navigation_id = state.navigation_id;
+            epoch = state.epoch;
+        }
+
+        // Both /a visits are separate session-history entries (ADR-0082).
+        let entries: Vec<_> = state
+            .nav_history
+            .entries
+            .iter()
+            .map(|entry| entry.url.as_str())
+            .collect();
+        assert_eq!(entries, ["about:blank", a.as_str(), b.as_str(), a.as_str()]);
+        assert_eq!(state.nav_history.cursor(), 3);
+
+        let _ = shutdown.send(());
+        assert_eq!(server.await.expect("HTTP fixture task"), ["/a", "/b", "/a"]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
+    async fn renderer_cancelled_navigation_does_not_commit_late_response() {
+        let (received, request_in_flight) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        let (origin, shutdown, server) =
+            navigation_http_fixture(Some((received, Arc::clone(&release)))).await;
+        let (mut stream, shm_dir) = renderer_test_io("cancelled_navigation").await;
+        let mut state = RendererState::new_restricted(TabId(1), shm_dir.clone(), &origin)
+            .expect("restricted renderer");
+        let slow = format!("{origin}/slow");
+        let b = format!("{origin}/b");
+        let navigation_id = state.navigation_id;
+        let epoch = state.epoch;
+
+        {
+            let mut pending = std::pin::pin!(state.navigate_to(
+                &mut stream,
+                &slow,
+                None,
+                None,
+                HistoryMode::Push,
+            ));
+            // Poll navigation first: it must be pending when the fixture
+            // confirms receipt, with no response possible before release.
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("gated navigation completed: {result:?}"),
+                received = request_in_flight => received.expect("fixture received /slow"),
+            }
+        }
+        // The future and its mutable borrows are gone. The fixture
+        // attempts the late write before serving /b.
+        release.notify_one();
+        assert_eq!(state.doc.url, "about:blank");
+        assert_eq!(state.nav_history.len(), 1);
+        assert_eq!(state.nav_history.cursor(), 0);
+        assert_eq!(state.navigation_id, navigation_id);
+        assert_eq!(state.epoch, epoch);
+
+        let committed = state
+            .navigate_to(&mut stream, &b, None, None, HistoryMode::Push)
+            .await
+            .expect("navigation after cancellation commits");
+        assert_eq!(state.doc.url, b);
+        assert_eq!(state.doc.title, "B");
+        assert_eq!(state.navigation_id.0, navigation_id.0 + 1);
+        assert_eq!(committed.0, epoch.0 + 1);
+        assert_eq!(state.epoch, committed);
+        let entries: Vec<_> = state
+            .nav_history
+            .entries
+            .iter()
+            .map(|entry| entry.url.as_str())
+            .collect();
+        assert_eq!(entries, ["about:blank", b.as_str()]);
+        assert_eq!(state.nav_history.cursor(), 1);
+        // The network client's RAII guard drops with the cancelled fetch
+        // future and with B's completed fetch, not on async socket cleanup.
+        assert_eq!(state.net.in_flight_count(), 0);
+
+        let _ = shutdown.send(());
+        assert_eq!(server.await.expect("HTTP fixture task"), ["/slow", "/b"]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
     }
 
     fn agent_id_named(state: &RendererState, name: &str) -> AgentNodeId {

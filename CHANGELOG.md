@@ -5,6 +5,15 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- Deterministic async navigation ordering tests (Blood slice A):
+  fake loopback HTTP fixture proves A1 -> B -> A2 commits in
+  request order with a fresh navigation generation per commit
+  (same URL is not identity), and a cancelled in-flight
+  navigation commits nothing when its late response arrives.
+  Test-only; no production behavior change.
+
 ### Changed
 
 - Production readiness checklist refreshed to the #215 baseline
