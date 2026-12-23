@@ -12,7 +12,6 @@ move to a release section when merged via PR.
   behind the shared VM boundary with Boa still the only page
   backend; G-REAL/H1/H2/S1/release HOLDs unchanged. Docs only.
 
-
 ### Added
 
 - `js_runtime` now has a shared VM boundary and an opt-in Lumen backend
