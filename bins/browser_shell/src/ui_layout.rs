@@ -146,6 +146,16 @@ fn draw_handoff_bar(
         .rounding(Rounding::same(8.0))
         .inner_margin(10.0)
         .show(ui, |ui| {
+            if let PanelPhase::StartupFailed { reason } = &state.phase {
+                ui.label(
+                    RichText::new("Renderer failed to start")
+                        .strong()
+                        .color(Color32::from_rgb(240, 85, 85)),
+                );
+                ui.label(RichText::new(reason).small());
+                ui.label(RichText::new("Fix the startup issue, then restart A Browser.").small());
+                return;
+            }
             if matches!(state.phase, PanelPhase::Idle) {
                 ui.label(
                     RichText::new(format!("Tab {} • Browser Subagent • Idle", state.tab_id.0))

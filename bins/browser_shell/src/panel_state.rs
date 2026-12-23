@@ -9,6 +9,9 @@ use tokio::sync::watch;
 
 pub enum PanelPhase {
     Idle,
+    StartupFailed {
+        reason: String,
+    },
     Running {
         task_id: String,
         goal: String,
@@ -122,6 +125,10 @@ impl TabSidePanelState {
             self.phase,
             PanelPhase::Running { .. } | PanelPhase::WaitingForApproval { .. }
         )
+    }
+
+    pub fn on_startup_failed(&mut self, reason: String) {
+        self.phase = PanelPhase::StartupFailed { reason };
     }
 
     pub fn on_dom_epoch_advanced(&mut self, new_epoch: DomEpoch) {
@@ -303,6 +310,9 @@ impl TabSidePanelState {
                 self.cards.clear();
             }
             PanelUiAction::StartTask { .. } => {
+                if matches!(self.phase, PanelPhase::StartupFailed { .. }) {
+                    return;
+                }
                 // The goal/URL travel with the action to BrowserShellApp,
                 // which hands them to the background Tokio bridge. The panel
                 // itself only clears the inputs; the phase moves to Running
@@ -490,6 +500,27 @@ mod tests {
         assert_eq!(panel.human_input_context(), HumanInputContext::Gui);
         assert!(panel.allows_human_viewport_input());
         assert!(!panel.shows_agent_control_ring());
+    }
+
+    #[test]
+    fn startup_failure_blocks_viewport_input_and_preserves_task_draft() {
+        let mut panel = TabSidePanelState::new(TabId(1));
+        panel.goal_input = "Read the fixture".into();
+        panel.url_input = "http://127.0.0.1:41000/".into();
+        panel.on_startup_failed("Could not start tab_renderer".into());
+        assert!(!panel.allows_human_viewport_input());
+        assert!(!panel.shows_agent_control_ring());
+
+        panel.handle_ui_action(PanelUiAction::StartTask {
+            goal: panel.goal_input.clone(),
+            start_url: Some(panel.url_input.clone()),
+        });
+        assert!(matches!(
+            &panel.phase,
+            PanelPhase::StartupFailed { reason } if reason == "Could not start tab_renderer"
+        ));
+        assert_eq!(panel.goal_input, "Read the fixture");
+        assert_eq!(panel.url_input, "http://127.0.0.1:41000/");
     }
 
     #[test]

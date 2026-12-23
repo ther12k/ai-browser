@@ -34,7 +34,7 @@ use headed_proof::{HeadedProofArgs, HeadedProofLogger};
 use ipc_proto::messages::{MouseButton, RendererToShell, ShellToRenderer};
 use ipc_proto::types::{AgentNodeId, DomEpoch, Rect, ShmFrameDescriptor, TabId, TaintedText};
 use owner_net::OwnerFetchClient;
-use panel_state::{PanelUiAction, TabSidePanelState};
+use panel_state::{PanelPhase, PanelUiAction, TabSidePanelState};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
@@ -56,6 +56,7 @@ const WHEEL_LINE_PX: f32 = 40.0;
 
 /// Async events pushed from Tokio IPC/subagent tasks into the non-blocking `winit` loop.
 pub enum ShellWakeEvent {
+    RendererStartupFailed(String),
     SubagentProgress(SubagentProgressEvent),
     /// Final artifact of a background `BrowserSubagent` run, delivered
     /// after its `Completed` progress event.
@@ -489,6 +490,13 @@ impl BrowserShellApp {
                 // its own: it needs the background Tokio bridge (live
                 // GatedTabClient + ModelRouter). Hand it over there.
                 if let PanelUiAction::StartTask { goal, start_url } = &action {
+                    // Do not clear a draft or enqueue work before IPC is ready,
+                    // including while a startup failure event is in flight.
+                    if self.tab_client.get().is_none()
+                        || matches!(self.panel_state.phase, PanelPhase::StartupFailed { .. })
+                    {
+                        continue;
+                    }
                     let goal = goal.clone();
                     let start_url = start_url.clone();
                     self.panel_state.handle_ui_action(action);
@@ -811,6 +819,9 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellWakeEvent) {
         match event {
+            ShellWakeEvent::RendererStartupFailed(reason) => {
+                self.panel_state.on_startup_failed(reason);
+            }
             ShellWakeEvent::SubagentProgress(ev) => self.panel_state.on_progress_event(ev),
             ShellWakeEvent::SubagentCompleted(artifact) => {
                 self.panel_state.on_subagent_completed(artifact)
@@ -1213,10 +1224,16 @@ async fn run_ipc_bridge(
     shm_dir: PathBuf,
     proof: Option<(HeadedProofArgs, HeadedProofLogger)>,
 ) {
+    let report_startup_failure = |reason: String| {
+        if !exiting.load(Ordering::SeqCst) {
+            let _ = proxy.send_event(ShellWakeEvent::RendererStartupFailed(reason));
+        }
+    };
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
         Err(err) => {
             tracing::error!("failed to bind IPC listener: {err}");
+            report_startup_failure("Could not bind the local renderer IPC listener.".into());
             let _ = done_tx.send(());
             return;
         }
@@ -1225,6 +1242,7 @@ async fn run_ipc_bridge(
         Ok(a) => a,
         Err(err) => {
             tracing::error!("IPC listener has no local addr: {err}");
+            report_startup_failure("Could not get the local renderer IPC address.".into());
             let _ = done_tx.send(());
             return;
         }
@@ -1244,11 +1262,15 @@ async fn run_ipc_bridge(
         Some(p) if p.exists() => p,
         Some(p) => {
             tracing::error!("tab_renderer binary not found at {}", p.display());
+            report_startup_failure(
+                "The tab_renderer executable is missing from the installation.".into(),
+            );
             let _ = done_tx.send(());
             return;
         }
         None => {
             tracing::error!("cannot locate tab_renderer next to current exe");
+            report_startup_failure("Could not locate the tab_renderer executable.".into());
             let _ = done_tx.send(());
             return;
         }
@@ -1267,6 +1289,9 @@ async fn run_ipc_bridge(
             _ => {
                 tracing::error!(
                     "AI_BROWSER_ALLOWED_ORIGIN must declare the operator origin; refusing renderer launch"
+                );
+                report_startup_failure(
+                    "Set AI_BROWSER_ALLOWED_ORIGIN to a valid HTTP(S) origin.".into(),
                 );
                 let _ = done_tx.send(());
                 return;
@@ -1293,15 +1318,55 @@ async fn run_ipc_bridge(
         Ok(c) => c,
         Err(err) => {
             tracing::error!("failed to spawn tab_renderer: {err}");
+            report_startup_failure("Could not launch tab_renderer. See the shell log.".into());
             let _ = done_tx.send(());
             return;
         }
     };
 
-    let (stream, peer) = match listener.accept().await {
+    let log_renderer_exit = |renderer_status: Option<std::process::ExitStatus>| {
+        if let Some((_, proof_logger)) = &proof {
+            proof_logger.event(
+                "renderer_exited",
+                serde_json::json!({
+                    "success": renderer_status.map(|status| status.success()),
+                    "code": renderer_status.and_then(|status| status.code()),
+                }),
+            );
+        }
+    };
+    let accepted = tokio::select! {
+        biased;
+        result = listener.accept() => result,
+        // Child::wait is cancel-safe: if accept wins, we can wait again below.
+        status = child.wait() => {
+            tracing::error!(?status, "tab_renderer exited before connecting to IPC");
+            let reason = match &status {
+                Ok(status) => format!(
+                    "tab_renderer exited before connecting ({status}). Check the \
+                     AI_BROWSER_ALLOWED_ORIGIN declaration, sandbox requirements, and renderer stderr."
+                ),
+                Err(_) => "Could not wait for tab_renderer during startup. See the shell log.".into(),
+            };
+            log_renderer_exit(status.ok());
+            report_startup_failure(reason);
+            let _ = done_tx.send(());
+            return;
+        }
+        _ = &mut shutdown_rx => {
+            // Tokio's kill() waits for the child to exit after signaling it.
+            if let Err(err) = child.kill().await {
+                tracing::warn!("failed to kill/reap tab_renderer before IPC connect: {err}");
+            }
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+    let (stream, peer) = match accepted {
         Ok(x) => x,
         Err(err) => {
             tracing::error!("IPC accept failed: {err}");
+            report_startup_failure("Could not accept the renderer IPC connection.".into());
             let _ = child.kill().await;
             let _ = done_tx.send(());
             return;
@@ -1499,15 +1564,7 @@ async fn run_ipc_bridge(
             }
         }
     };
-    if let Some((_, proof_logger)) = &proof {
-        proof_logger.event(
-            "renderer_exited",
-            serde_json::json!({
-                "success": renderer_status.map(|status| status.success()),
-                "code": renderer_status.and_then(|status| status.code()),
-            }),
-        );
-    }
+    log_renderer_exit(renderer_status);
     let _ = done_tx.send(());
 }
 
