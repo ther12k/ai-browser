@@ -11,3 +11,24 @@ ipc_proto.workspace = true
 thiserror.workspace = true
 boa_engine.workspace = true
 url.workspace = true
+
+[features]
+# SPIKE ONLY, default off: Lumen JS engine evaluation. Pin is
+# our fork zulcoding/lumen at 702e8f7 (bounded-execution fuel +
+# host interrupt + collect-on-drop on evaluated upstream HEAD
+# e77da3a), so the spike measures the Phase A safety patch, not
+# only upstream. No adoption/merge to main without Rizky; see
+# docs/lumen-spike.md.
+backend-lumen = ["dep:lumen"]
+
+[dependencies.lumen]
+git = "https://github.com/zulcoding/lumen"
+rev = "702e8f78ddb224aef59e676f688160267c30b2c1"
+default-features = false
+features = ["embed"]
+optional = true
+
+[[bin]]
+name = "lumen_spike_probe"
+path = "src/bin/lumen_spike_probe.rs"
+required-features = ["backend-lumen"]

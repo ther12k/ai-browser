@@ -77,6 +77,10 @@ mod document;
 mod element;
 mod events;
 mod history;
+/// SPIKE ONLY, default off: Lumen backend evaluation behind the
+/// `backend-lumen` feature. Not wired into the shipped path.
+#[cfg(feature = "backend-lumen")]
+pub mod lumen_spike;
 #[cfg(test)]
 mod tests;
 

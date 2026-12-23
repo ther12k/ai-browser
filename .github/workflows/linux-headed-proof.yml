@@ -100,6 +100,13 @@ jobs:
           print(json.dumps(manifest, indent=2))
           PY
 
+      # rust-cache restores target/ including a previous run's
+      # evidence dir; headed_proof.py refuses a pre-existing
+      # out-dir (fail-closed, no mixed evidence), so clear the
+      # stale cache-restored copy first.
+      - name: Clear stale headed-proof evidence from cache
+        run: rm -rf target/linux-headed-proof
+
       - name: Run Linux headed proof under Xvfb (runs=2)
         env:
           DISPLAY: ":99"
