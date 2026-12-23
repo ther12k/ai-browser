@@ -1298,7 +1298,37 @@ async fn run_ipc_bridge(
         }
     };
 
-    let (stream, peer) = match listener.accept().await {
+    let log_renderer_exit = |renderer_status: Option<std::process::ExitStatus>| {
+        if let Some((_, proof_logger)) = &proof {
+            proof_logger.event(
+                "renderer_exited",
+                serde_json::json!({
+                    "success": renderer_status.map(|status| status.success()),
+                    "code": renderer_status.and_then(|status| status.code()),
+                }),
+            );
+        }
+    };
+    let accepted = tokio::select! {
+        biased;
+        result = listener.accept() => result,
+        // Child::wait is cancel-safe: if accept wins, we can wait again below.
+        status = child.wait() => {
+            tracing::error!(?status, "tab_renderer exited before connecting to IPC");
+            log_renderer_exit(status.ok());
+            let _ = done_tx.send(());
+            return;
+        }
+        _ = &mut shutdown_rx => {
+            // Tokio's kill() waits for the child to exit after signaling it.
+            if let Err(err) = child.kill().await {
+                tracing::warn!("failed to kill/reap tab_renderer before IPC connect: {err}");
+            }
+            let _ = done_tx.send(());
+            return;
+        }
+    };
+    let (stream, peer) = match accepted {
         Ok(x) => x,
         Err(err) => {
             tracing::error!("IPC accept failed: {err}");
@@ -1499,15 +1529,7 @@ async fn run_ipc_bridge(
             }
         }
     };
-    if let Some((_, proof_logger)) = &proof {
-        proof_logger.event(
-            "renderer_exited",
-            serde_json::json!({
-                "success": renderer_status.map(|status| status.success()),
-                "code": renderer_status.and_then(|status| status.code()),
-            }),
-        );
-    }
+    log_renderer_exit(renderer_status);
     let _ = done_tx.send(());
 }
 

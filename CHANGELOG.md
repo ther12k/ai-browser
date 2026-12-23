@@ -29,8 +29,9 @@ move to a release section when merged via PR.
   HTTP(S) origins with paths, queries, or fragments, and rejects
   malformed origin or connect-port declarations before launch
   (empty comma entries no longer count as a declared network
-  profile). Tier3 fixture port ranges remain supported. Partial
-  hardening only; #136 remains open and S1 stays HOLD.
+  profile). The GUI bridge reports renderer startup refusal instead
+  of waiting indefinitely for IPC. Tier3 fixture port ranges remain
+  supported. Partial hardening only; #136 remains open and S1 stays HOLD.
 
 ### Added
 
