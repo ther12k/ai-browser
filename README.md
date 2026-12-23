@@ -2,6 +2,8 @@
 
 A clean-room, multi-process Rust desktop browser workspace designed around a **dual-output rendering pipeline** (GPU pixels for the human user + pruned `SemanticSnapshot` / `SemanticDiff` tree for an isolated `BrowserSubagent`) with defense-in-depth prompt-injection and action guardrails.
 
+See the [production readiness checklist](docs/prod-ready-checklist.md) for release gates and outstanding evidence.
+
 ## Architecture Overview
 
 ```text
