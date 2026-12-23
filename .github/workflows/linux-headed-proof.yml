@@ -67,6 +67,10 @@ jobs:
         with:
           shared-key: "ci"
 
+      - name: Remove stale CI headed proof output
+        # rust-cache may restore this directory; headed_proof.py intentionally refuses to overwrite it.
+        run: rm -rf -- target/linux-headed-proof
+
       - name: Headed proof harness self-test (gate)
         run: python3 scripts/headed_proof.py --self-test
 

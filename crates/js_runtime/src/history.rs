@@ -990,11 +990,13 @@ impl JsRuntime {
             // Fresh state clone per callback, parsed
             // before the event object borrows the context.
             let state_value = match event {
-                WindowEvent::Popstate(state) => parse_state(&self.bridge, state, &mut self.context)
-                    .unwrap_or_else(|_| JsValue::null()),
+                WindowEvent::Popstate(state) => {
+                    parse_state(&self.bridge, state, &mut self.vm.context)
+                        .unwrap_or_else(|_| JsValue::null())
+                }
                 WindowEvent::Hashchange(_, _) => JsValue::null(),
             };
-            let mut init = ObjectInitializer::new(&mut self.context);
+            let mut init = ObjectInitializer::new(&mut self.vm.context);
             init.property(
                 js_string!("type"),
                 JsValue::from(JsString::from(kind)),
@@ -1022,7 +1024,7 @@ impl JsRuntime {
                 .call(
                     &JsValue::undefined(),
                     &[JsValue::from(event_object)],
-                    &mut self.context,
+                    &mut self.vm.context,
                 )
                 .is_ok()
             {

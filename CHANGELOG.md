@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
+- `js_runtime` now has a shared VM boundary and an opt-in Lumen backend
+  for trusted fixtures. Boa remains the only browser page backend.
+  See [JavaScript backend boundary](docs/js-backends.md). Boa trusted
+  fixtures explicitly disable filesystem module loading
+  (`IdleModuleLoader`); the page backend is unchanged.
+
 - Isolated disposable headed proof (ADR-0123, superseding
   ADR-0122 before merge; Refs #135/#143/#136): the shipped
   renderer is fail-closed on non-Linux in every mode,
