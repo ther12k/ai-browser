@@ -4736,7 +4736,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut paths = Vec::new();
             let serve = async {
-                let mut saw_a = false;
+                let mut a_hits = 0;
                 loop {
                     let (socket, _) = listener.accept().await.expect("accept HTTP request");
                     let mut socket = BufReader::new(socket);
@@ -4755,11 +4755,15 @@ mod tests {
                         .expect("request path");
                     paths.push(path.to_owned());
                     let title = match path {
-                        "/a" if !saw_a => {
-                            saw_a = true;
-                            "A1"
+                        "/a" => {
+                            a_hits += 1;
+                            match a_hits {
+                                1 => "A1",
+                                2 => "A2",
+                                3 => "A3",
+                                _ => panic!("unexpected /a hit: {a_hits}"),
+                            }
                         }
-                        "/a" => "A2",
                         "/b" => "B",
                         "/slow" => {
                             let (received, release) = slow_gate.take().expect("one gated request");
@@ -4792,9 +4796,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn renderer_navigation_a_b_a_commits_in_order() {
+    async fn renderer_navigation_a_b_a_a_commits_in_order() {
         let (origin, shutdown, server) = navigation_http_fixture(None).await;
-        let (mut stream, shm_dir) = renderer_test_io("navigation_a_b_a").await;
+        let (mut stream, shm_dir) = renderer_test_io("navigation_a_b_a_a").await;
         let mut state = RendererState::new_restricted(TabId(1), shm_dir.clone(), &origin)
             .expect("restricted renderer");
         let a = format!("{origin}/a");
@@ -4802,8 +4806,9 @@ mod tests {
         let mut navigation_id = state.navigation_id;
         let mut epoch = state.epoch;
 
-        // Returning to /a still installs a fresh generation (ADR-0075).
-        for (url, title) in [(&a, "A1"), (&b, "B"), (&a, "A2")] {
+        // Every commit installs a fresh generation (ADR-0075), even
+        // when /a is already current on the final leg.
+        for (url, title) in [(&a, "A1"), (&b, "B"), (&a, "A2"), (&a, "A3")] {
             let committed = state
                 .navigate_to(&mut stream, url, None, None, HistoryMode::Push)
                 .await
@@ -4817,18 +4822,30 @@ mod tests {
             epoch = state.epoch;
         }
 
-        // Both /a visits are separate session-history entries (ADR-0082).
+        // All three /a visits are separate session-history entries (ADR-0082).
         let entries: Vec<_> = state
             .nav_history
             .entries
             .iter()
             .map(|entry| entry.url.as_str())
             .collect();
-        assert_eq!(entries, ["about:blank", a.as_str(), b.as_str(), a.as_str()]);
-        assert_eq!(state.nav_history.cursor(), 3);
+        assert_eq!(
+            entries,
+            [
+                "about:blank",
+                a.as_str(),
+                b.as_str(),
+                a.as_str(),
+                a.as_str()
+            ]
+        );
+        assert_eq!(state.nav_history.cursor(), 4);
 
         let _ = shutdown.send(());
-        assert_eq!(server.await.expect("HTTP fixture task"), ["/a", "/b", "/a"]);
+        assert_eq!(
+            server.await.expect("HTTP fixture task"),
+            ["/a", "/b", "/a", "/a"]
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&shm_dir);
     }
@@ -4863,15 +4880,15 @@ mod tests {
                 received = request_in_flight => received.expect("fixture received /slow"),
             }
         }
-        // The future and its mutable borrows are gone. The fixture
-        // attempts the late write before serving /b.
-        release.notify_one();
+        assert_eq!(state.doc.title, "New Tab");
         assert_eq!(state.doc.url, "about:blank");
         assert_eq!(state.nav_history.len(), 1);
         assert_eq!(state.nav_history.cursor(), 0);
         assert_eq!(state.navigation_id, navigation_id);
         assert_eq!(state.epoch, epoch);
 
+        // The fixture attempts the late write before serving /b.
+        release.notify_one();
         let committed = state
             .navigate_to(&mut stream, &b, None, None, HistoryMode::Push)
             .await
