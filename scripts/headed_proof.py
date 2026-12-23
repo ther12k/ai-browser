@@ -598,6 +598,14 @@ def aggregate_verdict(
     display_kind: str,
     interactive: bool,
 ) -> str:
+    # A detected staged identity change is a failure even when
+    # non-interactive runs could not have supplied display proof.
+    if any(
+        record["matches_stage"] is False
+        for run in runs
+        for record in run.get("staged_identity", [])
+    ):
+        return "fail"
     if not interactive:
         return "incomplete_non_interactive"
     all_pass = len(runs) == runs_requested and all(
@@ -1984,7 +1992,7 @@ def run_once(args: argparse.Namespace, run_dir: Path) -> dict[str, object]:
                 "input_record": input_record,
             }
         )
-        write_json(run_dir / "result.json", result)
+        # main() persists the result only after the post-run identity check.
         return result
 
 
@@ -2831,6 +2839,7 @@ def self_test() -> int:
     # instead of on the proof PC.
     import contextlib
     import io
+    from unittest.mock import Mock, patch
 
     parsed = parse_args(["--display-kind", "virtual"])
     assert parsed.runs == 2 and parsed.display_kind == "virtual"
@@ -2882,7 +2891,11 @@ def self_test() -> int:
         fake_shell.chmod(0o755)
         fake_renderer.write_bytes(b"fake-renderer")
         out_dir = root / "evidence"
-        with contextlib.redirect_stdout(io.StringIO()):
+        writer = Mock(wraps=write_json)
+        with (
+            patch.dict(globals(), {"write_json": writer}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             rc = main(
                 [
                     "--shell-bin",
@@ -2918,10 +2931,11 @@ def self_test() -> int:
             record["matches_stage"] is True
             for record in run["staged_identity"]
         ), run
-        stored = json.loads(
-            (out_dir / "run-1" / "result.json").read_text(encoding="utf-8")
-        )
-        assert stored["fixture_url"] == run["fixture_url"], stored
+        result_path = out_dir / "run-1" / "result.json"
+        result_writes = [call for call in writer.call_args_list if call.args[0] == result_path]
+        assert len(result_writes) == 1, result_writes
+        stored = json.loads(result_path.read_text(encoding="utf-8"))
+        assert stored == run, stored
         environment = manifest["environment"]
         assert environment["shell_sha256_error"] is None, environment
         assert environment["source_identity"] == (
@@ -2929,6 +2943,87 @@ def self_test() -> int:
         ), environment
         if platform.system() == "Linux":
             assert environment["isolation"]["required"] is False
+
+        # Drive the full batch orchestration, with only the display attempt
+        # stubbed. Even two functional passes cannot override staged drift;
+        # rebuilding the original pair must not invalidate the pinned runs.
+        originals = {path: path.read_bytes() for path in (fake_shell, fake_renderer)}
+        shell_hash = sha256_file(fake_shell)
+        renderer_hash = sha256_file(fake_renderer)
+        for change in ("source-rebuild", "staged-shell", "missing-staged-renderer"):
+            batch_dir = root / change
+            stage_dir = batch_dir / "staged-pair"
+            launches = []
+
+            def passing_attempt(args: argparse.Namespace, run_dir: Path) -> dict:
+                assert args.shell_bin == stage_dir / fake_shell.name
+                assert sha256_file(args.shell_bin) == shell_hash
+                staged_renderer = args.shell_bin.with_name(fake_renderer.name)
+                assert sha256_file(staged_renderer) == renderer_hash
+                launches.append(run_dir.name)
+                run_dir.mkdir()
+                if run_dir.name == "run-1":
+                    if change == "source-rebuild":
+                        for source in originals:
+                            source.write_bytes(b"rebuilt in operator directory")
+                    elif change == "staged-shell":
+                        args.shell_bin.chmod(0o755)
+                        args.shell_bin.write_bytes(b"changed staged shell")
+                    else:
+                        staged_renderer.chmod(0o755)
+                        staged_renderer.unlink()
+                return {"verdict": "pass"}
+
+            argv = [
+                "--shell-bin", str(fake_shell),
+                "--out-dir", str(batch_dir),
+                "--display-kind", "virtual",
+                "--screenshot-tool", "none",
+            ]
+            if change == "missing-staged-renderer":
+                argv.append("--non-interactive")
+            with (
+                patch.dict(globals(), {"run_once": passing_attempt}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                batch_rc = main(argv)
+            batch = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+            assert batch["runs_requested"] == len(batch["runs"]) == 2, batch
+            assert batch["environment"]["shell_sha256"] == shell_hash, batch
+            assert batch["environment"]["renderer_sha256"] == renderer_hash, batch
+            for index, result in enumerate(batch["runs"], 1):
+                stored = batch_dir / f"run-{index}" / "result.json"
+                assert json.loads(stored.read_text(encoding="utf-8")) == result
+            first, second = batch["runs"]
+            before, after = first["staged_identity"]
+            assert before["phase"] == "before_launch" and before["matches_stage"] is True
+            assert after["phase"] == "after_run"
+            if change == "source-rebuild":
+                assert batch_rc == 0 and batch["verdict"] == "virtual_pass_not_real_proof"
+                assert launches == ["run-1", "run-2"]
+                assert first["verdict"] == second["verdict"] == "pass"
+                for record in first["staged_identity"] + second["staged_identity"]:
+                    assert record["matches_stage"] is True, record
+                    assert record["shell_sha256"] == shell_hash, record
+                    assert record["renderer_sha256"] == renderer_hash, record
+                for source, original in originals.items():
+                    source.write_bytes(original)
+            else:
+                assert batch_rc == 1 and batch["verdict"] == "fail", batch
+                assert launches == ["run-1"]
+                assert first["verdict"] == second["verdict"] == "fail"
+                assert first["error"] == "staged pair changed during run"
+                assert after["matches_stage"] is False, after
+                if change == "staged-shell":
+                    assert after["shell_matches_stage"] is False, after
+                    assert after["shell_sha256"] not in (None, shell_hash), after
+                else:
+                    assert after["renderer_matches_stage"] is False, after
+                    assert after["renderer_sha256"] is None, after
+                    assert "missing" in after["renderer_sha256_error"], after
+                blocked, = second["staged_identity"]
+                assert blocked["phase"] == "before_launch", blocked
+                assert blocked["matches_stage"] is False, blocked
 
         # I/O error shapes are stored fails, never tracebacks
         # and never a match: missing staged source, staged
