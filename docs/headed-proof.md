@@ -109,11 +109,15 @@ private `staged-pair/` run directory and verified before
 any launch; both attempts execute the same staged copies
 with an explicit staged-identity record before and after
 each attempt, so rebuilding or re-extracting at the
-operator paths between or after attempts cannot change
-what provenance describes. The archive verifier hashes
-and reads one stable open handle, never reopening by
-path between the digest check and reading the pair. and no expected SHA
-is recorded as `unverified_no_expected_sha`. When artifact evidence is
+operator paths during or between attempts cannot change
+what provenance describes. Drift in a staged file fails the
+batch, including in non-interactive mode; an attempt with
+a mismatched pre-launch check is not started. The per-run
+`result.json` is written only after the available identity
+checks have been incorporated. The archive verifier hashes
+and reads one open handle, never reopening by path between
+the digest check and reading the pair. No expected SHA is
+recorded as `unverified_no_expected_sha`. When artifact evidence is
 present beside the exe pair it is authoritative for the
 pair: a matching checkout HEAD never overrides a discordant
 or stale artifact manifest, because checkout identity proves
