@@ -23,6 +23,15 @@ move to a release section when merged via PR.
   behind the shared VM boundary with Boa still the only page
   backend; G-REAL/H1/H2/S1/release HOLDs unchanged. Docs only.
 
+### Fixed
+
+- Renderer sandbox startup now honors explicit ports in declared
+  HTTP(S) origins with paths, queries, or fragments, and rejects
+  malformed origin or connect-port declarations before launch
+  (empty comma entries no longer count as a declared network
+  profile). Tier3 fixture port ranges remain supported. Partial
+  hardening only; #136 remains open and S1 stays HOLD.
+
 ### Added
 
 - `js_runtime` now has a shared VM boundary and an opt-in Lumen backend

@@ -145,53 +145,109 @@ pub fn require_and_apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport
         cfg!(feature = "isolated-headed-proof-test-only"),
     ) {
         LaunchDecision::ApplyOsSandbox => apply(shm_dir, ipc_addr),
-        LaunchDecision::IsolatedTestOnlyNoOsSandbox => Ok(SandboxReport {
-            mode: MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX,
-            landlock_abi: 0,
-            connect_ports: "isolated test-only loopback fixture only".to_string(),
-            capabilities_zero: false,
-            euid: 0,
-            bounding_set_dropped: false,
-        }),
+        LaunchDecision::IsolatedTestOnlyNoOsSandbox => {
+            extra_connect_ports()?;
+            Ok(SandboxReport {
+                mode: MODE_ISOLATED_TEST_ONLY_NO_OS_SANDBOX,
+                landlock_abi: 0,
+                connect_ports: "isolated test-only loopback fixture only".to_string(),
+                capabilities_zero: false,
+                euid: 0,
+                bounding_set_dropped: false,
+            })
+        }
         LaunchDecision::Refuse => Err(format!(
             "{ENV_SANDBOX}={SANDBOX_REQUIRED} is mandatory; refusing unsandboxed launch"
         )),
     }
 }
 
-/// Parse owner-declared extra connect ports. Bounded and fail-closed:
-/// malformed or oversized declarations refuse launch.
-fn extra_connect_ports() -> Result<Vec<u16>, String> {
+fn nonzero_port(value: &str) -> Option<u16> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+fn declared_origin_port(origin: &str) -> Result<Option<u16>, String> {
+    let invalid = || "malformed AI_BROWSER_ALLOWED_ORIGIN".to_string();
+    let (_, rest) = origin.split_once("://").ok_or_else(invalid)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || origin.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid());
+    }
+    // Use the same URL grammar as the restricted client, but reject
+    // malformed syntax that the URL parser would otherwise recover from.
+    let violation = std::cell::Cell::new(false);
+    let parsed = url::Url::options()
+        .syntax_violation_callback(Some(&|_| violation.set(true)))
+        .parse(origin)
+        .map_err(|_| invalid())?;
+    if violation.get()
+        || !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+    {
+        return Err(invalid());
+    }
+
+    // Url drops explicit default ports and accepts an empty port. Read
+    // the validated raw authority, skipping any bracketed IPv6 literal.
+    let suffix = authority
+        .rsplit_once(']')
+        .map_or(authority, |(_, tail)| tail);
+    match suffix.split_once(':') {
+        Some((_, port)) => nonzero_port(port).map(Some).ok_or_else(invalid),
+        None => Ok(None),
+    }
+}
+
+fn parse_connect_ports(spec: &str) -> Result<Vec<u16>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let invalid = || format!("bad port or range in {ENV_CONNECT_PORTS}: {part:?}");
+        let (start, end) = part.split_once('-').unwrap_or((part, part));
+        let start = nonzero_port(start).ok_or_else(invalid)?;
+        let end = nonzero_port(end).ok_or_else(invalid)?;
+        if start > end {
+            return Err(invalid());
+        }
+        ranges.push((start, end));
+    }
+
+    // Expand each port at most once, even for repeated or overlapping
+    // ranges. Output is sorted and bounded by the nonzero u16 space.
+    ranges.sort_unstable();
     let mut ports = Vec::new();
-    if let Ok(origin) = std::env::var("AI_BROWSER_ALLOWED_ORIGIN") {
-        if let Some(port) = origin
-            .rsplit(':')
-            .next()
-            .and_then(|value| value.trim_end_matches('/').parse::<u16>().ok())
-        {
-            ports.push(port);
+    let mut previous_end = 0;
+    for (start, end) in ranges {
+        if end > previous_end {
+            ports.extend(start.max(previous_end + 1)..=end);
+            previous_end = end;
         }
     }
-    if let Ok(spec) = std::env::var(ENV_CONNECT_PORTS) {
-        for part in spec.split(',').filter(|part| !part.is_empty()) {
-            if let Some((start, end)) = part.split_once('-') {
-                let start: u16 = start
-                    .parse()
-                    .map_err(|_| format!("bad port range {part}"))?;
-                let end: u16 = end.parse().map_err(|_| format!("bad port range {part}"))?;
-                if start == 0 || start > end {
-                    return Err(format!("bad port range {part}"));
-                }
-                ports.extend(start..=end);
-            } else {
-                let port: u16 = part.parse().map_err(|_| format!("bad port {part}"))?;
-                if port == 0 {
-                    return Err(format!("bad port {part}"));
-                }
-                ports.push(port);
-            }
-            if ports.len() > 70_000 {
-                return Err("too many declared connect ports".to_string());
+    Ok(ports)
+}
+
+fn nonempty_env(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+    }
+}
+
+fn extra_connect_ports() -> Result<Vec<u16>, String> {
+    let mut ports = match nonempty_env(ENV_CONNECT_PORTS)? {
+        Some(spec) => parse_connect_ports(&spec)?,
+        None => Vec::new(),
+    };
+    if let Some(origin) = nonempty_env("AI_BROWSER_ALLOWED_ORIGIN")? {
+        if let Some(port) = declared_origin_port(&origin)? {
+            if let Err(index) = ports.binary_search(&port) {
+                ports.insert(index, port);
             }
         }
     }
@@ -205,11 +261,86 @@ pub fn apply(shm_dir: &Path, ipc_addr: &str) -> Result<SandboxReport, String> {
         .and_then(|port| port.parse::<u16>().ok())
         .filter(|port| *port != 0)
         .ok_or_else(|| format!("cannot parse IPC port from {ipc_addr:?}"))?;
+    let extra_ports = extra_connect_ports()?;
     // The frame store creates this too; create before Landlock so the
     // rule can bind to the real directory inode.
     std::fs::create_dir_all(shm_dir)
         .map_err(|err| format!("create shm dir {}: {err}", shm_dir.display()))?;
-    imp::apply(shm_dir, ipc_port, &extra_connect_ports()?)
+    imp::apply(shm_dir, ipc_port, &extra_ports)
+}
+
+#[cfg(test)]
+mod port_parser_tests {
+    use super::{declared_origin_port, parse_connect_ports};
+
+    #[test]
+    fn origin_uses_only_the_explicit_authority_port() {
+        for (origin, expected) in [
+            ("https://example.test:8443/path", Some(8443)),
+            ("https://example.test:8443?q=:9433", Some(8443)),
+            ("https://example.test:8443#f:9433", Some(8443)),
+            ("http://[::1]:8443/path?q=x#f", Some(8443)),
+            ("http://[2001:db8::443]/path", None),
+            ("https://example.test", None),
+            ("https://example.test/path%20@item:8443?q=8443#f:8443", None),
+            ("http://example.test:80", Some(80)),
+            ("HTTPS://Example.Test.:00443/", Some(443)),
+        ] {
+            assert_eq!(declared_origin_port(origin), Ok(expected), "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_origin_is_rejected() {
+        for origin in [
+            "",
+            "ftp://example.test:8443",
+            "https:example.test:8443",
+            "https:///example.test:8443",
+            "https://example.test:8443\\path",
+            "https://:8443/path",
+            "https://?q",
+            "https://user:pass@example.test:8443",
+            "https://@example.test:8443",
+            "https://example.test:0",
+            "https://example.test:65536",
+            "https://example.test:+80",
+            "https://example.test:/path",
+            "https://[fe80::1%25eth0]:8443",
+            "https://[::1:8443",
+            " https://example.test:8443",
+            "https://example.test:84\t43",
+            "https://example.test:8443/raw space",
+            "https://example.test:8443/%zz",
+        ] {
+            assert!(declared_origin_port(origin).is_err(), "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn connect_ports_are_sorted_and_deduplicated() {
+        assert_eq!(parse_connect_ports("443"), Ok(vec![443]));
+        assert_eq!(
+            parse_connect_ports("443,81-83,80-82,80,65535,65534-65535"),
+            Ok(vec![80, 81, 82, 83, 443, 65534, 65535])
+        );
+        let tier3 = parse_connect_ports("32768-60999").unwrap();
+        assert_eq!(tier3.len(), 28_232);
+        assert_eq!(tier3.first(), Some(&32768));
+        assert_eq!(tier3.last(), Some(&60999));
+        let all = parse_connect_ports("1-65535,1-65535,65535").unwrap();
+        assert!(all.into_iter().eq(1..=u16::MAX));
+    }
+
+    #[test]
+    fn malformed_connect_ports_are_rejected() {
+        for spec in [
+            "", ",", ",80", "80,,443", "80,", "80, 443", "443 ", "80- 81", "+80", "0", "0-80",
+            "443-80", "65536", "1-65536", "80-", "80-81-82",
+        ] {
+            assert!(parse_connect_ports(spec).is_err(), "{spec:?}");
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
