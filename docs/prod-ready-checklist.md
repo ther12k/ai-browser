@@ -62,7 +62,7 @@ The [headed runbook](headed-proof.md), [epic evidence manifest](epic-156-evidenc
 
 - [ ] Document the supported targets, verified install steps, known limitations, and recovery/rollback steps. Link candidate-specific review and gate results from the evidence index and keep virtual, synthetic, and real-run claims separate.
 
-## Implemented follow-ups (issue closure pending)
+## Implemented follow-ups
 
 | Issue | Status | Evidence in the baseline |
 | --- | --- | --- |
