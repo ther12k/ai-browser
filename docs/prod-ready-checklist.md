@@ -1,6 +1,6 @@
 # Production readiness checklist
 
-**Baseline:** `main` at [`e07bbcc`](https://github.com/ther12k/ai-browser/commit/e07bbcc73f8af6976c3d9424dda3a9b2779deb09), with [PR #212](https://github.com/ther12k/ai-browser/pull/212) merged. **Production sign-off: HOLD. G-REAL: HOLD (synthetic accounts and fixtures only).** This snapshot does not close issues or authorize shipping.
+**Baseline:** `main` at [`89e220f`](https://github.com/ther12k/ai-browser/commit/89e220fc1aa3aa1e077f8db93266a92976d1ea2e), with [PR #215](https://github.com/ther12k/ai-browser/pull/215) merged (head `2ca5690`, exact-head CI green incl. Linux headed proof). **Production sign-off: HOLD. G-REAL: HOLD (synthetic accounts and fixtures only).** This snapshot does not close issues or authorize shipping.
 
 Weakest first. Each percentage is a rough **estimate** of readiness for that area, not measured coverage, an aggregate score, or a PASS. The order ranks gaps, not implementation dependencies. A gate needs reviewed evidence tied to the candidate SHA and declared configuration; missing, skipped, failed, or stale required evidence blocks it. A merged PR, a test definition, or an older green run is not candidate proof on its own.
 
@@ -26,17 +26,17 @@ The [epic #156 evidence manifest](epic-156-evidence-manifest.md) records synthet
 
 ### 4. Real headed Linux / Windows (H1/H2) — 45% estimate · HOLD
 
-[#135 H1](https://github.com/ther12k/ai-browser/issues/135) smoke and [#143 H2](https://github.com/ther12k/ai-browser/issues/143) interaction still lack reviewed real-display evidence in this snapshot. [Linux Xvfb CI](../.github/workflows/linux-headed-proof.yml) exercises the default-feature pair with automated input; `virtual_pass_not_real_proof` is preparation only. Windows has [test-only build preparation](../.github/workflows/windows-headed-proof-exe.yml); the real H2 run is **pending proof PC / HOLD**.
+[#135 H1](https://github.com/ther12k/ai-browser/issues/135) smoke and [#143 H2](https://github.com/ther12k/ai-browser/issues/143) interaction still lack reviewed real-display evidence in this snapshot. [Linux Xvfb CI](../.github/workflows/linux-headed-proof.yml) exercises the default-feature pair with automated input; `virtual_pass_not_real_proof` is preparation only. [PR #214](https://github.com/ther12k/ai-browser/pull/214) verifies batch binary attribution across runs, and [PR #215](https://github.com/ther12k/ai-browser/pull/215) fixed a stale rust-cache `target/linux-headed-proof` directory breaking the proof before it ran (workflow now clears it after cache restore; local anti-overwrite behavior retained) — CI hygiene, not H1/H2 evidence. Windows has [test-only build preparation](../.github/workflows/windows-headed-proof-exe.yml); the real H2 run is **pending proof PC / HOLD**.
 
 - [ ] **Linux:** Use the real OS sandbox on a real display. Provide a trusted candidate archive for the actual pair; Xvfb CI uploads run evidence, not that archive. A matching local checkout alone does not confirm executable identity.
 - [ ] **Windows:** On the proof PC, use a provenance-confirmed **test-only** pair inside attested disposable isolation and return the required host completion record per the [runbook](headed-proof.md). This can prove display/input only, not Windows shipping support or S1.
 - [ ] **Both:** Follow the [H1/H2 runbook](headed-proof.md#pass--fail): two successful human-operated runs of the same verified pair with rendered fixture navigation, observed click/type/scroll/submit effects and clean shutdown. Return the manifest, run results, shell/fixture evidence, and screenshots; record visual review before claiming PASS. A virtual run, headless image, or build artifact alone does not count.
 
-### 5. Lumen engine decision — 55% estimate · HOLD for Lumen
+### 5. Lumen engine decision — 60% estimate · HOLD for Lumen page use
 
-[PR #209](https://github.com/ther12k/ai-browser/pull/209) and [PR #210](https://github.com/ther12k/ai-browser/pull/210) are open spike PRs, not a production engine decision. **Boa stays the default** ([`js_runtime` dependency](../crates/js_runtime/Cargo.toml), [engine implementation](../crates/js_runtime/src/lib.rs)).
+[PR #215](https://github.com/ther12k/ai-browser/pull/215) landed a shared VM boundary with an **opt-in Lumen backend for trusted fixtures only** ([backend boundary](js-backends.md)): Boa and Lumen run the same fixture contract (semantics, host call, persistent bindings, input cap, fuel abort/reuse, drop/recreate, rollback), Boa fixtures explicitly disable filesystem module loading (`IdleModuleLoader`), and requesting Lumen without the `backend-lumen` feature fails closed (`LumenNotBuilt`). **Boa remains the only page backend**; the shell, renderer config, IPC, DOM bindings and sandbox do not select Lumen, and the default renderer graph does not compile it. [PR #209](https://github.com/ther12k/ai-browser/pull/209) and [PR #210](https://github.com/ther12k/ai-browser/pull/210) remain open spike PRs, not a production engine decision. This is not Test262, a renderer parity run, or a leak/RSS measurement, and fixture fuel is not a time/heap equivalence between engines.
 
-- [ ] Record an explicit candidate decision: retain Boa and defer the spike, or require a separate reviewed engine-change gate before switching. A switch needs candidate-bound compatibility, navigation/interaction, resource-limit, isolation, and regression evidence against the Boa baseline. Shipping with Boa does not require landing the spike.
+- [ ] Record an explicit candidate decision: retain Boa and defer Lumen, or require a separate reviewed engine-change gate. Before any Lumen page use, that gate must pass with candidate-bound evidence: a complete Lumen `JsEngine` implementation (DOM incl. accessors/proxies, event callbacks, history/navigation reports), the same browser contract suite and process regressions as Boa, measured termination across entry points, resource-limit evidence (peak heap/RSS and fuel/time behavior vs the Boa baseline), and teardown/isolation evidence in the renderer sandbox — then host-owned startup selection with Boa default, no live engine swap, and no failed-script replay on another VM. Shipping with Boa does not require landing the spike or enabling Lumen.
 
 ### 6. Navigation, tabs, and history — 65% estimate · partial
 
@@ -62,9 +62,9 @@ The [headed runbook](headed-proof.md), [epic evidence manifest](epic-156-evidenc
 
 - [ ] Document the supported targets, verified install steps, known limitations, and recovery/rollback steps. Link candidate-specific review and gate results from the evidence index and keep virtual, synthetic, and real-run claims separate.
 
-## Implemented follow-ups (issue closure pending)
+## Implemented follow-ups
 
 | Issue | Status | Evidence in the baseline |
 | --- | --- | --- |
-| [#204](https://github.com/ther12k/ai-browser/issues/204) | **Implemented-pending-close** | [PR #206](https://github.com/ther12k/ai-browser/pull/206) landed the [staged-pair implementation](../scripts/headed_proof.py): copy shell/renderer into a private run directory, check identity before launch, and recheck the same copies before and after each attempt. The archive verifier hashes and reads one open handle. The display-free self-test covers source replacement and staged-copy drift; neither implementation nor self-test is H1/H2 proof. |
+| [#204](https://github.com/ther12k/ai-browser/issues/204) | **Closed** (2026-12-23, via [#214](https://github.com/ther12k/ai-browser/pull/214) merge) | [PR #206](https://github.com/ther12k/ai-browser/pull/206) landed the [staged-pair implementation](../scripts/headed_proof.py): copy shell/renderer into a private run directory, check identity before launch, and recheck the same copies before and after each attempt. The archive verifier hashes and reads one open handle. The display-free self-test covers source replacement and staged-copy drift; neither implementation nor self-test is H1/H2 proof. |
 | [#202](https://github.com/ther12k/ai-browser/issues/202) | **Fixed by #212, pending close** | [PR #212](https://github.com/ther12k/ai-browser/pull/212) and the [wrapper regression](../scripts/test_reliability_demo_exit.sh) establish failure-over-skip exit precedence for the headless demo stages. |
