@@ -452,58 +452,6 @@ fn shell_input_rejection(
     }
 }
 
-#[cfg(test)]
-mod input_routing_tests {
-    use super::{route_viewport_pointer, shell_input_rejection};
-
-    #[test]
-    fn viewport_pointer_routing_overrides_only_stale_hover() {
-        let viewport = (10.0, 20.0, 900.0, 800.0);
-        let cursor = Some((240.0, 200.0));
-        let reject = |pointer, consumed, owned, pos| {
-            let route = if pointer {
-                Some(route_viewport_pointer(pos, viewport, 10.0, owned))
-            } else {
-                None
-            };
-            shell_input_rejection(route, consumed)
-        };
-
-        // Mouse press/wheel arrives before egui refreshes its panel hover.
-        assert_eq!(reject(true, true, false, cursor), None);
-        // Panel, its left-side resize band, and the top strip never leak.
-        assert_eq!(
-            reject(true, true, false, Some((910.0, 200.0))),
-            Some("outside_viewport")
-        );
-        assert_eq!(
-            reject(true, false, false, Some((920.0, 200.0))),
-            Some("outside_viewport")
-        );
-        assert_eq!(
-            reject(true, false, false, Some((905.0, 200.0))),
-            Some("panel_resize_edge")
-        );
-        assert_eq!(
-            reject(true, false, false, Some((240.0, 19.0))),
-            Some("outside_viewport")
-        );
-        assert_eq!(reject(true, true, true, cursor), Some("egui_pointer_owner"));
-        assert_eq!(
-            reject(true, false, true, cursor),
-            Some("egui_pointer_owner")
-        );
-        assert_eq!(reject(true, false, false, None), Some("cursor_unknown"));
-        assert_eq!(
-            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, false),
-            Err("empty_viewport")
-        );
-        // Keyboard consumption does not depend on the cursor.
-        assert_eq!(reject(false, true, false, cursor), Some("egui_consumed"));
-        assert_eq!(reject(false, false, false, None), None);
-    }
-}
-
 struct BrowserShellApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
@@ -1878,4 +1826,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod input_routing_tests {
+    use super::{route_viewport_pointer, shell_input_rejection};
+
+    #[test]
+    fn viewport_pointer_routing_overrides_only_stale_hover() {
+        let viewport = (10.0, 20.0, 900.0, 800.0);
+        let cursor = Some((240.0, 200.0));
+        let reject = |pointer, consumed, owned, pos| {
+            let route = if pointer {
+                Some(route_viewport_pointer(pos, viewport, 10.0, owned))
+            } else {
+                None
+            };
+            shell_input_rejection(route, consumed)
+        };
+
+        // Mouse press/wheel arrives before egui refreshes its panel hover.
+        assert_eq!(reject(true, true, false, cursor), None);
+        // Panel, its left-side resize band, and the top strip never leak.
+        assert_eq!(
+            reject(true, true, false, Some((910.0, 200.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((920.0, 200.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((905.0, 200.0))),
+            Some("panel_resize_edge")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((240.0, 19.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(reject(true, true, true, cursor), Some("egui_pointer_owner"));
+        assert_eq!(
+            reject(true, false, true, cursor),
+            Some("egui_pointer_owner")
+        );
+        assert_eq!(reject(true, false, false, None), Some("cursor_unknown"));
+        assert_eq!(
+            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, false),
+            Err("empty_viewport")
+        );
+        // Keyboard consumption does not depend on the cursor.
+        assert_eq!(reject(false, true, false, cursor), Some("egui_consumed"));
+        assert_eq!(reject(false, false, false, None), None);
+    }
 }
