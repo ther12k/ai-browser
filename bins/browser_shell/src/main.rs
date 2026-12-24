@@ -84,6 +84,18 @@ pub enum ShellWakeEvent {
     },
 }
 
+/// Bridge-side decision for a renderer startup failure: deliver the
+/// reason to the side panel, unless the shell is already exiting —
+/// a failure racing shutdown must not flip the panel into
+/// `StartupFailed` after the user closed the window.
+fn startup_failure_event(exiting: &AtomicBool, reason: String) -> Option<ShellWakeEvent> {
+    if exiting.load(Ordering::SeqCst) {
+        None
+    } else {
+        Some(ShellWakeEvent::RendererStartupFailed(reason))
+    }
+}
+
 /// wgpu + egui state created once the window exists (`ApplicationHandler::resumed`).
 struct GpuState {
     surface: wgpu::Surface<'static>,
@@ -1086,6 +1098,56 @@ impl BrowserShellApp {
     }
 }
 
+impl BrowserShellApp {
+    /// Apply one bridge wake event to shell state. Split from
+    /// `user_event` so delivery (e.g. renderer startup failure into
+    /// the side panel) is testable without a winit event loop; the
+    /// redraw request stays in `user_event`.
+    fn handle_wake_event(&mut self, event: ShellWakeEvent) {
+        match event {
+            ShellWakeEvent::RendererStartupFailed(reason) => {
+                self.panel_state.on_startup_failed(reason);
+            }
+            ShellWakeEvent::SubagentProgress(ev) => self.panel_state.on_progress_event(ev),
+            ShellWakeEvent::SubagentCompleted(artifact) => {
+                self.panel_state.on_subagent_completed(artifact)
+            }
+            ShellWakeEvent::ModalRequested(prompt) => self.panel_state.on_modal_prompt(prompt),
+            ShellWakeEvent::DomEpochAdvanced { new_epoch, .. } => {
+                self.panel_state.on_dom_epoch_advanced(new_epoch);
+            }
+            ShellWakeEvent::NavigationCommitted { url, epoch, .. } => {
+                self.panel_state.on_dom_epoch_advanced(epoch);
+                if let Some(logger) = &self.proof_logger {
+                    logger.event(
+                        "navigation_committed",
+                        serde_json::json!({
+                            "url": url,
+                            "dom_epoch": epoch.0,
+                        }),
+                    );
+                }
+            }
+            ShellWakeEvent::FramePresented { frame, .. } => {
+                if !self.proof_frame_logged {
+                    self.proof_frame_logged = true;
+                    if let Some(logger) = &self.proof_logger {
+                        logger.event(
+                            "renderer_frame_received",
+                            serde_json::json!({
+                                "frame_width": frame.width,
+                                "frame_height": frame.height,
+                            }),
+                        );
+                    }
+                }
+                self.pending_frame = Some(frame);
+            }
+            ShellWakeEvent::LayoutPaintEpochAdvanced { .. } => {}
+        }
+    }
+}
+
 impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
@@ -1142,47 +1204,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellWakeEvent) {
-        match event {
-            ShellWakeEvent::RendererStartupFailed(reason) => {
-                self.panel_state.on_startup_failed(reason);
-            }
-            ShellWakeEvent::SubagentProgress(ev) => self.panel_state.on_progress_event(ev),
-            ShellWakeEvent::SubagentCompleted(artifact) => {
-                self.panel_state.on_subagent_completed(artifact)
-            }
-            ShellWakeEvent::ModalRequested(prompt) => self.panel_state.on_modal_prompt(prompt),
-            ShellWakeEvent::DomEpochAdvanced { new_epoch, .. } => {
-                self.panel_state.on_dom_epoch_advanced(new_epoch);
-            }
-            ShellWakeEvent::NavigationCommitted { url, epoch, .. } => {
-                self.panel_state.on_dom_epoch_advanced(epoch);
-                if let Some(logger) = &self.proof_logger {
-                    logger.event(
-                        "navigation_committed",
-                        serde_json::json!({
-                            "url": url,
-                            "dom_epoch": epoch.0,
-                        }),
-                    );
-                }
-            }
-            ShellWakeEvent::FramePresented { frame, .. } => {
-                if !self.proof_frame_logged {
-                    self.proof_frame_logged = true;
-                    if let Some(logger) = &self.proof_logger {
-                        logger.event(
-                            "renderer_frame_received",
-                            serde_json::json!({
-                                "frame_width": frame.width,
-                                "frame_height": frame.height,
-                            }),
-                        );
-                    }
-                }
-                self.pending_frame = Some(frame);
-            }
-            ShellWakeEvent::LayoutPaintEpochAdvanced { .. } => {}
-        }
+        self.handle_wake_event(event);
         if let Some(win) = &self.window {
             win.request_redraw();
         }
@@ -1621,8 +1643,8 @@ async fn run_ipc_bridge(
     proof: Option<(HeadedProofArgs, HeadedProofLogger)>,
 ) {
     let report_startup_failure = |reason: String| {
-        if !exiting.load(Ordering::SeqCst) {
-            let _ = proxy.send_event(ShellWakeEvent::RendererStartupFailed(reason));
+        if let Some(event) = startup_failure_event(&exiting, reason) {
+            let _ = proxy.send_event(event);
         }
     };
     let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -2688,5 +2710,71 @@ mod queued_capture_tests {
                 assert!(!ownership.egui_has_pointer_capture(&ctx, &[]));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_failure_delivery_tests {
+    use super::{
+        mpsc, startup_failure_event, Arc, AtomicBool, BrowserShellApp, OnceLock, PanelPhase,
+        PathBuf, ShellWakeEvent,
+    };
+
+    fn shell_app(exiting: Arc<AtomicBool>) -> BrowserShellApp {
+        let (subagent_req_tx, _subagent_req_rx) = mpsc::channel(1);
+        let (human_input_tx, _human_input_rx) = mpsc::channel(1);
+        BrowserShellApp::new(
+            Arc::new(OnceLock::new()),
+            subagent_req_tx,
+            human_input_tx,
+            exiting,
+            None,
+            PathBuf::from("startup-failure-delivery-test-shm"),
+            None,
+        )
+    }
+
+    #[test]
+    fn bridge_startup_failure_event_delivers_reason_unless_exiting() {
+        let exiting = AtomicBool::new(false);
+        let event = startup_failure_event(&exiting, "Could not launch tab_renderer.".into());
+        assert!(matches!(
+            event,
+            Some(ShellWakeEvent::RendererStartupFailed(reason))
+                if reason == "Could not launch tab_renderer."
+        ));
+
+        // A failure racing shutdown is suppressed: no event reaches
+        // the panel after the user closed the window.
+        let exiting = AtomicBool::new(true);
+        assert!(startup_failure_event(&exiting, "late failure".into()).is_none());
+    }
+
+    #[test]
+    fn wake_event_delivery_moves_panel_to_startup_failed_and_keeps_draft() {
+        let exiting = Arc::new(AtomicBool::new(false));
+        let mut app = shell_app(exiting.clone());
+        app.panel_state.goal_input = "Read the fixture".into();
+        app.panel_state.url_input = "http://127.0.0.1:41000/".into();
+        assert!(app.panel_state.allows_human_viewport_input());
+
+        // The exact event the IPC bridge constructs, delivered through
+        // the same handler `user_event` dispatches to.
+        let event = startup_failure_event(
+            &exiting,
+            "The tab_renderer executable is missing from the installation.".into(),
+        )
+        .expect("not exiting, so the bridge must produce a wake event");
+        app.handle_wake_event(event);
+
+        assert!(matches!(
+            &app.panel_state.phase,
+            PanelPhase::StartupFailed { reason }
+                if reason == "The tab_renderer executable is missing from the installation."
+        ));
+        assert_eq!(app.panel_state.goal_input, "Read the fixture");
+        assert_eq!(app.panel_state.url_input, "http://127.0.0.1:41000/");
+        assert!(!app.panel_state.allows_human_viewport_input());
+        assert!(!app.panel_state.shows_agent_control_ring());
     }
 }
