@@ -28,6 +28,8 @@ pub enum JsBackendError {
     LumenNotBuilt,
     #[error("only one Lumen fixture runtime may be active per thread")]
     LumenAlreadyActive,
+    #[error("Lumen fixture thread poisoned by panic teardown; refusing reuse")]
+    LumenThreadPoisoned,
     #[error("Lumen fixture realm setup failed")]
     LumenSetupFailed,
 }

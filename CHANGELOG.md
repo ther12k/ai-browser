@@ -5,6 +5,18 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+
+- Lumen trusted-fixture teardown now fails closed after a panic: if a
+  fixture realm drops during panic unwind, its thread is poisoned and
+  later Lumen fixture construction on that thread returns
+  `LumenThreadPoisoned` instead of reusing possibly inconsistent
+  thread-local GC/Symbol registry state. Clean drop still frees the
+  thread for the next realm. Fixture-only; not renderer teardown, S1,
+  or Lumen page-use evidence. Boa remains the only page backend,
+  Lumen opt-in trusted-fixture only. G-REAL/H1/H2/S1/release/deploy/
+  macOS remain HOLD.
+
 ### Added
 
 - The JS-backends workflow now runs a `rss_plateau` example for both

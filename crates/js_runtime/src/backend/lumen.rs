@@ -8,26 +8,49 @@ use ::lumen::{Engine, Termination};
 use super::{fixture_add, JsBackendError, VmBackend};
 use crate::JsError;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    Occupied,
+    /// A realm dropped during panic unwind. The thread-local GC and
+    /// Symbol.for registry may be left inconsistent, so this thread
+    /// refuses further Lumen fixture realms instead of reusing it.
+    Poisoned,
+}
+
 thread_local! {
     // At this pin the GC and Symbol.for registry are thread-local, not
     // engine-local. Do not interleave independent fixture realms on one thread.
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static SLOT: Cell<SlotState> = const { Cell::new(SlotState::Free) };
 }
 
 struct RealmSlot(PhantomData<Rc<()>>);
 
 impl RealmSlot {
     fn acquire() -> Result<Self, JsBackendError> {
-        if ACTIVE.with(|active| active.replace(true)) {
-            return Err(JsBackendError::LumenAlreadyActive);
-        }
-        Ok(Self(PhantomData))
+        SLOT.with(|slot| match slot.get() {
+            SlotState::Free => {
+                slot.set(SlotState::Occupied);
+                Ok(Self(PhantomData))
+            }
+            SlotState::Occupied => Err(JsBackendError::LumenAlreadyActive),
+            SlotState::Poisoned => Err(JsBackendError::LumenThreadPoisoned),
+        })
     }
 }
 
 impl Drop for RealmSlot {
     fn drop(&mut self) {
-        ACTIVE.with(|active| active.set(false));
+        // Clean teardown frees the thread for the next fixture realm.
+        // Dropping during panic unwind poisons it: teardown did not
+        // complete normally, so fail closed rather than hand the next
+        // realm possibly inconsistent thread-local engine state.
+        let next = if std::thread::panicking() {
+            SlotState::Poisoned
+        } else {
+            SlotState::Free
+        };
+        SLOT.with(|slot| slot.set(next));
     }
 }
 
@@ -83,5 +106,44 @@ impl VmBackend for LumenVm {
                 Err(err) => Err(JsError::ScriptError(format!("parse: {}", err.message))),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    // Each test runs on its own thread, so the thread-local slot
+    // starts Free and the poisoned test cannot leak into others.
+    #[test]
+    fn clean_drop_frees_slot_for_next_realm() {
+        let slot = RealmSlot::acquire().expect("first acquire");
+        assert!(matches!(
+            RealmSlot::acquire(),
+            Err(JsBackendError::LumenAlreadyActive)
+        ));
+        drop(slot);
+        let slot = RealmSlot::acquire().expect("re-acquire after clean drop");
+        drop(slot);
+    }
+
+    #[test]
+    fn panic_teardown_poisons_thread_fail_closed() {
+        let outcome = std::panic::catch_unwind(|| {
+            let _slot = RealmSlot::acquire().expect("acquire before panic");
+            panic!("simulated engine panic during realm teardown");
+        });
+        assert!(outcome.is_err(), "panic must propagate to catch_unwind");
+        // The slot dropped during unwind: this thread must refuse
+        // further Lumen realms, not silently reuse thread-local state.
+        assert!(matches!(
+            RealmSlot::acquire(),
+            Err(JsBackendError::LumenThreadPoisoned)
+        ));
+        // Still poisoned on a second attempt (not a one-shot error).
+        assert!(matches!(
+            RealmSlot::acquire(),
+            Err(JsBackendError::LumenThreadPoisoned)
+        ));
     }
 }
