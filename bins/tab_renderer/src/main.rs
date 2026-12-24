@@ -4755,6 +4755,7 @@ mod tests {
                         .expect("request path");
                     paths.push(path.to_owned());
                     let title = match path {
+                        "/drop" => continue, // Close without an HTTP response.
                         "/a" => {
                             a_hits += 1;
                             match a_hits {
@@ -4851,6 +4852,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renderer_failed_navigation_keeps_page_and_history() {
+        let (origin, shutdown, server) = navigation_http_fixture(None).await;
+        let (mut stream, shm_dir) = renderer_test_io("failed_navigation").await;
+        let mut state = RendererState::new_restricted(TabId(1), shm_dir.clone(), &origin)
+            .expect("restricted renderer");
+        let a = format!("{origin}/a");
+        let dropped = format!("{origin}/drop");
+        let b = format!("{origin}/b");
+
+        let epoch = state
+            .navigate_to(&mut stream, &a, None, None, HistoryMode::Push)
+            .await
+            .expect("initial navigation commits");
+        assert_eq!(state.doc.url, a);
+        assert_eq!(state.doc.title, "A1");
+        assert_eq!(state.epoch, epoch);
+        let entries = state.nav_history.entries.clone();
+        let cursor = state.nav_history.cursor();
+        let navigation_id = state.navigation_id;
+
+        let failed = state
+            .navigate_to(&mut stream, &dropped, None, None, HistoryMode::Push)
+            .await;
+        assert_eq!(failed, None, "closing without a response must fail");
+        assert_eq!(state.doc.url, a);
+        assert_eq!(state.doc.title, "A1");
+        assert_eq!(state.nav_history.entries, entries);
+        assert_eq!(state.nav_history.cursor(), cursor);
+        assert_eq!(state.navigation_id, navigation_id);
+        assert_eq!(state.epoch, epoch);
+        assert_eq!(state.net.in_flight_count(), 0);
+
+        let committed = state
+            .navigate_to(&mut stream, &b, None, None, HistoryMode::Push)
+            .await
+            .expect("navigation after fetch failure commits");
+        assert_eq!(state.doc.url, b);
+        assert_eq!(state.doc.title, "B");
+        assert_eq!(state.navigation_id.0, navigation_id.0 + 1);
+        assert_eq!(committed.0, epoch.0 + 1);
+        assert_eq!(state.epoch, committed);
+
+        let _ = shutdown.send(());
+        assert_eq!(
+            server.await.expect("HTTP fixture task"),
+            ["/a", "/drop", "/b"]
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
     async fn renderer_cancelled_navigation_does_not_commit_late_response() {
         let (received, request_in_flight) = oneshot::channel();
         let release = Arc::new(Notify::new());
@@ -4880,6 +4933,8 @@ mod tests {
                 received = request_in_flight => received.expect("fixture received /slow"),
             }
         }
+        // Dropping the future drops the in-flight guard before the server responds.
+        assert_eq!(state.net.in_flight_count(), 0);
         assert_eq!(state.doc.title, "New Tab");
         assert_eq!(state.doc.url, "about:blank");
         assert_eq!(state.nav_history.len(), 1);
