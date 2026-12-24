@@ -467,15 +467,16 @@ struct PointerOwnership {
 
 impl PointerOwnership {
     fn egui_has_pointer_capture(&self, ctx: &egui::Context, queued: &[egui::Event]) -> bool {
-        if !ctx.is_using_pointer() {
-            return false;
-        }
+        // Native chrome ownership starts at enqueue, before egui can see the press.
         if self
             .presses
             .values()
             .any(|owner| *owner == PointerOwner::Chrome)
         {
             return true;
+        }
+        if !ctx.is_using_pointer() {
+            return false;
         }
         let (touch_active, mut down) = ctx.input(|input| {
             use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
@@ -2332,5 +2333,56 @@ mod queued_capture_tests {
             run(queued);
             assert!(!ctx.is_using_pointer());
         }
+    }
+
+    #[test]
+    fn pending_chrome_press_blocks_page_wheel_until_release_without_an_egui_pass() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut ownership = PointerOwnership::default();
+        let mut queued = Vec::new();
+        let resize_edge = egui::pos2(495.0, 100.0);
+        let page = egui::pos2(200.0, 100.0);
+        let route = |pos: egui::Pos2, ownership: &PointerOwnership, queued: &[egui::Event]| {
+            route_viewport_pointer(
+                Some((pos.x, pos.y)),
+                (0.0, 0.0, 500.0, 500.0),
+                10.0,
+                5.0,
+                ownership.egui_has_pointer_capture(&ctx, queued),
+            )
+        };
+        let mouse_input = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: WinitMouseButton::Left,
+        };
+        let pointer_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let wheel = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, -1.0),
+            phase: TouchPhase::Moved,
+        };
+
+        let press_route = route(resize_edge, &ownership, &queued);
+        assert_eq!(press_route, Err("panel_resize_edge"));
+        assert!(ownership.queue_for_egui(&mouse_input(ElementState::Pressed), press_route.is_ok()));
+        queued.push(pointer_button(resize_edge, true));
+        queued.push(egui::Event::PointerMoved(page));
+        assert!(!ctx.is_using_pointer());
+        let held_route = route(page, &ownership, &queued);
+        assert_eq!(held_route, Err("egui_pointer_owner"));
+        assert!(ownership.queue_for_egui(&wheel, held_route.is_ok()));
+
+        assert!(ownership.queue_for_egui(&mouse_input(ElementState::Released), false));
+        queued.push(pointer_button(page, false));
+        let released_route = route(page, &ownership, &queued);
+        assert!(released_route.is_ok());
+        assert!(!ownership.queue_for_egui(&wheel, released_route.is_ok()));
     }
 }
