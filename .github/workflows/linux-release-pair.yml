@@ -97,12 +97,22 @@ jobs:
           done
           sha256sum -c SHA256SUMS
 
-      - name: Verify staged ring ISC notice
-        run: grep -F 'Copyright 2015-2025 Brian Smith' artifact/THIRD_PARTY_NOTICES
+      - name: Verify staged ring license text markers
+        shell: bash
+        run: |
+          notices=artifact/THIRD_PARTY_NOTICES
+          for marker in 'Copyright 2015-2025 Brian Smith.' \
+                        'END OF TERMS AND CONDITIONS' \
+                        'Permission to use, copy, modify, and/or distribute this software for any'; do
+            if ! grep -Fq -- "$marker" "$notices"; then
+              printf 'Missing ring license marker: %s\n' "$marker" >&2
+              exit 1
+            fi
+          done
 
       - name: Upload CI-only release pair artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux-release-pair-${{ github.sha }}
+          name: linux-release-pair-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifact/
           if-no-files-found: error

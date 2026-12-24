@@ -93,7 +93,7 @@ def stage(args):
             "workflow_run_id": args.run_id,
             "workflow_run_attempt": args.run_attempt,
             "rustc": args.rustc,
-            "artifact_name": f"linux-release-pair-{args.git_sha}",
+            "artifact_name": f"linux-release-pair-{args.git_sha}-{args.run_id}-{args.run_attempt}",
             "files": files,
         }
         text = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
@@ -160,7 +160,7 @@ def self_test():
             "build_kind": "linux_release_pair_ci_only", "shipped": False, "cargo_features": [],
             "js_page_backend": "boa", "workflow": "Fixture workflow", "repository": "fixture/browser",
             "workflow_run_id": "123", "workflow_run_attempt": "2", "rustc": "rustc 1.100.1 (fixture)",
-            "artifact_name": "linux-release-pair-" + "a1" * 20, "files": expected_files,
+            "artifact_name": "linux-release-pair-" + "a1" * 20 + "-123-2", "files": expected_files,
         }
         text = json.dumps(expected_manifest, sort_keys=True, indent=2) + "\n"
         assert (out / "manifest.json").read_bytes() == text.encode("utf-8")
