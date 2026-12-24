@@ -466,25 +466,43 @@ const EGUI_POINTER_BUTTONS: [egui::PointerButton; egui::NUM_POINTER_BUTTONS] = {
 };
 
 fn cancel_egui_pointer_on_blur(ctx: &egui::Context, queued: &mut Vec<egui::Event>) {
-    if ctx.input(|input| input.any_touches())
-        || queued
-            .iter()
-            .any(|event| matches!(event, egui::Event::Touch { .. }))
-    {
-        // Touch is delivered separately and can own the emulated primary button.
-        return;
-    }
-    let mut down = ctx.input(|input| EGUI_POINTER_BUTTONS.map(|b| input.pointer.button_down(b)));
-    for event in queued.iter() {
+    let before = ctx.input(|input| EGUI_POINTER_BUTTONS.map(|b| input.pointer.button_down(b)));
+    let mut down = before;
+    let mut last_release = [None; egui::NUM_POINTER_BUTTONS];
+    for (index, event) in queued.iter().enumerate() {
         if let egui::Event::PointerButton {
             button, pressed, ..
         } = *event
         {
             down[button as usize] = pressed;
+            if !pressed {
+                last_release[button as usize] = Some(index);
+            }
         }
     }
     if !down.contains(&true) {
-        // A complete gesture with its real release already queued can finish normally.
+        return;
+    }
+    if before
+        .iter()
+        .zip(last_release)
+        .all(|(&was_down, release)| !was_down || release.is_some())
+    {
+        // No unmatched press has reached egui yet. Drop only those presses,
+        // leaving completed gestures (including emulated touch taps) intact.
+        let mut index = 0;
+        queued.retain(|event| {
+            let keep = match *event {
+                egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    ..
+                } => last_release[button as usize].is_some_and(|release| index < release),
+                _ => true,
+            };
+            index += 1;
+            keep
+        });
         return;
     }
 
@@ -506,9 +524,18 @@ fn cancel_egui_pointer_on_blur(ctx: &egui::Context, queued: &mut Vec<egui::Event
 #[derive(Default)]
 struct PointerOwnership {
     presses: HashMap<(DeviceId, WinitMouseButton), PointerOwner>,
+    active_touches: HashSet<(DeviceId, u64)>,
 }
 
 impl PointerOwnership {
+    fn cancel_egui_on_blur(&self, ctx: &egui::Context, queued: &mut Vec<egui::Event>) {
+        // A live touch can own egui's emulated primary button. Native phases
+        // include events that egui has not processed yet, including touch ends.
+        if self.active_touches.is_empty() {
+            cancel_egui_pointer_on_blur(ctx, queued);
+        }
+    }
+
     fn egui_has_pointer_capture(&self, ctx: &egui::Context, queued: &[egui::Event]) -> bool {
         // Native chrome ownership starts at enqueue, before egui can see the press.
         if self
@@ -582,6 +609,20 @@ impl PointerOwnership {
                 }
             }
             WindowEvent::MouseWheel { .. } => !page_target,
+            WindowEvent::Touch(touch) => {
+                use winit::event::TouchPhase;
+                let key = (touch.device_id, touch.id);
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.active_touches.insert(key);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.active_touches.remove(&key);
+                    }
+                    TouchPhase::Moved => {}
+                }
+                true
+            }
             WindowEvent::Focused(false) => {
                 // A release while unfocused may never reach this window.
                 self.presses.clear();
@@ -856,10 +897,8 @@ impl BrowserShellApp {
             }
         }
         if matches!(event, WindowEvent::Focused(false)) {
-            cancel_egui_pointer_on_blur(
-                &self.egui_ctx,
-                &mut gpu.egui_state.egui_input_mut().events,
-            );
+            self.pointer_ownership
+                .cancel_egui_on_blur(&self.egui_ctx, &mut gpu.egui_state.egui_input_mut().events);
         }
         let response = gpu.egui_state.on_window_event(win, event);
         // Flush queued egui input even when the page is static.
@@ -2299,8 +2338,8 @@ mod repaint_deadline_tests {
 #[cfg(test)]
 mod queued_capture_tests {
     use super::{
-        route_viewport_pointer, DeviceId, ElementState, PointerOwnership, WindowEvent,
-        WinitMouseButton,
+        route_viewport_pointer, DeviceId, ElementState, PhysicalPosition, PointerOwnership,
+        WindowEvent, WinitMouseButton,
     };
     use winit::event::{MouseScrollDelta, TouchPhase};
 
@@ -2452,8 +2491,6 @@ mod queued_capture_tests {
 
     #[test]
     fn focus_loss_cancels_chrome_and_page_without_button_releases() {
-        use super::cancel_egui_pointer_on_blur;
-
         let chrome = egui::pos2(40.0, 40.0);
         let page = egui::pos2(200.0, 100.0);
         let press = |button, state| WindowEvent::MouseInput {
@@ -2504,7 +2541,7 @@ mod queued_capture_tests {
             assert!(ownership.egui_has_pointer_capture(&ctx, &queued));
 
             assert!(ownership.queue_for_egui(&WindowEvent::Focused(false), false));
-            cancel_egui_pointer_on_blur(&ctx, &mut queued);
+            ownership.cancel_egui_on_blur(&ctx, &mut queued);
             queued.push(egui::Event::WindowFocused(false));
             assert!(ownership.queue_for_egui(&WindowEvent::Focused(true), false));
             queued.push(egui::Event::WindowFocused(true));
@@ -2527,6 +2564,128 @@ mod queued_capture_tests {
             assert!(!ctx.input(|input| input.pointer.any_down()));
             for button in [WinitMouseButton::Left, WinitMouseButton::Right] {
                 assert!(!ownership.queue_for_egui(&press(button, ElementState::Released), false));
+            }
+        }
+    }
+
+    #[test]
+    fn blur_distinguishes_completed_touch_from_active_touch_in_mixed_input() {
+        use egui::PointerButton::{Primary, Secondary};
+        let chrome = egui::pos2(40.0, 40.0);
+        let device = DeviceId::dummy();
+        let pointer = |button, pressed| egui::Event::PointerButton {
+            pos: chrome,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Exercise a tap in one batch, an End after a processed Start,
+        // a processed mouse press, and a still-active second contact.
+        for (process_start, process_mouse, another_active) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let run = |events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = egui::Rect::from_center_size(chrome, egui::vec2(40.0, 40.0));
+                            ui.allocate_rect(rect, egui::Sense::click());
+                        });
+                    },
+                );
+            };
+            let mut ownership = PointerOwnership::default();
+            let mut queued = vec![egui::Event::PointerMoved(chrome)];
+            let touch = |ownership: &mut PointerOwnership, id, phase, egui_phase| {
+                assert!(ownership.queue_for_egui(
+                    &WindowEvent::Touch(winit::event::Touch {
+                        device_id: device,
+                        phase,
+                        location: PhysicalPosition::new(f64::from(chrome.x), f64::from(chrome.y)),
+                        force: None,
+                        id,
+                    }),
+                    false
+                ));
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase: egui_phase,
+                    pos: chrome,
+                    force: None,
+                }
+            };
+            run(queued.clone());
+            queued.push(touch(
+                &mut ownership,
+                1,
+                TouchPhase::Started,
+                egui::TouchPhase::Start,
+            ));
+            queued.push(pointer(Primary, true));
+            if process_start {
+                run(std::mem::take(&mut queued));
+                assert!(ctx.input(|input| input.any_touches()));
+            }
+            if another_active {
+                queued.push(touch(
+                    &mut ownership,
+                    2,
+                    TouchPhase::Started,
+                    egui::TouchPhase::Start,
+                ));
+            }
+            queued.push(touch(
+                &mut ownership,
+                1,
+                TouchPhase::Ended,
+                egui::TouchPhase::End,
+            ));
+            queued.push(pointer(Primary, false));
+            queued.push(egui::Event::PointerGone);
+            let complete_touch_batch = queued.clone();
+            queued.push(egui::Event::PointerMoved(chrome));
+            assert!(ownership.queue_for_egui(
+                &WindowEvent::MouseInput {
+                    device_id: device,
+                    state: ElementState::Pressed,
+                    button: WinitMouseButton::Right,
+                },
+                false
+            ));
+            queued.push(pointer(Secondary, true));
+            if process_mouse {
+                run(std::mem::take(&mut queued));
+                assert!(ctx.input(|input| input.pointer.secondary_down()));
+                assert!(ctx.is_using_pointer());
+            }
+
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(false), false));
+            ownership.cancel_egui_on_blur(&ctx, &mut queued);
+            if !process_mouse {
+                assert_eq!(
+                    queued.get(..complete_touch_batch.len()),
+                    Some(complete_touch_batch.as_slice())
+                );
+            }
+            assert_eq!(queued.contains(&pointer(Secondary, true)), another_active);
+            assert!(ownership.presses.is_empty());
+            if !another_active {
+                queued.extend([
+                    egui::Event::WindowFocused(false),
+                    egui::Event::WindowFocused(true),
+                ]);
+                run(queued);
+                assert!(!ctx.input(|input| input.pointer.any_down() || input.any_touches()));
+                assert!(!ownership.egui_has_pointer_capture(&ctx, &[]));
             }
         }
     }
