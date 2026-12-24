@@ -14,7 +14,7 @@ The [epic #156 evidence manifest](epic-156-evidence-manifest.md) records synthet
 
 ### 2. Release packaging — 20% estimate · HOLD
 
-[CI](../.github/workflows/ci.yml) builds release-profile Linux binaries for a headless benchmark. The [Windows workflow](../.github/workflows/windows-headed-proof-exe.yml) builds a **test-only** debug pair, not a release package or a Windows support claim. Neither is evidence of a clean install of a production package.
+The [Linux CI-only release pair workflow](../.github/workflows/linux-release-pair.yml) stages a locked, default-feature release pair with candidate provenance, SHA-256 checksums, and [third-party notices](../THIRD_PARTY_NOTICES), without isolated headed-proof features. The [Windows workflow](../.github/workflows/windows-headed-proof-exe.yml) builds a **test-only** debug pair, not a release package or a Windows support claim. Neither artifact is a release package or evidence of clean-machine install, launch, or removal, and there is no sign-off on a declared supported configuration.
 
 - [ ] Declare supported OS/architecture and sandbox requirements. Produce the locked, default-feature release pair for each claimed target with candidate provenance, checksums, and [third-party notices](../THIRD_PARTY_NOTICES); exclude isolated headed-proof features. Pass [supply-chain gates](supply-chain.md) and record clean-machine install, launch, and removal/rollback checks for the actual package. Do not list Windows as a shipping target while the shipped renderer fails closed there.
 

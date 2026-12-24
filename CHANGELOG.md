@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- CI-only Linux artifact for the locked, default-feature
+  release-profile `browser_shell` and `tab_renderer` pair, with a
+  provenance manifest, SHA-256 checksums, and `THIRD_PARTY_NOTICES`.
+  This is not a release or clean-machine install, launch, or removal
+  evidence; packaging, release, deploy, H1/H2, S1, and G-REAL remain on
+  HOLD.
+
 - Deterministic async navigation ordering tests (Blood slice A):
   fake loopback HTTP fixture proves A1 -> B -> A2 -> A3 commits
   in request order with a fresh navigation generation per commit
