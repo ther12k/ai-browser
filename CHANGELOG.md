@@ -25,6 +25,12 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Linux virtual headed proof now settles synchronized pointer moves
+  before clicks, refreshes window focus and geometry before each
+  attempt, and forces fresh motion on retries. Exhausted retries
+  still fail and report pointer, focus, and geometry diagnostics
+  alongside the debug screenshot attempt. Virtual-display evidence only.
+
 - Renderer sandbox startup now honors explicit ports in declared
   HTTP(S) origins with paths, queries, or fragments, and rejects
   malformed origin or connect-port declarations before launch
