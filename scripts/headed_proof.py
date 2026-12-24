@@ -1688,13 +1688,21 @@ def xdotool_screen_point(
 
 def xdotool_jiggle_point(
     target: tuple[int, int], window: tuple[int, int, int, int],
-    pointer: tuple[int, int],
+    pointer: tuple[int, int], display: tuple[int, int] | None,
 ) -> tuple[int, int]:
-    """Pick a point in the mapped viewport distinct from target and pointer."""
-    left, top, _, _ = window
+    """Pick a visible viewport point distinct from target and pointer."""
+    left, top = max(0, window[0]), max(0, window[1])
     right, bottom = xdotool_screen_point(RENDERER_VIEWPORT, window)
+    # Without display dimensions, the live pointer proves that the X11
+    # screen rectangle from (0, 0) through that pixel is visible. Stay
+    # within those bounds rather than guessing how far right/down is safe.
+    screen_w, screen_h = display if display is not None else (pointer[0] + 1, pointer[1] + 1)
+    right, bottom = min(right, screen_w), min(bottom, screen_h)
     x, y = target
+    if display is not None and not (left <= x < right and top <= y < bottom):
+        raise RuntimeError(f"xdotool target {target} outside visible viewport: {window=}, {display=}")
     if left < right and top < bottom:
+        x, y = min(max(x, left), right - 1), min(max(y, top), bottom - 1)
         for dx, dy in ((12, 0), (-12, 0), (0, 12), (0, -12)):
             point = (
                 min(max(x + dx, left), right - 1),
@@ -1702,15 +1710,15 @@ def xdotool_jiggle_point(
             )
             if point not in (target, pointer):
                 return point
-    raise RuntimeError(f"xdotool viewport too small to jiggle: {window}")
+    raise RuntimeError(f"no distinct visible xdotool jiggle point: {window=}, {display=}, {pointer=}")
 
 
 def xdotool_click_commands(
     target: tuple[int, int], window: tuple[int, int, int, int],
-    button: str, pointer: tuple[int, int],
+    button: str, pointer: tuple[int, int], display: tuple[int, int] | None,
 ) -> tuple[tuple[str, ...], ...]:
     x, y = xdotool_screen_point(target, window)
-    jiggle_x, jiggle_y = xdotool_jiggle_point((x, y), window, pointer)
+    jiggle_x, jiggle_y = xdotool_jiggle_point((x, y), window, pointer, display)
     return (
         ("mousemove", "--sync", str(jiggle_x), str(jiggle_y)),
         ("mousemove", "--sync", str(x), str(y)),
@@ -1741,6 +1749,14 @@ def _xdotool_pointer() -> tuple[int, int]:
         return int(values["X"]), int(values["Y"])
     except (KeyError, ValueError) as err:
         raise RuntimeError(f"invalid xdotool pointer location: {err}") from err
+
+
+def _xdotool_display_geometry() -> tuple[int, int] | None:
+    try:
+        width, height = map(int, _xdotool("getdisplaygeometry", timeout=2.0).split())
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
 
 
 def _xdotool_geometry(window_id: str) -> tuple[int, int, int, int]:
@@ -1817,13 +1833,20 @@ def xdotool_checkpoints(
     def click(target_name: str, button: str = "1") -> None:
         # Older xdotool waits for movement even if the pointer is already
         # at the requested position. Make both moves distinct on every click.
+        display = _xdotool_display_geometry()
+        target = XDOTOOL_TARGETS[target_name]
         *moves, press = xdotool_click_commands(
-            XDOTOOL_TARGETS[target_name], window, button, _xdotool_pointer(),
+            target, window, button, _xdotool_pointer(), display,
         )
         for move in moves:
             _xdotool(*move, timeout=2.0)
             # X11 sync does not guarantee the shell has processed CursorMoved.
             time.sleep(0.1)
+        # With no display dimensions, check that X11 did not clamp the target.
+        if display is None and _xdotool_pointer() != xdotool_screen_point(target, window):
+            raise RuntimeError(
+                f"xdotool could not reach {target_name} with unknown display geometry"
+            )
         _xdotool(*press, timeout=2.0)
         time.sleep(0.5)
 
@@ -2075,8 +2098,11 @@ def self_test_xdotool_checkpoints() -> None:
     server = Mock(spec=FixtureServer, requests=[])
     trace: list[tuple[object, ...]] = []
     left_presses = 0
-    pointer = (281, 257)  # Already over proof_button before the first move.
+    # Start on the preferred jiggle point, not the target. A hard-coded
+    # pointer position would make the first synced move time out.
+    pointer = (293, 257)
     stall_moves = False
+    display = (1400, 900)
 
     def fake_xdotool(*args: str, timeout: float = 15.0) -> str:
         nonlocal left_presses, pointer
@@ -2086,16 +2112,24 @@ def self_test_xdotool_checkpoints() -> None:
                 return "123"
             case ("getwindowgeometry", "--shell", "123"):
                 # Move the window after the dropped click, independent of reads.
-                x, y = (41, 57) if left_presses == 0 else (59, 65)
+                x, y = (41, 57) if left_presses == 0 else (669, 57)
                 return f"X={x}\nY={y}\nWIDTH=1320\nHEIGHT=840"
             case ("windowactivate" | "windowfocus", "--sync", "123"):
                 pass
+            case ("getdisplaygeometry",):
+                assert 0 < timeout <= 2.0, timeout
+                if trace.count(("click", "4")) == 3:
+                    return "unreadable"  # Submit also exercises the safe fallback.
+                return f"{display[0]} {display[1]}"
             case ("getmouselocation", "--shell"):
                 return f"X={pointer[0]}\nY={pointer[1]}"
             case ("mousemove", "--sync", x, y):
                 assert 0 < timeout <= 2.0, timeout
-                point = (int(x), int(y))
-                # Model older xdotool's behavior for same-position moves.
+                # Model X11 clamping and older xdotool's same-position wait.
+                point = (
+                    min(max(0, int(x)), display[0] - 1),
+                    min(max(0, int(y)), display[1] - 1),
+                )
                 if stall_moves or point == pointer:
                     raise subprocess.TimeoutExpired(args, timeout)
                 pointer = point
@@ -2108,7 +2142,7 @@ def self_test_xdotool_checkpoints() -> None:
                             {"path": "/submitted", "query": {"q": ["proof"], "clicks": ["1"]}}
                         )
                 elif args[1] == "4" and trace.count(("click", "4")) == 3:
-                    pointer = (299, 485)  # Simulate arriving at submit before its click.
+                    pointer = (909, 477)  # Simulate arriving at submit before its click.
             case ("type", "--delay", "120", "proof"):
                 pass
             case ("getwindowfocus", "-f"):
@@ -2173,21 +2207,27 @@ def self_test_xdotool_checkpoints() -> None:
     # moves must be separate and followed by a settle before every press.
     presses = [index for index, entry in enumerate(trace) if entry[0] == "click"]
     assert len(presses) == 10, trace
+    target_coordinates = []
     for index in presses:
-        away, settle_away, target, settle_target, _ = trace[index - 4:index + 1]
+        end = index
+        if index == presses[-1]:  # Unknown display: verify pointer before submit.
+            assert trace[index - 1] == ("getmouselocation", "--shell"), trace
+            end -= 1
+        away, settle_away, target, settle_target = trace[end - 4:end]
+        target_coordinates.append(target[2:])
         assert away[:2] == target[:2] == ("mousemove", "--sync"), trace
         assert away != target, trace
         for settle in (settle_away, settle_target):
             assert settle[0] == "sleep" and 0 < settle[1] <= 0.5, trace
     expected_targets = (
-        [("281", "257"), ("299", "265"), ("299", "402")]
-        + [("789", "507")] * 6
-        + [("299", "485")]
+        [("281", "257"), ("909", "257"), ("909", "394")]
+        + [("1399", "499")] * 6
+        + [("909", "477")]
     )
-    assert [trace[index - 2][2:] for index in presses] == expected_targets, trace
+    assert target_coordinates == expected_targets, trace
     refresh = ("getwindowgeometry", "--shell", "123")
     assert trace[presses[0] + 1:presses[1]].count(refresh) == 1, trace
-    assert record["window_geometry"] == (59, 65, 1320, 840)
+    assert record["window_geometry"] == (669, 57, 1320, 840)
     assert record["fixture_observed"] == {"clicks": ["1"]}
 
 
@@ -3301,7 +3341,10 @@ def self_test() -> int:
     assert xdotool_screen_point((920, 760), (0, 0, 1320, 840)) == (960, 840)
     assert xdotool_screen_point((460, 380), (10, 20, 1320, 840)) == (490, 440)
     window = (41, 57, 1320, 840)
-    assert xdotool_click_commands(XDOTOOL_TARGETS["proof_button"], window, "1", (281, 257)) == (
+    display = (1400, 900)
+    assert xdotool_click_commands(
+        XDOTOOL_TARGETS["proof_button"], window, "1", (281, 257), display,
+    ) == (
         ("mousemove", "--sync", "293", "257"),
         ("mousemove", "--sync", "281", "257"),
         ("click", "1"),
@@ -3313,12 +3356,25 @@ def self_test() -> int:
             *(xdotool_screen_point(target, window) for target in XDOTOOL_TARGETS.values()),
             (left, top), (right - 1, bottom - 1), (right - 2, top),
         ):
-            first_jiggle = xdotool_jiggle_point(point, window, point)
+            if point[0] < 0:
+                continue  # In the viewport but clipped off the visible display.
+            first_jiggle = xdotool_jiggle_point(point, window, point, display)
             for pointer in (point, first_jiggle):
-                x, y = xdotool_jiggle_point(point, window, pointer)
+                x, y = xdotool_jiggle_point(point, window, pointer, display)
                 assert (x, y) not in (point, pointer)
-                assert left <= x < min(left + width, right)
-                assert top <= y < min(top + height, bottom)
+                assert max(0, left) <= x < min(left + width, right, display[0])
+                assert max(0, top) <= y < min(top + height, bottom, display[1])
+
+    window = (669, 57, 1320, 840)
+    scroller = xdotool_screen_point(XDOTOOL_TARGETS["scroller"], window)
+    assert scroller == (1399, 499)
+    for screen in (display, None):
+        preferred = xdotool_jiggle_point(scroller, window, scroller, screen)
+        assert preferred == (1387, 499)
+        for pointer in (scroller, preferred):
+            x, y = xdotool_jiggle_point(scroller, window, pointer, screen)
+            assert (x, y) not in (scroller, pointer)
+            assert 669 <= x < 1400 and 57 <= y < 897
     self_test_xdotool_checkpoints()
     print("headed_proof self-test: pass")
     return 0
