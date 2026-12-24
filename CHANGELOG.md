@@ -26,6 +26,15 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Shell startup-failure delivery is now unit-tested at the wake-event
+  seam: the IPC bridge constructs the `RendererStartupFailed` event
+  with the exact reason, suppresses it while the shell is exiting,
+  and delivery moves the side panel to `StartupFailed` with the task
+  draft preserved and viewport input blocked. Behavior-preserving
+  extraction only; not headed or real-display proof.
+  G-REAL/H1/H2/S1/release/deploy/macOS remain HOLD. Boa remains the
+  only page backend, Lumen opt-in trusted-fixture only.
+
 - Renderer navigation tests now verify that a fetch failure leaves the
   displayed page, history, and generation unchanged, that a subsequent
   navigation commits, and that cancellation clears the in-flight count
