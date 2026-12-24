@@ -26,6 +26,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Renderer navigation tests now verify that a fetch failure leaves the
+  displayed page, history, and generation unchanged, that a subsequent
+  navigation commits, and that cancellation clears the in-flight count
+  before the fixture can respond. Test-only; no production behavior change.
+
 - The Boa and opt-in Lumen fixture contract now exercises 25 realm
   lifecycles, hostile synthetic scripts and recovery, and Lumen's
   single-active-runtime slot. Linux children log before/after RSS and
