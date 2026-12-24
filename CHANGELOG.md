@@ -19,6 +19,10 @@ move to a release section when merged via PR.
 
 ### Added
 
+- The dense accessible-name release benchmark emits a JSON measurement receipt
+  with fixture, result, timing, and runner details. CI logs the receipt for a
+  future budget decision; no latency threshold or production behavior change.
+
 - The JS-backends workflow now runs a `rss_plateau` example for both
   trusted-fixture backends: 50 realm create/eval/drop cycles after
   warmup, printing a sampled RSS receipt (baseline, sampled alive

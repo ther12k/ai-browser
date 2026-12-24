@@ -192,5 +192,10 @@ jobs:
           cargo build --release --quiet -p browser_shell -p tab_renderer --locked
           ./target/release/browser_shell --headless --benchmark --corpus tests/corpus --latency-samples 20 --capture-p95-budget-ms 400 --hit-test-p95-budget-ms 25
 
+      # Collect receipts for a future budget decision. Under the preregistered
+      # protocol, timing never gates; the benchmark fails only on integrity checks.
+      - name: Dense accessible-name benchmark (receipt only)
+        run: cargo run --release --locked -p dom_css --example accessible_name_dense_bench
+
       - name: Build workspace
         run: cargo build --workspace --locked

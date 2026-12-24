@@ -37,3 +37,33 @@ these numbers; the batch path is ~1.6–2.4 ms p50 for 1,000 controls /
 3,205 nodes and the single identity path ~0.46–0.47 ms p50.
 
 There is no latency threshold or CI p95 gate. A budget requires a separate decision informed by CI-runner data. `history.go(±1)` is deferred to a separate task.
+
+## Machine-readable receipts
+
+The release example keeps its human-readable output and prints one line prefixed
+with `RECEIPT_JSON `. Extract it from local output with `grep '^RECEIPT_JSON '`,
+or use `grep 'RECEIPT_JSON '` on a downloaded CI log that prefixes lines with
+metadata. The text after the marker is a JSON object with these fields:
+
+- `schema_version` (`1`) and `benchmark` (`accessible_name_dense_bench`).
+- `fixture`: `control_count`, `dom_node_count`, `html_bytes`, and `html_fnv1a64`
+  over the generated HTML bytes.
+- `result`: `batch_name_count`, `non_empty_name_count`, `total_name_bytes`,
+  `batch_names_fnv1a64`, and `single_c999_name`. The batch counts and checksums
+  cover all DOM nodes, not just controls. The checksum consumes each name in
+  batch order as an eight-byte little-endian byte length followed by its UTF-8
+  bytes, including zero-length entries. Both FNV-1a 64 checksums are lowercase
+  16-digit hex fingerprints, not cryptographic hashes.
+- `timing`: `batch` and `single` each record `warmup`, `samples`, and
+  `min_ms`, `p50_ms`, `p95_ms`, and `max_ms`; percentiles use nearest rank.
+- `profile` (`release`), `os` and `arch` (Rust target constants),
+  `available_parallelism` (integer or `null`), and `commit`. `BENCH_COMMIT`
+  takes precedence over `GITHUB_SHA` (supplied by GitHub Actions for the
+  checked-out CI revision). If the selected value is missing or is not 7–64
+  ASCII hex characters, the receipt says `unknown`. A local override is a
+  caller-supplied label, not proof of a clean checkout.
+
+The CI step collects receipts for a future budget decision. Before reporting
+any timing, the benchmark checks that the batch has one entry per DOM node and
+that batch and single agree on the expected `c999` name (`Field 999`). Failed
+integrity checks fail the benchmark; latency is never a gate.
