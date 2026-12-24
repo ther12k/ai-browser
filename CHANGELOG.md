@@ -25,6 +25,14 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- The Linux virtual headed-proof harness verifies where the pointer lands
+  after synchronized moves, including at screen edges and across monitors.
+  Every click, including scroll and submit, requires a distinct jiggle
+  and a verified target. Moves are time-bounded and allowed to settle.
+  Forwarding attempts refresh focus and geometry; exhausted retries still
+  fail with pointer, focus, and geometry diagnostics and a debug screenshot
+  attempt. Virtual-display evidence only.
+
 - Renderer sandbox startup now honors explicit ports in declared
   HTTP(S) origins with paths, queries, or fragments, and rejects
   malformed origin or connect-port declarations before launch
