@@ -5,13 +5,13 @@ mod human_input;
 mod panel_state;
 mod ui_layout;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ai_bridge::adapters::anthropic::AnthropicProvider;
 use ai_bridge::adapters::gemini::GeminiProvider;
@@ -38,8 +38,9 @@ use panel_state::{PanelPhase, PanelUiAction, TabSidePanelState};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceId, ElementState, MouseButton as WinitMouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 /// Max Set-of-Mark badge instances uploaded per frame.
@@ -410,20 +411,268 @@ impl GpuState {
     }
 }
 
+fn cursor_in_egui_points(position: PhysicalPosition<f64>, pixels_per_point: f32) -> (f32, f32) {
+    (
+        position.x as f32 / pixels_per_point,
+        position.y as f32 / pixels_per_point,
+    )
+}
+
+/// Route viewport pointer input using the latest winit position, not egui's
+/// hover position from the previous UI pass. Shell chrome and its hit margins
+/// still own their input.
+fn route_viewport_pointer(
+    cursor_pos: Option<(f32, f32)>,
+    viewport_rect: (f32, f32, f32, f32),
+    resize_margin: f32,
+    top_margin: f32,
+    egui_owns_pointer: bool,
+) -> Result<(f32, f32), &'static str> {
+    let (x, y) = cursor_pos.ok_or("cursor_unknown")?;
+    let (min_x, min_y, w, h) = viewport_rect;
+    if w <= 0.0 || h <= 0.0 {
+        return Err("empty_viewport");
+    }
+    if !(x >= min_x && x < min_x + w && y >= min_y && y < min_y + h) {
+        return Err("outside_viewport");
+    }
+    if x >= min_x + w - resize_margin {
+        return Err("panel_resize_edge");
+    }
+    // egui-winit's screen starts at y=0; only the handoff strip can
+    // inset the top of this layout. Its near-hit area extends below it.
+    if min_y > 0.0 && y <= min_y + top_margin {
+        return Err("handoff_strip_edge");
+    }
+    if egui_owns_pointer {
+        return Err("egui_pointer_owner");
+    }
+    // Scale from the stretched shell viewport to renderer space.
+    Ok((
+        min_x + (x - min_x) * RENDERER_VIEWPORT.0 / w,
+        min_y + (y - min_y) * RENDERER_VIEWPORT.1 / h,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerOwner {
+    Page,
+    Chrome,
+}
+
+const EGUI_POINTER_BUTTONS: [egui::PointerButton; egui::NUM_POINTER_BUTTONS] = {
+    use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
+    [Primary, Secondary, Middle, Extra1, Extra2]
+};
+
+fn cancel_egui_pointer_on_blur(ctx: &egui::Context, queued: &mut Vec<egui::Event>) {
+    let before = ctx.input(|input| EGUI_POINTER_BUTTONS.map(|b| input.pointer.button_down(b)));
+    let mut down = before;
+    let mut last_release = [None; egui::NUM_POINTER_BUTTONS];
+    for (index, event) in queued.iter().enumerate() {
+        if let egui::Event::PointerButton {
+            button, pressed, ..
+        } = *event
+        {
+            down[button as usize] = pressed;
+            if !pressed {
+                last_release[button as usize] = Some(index);
+            }
+        }
+    }
+    if !down.contains(&true) {
+        return;
+    }
+    if before
+        .iter()
+        .zip(last_release)
+        .all(|(&was_down, release)| !was_down || release.is_some())
+    {
+        // No unmatched press has reached egui yet. Drop only those presses,
+        // leaving completed gestures (including emulated touch taps) intact.
+        let mut index = 0;
+        queued.retain(|event| {
+            let keep = match *event {
+                egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    ..
+                } => last_release[button as usize].is_some_and(|release| index < release),
+                _ => true,
+            };
+            index += 1;
+            keep
+        });
+        return;
+    }
+
+    // Leave no release that could click a pre-blur widget. Reset both egui's
+    // button state and the pending sequence, then clear its old hit target.
+    ctx.input_mut(|input| input.pointer = Default::default());
+    ctx.stop_dragging();
+    queued.retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+    // With nothing down this release clears the click target without clicking.
+    queued.push(egui::Event::PointerButton {
+        pos: egui::Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    queued.push(egui::Event::PointerGone);
+}
+
+#[derive(Default)]
+struct PointerOwnership {
+    presses: HashMap<(DeviceId, WinitMouseButton), PointerOwner>,
+    active_touches: HashSet<(DeviceId, u64)>,
+}
+
+impl PointerOwnership {
+    fn cancel_egui_on_blur(&self, ctx: &egui::Context, queued: &mut Vec<egui::Event>) {
+        // A live touch can own egui's emulated primary button. Native phases
+        // include events that egui has not processed yet, including touch ends.
+        if self.active_touches.is_empty() {
+            cancel_egui_pointer_on_blur(ctx, queued);
+        }
+    }
+
+    fn egui_has_pointer_capture(&self, ctx: &egui::Context, queued: &[egui::Event]) -> bool {
+        // Native chrome ownership starts at enqueue, before egui can see the press.
+        if self
+            .presses
+            .values()
+            .any(|owner| *owner == PointerOwner::Chrome)
+        {
+            return true;
+        }
+        if !ctx.is_using_pointer() {
+            return false;
+        }
+        let (touch_active, mut down) = ctx.input(|input| {
+            let down = EGUI_POINTER_BUTTONS.map(|button| input.pointer.button_down(button));
+            (input.any_touches(), down)
+        });
+        if touch_active {
+            return true;
+        }
+        if !down.contains(&true) {
+            // Blur already reset the button state; the old click target won't
+            // clear until egui processes the cancellation release.
+            return !queued.contains(&egui::Event::WindowFocused(false));
+        }
+        // Capture reflects the last egui pass. Ignore it only if the actual
+        // queued input leaves no button down. A native release egui-winit
+        // didn't translate (e.g. with no cursor position) can't clear it.
+        for event in queued {
+            match *event {
+                egui::Event::PointerButton {
+                    button, pressed, ..
+                } => {
+                    down[button as usize] = pressed;
+                }
+                // egui-winit also translates touch to primary button events.
+                // A queued mouse release is not proof that a new touch ended.
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Start,
+                    ..
+                } => return true,
+                _ => {}
+            }
+        }
+        down.contains(&true)
+    }
+
+    /// Decide before enqueue: egui may resolve a batch at a later hover
+    /// position. Motion still goes to egui for hover and chrome drags, but
+    /// a page press and its release must never enter that batch.
+    fn queue_for_egui(&mut self, event: &WindowEvent, page_target: bool) -> bool {
+        match *event {
+            WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            } => {
+                let key = (device_id, button);
+                match state {
+                    ElementState::Pressed => {
+                        let owner = if page_target {
+                            PointerOwner::Page
+                        } else {
+                            PointerOwner::Chrome
+                        };
+                        self.presses.insert(key, owner);
+                        owner == PointerOwner::Chrome
+                    }
+                    ElementState::Released => {
+                        self.presses.remove(&key) == Some(PointerOwner::Chrome)
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { .. } => !page_target,
+            WindowEvent::Touch(touch) => {
+                use winit::event::TouchPhase;
+                let key = (touch.device_id, touch.id);
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.active_touches.insert(key);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.active_touches.remove(&key);
+                    }
+                    TouchPhase::Moved => {}
+                }
+                true
+            }
+            WindowEvent::Focused(false) => {
+                // A release while unfocused may never reach this window.
+                self.presses.clear();
+                true
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // Forget page presses on exit. Their orphan releases are
+                // ignored; a chrome drag may still need its own release.
+                self.presses
+                    .retain(|_, owner| *owner == PointerOwner::Chrome);
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+const MAX_EGUI_REPAINT_DELAY: Duration = Duration::from_secs(3600);
+
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    // egui uses MAX to mean no repaint. Cap actual delays before adding
+    // them to an Instant or handing the timeout to the platform event loop.
+    if delay == Duration::MAX {
+        return None;
+    }
+    now.checked_add(delay.min(MAX_EGUI_REPAINT_DELAY))
+}
+
+fn take_due_repaint(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    deadline.take_if(|at| *at <= now).is_some()
+}
+
 struct BrowserShellApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     panel_state: TabSidePanelState,
     egui_ctx: egui::Context,
+    egui_repaint_at: Option<Instant>,
     tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
     subagent_req_tx: mpsc::Sender<SubagentRequest>,
     /// Forwarded Take Over viewport input for the Tokio bridge
     /// (issue #56); the bridge sends it via `GatedTabClient`.
     human_input_tx: mpsc::Sender<(ShellToRenderer, HumanInputContext)>,
-    /// Last cursor position in egui points.
-    cursor_pos: (f32, f32),
-    /// Last egui viewport rect (min_x, min_y, width, height).
+    /// Latest winit cursor in physical pixels and the scale egui-winit
+    /// used to cache that position. Absent when outside the window.
+    cursor: Option<(PhysicalPosition<f64>, f32)>,
+    pointer_ownership: PointerOwnership,
+    /// Last egui viewport rect (min_x, min_y, width, height) and its scale.
     last_viewport_rect: (f32, f32, f32, f32),
+    layout_pixels_per_point: f32,
     /// Modifier bits for forwarded keys: shift=1, ctrl=2,
     /// alt=4, meta=8.
     modifiers: u8,
@@ -432,6 +681,7 @@ struct BrowserShellApp {
     shm_dir: PathBuf,
     pending_frame: Option<ShmFrameDescriptor>,
     proof_logger: Option<HeadedProofLogger>,
+    proof_click_drops_logged: u8,
     surface_present_count: u64,
     /// First renderer frame already logged as proof evidence.
     /// The shell presents an (empty) surface immediately on
@@ -461,17 +711,21 @@ impl BrowserShellApp {
             gpu: None,
             panel_state: TabSidePanelState::new(TabId(1)),
             egui_ctx: egui::Context::default(),
+            egui_repaint_at: None,
             tab_client,
             subagent_req_tx,
             human_input_tx,
-            cursor_pos: (0.0, 0.0),
+            cursor: None,
+            pointer_ownership: PointerOwnership::default(),
             last_viewport_rect: (0.0, 0.0, 0.0, 0.0),
+            layout_pixels_per_point: 1.0,
             modifiers: 0,
             exiting,
             shutdown_tx,
             shm_dir,
             pending_frame: None,
             proof_logger,
+            proof_click_drops_logged: 0,
             surface_present_count: 0,
             proof_frame_logged: false,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
@@ -535,22 +789,41 @@ impl BrowserShellApp {
         }
     }
 
-    /// Forward one unconsumed viewport input event to the
-    /// renderer during Take Over (issue #56). The pure decision
-    /// (panel isolation, agent-control guard, viewport bounds,
-    /// coordinate mapping) lives in `human_input`; the Tokio
-    /// bridge performs the actual IPC send.
+    fn log_proof_click_drop(&mut self, reason: &'static str) {
+        // Bound synchronous proof-log writes; no pointer coordinates, keys,
+        // widget text, or event payloads in rejection diagnostics.
+        if let Some(logger) = &self.proof_logger {
+            if self.proof_click_drops_logged < 16 {
+                self.proof_click_drops_logged += 1;
+                logger.event(
+                    "human_input_dropped",
+                    serde_json::json!({
+                        "kind": "click", "reason": reason,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Forward one routed viewport input event. `human_input` still gates
+    /// agent control and renderer-space bounds; the Tokio bridge sends IPC.
     fn forward_human_input(
-        &self,
+        &mut self,
         viewport_rect: (f32, f32, f32, f32),
         input: human_input::ViewportInput,
     ) {
-        let Some(msg) = human_input::forward_viewport_input(
-            self.panel_state.allows_human_viewport_input(),
-            false,
-            viewport_rect,
-            input,
-        ) else {
+        let is_click = matches!(&input, human_input::ViewportInput::Click { .. });
+        let allows_input = self.panel_state.allows_human_viewport_input();
+        let Some(msg) =
+            human_input::forward_viewport_input(allows_input, false, viewport_rect, input)
+        else {
+            if is_click {
+                self.log_proof_click_drop(if allows_input {
+                    "viewport_rejected"
+                } else {
+                    "panel_control"
+                });
+            }
             return;
         };
         let context = self.panel_state.human_input_context();
@@ -585,19 +858,60 @@ impl BrowserShellApp {
             })),
             _ => None,
         };
-        if self.human_input_tx.try_send((msg, context)).is_err() {
+        if let Err(err) = self.human_input_tx.try_send((msg, context)) {
             tracing::warn!("human input channel closed/full; dropping viewport input");
+            if is_click {
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "channel_full",
+                    mpsc::error::TrySendError::Closed(_) => "channel_closed",
+                };
+                self.log_proof_click_drop(reason);
+            }
         } else if let (Some(logger), Some(fields)) = (&self.proof_logger, proof_fields) {
             logger.event("human_input_forwarded", fields);
         }
+    }
+
+    fn queue_egui_event(&mut self, event: &WindowEvent, pixels_per_point: f32) -> bool {
+        let (Some(win), Some(gpu)) = (&self.window, self.gpu.as_mut()) else {
+            return false;
+        };
+        // egui-winit caches button positions in points. If DPI or zoom
+        // changed while the pointer stood still, refresh the cache first.
+        if let WindowEvent::MouseInput { device_id, .. }
+        | WindowEvent::MouseWheel { device_id, .. } = event
+        {
+            if let Some((position, scale)) = self
+                .cursor
+                .as_mut()
+                .filter(|(_, scale)| *scale != pixels_per_point)
+            {
+                let _ = gpu.egui_state.on_window_event(
+                    win,
+                    &WindowEvent::CursorMoved {
+                        device_id: *device_id,
+                        position: *position,
+                    },
+                );
+                *scale = pixels_per_point;
+            }
+        }
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.pointer_ownership
+                .cancel_egui_on_blur(&self.egui_ctx, &mut gpu.egui_state.egui_input_mut().events);
+        }
+        let response = gpu.egui_state.on_window_event(win, event);
+        // Flush queued egui input even when the page is static.
+        if response.repaint {
+            win.request_redraw();
+        }
+        response.consumed
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(win) = self.window.clone() else {
             return;
         };
-        let scale = win.scale_factor() as f32;
-
         // --- egui input + UI pass (panel state advances even without a GPU) ---
         let (viewport_rect, mut full_output) = if let Some(gpu) = self.gpu.as_mut() {
             let raw_input = gpu.egui_state.take_egui_input(&win);
@@ -605,6 +919,13 @@ impl BrowserShellApp {
         } else {
             self.run_shell_ui(egui::RawInput::default())
         };
+        // This pass services the previous repaint request, even if input or
+        // IPC woke us early. Use the root viewport's new delay for the next pass.
+        let now = Instant::now();
+        self.egui_repaint_at = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|output| repaint_deadline(now, output.repaint_delay));
         if let Some(gpu) = self.gpu.as_mut() {
             let platform_output = std::mem::take(&mut full_output.platform_output);
             gpu.egui_state.handle_platform_output(&win, platform_output);
@@ -616,6 +937,8 @@ impl BrowserShellApp {
             viewport_rect.width(),
             viewport_rect.height(),
         );
+        let pixels_per_point = full_output.pixels_per_point;
+        self.layout_pixels_per_point = pixels_per_point;
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -649,12 +972,14 @@ impl BrowserShellApp {
             );
         }
 
-        // --- Pixel scissor: viewport rect * scale, clamped to surface bounds. ---
+        // Use the same DPI × zoom as the egui layout and input routing.
         let (surf_w, surf_h) = (gpu.config.width, gpu.config.height);
-        let sx = ((viewport_rect.min.x * scale).max(0.0) as u32).min(surf_w);
-        let sy = ((viewport_rect.min.y * scale).max(0.0) as u32).min(surf_h);
-        let sw = ((viewport_rect.width() * scale).max(0.0) as u32).min(surf_w.saturating_sub(sx));
-        let sh = ((viewport_rect.height() * scale).max(0.0) as u32).min(surf_h.saturating_sub(sy));
+        let sx = ((viewport_rect.min.x * pixels_per_point).max(0.0) as u32).min(surf_w);
+        let sy = ((viewport_rect.min.y * pixels_per_point).max(0.0) as u32).min(surf_h);
+        let sw = ((viewport_rect.width() * pixels_per_point).max(0.0) as u32)
+            .min(surf_w.saturating_sub(sx));
+        let sh = ((viewport_rect.height() * pixels_per_point).max(0.0) as u32)
+            .min(surf_h.saturating_sub(sy));
 
         // --- Acquire the surface texture (reconfigure on Lost/Outdated). ---
         let surface_texture = match gpu.surface.get_current_texture() {
@@ -676,7 +1001,6 @@ impl BrowserShellApp {
         let egui::FullOutput {
             shapes,
             textures_delta,
-            pixels_per_point,
             ..
         } = full_output;
         let paint_jobs = self.egui_ctx.tessellate(shapes, pixels_per_point);
@@ -694,7 +1018,7 @@ impl BrowserShellApp {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [surf_w, surf_h],
-            pixels_per_point: scale,
+            pixels_per_point,
         };
         let mut encoder = gpu
             .device
@@ -754,7 +1078,7 @@ impl BrowserShellApp {
                     serde_json::json!({
                         "surface_width": surf_w,
                         "surface_height": surf_h,
-                        "scale_factor": scale,
+                        "scale_factor": win.scale_factor(),
                     }),
                 );
             }
@@ -864,6 +1188,20 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if take_due_repaint(&mut self.egui_repaint_at, Instant::now()) {
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        }
+        // Remove elapsed deadlines when queuing a redraw so we don't spin
+        // while waiting for the window system to deliver RedrawRequested.
+        event_loop.set_control_flow(
+            self.egui_repaint_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -910,22 +1248,15 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 self.render_frame(event_loop);
             }
             _ => {
-                // Forward to egui_winit first; egui-consumed input must not
-                // reach the viewport mouse handling below.
-                let consumed = match (&self.window, self.gpu.as_mut()) {
-                    (Some(win), Some(gpu)) => gpu.egui_state.on_window_event(win, &event).consumed,
-                    _ => false,
-                };
+                let input_pixels_per_point = self
+                    .window
+                    .as_ref()
+                    .map_or(1.0, |win| egui_winit::pixels_per_point(&self.egui_ctx, win));
                 match &event {
                     WindowEvent::CursorMoved { position, .. } => {
-                        let scale = self
-                            .window
-                            .as_ref()
-                            .map(|w| w.scale_factor() as f32)
-                            .unwrap_or(1.0)
-                            .max(f32::EPSILON);
-                        self.cursor_pos = (position.x as f32 / scale, position.y as f32 / scale);
+                        self.cursor = Some((*position, input_pixels_per_point));
                     }
+                    WindowEvent::CursorLeft { .. } => self.cursor = None,
                     WindowEvent::ModifiersChanged(mods) => {
                         let state = mods.state();
                         self.modifiers = (state.shift_key() as u8)
@@ -935,42 +1266,112 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     }
                     _ => {}
                 }
-                if consumed {
-                    return;
+                let is_click = matches!(
+                    &event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                );
+                let is_viewport_pointer =
+                    is_click || matches!(&event, WindowEvent::MouseWheel { .. });
+                let pointer_route = if !is_viewport_pointer {
+                    None
+                } else if input_pixels_per_point != self.layout_pixels_per_point {
+                    // A DPI change can reach winit before the new layout is
+                    // available. Never hit-test new-scale input on old geometry.
+                    Some(Err("viewport_scale_pending"))
+                } else {
+                    let cursor_pos = self.cursor.map(|(position, _)| {
+                        cursor_in_egui_points(position, self.layout_pixels_per_point)
+                    });
+                    let owned = matches!(
+                        self.panel_state.phase,
+                        PanelPhase::WaitingForApproval { .. }
+                    ) || self.pointer_ownership.egui_has_pointer_capture(
+                        &self.egui_ctx,
+                        self.gpu
+                            .as_ref()
+                            .map_or(&[], |gpu| gpu.egui_state.egui_input().events.as_slice()),
+                    ) || cursor_pos.is_some_and(|(x, y)| {
+                        self.egui_ctx
+                            .layer_id_at(egui::pos2(x, y))
+                            .is_some_and(|layer| layer.order != egui::Order::Background)
+                    });
+                    // SidePanel's resize hit box overlaps the page, and egui
+                    // can grab near hits within its interaction radius.
+                    let style = self.egui_ctx.style();
+                    let interaction = &style.interaction;
+                    Some(route_viewport_pointer(
+                        cursor_pos,
+                        self.last_viewport_rect,
+                        interaction.resize_grab_radius_side + interaction.interact_radius,
+                        interaction.interact_radius,
+                        owned,
+                    ))
+                };
+                if self
+                    .pointer_ownership
+                    .queue_for_egui(&event, matches!(pointer_route, Some(Ok(_))))
+                {
+                    let egui_consumed = self.queue_egui_event(&event, input_pixels_per_point);
+                    match pointer_route {
+                        Some(Err(reason)) if is_click => {
+                            self.log_proof_click_drop(reason);
+                            return;
+                        }
+                        // Chrome owns this pointer event regardless of egui's
+                        // reported consumption. Keyboard keeps the old rule.
+                        Some(_) => return,
+                        None if egui_consumed => return,
+                        None => {}
+                    }
                 }
                 match event {
                     WindowEvent::MouseInput {
-                        state: winit::event::ElementState::Pressed,
+                        state: ElementState::Pressed,
                         button,
                         ..
                     } => {
+                        let Some(Ok((x, y))) = pointer_route else {
+                            return;
+                        };
+                        // Preserve click-away from a chrome text field without
+                        // letting egui treat the page press as a widget click.
+                        let clear_focus = self.egui_ctx.memory_mut(|memory| {
+                            if let Some(id) = memory.focused() {
+                                memory.surrender_focus(id);
+                                true
+                            } else {
+                                false
+                            }
+                        });
                         // If human clicks inside the viewport while the subagent is running,
                         // immediately honor Take Over rather than racing synthetic actions.
                         // That click itself never reaches the page (issue #56 guard).
-                        if !self.panel_state.allows_human_viewport_input()
-                            && self.panel_state.shows_agent_control_ring()
-                        {
+                        let takeover = !self.panel_state.allows_human_viewport_input()
+                            && self.panel_state.shows_agent_control_ring();
+                        if clear_focus || takeover {
+                            if let Some(win) = &self.window {
+                                win.request_redraw();
+                            }
+                        }
+                        if takeover {
                             self.panel_state.handle_ui_action(PanelUiAction::TakeOver);
+                            self.log_proof_click_drop("takeover_only");
                             return;
                         }
                         let button = match button {
-                            winit::event::MouseButton::Left => MouseButton::Left,
-                            winit::event::MouseButton::Right => MouseButton::Right,
-                            winit::event::MouseButton::Middle => MouseButton::Middle,
-                            _ => return,
+                            WinitMouseButton::Left => MouseButton::Left,
+                            WinitMouseButton::Right => MouseButton::Right,
+                            WinitMouseButton::Middle => MouseButton::Middle,
+                            _ => {
+                                self.log_proof_click_drop("unsupported_button");
+                                return;
+                            }
                         };
-                        // Scale the click from the stretched egui
-                        // viewport rect back into renderer space.
-                        let (min_x, min_y, w, h) = self.last_viewport_rect;
-                        if w <= 0.0 || h <= 0.0 {
-                            return;
-                        }
-                        let (cx, cy) = self.cursor_pos;
-                        let input = human_input::ViewportInput::Click {
-                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
-                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
-                            button,
-                        };
+                        let (min_x, min_y, _, _) = self.last_viewport_rect;
+                        let input = human_input::ViewportInput::Click { x, y, button };
                         self.forward_human_input(
                             (min_x, min_y, RENDERER_VIEWPORT.0, RENDERER_VIEWPORT.1),
                             input,
@@ -978,7 +1379,7 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     }
                     WindowEvent::KeyboardInput {
                         event: key_event, ..
-                    } if key_event.state == winit::event::ElementState::Pressed => {
+                    } if key_event.state == ElementState::Pressed => {
                         use winit::keyboard::{Key, NamedKey};
                         let key = match &key_event.logical_key {
                             Key::Named(NamedKey::Enter) => "Enter".to_string(),
@@ -1005,18 +1406,13 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                                 (-pos.x as f32, -pos.y as f32)
                             }
                         };
-                        // Pointer in renderer space, scaled
-                        // like clicks, so the renderer can
-                        // hit-test the scroll container under
-                        // the wheel (PR5).
-                        let (min_x, min_y, w, h) = self.last_viewport_rect;
-                        if w <= 0.0 || h <= 0.0 {
+                        let (min_x, min_y, _, _) = self.last_viewport_rect;
+                        let Some(Ok((x, y))) = pointer_route else {
                             return;
-                        }
-                        let (cx, cy) = self.cursor_pos;
+                        };
                         let input = human_input::ViewportInput::Scroll {
-                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
-                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
+                            x,
+                            y,
                             delta_x,
                             delta_y,
                         };
@@ -1722,4 +2118,575 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod input_routing_tests {
+    use super::{
+        cursor_in_egui_points, route_viewport_pointer, DeviceId, ElementState, PhysicalPosition,
+        PointerOwnership, TabId, TabSidePanelState, WindowEvent, WinitMouseButton,
+    };
+    use winit::event::{MouseScrollDelta, TouchPhase};
+
+    const VIEWPORT: (f32, f32, f32, f32) = (10.0, 20.0, 900.0, 800.0);
+
+    fn mouse_button(state: ElementState, button: WinitMouseButton) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button,
+        }
+    }
+
+    fn cursor_move(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, y),
+        }
+    }
+
+    #[test]
+    fn viewport_pointer_geometry_preserves_chrome_ownership() {
+        let cursor = Some((240.0, 200.0));
+        let route = |pos, owned| route_viewport_pointer(pos, VIEWPORT, 10.0, 5.0, owned);
+        assert!(route(cursor, false).is_ok());
+        assert_eq!(route(Some((910.0, 200.0)), false), Err("outside_viewport"));
+        assert_eq!(route(Some((905.0, 200.0)), false), Err("panel_resize_edge"));
+        assert_eq!(route(Some((240.0, 19.0)), false), Err("outside_viewport"));
+        assert_eq!(route(cursor, true), Err("egui_pointer_owner"));
+        assert_eq!(route(None, false), Err("cursor_unknown"));
+        assert_eq!(
+            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, 5.0, false),
+            Err("empty_viewport")
+        );
+    }
+
+    #[test]
+    fn queued_batch_cannot_turn_page_press_or_wheel_into_chrome_input() {
+        use ElementState::{Pressed, Released};
+        use WinitMouseButton::Left;
+        let wheel = || WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, -1.0),
+            phase: TouchPhase::Moved,
+        };
+        let batch = [
+            // Press 6pt below Resume; move 4pt toward it before releasing.
+            (cursor_move(880.0, 26.0), true),
+            (mouse_button(Pressed, Left), false),
+            (cursor_move(880.0, 22.0), true),
+            (mouse_button(Released, Left), false),
+            // Wheel 15pt left of the panel; move onto the panel in this batch.
+            (cursor_move(895.0, 200.0), true),
+            (wheel(), false),
+            (cursor_move(920.0, 200.0), true),
+            (wheel(), true),
+            // Chrome press and release still go to egui when crossing back.
+            (mouse_button(Pressed, Left), true),
+            (cursor_move(880.0, 26.0), true),
+            (mouse_button(Released, Left), true),
+        ];
+        let mut ownership = PointerOwnership::default();
+        let mut cursor = None;
+        for (event, expect_egui) in batch {
+            if let WindowEvent::CursorMoved { position, .. } = event {
+                cursor = Some(cursor_in_egui_points(position, 1.0));
+            }
+            let page_target = route_viewport_pointer(cursor, VIEWPORT, 10.0, 5.0, false).is_ok();
+            assert_eq!(
+                ownership.queue_for_egui(&event, page_target),
+                expect_egui,
+                "{event:?}"
+            );
+        }
+        assert!(ownership.presses.is_empty());
+    }
+
+    #[test]
+    fn cursor_exit_drops_page_capture_but_keeps_chrome_release() {
+        use ElementState::{Pressed, Released};
+        use WinitMouseButton::{Left, Right};
+        let mut ownership = PointerOwnership::default();
+        assert!(!ownership.queue_for_egui(&mouse_button(Pressed, Left), true));
+        assert!(ownership.queue_for_egui(&mouse_button(Pressed, Right), false));
+        assert!(ownership.queue_for_egui(
+            &WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy()
+            },
+            false
+        ));
+        assert_eq!(ownership.presses.len(), 1);
+        // Re-enter over chrome before releasing the page-owned button.
+        assert!(!ownership.queue_for_egui(&mouse_button(Released, Left), false));
+        assert!(ownership.queue_for_egui(&mouse_button(Released, Right), false));
+        assert!(ownership.presses.is_empty());
+        assert!(ownership.queue_for_egui(&mouse_button(Pressed, Left), false));
+        assert!(ownership.queue_for_egui(&mouse_button(Released, Left), false));
+    }
+
+    #[test]
+    fn handoff_strip_near_hits_stay_in_shell_but_page_points_still_map() {
+        let route = |y, min_y| {
+            route_viewport_pointer(
+                Some((460.0, y)),
+                (10.0, min_y, 900.0, 760.0),
+                10.0,
+                5.0,
+                false,
+            )
+        };
+        // egui can activate Resume Agent from just below the visible strip.
+        assert_eq!(route(23.0, 20.0), Err("handoff_strip_edge"));
+        assert_eq!(route(25.0, 20.0), Err("handoff_strip_edge"));
+        assert_eq!(route(26.0, 20.0), Ok((470.0, 26.0)));
+        // Idle has no strip; no dead band at the top of its page.
+        assert_eq!(route(3.0, 0.0), Ok((470.0, 3.0)));
+    }
+
+    #[test]
+    fn zoomed_egui_layout_routes_physical_panel_and_page_points() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(880.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let _ = ctx.run(input.clone(), |_| {});
+        ctx.set_zoom_factor(0.8);
+        let mut panel = TabSidePanelState::new(TabId(1));
+        let mut viewport = egui::Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            viewport = super::ui_layout::build_shell_ui(ctx, &mut panel).viewport_rect;
+        });
+        let scale = output.pixels_per_point;
+        assert!((scale - 1.2).abs() < f32::EPSILON); // 1.5 DPI × 0.8 zoom
+        let (min_x, min_y, w, h) = (
+            viewport.min.x,
+            viewport.min.y,
+            viewport.width(),
+            viewport.height(),
+        );
+        let route = |x, y| {
+            route_viewport_pointer(
+                Some(cursor_in_egui_points(PhysicalPosition::new(x, y), scale)),
+                (min_x, min_y, w, h),
+                10.0,
+                5.0,
+                false,
+            )
+        };
+        // Forty physical pixels into the panel. Using native DPI alone
+        // would put this pointer well inside the page.
+        assert_eq!(
+            route(f64::from((viewport.max.x + 40.0) * scale), 200.0),
+            Err("outside_viewport")
+        );
+        let midpoint = viewport.center().to_vec2() * scale;
+        let (x, y) = route(f64::from(midpoint.x), f64::from(midpoint.y)).unwrap();
+        assert!((x - 460.0).abs() < 0.001, "renderer x={x}");
+        assert!((y - 380.0).abs() < 0.001, "renderer y={y}");
+    }
+}
+
+#[cfg(test)]
+mod repaint_deadline_tests {
+    use super::{repaint_deadline, take_due_repaint, Duration, Instant, MAX_EGUI_REPAINT_DELAY};
+
+    #[test]
+    fn timed_repaint_waits_until_deadline_and_fires_once() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(50);
+        let mut deadline = repaint_deadline(now, delay);
+        assert!(!take_due_repaint(&mut deadline, now));
+        assert_eq!(deadline, Some(now + delay));
+        assert!(take_due_repaint(&mut deadline, now + delay));
+        assert_eq!(deadline, None);
+        assert!(!take_due_repaint(&mut deadline, now + delay));
+    }
+
+    #[test]
+    fn zero_and_overdue_repaints_are_immediate() {
+        let now = Instant::now();
+        let mut immediate = repaint_deadline(now, Duration::ZERO);
+        assert!(take_due_repaint(&mut immediate, now));
+        let mut overdue = repaint_deadline(now, Duration::from_millis(1));
+        assert!(take_due_repaint(
+            &mut overdue,
+            now + Duration::from_millis(2)
+        ));
+    }
+
+    #[test]
+    fn idle_delay_never_wakes_and_large_finite_delay_is_capped() {
+        let now = Instant::now();
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+        let large_delay = Duration::MAX - Duration::from_secs(1);
+        assert_eq!(
+            repaint_deadline(now, large_delay),
+            Some(now + MAX_EGUI_REPAINT_DELAY)
+        );
+    }
+}
+
+#[cfg(test)]
+mod queued_capture_tests {
+    use super::{
+        route_viewport_pointer, DeviceId, ElementState, PhysicalPosition, PointerOwnership,
+        WindowEvent, WinitMouseButton,
+    };
+    use winit::event::{MouseScrollDelta, TouchPhase};
+
+    #[test]
+    fn page_input_resumes_after_last_chrome_release_without_an_egui_pass() {
+        let chrome = egui::pos2(40.0, 40.0);
+        let page = egui::pos2(200.0, 100.0);
+        let widget = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(80.0, 80.0));
+        let button_event = |button, state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button,
+        };
+        let egui_button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let buttons = [
+            (WinitMouseButton::Left, egui::PointerButton::Primary),
+            (WinitMouseButton::Right, egui::PointerButton::Secondary),
+        ];
+        for held in [&buttons[..1], &buttons[..]] {
+            let ctx = egui::Context::default();
+            let mut ownership = PointerOwnership::default();
+            let run = |events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.allocate_rect(widget, egui::Sense::drag());
+                        });
+                    },
+                );
+            };
+            run(vec![egui::Event::PointerMoved(chrome)]);
+            let mut queued = Vec::new();
+            for &(native, button) in held {
+                assert!(
+                    ownership.queue_for_egui(&button_event(native, ElementState::Pressed), false)
+                );
+                queued.push(egui_button(chrome, button, true));
+            }
+            run(std::mem::take(&mut queued));
+            assert!(ctx.dragged_id().is_some());
+            assert!(ctx.is_using_pointer());
+
+            let route = |ownership: &PointerOwnership, queued: &[egui::Event]| {
+                route_viewport_pointer(
+                    Some((page.x, page.y)),
+                    (100.0, 0.0, 500.0, 500.0),
+                    10.0,
+                    5.0,
+                    ownership.egui_has_pointer_capture(&ctx, queued),
+                )
+            };
+            queued.push(egui::Event::PointerMoved(page));
+            for &(native, button) in held {
+                assert_eq!(route(&ownership, &queued), Err("egui_pointer_owner"));
+                assert!(
+                    ownership.queue_for_egui(&button_event(native, ElementState::Released), false)
+                );
+                // The ownership map alone is not evidence that egui got a release.
+                assert_eq!(route(&ownership, &queued), Err("egui_pointer_owner"));
+                queued.push(egui_button(page, button, false));
+            }
+
+            // egui still reports capture, but the pending releases end it.
+            // Both new page inputs must stay out of egui's pending batch.
+            assert!(ctx.is_using_pointer());
+            assert!(route(&ownership, &queued).is_ok());
+            assert!(!ownership.queue_for_egui(
+                &button_event(WinitMouseButton::Left, ElementState::Pressed),
+                route(&ownership, &queued).is_ok(),
+            ));
+            let wheel = WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, -1.0),
+                phase: TouchPhase::Moved,
+            };
+            assert!(route(&ownership, &queued).is_ok());
+            assert!(!ownership.queue_for_egui(&wheel, route(&ownership, &queued).is_ok()));
+            run(queued);
+            assert!(!ctx.is_using_pointer());
+        }
+    }
+
+    #[test]
+    fn pending_chrome_press_blocks_page_wheel_until_release_without_an_egui_pass() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut ownership = PointerOwnership::default();
+        let mut queued = Vec::new();
+        let resize_edge = egui::pos2(495.0, 100.0);
+        let page = egui::pos2(200.0, 100.0);
+        let route = |pos: egui::Pos2, ownership: &PointerOwnership, queued: &[egui::Event]| {
+            route_viewport_pointer(
+                Some((pos.x, pos.y)),
+                (0.0, 0.0, 500.0, 500.0),
+                10.0,
+                5.0,
+                ownership.egui_has_pointer_capture(&ctx, queued),
+            )
+        };
+        let mouse_input = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: WinitMouseButton::Left,
+        };
+        let pointer_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let wheel = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, -1.0),
+            phase: TouchPhase::Moved,
+        };
+
+        let press_route = route(resize_edge, &ownership, &queued);
+        assert_eq!(press_route, Err("panel_resize_edge"));
+        assert!(ownership.queue_for_egui(&mouse_input(ElementState::Pressed), press_route.is_ok()));
+        queued.push(pointer_button(resize_edge, true));
+        assert!(ownership.queue_for_egui(
+            &WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            },
+            false,
+        ));
+        queued.push(egui::Event::PointerGone);
+        queued.push(egui::Event::PointerMoved(page));
+        assert!(!ctx.is_using_pointer());
+        let held_route = route(page, &ownership, &queued);
+        assert_eq!(held_route, Err("egui_pointer_owner"));
+        assert!(ownership.queue_for_egui(&wheel, held_route.is_ok()));
+
+        assert!(ownership.queue_for_egui(&mouse_input(ElementState::Released), false));
+        queued.push(pointer_button(page, false));
+        let released_route = route(page, &ownership, &queued);
+        assert!(released_route.is_ok());
+        assert!(!ownership.queue_for_egui(&wheel, released_route.is_ok()));
+    }
+
+    #[test]
+    fn focus_loss_cancels_chrome_and_page_without_button_releases() {
+        let chrome = egui::pos2(40.0, 40.0);
+        let page = egui::pos2(200.0, 100.0);
+        let press = |button, state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button,
+        };
+        for (processed, drag) in [(false, false), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let sense = if drag {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::click()
+            };
+            let mut ownership = PointerOwnership::default();
+            let run = |events| {
+                let mut clicked = false;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = egui::Rect::from_center_size(chrome, egui::vec2(40.0, 40.0));
+                            clicked |= ui.allocate_rect(rect, sense).clicked();
+                        });
+                    },
+                );
+                clicked
+            };
+            assert!(!run(vec![egui::Event::PointerMoved(chrome)]));
+            assert!(!ownership
+                .queue_for_egui(&press(WinitMouseButton::Right, ElementState::Pressed), true,));
+            assert!(ownership
+                .queue_for_egui(&press(WinitMouseButton::Left, ElementState::Pressed), false,));
+            let mut queued = vec![egui::Event::PointerButton {
+                pos: chrome,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if processed {
+                assert!(!run(std::mem::take(&mut queued)));
+                assert!(ctx.is_using_pointer());
+                assert_eq!(ctx.dragged_id().is_some(), drag);
+            }
+            assert!(ownership.egui_has_pointer_capture(&ctx, &queued));
+
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(false), false));
+            ownership.cancel_egui_on_blur(&ctx, &mut queued);
+            queued.push(egui::Event::WindowFocused(false));
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(true), false));
+            queued.push(egui::Event::WindowFocused(true));
+            queued.push(egui::Event::PointerMoved(page));
+
+            assert!(ownership.presses.is_empty());
+            let page_route = |queued: &[egui::Event]| {
+                route_viewport_pointer(
+                    Some((page.x, page.y)),
+                    (100.0, 0.0, 500.0, 500.0),
+                    10.0,
+                    5.0,
+                    ownership.egui_has_pointer_capture(&ctx, queued),
+                )
+            };
+            assert!(page_route(&queued).is_ok());
+            assert!(!run(queued)); // Cancellation must not activate the chrome widget.
+            assert!(ctx.dragged_id().is_none());
+            assert!(page_route(&[]).is_ok());
+            assert!(!ctx.input(|input| input.pointer.any_down()));
+            for button in [WinitMouseButton::Left, WinitMouseButton::Right] {
+                assert!(!ownership.queue_for_egui(&press(button, ElementState::Released), false));
+            }
+        }
+    }
+
+    #[test]
+    fn blur_distinguishes_completed_touch_from_active_touch_in_mixed_input() {
+        use egui::PointerButton::{Primary, Secondary};
+        let chrome = egui::pos2(40.0, 40.0);
+        let device = DeviceId::dummy();
+        let pointer = |button, pressed| egui::Event::PointerButton {
+            pos: chrome,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Exercise a tap in one batch, an End after a processed Start,
+        // a processed mouse press, and a still-active second contact.
+        for (process_start, process_mouse, another_active) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let run = |events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = egui::Rect::from_center_size(chrome, egui::vec2(40.0, 40.0));
+                            ui.allocate_rect(rect, egui::Sense::click());
+                        });
+                    },
+                );
+            };
+            let mut ownership = PointerOwnership::default();
+            let mut queued = vec![egui::Event::PointerMoved(chrome)];
+            let touch = |ownership: &mut PointerOwnership, id, phase, egui_phase| {
+                assert!(ownership.queue_for_egui(
+                    &WindowEvent::Touch(winit::event::Touch {
+                        device_id: device,
+                        phase,
+                        location: PhysicalPosition::new(f64::from(chrome.x), f64::from(chrome.y)),
+                        force: None,
+                        id,
+                    }),
+                    false
+                ));
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase: egui_phase,
+                    pos: chrome,
+                    force: None,
+                }
+            };
+            run(queued.clone());
+            queued.push(touch(
+                &mut ownership,
+                1,
+                TouchPhase::Started,
+                egui::TouchPhase::Start,
+            ));
+            queued.push(pointer(Primary, true));
+            if process_start {
+                run(std::mem::take(&mut queued));
+                assert!(ctx.input(|input| input.any_touches()));
+            }
+            if another_active {
+                queued.push(touch(
+                    &mut ownership,
+                    2,
+                    TouchPhase::Started,
+                    egui::TouchPhase::Start,
+                ));
+            }
+            queued.push(touch(
+                &mut ownership,
+                1,
+                TouchPhase::Ended,
+                egui::TouchPhase::End,
+            ));
+            queued.push(pointer(Primary, false));
+            queued.push(egui::Event::PointerGone);
+            let complete_touch_batch = queued.clone();
+            queued.push(egui::Event::PointerMoved(chrome));
+            assert!(ownership.queue_for_egui(
+                &WindowEvent::MouseInput {
+                    device_id: device,
+                    state: ElementState::Pressed,
+                    button: WinitMouseButton::Right,
+                },
+                false
+            ));
+            queued.push(pointer(Secondary, true));
+            if process_mouse {
+                run(std::mem::take(&mut queued));
+                assert!(ctx.input(|input| input.pointer.secondary_down()));
+                assert!(ctx.is_using_pointer());
+            }
+
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(false), false));
+            ownership.cancel_egui_on_blur(&ctx, &mut queued);
+            if !process_mouse {
+                assert_eq!(
+                    queued.get(..complete_touch_batch.len()),
+                    Some(complete_touch_batch.as_slice())
+                );
+            }
+            assert_eq!(queued.contains(&pointer(Secondary, true)), another_active);
+            assert!(ownership.presses.is_empty());
+            if !another_active {
+                queued.extend([
+                    egui::Event::WindowFocused(false),
+                    egui::Event::WindowFocused(true),
+                ]);
+                run(queued);
+                assert!(!ctx.input(|input| input.pointer.any_down() || input.any_touches()));
+                assert!(!ownership.egui_has_pointer_capture(&ctx, &[]));
+            }
+        }
+    }
 }

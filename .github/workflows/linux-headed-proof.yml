@@ -133,8 +133,10 @@ jobs:
       - name: Show proof manifest verdict
         if: always()
         run: |
-          python3 - <<'PY'
+          PYTHONPATH=scripts python3 - <<'PY'
           import json, pathlib
+          from headed_proof import format_log_error
+
           path = pathlib.Path("target/linux-headed-proof/manifest.json")
           if not path.exists():
               print("no manifest produced")
@@ -144,11 +146,12 @@ jobs:
           print("display:", manifest.get("display_kind_operator_declared"),
                 "input_driver:", manifest.get("input_driver"))
           for run in manifest.get("runs", []):
+              error = run.get("error")
               print("run verdict:", run.get("verdict"),
                     "checks:", run.get("checks"),
                     "input:", run.get("input_counts"),
                     "sandbox:", run.get("sandbox"),
-                    "error:", run.get("error"))
+                    "error:", format_log_error(error) if error is not None else None)
           PY
 
       - name: Upload headed proof evidence

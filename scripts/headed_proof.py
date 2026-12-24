@@ -593,6 +593,28 @@ def validate_run(
     }
 
 
+def format_log_error(reason: object) -> str:
+    text = str(reason)
+    preview = text if len(text) <= 1024 else text[:1024] + "..."
+    # Keep exception text on one line, escaping controls before writing to CI.
+    return json.dumps(preview)
+
+
+def print_run_failure(index: int, result: dict[str, object]) -> None:
+    if result.get("verdict") != "fail":
+        return
+    reason = result.get("error")
+    if not reason:
+        checks = result.get("checks")
+        failed_checks = (
+            [name for name, passed in checks.items() if passed is False]
+            if isinstance(checks, dict)
+            else []
+        )
+        reason = ", ".join(failed_checks) or f"see run-{index}/result.json"
+    print(f"Run {index} failed: {format_log_error(reason)}", flush=True)
+
+
 def aggregate_verdict(
     runs: list[dict[str, object]],
     runs_requested: int,
@@ -3234,12 +3256,15 @@ def self_test() -> int:
         originals = {path: path.read_bytes() for path in (fake_shell, fake_renderer)}
         shell_hash = sha256_file(fake_shell)
         renderer_hash = sha256_file(fake_renderer)
-        for change in ("source-rebuild", "staged-shell", "missing-staged-renderer"):
+        input_error = "xdotool click on proof_button not forwarded\n" + ("x" * 2048)
+        for change in (
+            "input-failure", "source-rebuild", "staged-shell", "missing-staged-renderer"
+        ):
             batch_dir = root / change
             stage_dir = batch_dir / "staged-pair"
             launches = []
 
-            def passing_attempt(args: argparse.Namespace, run_dir: Path) -> dict:
+            def fake_attempt(args: argparse.Namespace, run_dir: Path) -> dict:
                 assert args.shell_bin == stage_dir / fake_shell.name
                 assert sha256_file(args.shell_bin) == shell_hash
                 staged_renderer = args.shell_bin.with_name(fake_renderer.name)
@@ -3253,9 +3278,11 @@ def self_test() -> int:
                     elif change == "staged-shell":
                         args.shell_bin.chmod(0o755)
                         args.shell_bin.write_bytes(b"changed staged shell")
-                    else:
+                    elif change == "missing-staged-renderer":
                         staged_renderer.chmod(0o755)
                         staged_renderer.unlink()
+                    else:
+                        raise RuntimeError(input_error)
                 return {"verdict": "pass"}
 
             argv = [
@@ -3267,8 +3294,8 @@ def self_test() -> int:
             if change == "missing-staged-renderer":
                 argv.append("--non-interactive")
             with (
-                patch.dict(globals(), {"run_once": passing_attempt}),
-                contextlib.redirect_stdout(io.StringIO()),
+                patch.dict(globals(), {"run_once": fake_attempt}),
+                contextlib.redirect_stdout(io.StringIO()) as run_stdout,
             ):
                 batch_rc = main(argv)
             batch = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -3279,11 +3306,26 @@ def self_test() -> int:
                 stored = batch_dir / f"run-{index}" / "result.json"
                 assert json.loads(stored.read_text(encoding="utf-8")) == result
             first, second = batch["runs"]
+            failure_lines = [
+                line for line in run_stdout.getvalue().splitlines() if " failed: " in line
+            ]
             before, after = first["staged_identity"]
             assert before["phase"] == "before_launch" and before["matches_stage"] is True
             assert after["phase"] == "after_run"
-            if change == "source-rebuild":
+            if change == "input-failure":
+                assert batch_rc == 1 and batch["verdict"] == "fail", batch
+                assert first["verdict"] == "fail" and second["verdict"] == "pass"
+                assert launches == ["run-1", "run-2"]
+                assert after["matches_stage"] is True, after
+                assert first["error"] == f"RuntimeError: {input_error}"
+                assert len(failure_lines) == 1, failure_lines
+                line = failure_lines[0]
+                prefix = "Run 1 failed: "
+                assert line.startswith(prefix), line
+                assert json.loads(line[len(prefix):]) == first["error"][:1024] + "..."
+            elif change == "source-rebuild":
                 assert batch_rc == 0 and batch["verdict"] == "virtual_pass_not_real_proof"
+                assert not failure_lines, failure_lines
                 assert launches == ["run-1", "run-2"]
                 assert first["verdict"] == second["verdict"] == "pass"
                 for record in first["staged_identity"] + second["staged_identity"]:
@@ -3297,6 +3339,10 @@ def self_test() -> int:
                 assert launches == ["run-1"]
                 assert first["verdict"] == second["verdict"] == "fail"
                 assert first["error"] == "staged pair changed during run"
+                assert failure_lines == [
+                    'Run 1 failed: "staged pair changed during run"',
+                    'Run 2 failed: "staged pair changed before launch; not launched"',
+                ], failure_lines
                 assert after["matches_stage"] is False, after
                 if change == "staged-shell":
                     assert after["shell_matches_stage"] is False, after
@@ -3401,6 +3447,9 @@ def self_test() -> int:
             assert point not in candidates
             assert all(left <= x < right and top <= y < bottom for x, y in candidates)
     self_test_xdotool_checkpoints()
+    with contextlib.redirect_stdout(io.StringIO()) as run_stdout:
+        print_run_failure(1, {"verdict": "fail", "checks": {"click_forwarded": False}})
+    assert run_stdout.getvalue() == 'Run 1 failed: "click_forwarded"\n'
     print("headed_proof self-test: pass")
     return 0
 
@@ -3691,6 +3740,7 @@ def main(argv: list[str]) -> int:
             run_dir.mkdir(parents=True, exist_ok=True)
             write_json(run_dir / "result.json", failure)
             runs.append(failure)
+            print_run_failure(index, failure)
             continue
         try:
             result = run_once(args, run_dir)
@@ -3708,6 +3758,7 @@ def main(argv: list[str]) -> int:
             result["error"] = "staged pair changed during run"
         write_json(run_dir / "result.json", result)
         runs.append(result)
+        print_run_failure(index, result)
     verdict = aggregate_verdict(
         runs,
         args.runs,

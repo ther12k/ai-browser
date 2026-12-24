@@ -5,6 +5,19 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+
+- Viewport pointer input now routes by the latest winit position instead
+  of stale egui hover state from the previous UI pass, and egui repaint
+  requests are honored on static pages. Panel, resize-edge, overlay, and
+  keyboard consumption remain guarded. This fixes a shell routing defect
+  consistent with recurring virtual Xvfb headed-proof first-click loss;
+  the historical input-loss cause is not confirmed. Failed headed-proof
+  runs now print a bounded reason in CI logs, and proof logs record
+  bounded click-drop reason codes. Virtual-display evidence only;
+  G-REAL/H1/H2/S1/release/deploy remain HOLD. Boa remains the only page
+  backend, Lumen opt-in trusted-fixture only.
+
 ### Added
 
 - The Boa and opt-in Lumen fixture contract now exercises 25 realm
