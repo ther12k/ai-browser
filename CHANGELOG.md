@@ -39,6 +39,10 @@ move to a release section when merged via PR.
 
 ### Changed
 
+- Production readiness checklist reconciled through [PR #222](https://github.com/ther12k/ai-browser/pull/222)
+  (`216afb26`). Docs only: the docs and evidence index estimate rises from
+  80% to 85%; technical estimates and all HOLDs are unchanged.
+
 - Production readiness checklist refreshed to the #215 baseline
   (`89e220f`): Lumen is now an opt-in trusted-fixture backend
   behind the shared VM boundary with Boa still the only page
