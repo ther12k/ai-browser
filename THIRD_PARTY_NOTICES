@@ -34,3 +34,21 @@ fontdue 0.9 (crates/compositor only, headless PNG sequence)
 
 sha2 0.10 (crates/compositor, headless PNG sequence)
   License: MIT OR Apache-2.0
+
+ring 0.17.14 (linked into browser_shell and tab_renderer)
+  License: Apache-2.0 AND ISC
+  Source: https://github.com/briansmith/ring
+  Parts are derived from BoringSSL under Apache-2.0.
+
+  Copyright 2015-2025 Brian Smith.
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING IN ANY
+  WAY OUT OF THE USE OR PERFORMANCE OF THIS SOFTWARE.

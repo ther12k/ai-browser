@@ -181,6 +181,15 @@ def self_test():
         reject("non-empty-out", out=stale)
         assert {p.name for p in stale.iterdir()} == {sentinel.name}
         assert sentinel.read_bytes() == b"don't overwrite me"
+        # Leave the target empty so the non-empty output guard cannot mask
+        # accidentally following the symlink.
+        symlink_target = root / "empty-target"
+        symlink_target.mkdir()
+        symlink_out = root / "symlinked-out"
+        symlink_out.symlink_to(symlink_target, target_is_directory=True)
+        reject("symlinked-out")
+        assert symlink_out.is_symlink() and symlink_out.readlink() == symlink_target
+        assert not list(symlink_target.iterdir())
         reject("short-sha", **{"git-sha": "a" * 39})
         reject("uppercase-sha", **{"git-sha": "A" * 40})
         reject("non-hex-sha", **{"git-sha": "g" * 40})

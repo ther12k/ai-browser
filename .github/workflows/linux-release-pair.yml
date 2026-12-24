@@ -3,6 +3,8 @@ name: Linux release pair (CI-only)
 # CI-only candidate staging, not a release or evidence of clean-machine
 # install, launch, or removal. This is not H1/H2, S1, or G-REAL evidence.
 # Packaging, release, deploy, and proof HOLDs are unchanged.
+# Actions artifact extraction drops executable bits. After extraction,
+# run chmod +x browser_shell tab_renderer in the extracted directory.
 
 on:
   push:
@@ -94,6 +96,9 @@ jobs:
             fi
           done
           sha256sum -c SHA256SUMS
+
+      - name: Verify staged ring ISC notice
+        run: grep -F 'Copyright 2015-2025 Brian Smith' artifact/THIRD_PARTY_NOTICES
 
       - name: Upload CI-only release pair artifact
         uses: actions/upload-artifact@v4
