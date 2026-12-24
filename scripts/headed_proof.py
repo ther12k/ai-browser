@@ -1686,6 +1686,34 @@ def xdotool_screen_point(
     )
 
 
+def xdotool_retry_point(
+    target: tuple[int, int], window: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    """Pick a distinct, clamped point in the mapped left viewport."""
+    left, top, _, _ = window
+    right, bottom = xdotool_screen_point(RENDERER_VIEWPORT, window)
+    x, y = target
+    offset_x = min(max(x + 12, left), right - 1)
+    if offset_x == x:
+        offset_x = min(max(x - 12, left), right - 1)
+    point = (offset_x, min(max(y, top), bottom - 1))
+    if point == target:
+        raise RuntimeError(f"xdotool viewport too small to jiggle: {window}")
+    return point
+
+
+def xdotool_click_commands(
+    target: tuple[int, int], window: tuple[int, int, int, int],
+    button: str, *, jiggle: bool,
+) -> tuple[tuple[str, ...], ...]:
+    point = xdotool_screen_point(target, window)
+    points = (xdotool_retry_point(point, window), point) if jiggle else (point,)
+    return (
+        *(("mousemove", "--sync", str(x), str(y)) for x, y in points),
+        ("click", button),
+    )
+
+
 def _xdotool(*args: str, timeout: float = 15.0) -> str:
     completed = subprocess.run(
         ["xdotool", *args],
@@ -1699,6 +1727,20 @@ def _xdotool(*args: str, timeout: float = 15.0) -> str:
     return completed.stdout.strip()
 
 
+def _xdotool_geometry(window_id: str) -> tuple[int, int, int, int]:
+    geometry = _xdotool("getwindowgeometry", "--shell", window_id)
+    values = dict(
+        line.split("=", 1) for line in geometry.splitlines() if "=" in line
+    )
+    try:
+        return (
+            int(values["X"]), int(values["Y"]),
+            int(values["WIDTH"]), int(values["HEIGHT"]),
+        )
+    except (KeyError, ValueError) as err:
+        raise RuntimeError(f"invalid xdotool geometry for {window_id}: {err}") from err
+
+
 def xdotool_window_geometry(timeout: float = 30.0) -> tuple[str, tuple[int, int, int, int]]:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
@@ -1707,18 +1749,18 @@ def xdotool_window_geometry(timeout: float = 30.0) -> tuple[str, tuple[int, int,
             window_id = _xdotool(
                 "search", "--name", "AI Browser Headed Proof"
             ).splitlines()[0]
-            geometry = _xdotool("getwindowgeometry", "--shell", window_id)
-            values = dict(
-                line.split("=", 1) for line in geometry.splitlines() if "=" in line
-            )
-            return window_id, (
-                int(values["X"]), int(values["Y"]),
-                int(values["WIDTH"]), int(values["HEIGHT"]),
-            )
+            return window_id, _xdotool_geometry(window_id)
         except Exception as err:  # window may not be mapped yet
             last_error = err
             time.sleep(0.25)
     raise RuntimeError(f"headed window not found via xdotool: {last_error}")
+
+
+def _xdotool_diagnostic(*args: str) -> str:
+    try:
+        return repr(_xdotool(*args, timeout=2.0)[:300])
+    except Exception as err:  # diagnostics must not replace the click failure
+        return f"unavailable ({type(err).__name__}: {str(err)[:200]!r})"
 
 
 def wait_for_input(
@@ -1752,15 +1794,6 @@ def xdotool_checkpoints(
     if not shutil.which("xdotool"):
         raise RuntimeError("xdotool not installed")
     window_id, window = xdotool_window_geometry()
-    # Activation needs a window manager; focus is the part
-    # input delivery depends on, so activation is best-effort
-    # (CI runs openbox, a bare Xvfb has no WM).
-    try:
-        _xdotool("windowactivate", "--sync", window_id)
-    except RuntimeError:
-        pass
-    _xdotool("windowfocus", "--sync", window_id)
-    time.sleep(0.5)
     record: dict[str, object] = {
         "driver": "xdotool",
         "window_id": window_id,
@@ -1768,36 +1801,58 @@ def xdotool_checkpoints(
         "targets_renderer_space": XDOTOOL_TARGETS,
     }
 
-    def click(target_name: str, button: str = "1") -> None:
-        x, y = xdotool_screen_point(XDOTOOL_TARGETS[target_name], window)
-        # Single xdotool invocation: move + click atomically,
-        # so the pointer cannot drift between processes.
-        _xdotool("mousemove", str(x), str(y), "click", button)
+    def click(target_name: str, button: str = "1", *, jiggle: bool = False) -> None:
+        *moves, press = xdotool_click_commands(
+            XDOTOOL_TARGETS[target_name], window, button, jiggle=jiggle,
+        )
+        for move in moves:
+            _xdotool(*move)
+            # X11 sync does not guarantee the shell has processed CursorMoved.
+            time.sleep(0.1)
+        _xdotool(*press)
         time.sleep(0.5)
 
     def click_until_forwarded(
         target_name: str, kind: str, count: int
     ) -> None:
+        nonlocal window
         # X11 synthetic input under software GL can be dropped
         # or delayed; retry the OS-level click a bounded number
         # of times, each time requiring the shell's forwarded
         # evidence event. Exhaustion is a hard failure with a
         # debug screenshot, never a silent pass.
         last_error: Exception | None = None
-        for _attempt in range(4):
-            click(target_name)
+        for attempt in range(4):
+            # Activation needs a window manager (openbox in CI).
+            # Try both independently; only forwarded evidence counts.
+            for command in ("windowactivate", "windowfocus"):
+                try:
+                    _xdotool(command, "--sync", window_id, timeout=2.0)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    pass
+            time.sleep(0.5)
             try:
+                # The window manager may have moved the window during activation.
+                window = _xdotool_geometry(window_id)
+                record["window_geometry"] = window
+                click(target_name, jiggle=attempt > 0)
                 wait_for_input(shell_log, kind, count, process, timeout=5.0)
                 return
-            except RuntimeError as err:
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as err:
                 last_error = err
-        capture_screenshot(
-            args.screenshot_tool, run_dir / f"debug-{target_name}.png"
-        )
+        mouse = _xdotool_diagnostic("getmouselocation", "--shell")
+        focus = _xdotool_diagnostic("getwindowfocus", "-f")
+        debug_path = run_dir / f"debug-{target_name}.png"
+        try:
+            screenshot = capture_screenshot(args.screenshot_tool, debug_path)["status"]
+        except Exception as err:  # keep the original failure if capture fails
+            screenshot = f"failed ({type(err).__name__})"
         raise RuntimeError(
             f"xdotool {kind} on {target_name} not forwarded "
-            f"after 4 attempts: {last_error}"
-        )
+            f"after 4 attempts: {last_error}; window_id={window_id}, "
+            f"last_geometry={window}, getmouselocation={mouse}, "
+            f"getwindowfocus={focus}, {debug_path.name}={screenshot}"
+        ) from last_error
 
     def shot(filename: str) -> None:
         screenshots.append(
@@ -1818,13 +1873,15 @@ def xdotool_checkpoints(
     # visibly between 03/04 screenshots. Wheel over the
     # inner scroller would move only its paint, which this
     # engine does not expose to JS or screenshots reliably.
-    for _ in range(3):
-        click("scroller", button="5")
+    # Repeated wheel events use the same point. Move away first so older
+    # xdotool versions don't wait for movement from an unchanged position.
+    for index in range(3):
+        click("scroller", button="5", jiggle=index > 0)
     wait_for_input(shell_log, "scroll", 1, process)
     shot("04-scrolled.png")
     # Restore scroll position so submit coordinates hold.
     for _ in range(3):
-        click("scroller", button="4")
+        click("scroller", button="4", jiggle=True)
     time.sleep(0.5)
 
     click("submit_button")
@@ -3105,6 +3162,30 @@ def self_test() -> int:
     assert xdotool_screen_point((0, 0), (0, 0, 1320, 840)) == (0, 0)
     assert xdotool_screen_point((920, 760), (0, 0, 1320, 840)) == (960, 840)
     assert xdotool_screen_point((460, 380), (10, 20, 1320, 840)) == (490, 440)
+    window = (41, 57, 1320, 840)
+    target = XDOTOOL_TARGETS["proof_button"]
+    assert xdotool_click_commands(target, window, "1", jiggle=False) == (
+        ("mousemove", "--sync", "281", "257"), ("click", "1"),
+    )
+    for window in ((41, 57, 1320, 840), (17, 29, 660, 420), (-20, 5, 110, 70)):
+        left, top, width, height = window
+        right, bottom = xdotool_screen_point(RENDERER_VIEWPORT, window)
+        for point in (
+            *(xdotool_screen_point(target, window) for target in XDOTOOL_TARGETS.values()),
+            (left, top), (right - 1, bottom - 1), (right - 2, top),
+        ):
+            retry_x, retry_y = xdotool_retry_point(point, window)
+            assert (retry_x, retry_y) != point
+            assert left <= retry_x < min(left + width, right)
+            assert top <= retry_y < min(top + height, bottom)
+        for target in XDOTOOL_TARGETS.values():
+            x, y = xdotool_screen_point(target, window)
+            retry_x, retry_y = xdotool_retry_point((x, y), window)
+            assert xdotool_click_commands(target, window, "5", jiggle=True) == (
+                ("mousemove", "--sync", str(retry_x), str(retry_y)),
+                ("mousemove", "--sync", str(x), str(y)),
+                ("click", "5"),
+            )
     print("headed_proof self-test: pass")
     return 0
 
