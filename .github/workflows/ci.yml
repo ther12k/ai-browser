@@ -195,6 +195,10 @@ jobs:
       # Collect receipts for a future budget decision. Under the preregistered
       # protocol, timing never gates; the benchmark fails only on integrity checks.
       - name: Dense accessible-name benchmark (receipt only)
+        env:
+          # GITHUB_SHA is the PR merge commit on pull_request events;
+          # bind the receipt to the exact PR head (push: the pushed SHA).
+          BENCH_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: cargo run --release --locked -p dom_css --example accessible_name_dense_bench
 
       - name: Build workspace
