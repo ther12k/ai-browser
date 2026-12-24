@@ -7,6 +7,12 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- The CI-only Linux release-pair marker gate now compares complete ring
+  license marker lines exactly (whole-line match) instead of substrings,
+  so a marker embedded in a longer altered line fails the gate. CI-only;
+  not a release or clean-machine evidence. G-REAL/H1/H2/S1/release/deploy
+  remain HOLD. Boa remains the only page backend.
+
 - Viewport pointer input now routes by the latest winit position instead
   of stale egui hover state from the previous UI pass, and egui repaint
   requests are honored on static pages. Panel, resize-edge, overlay, and
