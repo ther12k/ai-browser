@@ -58,8 +58,9 @@ metadata. The text after the marker is a JSON object with these fields:
   `min_ms`, `p50_ms`, `p95_ms`, and `max_ms`; percentiles use nearest rank.
 - `profile` (`release`), `os` and `arch` (Rust target constants),
   `available_parallelism` (integer or `null`), and `commit`. `BENCH_COMMIT`
-  takes precedence over `GITHUB_SHA` (supplied by GitHub Actions for the
-  checked-out CI revision). If the selected value is missing or is not 7–64
+  takes precedence over `GITHUB_SHA`; CI sets it to the exact PR head SHA on
+  pull requests (where `GITHUB_SHA` is the merge commit) and to the pushed
+  SHA on push. If the selected value is missing or is not 7–64
   ASCII hex characters, the receipt says `unknown`. A local override is a
   caller-supplied label, not proof of a clean checkout.
 
