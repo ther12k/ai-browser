@@ -11,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ai_bridge::adapters::anthropic::AnthropicProvider;
 use ai_bridge::adapters::gemini::GeminiProvider;
@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton as WinitMouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 /// Max Set-of-Mark badge instances uploaded per frame.
@@ -505,11 +505,27 @@ impl PointerOwnership {
     }
 }
 
+const MAX_EGUI_REPAINT_DELAY: Duration = Duration::from_secs(3600);
+
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    // egui uses MAX to mean no repaint. Cap actual delays before adding
+    // them to an Instant or handing the timeout to the platform event loop.
+    if delay == Duration::MAX {
+        return None;
+    }
+    now.checked_add(delay.min(MAX_EGUI_REPAINT_DELAY))
+}
+
+fn take_due_repaint(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    deadline.take_if(|at| *at <= now).is_some()
+}
+
 struct BrowserShellApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     panel_state: TabSidePanelState,
     egui_ctx: egui::Context,
+    egui_repaint_at: Option<Instant>,
     tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
     subagent_req_tx: mpsc::Sender<SubagentRequest>,
     /// Forwarded Take Over viewport input for the Tokio bridge
@@ -560,6 +576,7 @@ impl BrowserShellApp {
             gpu: None,
             panel_state: TabSidePanelState::new(TabId(1)),
             egui_ctx: egui::Context::default(),
+            egui_repaint_at: None,
             tab_client,
             subagent_req_tx,
             human_input_tx,
@@ -763,6 +780,13 @@ impl BrowserShellApp {
         } else {
             self.run_shell_ui(egui::RawInput::default())
         };
+        // This pass services the previous repaint request, even if input or
+        // IPC woke us early. Use the root viewport's new delay for the next pass.
+        let now = Instant::now();
+        self.egui_repaint_at = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|output| repaint_deadline(now, output.repaint_delay));
         if let Some(gpu) = self.gpu.as_mut() {
             let platform_output = std::mem::take(&mut full_output.platform_output);
             gpu.egui_state.handle_platform_output(&win, platform_output);
@@ -1023,6 +1047,20 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
         if let Some(win) = &self.window {
             win.request_redraw();
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if take_due_repaint(&mut self.egui_repaint_at, Instant::now()) {
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        }
+        // Remove elapsed deadlines when queuing a redraw so we don't spin
+        // while waiting for the window system to deliver RedrawRequested.
+        event_loop.set_control_flow(
+            self.egui_repaint_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
     }
 
     fn window_event(
@@ -2111,5 +2149,45 @@ mod input_routing_tests {
         let (x, y) = route(f64::from(midpoint.x), f64::from(midpoint.y)).unwrap();
         assert!((x - 460.0).abs() < 0.001, "renderer x={x}");
         assert!((y - 380.0).abs() < 0.001, "renderer y={y}");
+    }
+}
+
+#[cfg(test)]
+mod repaint_deadline_tests {
+    use super::{repaint_deadline, take_due_repaint, Duration, Instant, MAX_EGUI_REPAINT_DELAY};
+
+    #[test]
+    fn timed_repaint_waits_until_deadline_and_fires_once() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(50);
+        let mut deadline = repaint_deadline(now, delay);
+        assert!(!take_due_repaint(&mut deadline, now));
+        assert_eq!(deadline, Some(now + delay));
+        assert!(take_due_repaint(&mut deadline, now + delay));
+        assert_eq!(deadline, None);
+        assert!(!take_due_repaint(&mut deadline, now + delay));
+    }
+
+    #[test]
+    fn zero_and_overdue_repaints_are_immediate() {
+        let now = Instant::now();
+        let mut immediate = repaint_deadline(now, Duration::ZERO);
+        assert!(take_due_repaint(&mut immediate, now));
+        let mut overdue = repaint_deadline(now, Duration::from_millis(1));
+        assert!(take_due_repaint(
+            &mut overdue,
+            now + Duration::from_millis(2)
+        ));
+    }
+
+    #[test]
+    fn idle_delay_never_wakes_and_large_finite_delay_is_capped() {
+        let now = Instant::now();
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+        let large_delay = Duration::MAX - Duration::from_secs(1);
+        assert_eq!(
+            repaint_deadline(now, large_delay),
+            Some(now + MAX_EGUI_REPAINT_DELAY)
+        );
     }
 }
