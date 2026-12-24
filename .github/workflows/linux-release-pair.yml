@@ -1,0 +1,118 @@
+name: Linux release pair (CI-only)
+
+# CI-only candidate staging, not a release or evidence of clean-machine
+# install, launch, or removal. This is not H1/H2, S1, or G-REAL evidence.
+# Packaging, release, deploy, and proof HOLDs are unchanged.
+# Actions artifact extraction drops executable bits. After extraction,
+# run chmod +x browser_shell tab_renderer in the extracted directory.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-linux-release-pair:
+    name: Build and stage the Linux CI-only release pair
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libdbus-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci"
+
+      - name: Linux release pair staging self-test
+        run: python3 scripts/stage_linux_release_pair.py --self-test
+
+      # Default features only; no isolated headed-proof feature or Lumen.
+      - name: Build release pair (locked, default features)
+        run: cargo build --release --locked -p browser_shell -p tab_renderer
+
+      - name: Stage binaries, notices, and provenance
+        run: |
+          rustc_version="$(rustc --version)"
+          python3 scripts/stage_linux_release_pair.py \
+            --bin-dir target/release \
+            --notices THIRD_PARTY_NOTICES \
+            --out artifact \
+            --git-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --repository "$GITHUB_REPOSITORY" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --rustc "$rustc_version"
+
+      - name: Verify staged pair checksums and exact file list
+        shell: bash
+        working-directory: artifact
+        run: |
+          shopt -s dotglob nullglob
+          entries=(*)
+          if (( ${#entries[@]} != 5 )); then
+            printf 'Expected exactly five artifact entries\n' >&2
+            exit 1
+          fi
+          for name in browser_shell tab_renderer manifest.json SHA256SUMS THIRD_PARTY_NOTICES; do
+            if [[ ! -f "$name" || -L "$name" ]]; then
+              printf 'Missing or invalid artifact file: %s\n' "$name" >&2
+              exit 1
+            fi
+          done
+          sha256sum -c SHA256SUMS
+
+      - name: Verify staged ring license text markers
+        shell: bash
+        run: |
+          notices=artifact/THIRD_PARTY_NOTICES
+          for marker in 'Copyright 2015-2025 Brian Smith.' \
+                        'END OF TERMS AND CONDITIONS' \
+                        'Permission to use, copy, modify, and/or distribute this software for any'; do
+            if ! grep -Fq -- "$marker" "$notices"; then
+              printf 'Missing ring license marker: %s\n' "$marker" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload CI-only release pair artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-pair-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifact/
+          if-no-files-found: error
