@@ -593,6 +593,13 @@ def validate_run(
     }
 
 
+def format_log_error(reason: object) -> str:
+    text = str(reason)
+    preview = text if len(text) <= 1024 else text[:1024] + "..."
+    # Keep exception text on one line, escaping controls before writing to CI.
+    return json.dumps(preview)
+
+
 def print_run_failure(index: int, result: dict[str, object]) -> None:
     if result.get("verdict") != "fail":
         return
@@ -605,10 +612,7 @@ def print_run_failure(index: int, result: dict[str, object]) -> None:
             else []
         )
         reason = ", ".join(failed_checks) or f"see run-{index}/result.json"
-    text = str(reason)
-    preview = text if len(text) <= 1024 else text[:1024] + "..."
-    # Keep exception text on one line, escaping controls before writing to CI.
-    print(f"Run {index} failed: {json.dumps(preview)}", flush=True)
+    print(f"Run {index} failed: {format_log_error(reason)}", flush=True)
 
 
 def aggregate_verdict(

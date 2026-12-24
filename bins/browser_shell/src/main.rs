@@ -38,6 +38,7 @@ use panel_state::{PanelPhase, PanelUiAction, TabSidePanelState};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
@@ -410,13 +411,21 @@ impl GpuState {
     }
 }
 
+fn cursor_in_egui_points(position: PhysicalPosition<f64>, pixels_per_point: f32) -> (f32, f32) {
+    (
+        position.x as f32 / pixels_per_point,
+        position.y as f32 / pixels_per_point,
+    )
+}
+
 /// Route viewport pointer input using the latest winit position, not egui's
-/// hover position from the previous UI pass. Actual egui capture/overlays and
-/// the panel's resize handle still own their input.
+/// hover position from the previous UI pass. Shell chrome and its hit margins
+/// still own their input.
 fn route_viewport_pointer(
     cursor_pos: Option<(f32, f32)>,
     viewport_rect: (f32, f32, f32, f32),
     resize_margin: f32,
+    top_margin: f32,
     egui_owns_pointer: bool,
 ) -> Result<(f32, f32), &'static str> {
     let (x, y) = cursor_pos.ok_or("cursor_unknown")?;
@@ -429,6 +438,11 @@ fn route_viewport_pointer(
     }
     if x >= min_x + w - resize_margin {
         return Err("panel_resize_edge");
+    }
+    // egui-winit's screen starts at y=0; only the handoff strip can
+    // inset the top of this layout. Its near-hit area extends below it.
+    if min_y > 0.0 && y <= min_y + top_margin {
+        return Err("handoff_strip_edge");
     }
     if egui_owns_pointer {
         return Err("egui_pointer_owner");
@@ -462,10 +476,12 @@ struct BrowserShellApp {
     /// Forwarded Take Over viewport input for the Tokio bridge
     /// (issue #56); the bridge sends it via `GatedTabClient`.
     human_input_tx: mpsc::Sender<(ShellToRenderer, HumanInputContext)>,
-    /// Latest winit cursor position in egui points, while inside the window.
-    cursor_pos: Option<(f32, f32)>,
-    /// Last egui viewport rect (min_x, min_y, width, height).
+    /// Latest winit cursor in physical pixels and the scale egui-winit
+    /// used to cache that position. Absent when outside the window.
+    cursor: Option<(PhysicalPosition<f64>, f32)>,
+    /// Last egui viewport rect (min_x, min_y, width, height) and its scale.
     last_viewport_rect: (f32, f32, f32, f32),
+    layout_pixels_per_point: f32,
     /// Modifier bits for forwarded keys: shift=1, ctrl=2,
     /// alt=4, meta=8.
     modifiers: u8,
@@ -507,8 +523,9 @@ impl BrowserShellApp {
             tab_client,
             subagent_req_tx,
             human_input_tx,
-            cursor_pos: None,
+            cursor: None,
             last_viewport_rect: (0.0, 0.0, 0.0, 0.0),
+            layout_pixels_per_point: 1.0,
             modifiers: 0,
             exiting,
             shutdown_tx,
@@ -666,8 +683,6 @@ impl BrowserShellApp {
         let Some(win) = self.window.clone() else {
             return;
         };
-        let scale = win.scale_factor() as f32;
-
         // --- egui input + UI pass (panel state advances even without a GPU) ---
         let (viewport_rect, mut full_output) = if let Some(gpu) = self.gpu.as_mut() {
             let raw_input = gpu.egui_state.take_egui_input(&win);
@@ -686,6 +701,8 @@ impl BrowserShellApp {
             viewport_rect.width(),
             viewport_rect.height(),
         );
+        let pixels_per_point = full_output.pixels_per_point;
+        self.layout_pixels_per_point = pixels_per_point;
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -719,12 +736,14 @@ impl BrowserShellApp {
             );
         }
 
-        // --- Pixel scissor: viewport rect * scale, clamped to surface bounds. ---
+        // Use the same DPI × zoom as the egui layout and input routing.
         let (surf_w, surf_h) = (gpu.config.width, gpu.config.height);
-        let sx = ((viewport_rect.min.x * scale).max(0.0) as u32).min(surf_w);
-        let sy = ((viewport_rect.min.y * scale).max(0.0) as u32).min(surf_h);
-        let sw = ((viewport_rect.width() * scale).max(0.0) as u32).min(surf_w.saturating_sub(sx));
-        let sh = ((viewport_rect.height() * scale).max(0.0) as u32).min(surf_h.saturating_sub(sy));
+        let sx = ((viewport_rect.min.x * pixels_per_point).max(0.0) as u32).min(surf_w);
+        let sy = ((viewport_rect.min.y * pixels_per_point).max(0.0) as u32).min(surf_h);
+        let sw = ((viewport_rect.width() * pixels_per_point).max(0.0) as u32)
+            .min(surf_w.saturating_sub(sx));
+        let sh = ((viewport_rect.height() * pixels_per_point).max(0.0) as u32)
+            .min(surf_h.saturating_sub(sy));
 
         // --- Acquire the surface texture (reconfigure on Lost/Outdated). ---
         let surface_texture = match gpu.surface.get_current_texture() {
@@ -746,7 +765,6 @@ impl BrowserShellApp {
         let egui::FullOutput {
             shapes,
             textures_delta,
-            pixels_per_point,
             ..
         } = full_output;
         let paint_jobs = self.egui_ctx.tessellate(shapes, pixels_per_point);
@@ -764,7 +782,7 @@ impl BrowserShellApp {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [surf_w, surf_h],
-            pixels_per_point: scale,
+            pixels_per_point,
         };
         let mut encoder = gpu
             .device
@@ -824,7 +842,7 @@ impl BrowserShellApp {
                     serde_json::json!({
                         "surface_width": surf_w,
                         "surface_height": surf_h,
-                        "scale_factor": scale,
+                        "scale_factor": win.scale_factor(),
                     }),
                 );
             }
@@ -980,8 +998,33 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 self.render_frame(event_loop);
             }
             _ => {
+                let input_pixels_per_point = self
+                    .window
+                    .as_ref()
+                    .map_or(1.0, |win| egui_winit::pixels_per_point(&self.egui_ctx, win));
                 let egui_consumed =
                     if let (Some(win), Some(gpu)) = (&self.window, self.gpu.as_mut()) {
+                        // egui-winit caches button positions in points. If DPI
+                        // or zoom changed while the pointer stood still, update
+                        // the cache before it handles the press/release or wheel.
+                        if let WindowEvent::MouseInput { device_id, .. }
+                        | WindowEvent::MouseWheel { device_id, .. } = &event
+                        {
+                            if let Some((position, scale)) = self
+                                .cursor
+                                .as_mut()
+                                .filter(|(_, scale)| *scale != input_pixels_per_point)
+                            {
+                                let _ = gpu.egui_state.on_window_event(
+                                    win,
+                                    &WindowEvent::CursorMoved {
+                                        device_id: *device_id,
+                                        position: *position,
+                                    },
+                                );
+                                *scale = input_pixels_per_point;
+                            }
+                        }
                         let response = gpu.egui_state.on_window_event(win, &event);
                         // Flush queued egui input even when the page is static.
                         if response.repaint {
@@ -993,16 +1036,9 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     };
                 match &event {
                     WindowEvent::CursorMoved { position, .. } => {
-                        let scale = self
-                            .window
-                            .as_ref()
-                            .map(|w| w.scale_factor() as f32)
-                            .unwrap_or(1.0)
-                            .max(f32::EPSILON);
-                        self.cursor_pos =
-                            Some((position.x as f32 / scale, position.y as f32 / scale));
+                        self.cursor = Some((*position, input_pixels_per_point));
                     }
-                    WindowEvent::CursorLeft { .. } => self.cursor_pos = None,
+                    WindowEvent::CursorLeft { .. } => self.cursor = None,
                     WindowEvent::ModifiersChanged(mods) => {
                         let state = mods.state();
                         self.modifiers = (state.shift_key() as u8)
@@ -1021,12 +1057,21 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 );
                 let is_viewport_pointer =
                     is_click || matches!(&event, WindowEvent::MouseWheel { .. });
-                let pointer_route = if is_viewport_pointer {
+                let pointer_route = if !is_viewport_pointer {
+                    None
+                } else if input_pixels_per_point != self.layout_pixels_per_point {
+                    // A DPI change can reach winit before the new layout is
+                    // available. Never hit-test new-scale input on old geometry.
+                    Some(Err("viewport_scale_pending"))
+                } else {
+                    let cursor_pos = self.cursor.map(|(position, _)| {
+                        cursor_in_egui_points(position, self.layout_pixels_per_point)
+                    });
                     let owned = matches!(
                         self.panel_state.phase,
                         PanelPhase::WaitingForApproval { .. }
                     ) || self.egui_ctx.is_using_pointer()
-                        || self.cursor_pos.is_some_and(|(x, y)| {
+                        || cursor_pos.is_some_and(|(x, y)| {
                             self.egui_ctx
                                 .layer_id_at(egui::pos2(x, y))
                                 .is_some_and(|layer| layer.order != egui::Order::Background)
@@ -1036,13 +1081,12 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     let style = self.egui_ctx.style();
                     let interaction = &style.interaction;
                     Some(route_viewport_pointer(
-                        self.cursor_pos,
+                        cursor_pos,
                         self.last_viewport_rect,
                         interaction.resize_grab_radius_side + interaction.interact_radius,
+                        interaction.interact_radius,
                         owned,
                     ))
-                } else {
-                    None
                 };
                 if let Some(reason) = shell_input_rejection(pointer_route, egui_consumed) {
                     if is_click {
@@ -1830,7 +1874,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod input_routing_tests {
-    use super::{route_viewport_pointer, shell_input_rejection};
+    use super::{
+        cursor_in_egui_points, route_viewport_pointer, shell_input_rejection, PhysicalPosition,
+        TabId, TabSidePanelState,
+    };
 
     #[test]
     fn viewport_pointer_routing_overrides_only_stale_hover() {
@@ -1838,7 +1885,7 @@ mod input_routing_tests {
         let cursor = Some((240.0, 200.0));
         let reject = |pointer, consumed, owned, pos| {
             let route = if pointer {
-                Some(route_viewport_pointer(pos, viewport, 10.0, owned))
+                Some(route_viewport_pointer(pos, viewport, 10.0, 5.0, owned))
             } else {
                 None
             };
@@ -1871,11 +1918,81 @@ mod input_routing_tests {
         );
         assert_eq!(reject(true, false, false, None), Some("cursor_unknown"));
         assert_eq!(
-            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, false),
+            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, 5.0, false),
             Err("empty_viewport")
         );
         // Keyboard consumption does not depend on the cursor.
         assert_eq!(reject(false, true, false, cursor), Some("egui_consumed"));
         assert_eq!(reject(false, false, false, None), None);
+    }
+
+    #[test]
+    fn handoff_strip_near_hits_stay_in_shell_but_page_points_still_map() {
+        let route = |y, min_y| {
+            route_viewport_pointer(
+                Some((460.0, y)),
+                (10.0, min_y, 900.0, 760.0),
+                10.0,
+                5.0,
+                false,
+            )
+        };
+        // egui can activate Resume Agent from just below the visible strip.
+        assert_eq!(route(23.0, 20.0), Err("handoff_strip_edge"));
+        assert_eq!(route(25.0, 20.0), Err("handoff_strip_edge"));
+        assert_eq!(route(26.0, 20.0), Ok((470.0, 26.0)));
+        // Idle has no strip; no dead band at the top of its page.
+        assert_eq!(route(3.0, 0.0), Ok((470.0, 3.0)));
+    }
+
+    #[test]
+    fn zoomed_egui_layout_routes_physical_panel_and_page_points() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(880.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let _ = ctx.run(input.clone(), |_| {});
+        ctx.set_zoom_factor(0.8);
+        let mut panel = TabSidePanelState::new(TabId(1));
+        let mut viewport = egui::Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            viewport = super::ui_layout::build_shell_ui(ctx, &mut panel).viewport_rect;
+        });
+        let scale = output.pixels_per_point;
+        assert!((scale - 1.2).abs() < f32::EPSILON); // 1.5 DPI × 0.8 zoom
+        let (min_x, min_y, w, h) = (
+            viewport.min.x,
+            viewport.min.y,
+            viewport.width(),
+            viewport.height(),
+        );
+        let route = |x, y| {
+            route_viewport_pointer(
+                Some(cursor_in_egui_points(PhysicalPosition::new(x, y), scale)),
+                (min_x, min_y, w, h),
+                10.0,
+                5.0,
+                false,
+            )
+        };
+        // Forty physical pixels into the panel. Using native DPI alone
+        // would put this pointer well inside the page.
+        assert_eq!(
+            route(f64::from((viewport.max.x + 40.0) * scale), 200.0),
+            Err("outside_viewport")
+        );
+        let midpoint = viewport.center().to_vec2() * scale;
+        let (x, y) = route(f64::from(midpoint.x), f64::from(midpoint.y)).unwrap();
+        assert!((x - 460.0).abs() < 0.001, "renderer x={x}");
+        assert!((y - 380.0).abs() < 0.001, "renderer y={y}");
     }
 }
