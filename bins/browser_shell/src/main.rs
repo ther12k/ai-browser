@@ -460,6 +460,49 @@ enum PointerOwner {
     Chrome,
 }
 
+const EGUI_POINTER_BUTTONS: [egui::PointerButton; egui::NUM_POINTER_BUTTONS] = {
+    use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
+    [Primary, Secondary, Middle, Extra1, Extra2]
+};
+
+fn cancel_egui_pointer_on_blur(ctx: &egui::Context, queued: &mut Vec<egui::Event>) {
+    if ctx.input(|input| input.any_touches())
+        || queued
+            .iter()
+            .any(|event| matches!(event, egui::Event::Touch { .. }))
+    {
+        // Touch is delivered separately and can own the emulated primary button.
+        return;
+    }
+    let mut down = ctx.input(|input| EGUI_POINTER_BUTTONS.map(|b| input.pointer.button_down(b)));
+    for event in queued.iter() {
+        if let egui::Event::PointerButton {
+            button, pressed, ..
+        } = *event
+        {
+            down[button as usize] = pressed;
+        }
+    }
+    if !down.contains(&true) {
+        // A complete gesture with its real release already queued can finish normally.
+        return;
+    }
+
+    // Leave no release that could click a pre-blur widget. Reset both egui's
+    // button state and the pending sequence, then clear its old hit target.
+    ctx.input_mut(|input| input.pointer = Default::default());
+    ctx.stop_dragging();
+    queued.retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+    // With nothing down this release clears the click target without clicking.
+    queued.push(egui::Event::PointerButton {
+        pos: egui::Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    queued.push(egui::Event::PointerGone);
+}
+
 #[derive(Default)]
 struct PointerOwnership {
     presses: HashMap<(DeviceId, WinitMouseButton), PointerOwner>,
@@ -479,13 +522,16 @@ impl PointerOwnership {
             return false;
         }
         let (touch_active, mut down) = ctx.input(|input| {
-            use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
-            let down = [Primary, Secondary, Middle, Extra1, Extra2]
-                .map(|button| input.pointer.button_down(button));
+            let down = EGUI_POINTER_BUTTONS.map(|button| input.pointer.button_down(button));
             (input.any_touches(), down)
         });
-        if touch_active || !down.contains(&true) {
+        if touch_active {
             return true;
+        }
+        if !down.contains(&true) {
+            // Blur already reset the button state; the old click target won't
+            // clear until egui processes the cancellation release.
+            return !queued.contains(&egui::Event::WindowFocused(false));
         }
         // Capture reflects the last egui pass. Ignore it only if the actual
         // queued input leaves no button down. A native release egui-winit
@@ -536,7 +582,12 @@ impl PointerOwnership {
                 }
             }
             WindowEvent::MouseWheel { .. } => !page_target,
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+            WindowEvent::Focused(false) => {
+                // A release while unfocused may never reach this window.
+                self.presses.clear();
+                true
+            }
+            WindowEvent::CursorLeft { .. } => {
                 // Forget page presses on exit. Their orphan releases are
                 // ignored; a chrome drag may still need its own release.
                 self.presses
@@ -803,6 +854,12 @@ impl BrowserShellApp {
                 );
                 *scale = pixels_per_point;
             }
+        }
+        if matches!(event, WindowEvent::Focused(false)) {
+            cancel_egui_pointer_on_blur(
+                &self.egui_ctx,
+                &mut gpu.egui_state.egui_input_mut().events,
+            );
         }
         let response = gpu.egui_state.on_window_event(win, event);
         // Flush queued egui input even when the page is static.
@@ -2373,6 +2430,13 @@ mod queued_capture_tests {
         assert_eq!(press_route, Err("panel_resize_edge"));
         assert!(ownership.queue_for_egui(&mouse_input(ElementState::Pressed), press_route.is_ok()));
         queued.push(pointer_button(resize_edge, true));
+        assert!(ownership.queue_for_egui(
+            &WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            },
+            false,
+        ));
+        queued.push(egui::Event::PointerGone);
         queued.push(egui::Event::PointerMoved(page));
         assert!(!ctx.is_using_pointer());
         let held_route = route(page, &ownership, &queued);
@@ -2384,5 +2448,86 @@ mod queued_capture_tests {
         let released_route = route(page, &ownership, &queued);
         assert!(released_route.is_ok());
         assert!(!ownership.queue_for_egui(&wheel, released_route.is_ok()));
+    }
+
+    #[test]
+    fn focus_loss_cancels_chrome_and_page_without_button_releases() {
+        use super::cancel_egui_pointer_on_blur;
+
+        let chrome = egui::pos2(40.0, 40.0);
+        let page = egui::pos2(200.0, 100.0);
+        let press = |button, state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button,
+        };
+        for (processed, drag) in [(false, false), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let sense = if drag {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::click()
+            };
+            let mut ownership = PointerOwnership::default();
+            let run = |events| {
+                let mut clicked = false;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = egui::Rect::from_center_size(chrome, egui::vec2(40.0, 40.0));
+                            clicked |= ui.allocate_rect(rect, sense).clicked();
+                        });
+                    },
+                );
+                clicked
+            };
+            assert!(!run(vec![egui::Event::PointerMoved(chrome)]));
+            assert!(!ownership
+                .queue_for_egui(&press(WinitMouseButton::Right, ElementState::Pressed), true,));
+            assert!(ownership
+                .queue_for_egui(&press(WinitMouseButton::Left, ElementState::Pressed), false,));
+            let mut queued = vec![egui::Event::PointerButton {
+                pos: chrome,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if processed {
+                assert!(!run(std::mem::take(&mut queued)));
+                assert!(ctx.is_using_pointer());
+                assert_eq!(ctx.dragged_id().is_some(), drag);
+            }
+            assert!(ownership.egui_has_pointer_capture(&ctx, &queued));
+
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(false), false));
+            cancel_egui_pointer_on_blur(&ctx, &mut queued);
+            queued.push(egui::Event::WindowFocused(false));
+            assert!(ownership.queue_for_egui(&WindowEvent::Focused(true), false));
+            queued.push(egui::Event::WindowFocused(true));
+            queued.push(egui::Event::PointerMoved(page));
+
+            assert!(ownership.presses.is_empty());
+            let page_route = |queued: &[egui::Event]| {
+                route_viewport_pointer(
+                    Some((page.x, page.y)),
+                    (100.0, 0.0, 500.0, 500.0),
+                    10.0,
+                    5.0,
+                    ownership.egui_has_pointer_capture(&ctx, queued),
+                )
+            };
+            assert!(page_route(&queued).is_ok());
+            assert!(!run(queued)); // Cancellation must not activate the chrome widget.
+            assert!(ctx.dragged_id().is_none());
+            assert!(page_route(&[]).is_ok());
+            assert!(!ctx.input(|input| input.pointer.any_down()));
+            for button in [WinitMouseButton::Left, WinitMouseButton::Right] {
+                assert!(!ownership.queue_for_egui(&press(button, ElementState::Released), false));
+            }
+        }
     }
 }
