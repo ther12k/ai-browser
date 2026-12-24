@@ -38,3 +38,7 @@ jobs:
         run: cargo clippy --locked -p js_runtime --all-targets --features backend-lumen -- -D warnings
       - name: Run identical Boa and Lumen fixture contracts and Boa browser regressions
         run: cargo test --locked -p js_runtime --features backend-lumen
+      - name: RSS plateau and reclamation receipts (sampled, gross tripwires)
+        run: |
+          cargo run --locked -p js_runtime --features backend-lumen --example rss_plateau -- boa
+          cargo run --locked -p js_runtime --features backend-lumen --example rss_plateau -- lumen

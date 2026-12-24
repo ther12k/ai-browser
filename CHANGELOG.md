@@ -5,6 +5,17 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- The JS-backends workflow now runs a `rss_plateau` example for both
+  trusted-fixture backends: 50 realm create/eval/drop cycles after
+  warmup, printing a sampled RSS receipt (baseline, sampled alive
+  peak, final post-drop, second-half plateau range, kernel `VmHWM`)
+  with gross-growth tripwires. Sampled evidence only; not leak/RSS
+  qualification, renderer navigation evidence, or a peak-RSS budget.
+  G-REAL/H1/H2/S1/release/deploy/macOS remain HOLD. Boa remains the
+  only page backend, Lumen opt-in trusted-fixture only.
+
 ### Fixed
 
 - The CI-only Linux release-pair marker gate now compares complete ring
