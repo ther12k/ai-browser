@@ -410,6 +410,100 @@ impl GpuState {
     }
 }
 
+/// Route viewport pointer input using the latest winit position, not egui's
+/// hover position from the previous UI pass. Actual egui capture/overlays and
+/// the panel's resize handle still own their input.
+fn route_viewport_pointer(
+    cursor_pos: Option<(f32, f32)>,
+    viewport_rect: (f32, f32, f32, f32),
+    resize_margin: f32,
+    egui_owns_pointer: bool,
+) -> Result<(f32, f32), &'static str> {
+    let (x, y) = cursor_pos.ok_or("cursor_unknown")?;
+    let (min_x, min_y, w, h) = viewport_rect;
+    if w <= 0.0 || h <= 0.0 {
+        return Err("empty_viewport");
+    }
+    if !(x >= min_x && x < min_x + w && y >= min_y && y < min_y + h) {
+        return Err("outside_viewport");
+    }
+    if x >= min_x + w - resize_margin {
+        return Err("panel_resize_edge");
+    }
+    if egui_owns_pointer {
+        return Err("egui_pointer_owner");
+    }
+    // Scale from the stretched shell viewport to renderer space.
+    Ok((
+        min_x + (x - min_x) * RENDERER_VIEWPORT.0 / w,
+        min_y + (y - min_y) * RENDERER_VIEWPORT.1 / h,
+    ))
+}
+
+// A click/wheel route already accounts for actual egui ownership; do not
+// also gate it on egui's hover snapshot. Keep the existing keyboard rule.
+fn shell_input_rejection(
+    viewport_pointer: Option<Result<(f32, f32), &'static str>>,
+    egui_consumed: bool,
+) -> Option<&'static str> {
+    match viewport_pointer {
+        Some(route) => route.err(),
+        None => egui_consumed.then_some("egui_consumed"),
+    }
+}
+
+#[cfg(test)]
+mod input_routing_tests {
+    use super::{route_viewport_pointer, shell_input_rejection};
+
+    #[test]
+    fn viewport_pointer_routing_overrides_only_stale_hover() {
+        let viewport = (10.0, 20.0, 900.0, 800.0);
+        let cursor = Some((240.0, 200.0));
+        let reject = |pointer, consumed, owned, pos| {
+            let route = if pointer {
+                Some(route_viewport_pointer(pos, viewport, 10.0, owned))
+            } else {
+                None
+            };
+            shell_input_rejection(route, consumed)
+        };
+
+        // Mouse press/wheel arrives before egui refreshes its panel hover.
+        assert_eq!(reject(true, true, false, cursor), None);
+        // Panel, its left-side resize band, and the top strip never leak.
+        assert_eq!(
+            reject(true, true, false, Some((910.0, 200.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((920.0, 200.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((905.0, 200.0))),
+            Some("panel_resize_edge")
+        );
+        assert_eq!(
+            reject(true, false, false, Some((240.0, 19.0))),
+            Some("outside_viewport")
+        );
+        assert_eq!(reject(true, true, true, cursor), Some("egui_pointer_owner"));
+        assert_eq!(
+            reject(true, false, true, cursor),
+            Some("egui_pointer_owner")
+        );
+        assert_eq!(reject(true, false, false, None), Some("cursor_unknown"));
+        assert_eq!(
+            route_viewport_pointer(cursor, (0.0, 0.0, 0.0, 800.0), 10.0, false),
+            Err("empty_viewport")
+        );
+        // Keyboard consumption does not depend on the cursor.
+        assert_eq!(reject(false, true, false, cursor), Some("egui_consumed"));
+        assert_eq!(reject(false, false, false, None), None);
+    }
+}
+
 struct BrowserShellApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
@@ -420,8 +514,8 @@ struct BrowserShellApp {
     /// Forwarded Take Over viewport input for the Tokio bridge
     /// (issue #56); the bridge sends it via `GatedTabClient`.
     human_input_tx: mpsc::Sender<(ShellToRenderer, HumanInputContext)>,
-    /// Last cursor position in egui points.
-    cursor_pos: (f32, f32),
+    /// Latest winit cursor position in egui points, while inside the window.
+    cursor_pos: Option<(f32, f32)>,
     /// Last egui viewport rect (min_x, min_y, width, height).
     last_viewport_rect: (f32, f32, f32, f32),
     /// Modifier bits for forwarded keys: shift=1, ctrl=2,
@@ -432,6 +526,7 @@ struct BrowserShellApp {
     shm_dir: PathBuf,
     pending_frame: Option<ShmFrameDescriptor>,
     proof_logger: Option<HeadedProofLogger>,
+    proof_click_drops_logged: u8,
     surface_present_count: u64,
     /// First renderer frame already logged as proof evidence.
     /// The shell presents an (empty) surface immediately on
@@ -464,7 +559,7 @@ impl BrowserShellApp {
             tab_client,
             subagent_req_tx,
             human_input_tx,
-            cursor_pos: (0.0, 0.0),
+            cursor_pos: None,
             last_viewport_rect: (0.0, 0.0, 0.0, 0.0),
             modifiers: 0,
             exiting,
@@ -472,6 +567,7 @@ impl BrowserShellApp {
             shm_dir,
             pending_frame: None,
             proof_logger,
+            proof_click_drops_logged: 0,
             surface_present_count: 0,
             proof_frame_logged: false,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
@@ -535,22 +631,41 @@ impl BrowserShellApp {
         }
     }
 
-    /// Forward one unconsumed viewport input event to the
-    /// renderer during Take Over (issue #56). The pure decision
-    /// (panel isolation, agent-control guard, viewport bounds,
-    /// coordinate mapping) lives in `human_input`; the Tokio
-    /// bridge performs the actual IPC send.
+    fn log_proof_click_drop(&mut self, reason: &'static str) {
+        // Bound synchronous proof-log writes; no pointer coordinates, keys,
+        // widget text, or event payloads in rejection diagnostics.
+        if let Some(logger) = &self.proof_logger {
+            if self.proof_click_drops_logged < 16 {
+                self.proof_click_drops_logged += 1;
+                logger.event(
+                    "human_input_dropped",
+                    serde_json::json!({
+                        "kind": "click", "reason": reason,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Forward one routed viewport input event. `human_input` still gates
+    /// agent control and renderer-space bounds; the Tokio bridge sends IPC.
     fn forward_human_input(
-        &self,
+        &mut self,
         viewport_rect: (f32, f32, f32, f32),
         input: human_input::ViewportInput,
     ) {
-        let Some(msg) = human_input::forward_viewport_input(
-            self.panel_state.allows_human_viewport_input(),
-            false,
-            viewport_rect,
-            input,
-        ) else {
+        let is_click = matches!(&input, human_input::ViewportInput::Click { .. });
+        let allows_input = self.panel_state.allows_human_viewport_input();
+        let Some(msg) =
+            human_input::forward_viewport_input(allows_input, false, viewport_rect, input)
+        else {
+            if is_click {
+                self.log_proof_click_drop(if allows_input {
+                    "viewport_rejected"
+                } else {
+                    "panel_control"
+                });
+            }
             return;
         };
         let context = self.panel_state.human_input_context();
@@ -585,8 +700,15 @@ impl BrowserShellApp {
             })),
             _ => None,
         };
-        if self.human_input_tx.try_send((msg, context)).is_err() {
+        if let Err(err) = self.human_input_tx.try_send((msg, context)) {
             tracing::warn!("human input channel closed/full; dropping viewport input");
+            if is_click {
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "channel_full",
+                    mpsc::error::TrySendError::Closed(_) => "channel_closed",
+                };
+                self.log_proof_click_drop(reason);
+            }
         } else if let (Some(logger), Some(fields)) = (&self.proof_logger, proof_fields) {
             logger.event("human_input_forwarded", fields);
         }
@@ -910,12 +1032,17 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 self.render_frame(event_loop);
             }
             _ => {
-                // Forward to egui_winit first; egui-consumed input must not
-                // reach the viewport mouse handling below.
-                let consumed = match (&self.window, self.gpu.as_mut()) {
-                    (Some(win), Some(gpu)) => gpu.egui_state.on_window_event(win, &event).consumed,
-                    _ => false,
-                };
+                let egui_consumed =
+                    if let (Some(win), Some(gpu)) = (&self.window, self.gpu.as_mut()) {
+                        let response = gpu.egui_state.on_window_event(win, &event);
+                        // Flush queued egui input even when the page is static.
+                        if response.repaint {
+                            win.request_redraw();
+                        }
+                        response.consumed
+                    } else {
+                        false
+                    };
                 match &event {
                     WindowEvent::CursorMoved { position, .. } => {
                         let scale = self
@@ -924,8 +1051,10 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                             .map(|w| w.scale_factor() as f32)
                             .unwrap_or(1.0)
                             .max(f32::EPSILON);
-                        self.cursor_pos = (position.x as f32 / scale, position.y as f32 / scale);
+                        self.cursor_pos =
+                            Some((position.x as f32 / scale, position.y as f32 / scale));
                     }
+                    WindowEvent::CursorLeft { .. } => self.cursor_pos = None,
                     WindowEvent::ModifiersChanged(mods) => {
                         let state = mods.state();
                         self.modifiers = (state.shift_key() as u8)
@@ -935,7 +1064,42 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                     }
                     _ => {}
                 }
-                if consumed {
+                let is_click = matches!(
+                    &event,
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    }
+                );
+                let is_viewport_pointer =
+                    is_click || matches!(&event, WindowEvent::MouseWheel { .. });
+                let pointer_route = if is_viewport_pointer {
+                    let owned = matches!(
+                        self.panel_state.phase,
+                        PanelPhase::WaitingForApproval { .. }
+                    ) || self.egui_ctx.is_using_pointer()
+                        || self.cursor_pos.is_some_and(|(x, y)| {
+                            self.egui_ctx
+                                .layer_id_at(egui::pos2(x, y))
+                                .is_some_and(|layer| layer.order != egui::Order::Background)
+                        });
+                    // SidePanel's resize hit box overlaps the page, and egui
+                    // can grab near hits within its interaction radius.
+                    let style = self.egui_ctx.style();
+                    let interaction = &style.interaction;
+                    Some(route_viewport_pointer(
+                        self.cursor_pos,
+                        self.last_viewport_rect,
+                        interaction.resize_grab_radius_side + interaction.interact_radius,
+                        owned,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(reason) = shell_input_rejection(pointer_route, egui_consumed) {
+                    if is_click {
+                        self.log_proof_click_drop(reason);
+                    }
                     return;
                 }
                 match event {
@@ -951,26 +1115,23 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                             && self.panel_state.shows_agent_control_ring()
                         {
                             self.panel_state.handle_ui_action(PanelUiAction::TakeOver);
+                            self.log_proof_click_drop("takeover_only");
                             return;
                         }
                         let button = match button {
                             winit::event::MouseButton::Left => MouseButton::Left,
                             winit::event::MouseButton::Right => MouseButton::Right,
                             winit::event::MouseButton::Middle => MouseButton::Middle,
-                            _ => return,
+                            _ => {
+                                self.log_proof_click_drop("unsupported_button");
+                                return;
+                            }
                         };
-                        // Scale the click from the stretched egui
-                        // viewport rect back into renderer space.
-                        let (min_x, min_y, w, h) = self.last_viewport_rect;
-                        if w <= 0.0 || h <= 0.0 {
+                        let (min_x, min_y, _, _) = self.last_viewport_rect;
+                        let Some(Ok((x, y))) = pointer_route else {
                             return;
-                        }
-                        let (cx, cy) = self.cursor_pos;
-                        let input = human_input::ViewportInput::Click {
-                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
-                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
-                            button,
                         };
+                        let input = human_input::ViewportInput::Click { x, y, button };
                         self.forward_human_input(
                             (min_x, min_y, RENDERER_VIEWPORT.0, RENDERER_VIEWPORT.1),
                             input,
@@ -1005,18 +1166,13 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                                 (-pos.x as f32, -pos.y as f32)
                             }
                         };
-                        // Pointer in renderer space, scaled
-                        // like clicks, so the renderer can
-                        // hit-test the scroll container under
-                        // the wheel (PR5).
-                        let (min_x, min_y, w, h) = self.last_viewport_rect;
-                        if w <= 0.0 || h <= 0.0 {
+                        let (min_x, min_y, _, _) = self.last_viewport_rect;
+                        let Some(Ok((x, y))) = pointer_route else {
                             return;
-                        }
-                        let (cx, cy) = self.cursor_pos;
+                        };
                         let input = human_input::ViewportInput::Scroll {
-                            x: min_x + (cx - min_x) * RENDERER_VIEWPORT.0 / w,
-                            y: min_y + (cy - min_y) * RENDERER_VIEWPORT.1 / h,
+                            x,
+                            y,
                             delta_x,
                             delta_y,
                         };
