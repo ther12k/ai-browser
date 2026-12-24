@@ -1742,7 +1742,7 @@ def _xdotool_click(
         raise RuntimeError(f"xdotool {target_name} target {target} outside mapped viewport: {window=}")
 
     def move(point: tuple[int, int]) -> tuple[int, int]:
-        _xdotool("mousemove", "--sync", str(point[0]), str(point[1]), timeout=2.0)
+        _xdotool("mousemove", "--sync", "--", str(point[0]), str(point[1]), timeout=2.0)
         pointer = _xdotool_pointer()
         # X11 sync does not guarantee the shell has processed CursorMoved.
         time.sleep(0.1)
@@ -2109,9 +2109,9 @@ def self_test_xdotool_checkpoints() -> None:
     server = Mock(spec=FixtureServer, requests=[])
     trace: list[tuple[object, ...]] = []
     left_presses = 0
-    # Start on the preferred jiggle point, not the target. A hard-coded
-    # pointer position would make the first synced move time out.
-    pointer = (293, 257)
+    # Start on the preferred jiggle point for the visible left-edge target.
+    # Skipping it exercises the negative candidate and X11 clamping.
+    pointer = (17, 257)
     stall_moves = False
     root = (1400, 900)
 
@@ -2123,7 +2123,7 @@ def self_test_xdotool_checkpoints() -> None:
                 return "123"
             case ("getwindowgeometry", "--shell", "123"):
                 # Move the window after the dropped click, independent of reads.
-                x, y = (41, 57) if left_presses == 0 else (669, 57)
+                x, y = (-235, 57) if left_presses == 0 else (669, 57)
                 return f"X={x}\nY={y}\nWIDTH=1320\nHEIGHT=840"
             case ("windowactivate" | "windowfocus", "--sync", "123"):
                 pass
@@ -2133,7 +2133,7 @@ def self_test_xdotool_checkpoints() -> None:
             case ("getmouselocation", "--shell"):
                 assert 0 < timeout <= 2.0, timeout
                 return f"X={pointer[0]}\nY={pointer[1]}"
-            case ("mousemove", "--sync", x, y):
+            case ("mousemove", "--sync", "--", x, y):
                 assert 0 < timeout <= 2.0, timeout
                 # Model X11 clamping and older xdotool's same-position wait.
                 point = (
@@ -2192,7 +2192,7 @@ def self_test_xdotool_checkpoints() -> None:
         first_run_trace = trace[:]
         trace.clear()
         left_presses = 0
-        pointer = (281, 257)
+        pointer = (5, 257)
         stall_moves = True
         try:
             xdotool_checkpoints(
@@ -2219,7 +2219,7 @@ def self_test_xdotool_checkpoints() -> None:
         pointer = (1040, 230)
         _xdotool_click("proof_button", (800, 30, 1320, 840), "1")
         assert pointer == (1040, 230)
-        assert ("mousemove", "--sync", "1040", "230") in trace
+        assert ("mousemove", "--sync", "--", "1040", "230") in trace
         assert trace.count(("click", "1")) == 1, trace
 
         trace.clear()
@@ -2237,7 +2237,7 @@ def self_test_xdotool_checkpoints() -> None:
         else:
             raise AssertionError("clamped target did not abort the click")
         assert trace[-3:] == [
-            ("mousemove", "--sync", "1401", "499"),
+            ("mousemove", "--sync", "--", "1401", "499"),
             ("getmouselocation", "--shell"), ("sleep", 0.1),
         ], trace
         assert not any(entry[0] == "click" for entry in trace), trace
@@ -2250,26 +2250,26 @@ def self_test_xdotool_checkpoints() -> None:
     target_coordinates = []
     for index in presses:
         away, read_away, settle_away, target, read_target, settle_target = trace[index - 6:index]
-        target_coordinates.append(target[2:])
-        assert away[:2] == target[:2] == ("mousemove", "--sync"), trace
+        target_coordinates.append(target[3:])
+        assert away[:3] == target[:3] == ("mousemove", "--sync", "--"), trace
         assert away != target, trace
         assert read_away == read_target == ("getmouselocation", "--shell"), trace
         for settle in (settle_away, settle_target):
             assert settle[0] == "sleep" and 0 < settle[1] <= 0.5, trace
-    # The first preferred jiggle equals the initial pointer; skip it
-    # without waiting. At the right edge, the first move gets clamped to
-    # the target, so use the second candidate before returning to target.
+    # Skip the first jiggle (the initial pointer); the negative fallback
+    # must be passed as a coordinate. At the right edge the first move
+    # gets clamped to the target, so use the second candidate.
     assert [entry for entry in trace[:presses[0]] if entry[0] == "mousemove"] == [
-        ("mousemove", "--sync", "269", "257"),
-        ("mousemove", "--sync", "281", "257"),
+        ("mousemove", "--sync", "--", "-7", "257"),
+        ("mousemove", "--sync", "--", "5", "257"),
     ], trace
     assert [entry for entry in trace[presses[2] + 1:presses[3]] if entry[0] == "mousemove"] == [
-        ("mousemove", "--sync", "1411", "499"),
-        ("mousemove", "--sync", "1387", "499"),
-        ("mousemove", "--sync", "1399", "499"),
+        ("mousemove", "--sync", "--", "1411", "499"),
+        ("mousemove", "--sync", "--", "1387", "499"),
+        ("mousemove", "--sync", "--", "1399", "499"),
     ], trace
     expected_targets = (
-        [("281", "257"), ("909", "257"), ("909", "394")]
+        [("5", "257"), ("909", "257"), ("909", "394")]
         + [("1399", "499")] * 6
         + [("909", "477")]
     )
