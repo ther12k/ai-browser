@@ -25,12 +25,13 @@ move to a release section when merged via PR.
 
 ### Fixed
 
-- The Linux virtual headed-proof harness now moves away from the target
-  before every click, including scroll and submit, to avoid synchronized
-  moves to the pointer's current position. Moves are time-bounded and
-  allowed to settle. Forwarding attempts refresh focus and geometry;
-  exhausted retries still fail with pointer, focus, and geometry
-  diagnostics and a debug screenshot attempt. Virtual-display evidence only.
+- The Linux virtual headed-proof harness now moves through a visible
+  viewport point before every click, including scroll and submit, to
+  avoid synchronized moves to the pointer's current position. Moves
+  are time-bounded and allowed to settle. Forwarding attempts refresh
+  focus and geometry; exhausted retries still fail with pointer, focus,
+  and geometry diagnostics and a debug screenshot attempt. Virtual-display
+  evidence only.
 
 - Renderer sandbox startup now honors explicit ports in declared
   HTTP(S) origins with paths, queries, or fragments, and rejects
