@@ -4904,6 +4904,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renderer_failed_mid_history_push_keeps_forward_branch() {
+        let (origin, shutdown, server) = navigation_http_fixture(None).await;
+        let (mut stream, shm_dir) = renderer_test_io("failed_mid_history_push").await;
+        let mut state = RendererState::new_restricted(TabId(1), shm_dir.clone(), &origin)
+            .expect("restricted renderer");
+        let a = format!("{origin}/a");
+        let b = format!("{origin}/b");
+        let dropped = format!("{origin}/drop");
+
+        for url in [&a, &b] {
+            state
+                .navigate_to(&mut stream, url, None, None, HistoryMode::Push)
+                .await
+                .expect("initial navigation commits");
+        }
+        assert_eq!(state.doc.url, b);
+        assert_eq!(state.doc.title, "B");
+        assert_eq!(state.nav_history.cursor(), 2);
+        assert_eq!(state.nav_history.peek_forward(), None);
+
+        // Cross-document Back re-fetches /a (title A2) and leaves /b as
+        // the forward branch.
+        state
+            .traverse_history(
+                &mut stream,
+                HistoryDirection::Back,
+                Some(a.clone()),
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(state.doc.url, a);
+        assert_eq!(state.doc.title, "A2");
+        assert_eq!(state.nav_history.cursor(), 1);
+        assert_eq!(state.nav_history.peek_forward(), Some(b.as_str()));
+        let entries = state.nav_history.entries.clone();
+        let cursor = state.nav_history.cursor();
+        let navigation_id = state.navigation_id;
+        let epoch = state.epoch;
+
+        // A failed Push from mid-history must not truncate the forward
+        // branch or move the displayed page/cursor/generation.
+        let failed = state
+            .navigate_to(&mut stream, &dropped, None, None, HistoryMode::Push)
+            .await;
+        assert_eq!(failed, None, "closing without a response must fail");
+        assert_eq!(state.doc.url, a);
+        assert_eq!(state.doc.title, "A2");
+        assert_eq!(state.nav_history.entries, entries);
+        assert_eq!(state.nav_history.cursor(), cursor);
+        assert_eq!(state.nav_history.peek_forward(), Some(b.as_str()));
+        assert_eq!(state.navigation_id, navigation_id);
+        assert_eq!(state.epoch, epoch);
+        assert_eq!(state.net.in_flight_count(), 0);
+
+        // Forward still replays the preserved /b entry.
+        state
+            .traverse_history(
+                &mut stream,
+                HistoryDirection::Forward,
+                Some(b.clone()),
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(state.doc.url, b);
+        assert_eq!(state.doc.title, "B");
+        assert_eq!(state.nav_history.entries, entries);
+        assert_eq!(state.nav_history.cursor(), 2);
+        assert_eq!(state.nav_history.peek_forward(), None);
+        assert_eq!(state.navigation_id.0, navigation_id.0 + 1);
+        assert_eq!(state.epoch.0, epoch.0 + 1);
+
+        // A successful Push from mid-history does truncate: Back to /a
+        // (title A3), then Push /b replaces the old forward entry
+        // instead of appending after it.
+        state
+            .traverse_history(
+                &mut stream,
+                HistoryDirection::Back,
+                Some(a.clone()),
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(state.doc.title, "A3");
+        assert_eq!(state.nav_history.cursor(), 1);
+        state
+            .navigate_to(&mut stream, &b, None, None, HistoryMode::Push)
+            .await
+            .expect("mid-history push commits");
+        let entry_urls: Vec<_> = state
+            .nav_history
+            .entries
+            .iter()
+            .map(|entry| entry.url.as_str())
+            .collect();
+        assert_eq!(entry_urls, ["about:blank", a.as_str(), b.as_str()]);
+        assert_eq!(state.nav_history.cursor(), 2);
+        assert_eq!(state.nav_history.peek_forward(), None);
+        assert_eq!(state.net.in_flight_count(), 0);
+
+        let _ = shutdown.send(());
+        assert_eq!(
+            server.await.expect("HTTP fixture task"),
+            ["/a", "/b", "/a", "/drop", "/b", "/a", "/b"]
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&shm_dir);
+    }
+
+    #[tokio::test]
     async fn renderer_cancelled_navigation_does_not_commit_late_response() {
         let (received, request_in_flight) = oneshot::channel();
         let release = Arc::new(Notify::new());
