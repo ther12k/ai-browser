@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- The Boa and opt-in Lumen fixture contract now exercises 25 realm
+  lifecycles, hostile synthetic scripts and recovery, and Lumen's
+  single-active-runtime slot. Linux children log before/after RSS and
+  bound gross growth; this is a smoke test, not leak/RSS qualification.
+  These fixtures do not establish an untrusted-code sandbox. Boa remains
+  the only page backend.
+
 - Linux renderer sandbox probe now checks host baselines for three
   seccomp syscall denials and for Landlock's outside-shm rename,
   truncate, and remove denials. Adds an in-shm rename control and
