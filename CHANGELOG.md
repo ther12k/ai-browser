@@ -7,6 +7,13 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Linux renderer sandbox probe now checks host baselines for three
+  seccomp syscall denials and for Landlock's outside-shm rename,
+  truncate, and remove denials. Adds an in-shm rename control and
+  observed-only AF_ALG/AF_VSOCK checks. Test-only; OS TCP policy is
+  still port-scoped. Endpoint egress is unproven; S1 (#136) and
+  G-REAL remain on HOLD.
+
 - CI-only Linux artifact for the locked, default-feature
   release-profile `browser_shell` and `tab_renderer` pair, with a
   provenance manifest, SHA-256 checksums, and `THIRD_PARTY_NOTICES`.
