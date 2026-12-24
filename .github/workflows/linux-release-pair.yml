@@ -97,15 +97,17 @@ jobs:
           done
           sha256sum -c SHA256SUMS
 
+      # Complete marker text: exact whole-line match (-x), so a marker
+      # embedded in a longer altered line or truncated context fails.
       - name: Verify staged ring license text markers
         shell: bash
         run: |
           notices=artifact/THIRD_PARTY_NOTICES
           for marker in 'Copyright 2015-2025 Brian Smith.' \
-                        'END OF TERMS AND CONDITIONS' \
+                        '   END OF TERMS AND CONDITIONS' \
                         'Permission to use, copy, modify, and/or distribute this software for any'; do
-            if ! grep -Fq -- "$marker" "$notices"; then
-              printf 'Missing ring license marker: %s\n' "$marker" >&2
+            if ! grep -Fxq -- "$marker" "$notices"; then
+              printf 'Missing complete ring license marker line: %s\n' "$marker" >&2
               exit 1
             fi
           done
