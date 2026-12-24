@@ -968,12 +968,17 @@ mod imp {
 /// deny-everything stub.
 #[cfg(all(test, target_os = "linux"))]
 mod proof_tests {
-    use std::io::Read;
+    use std::ffi::CString;
+    use std::io::{self, Read};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     const PROBE_ENV: &str = "AI_BROWSER_SANDBOX_PROBE";
+    const RENAMED_FRAME: &str = "renamed.txt";
+    const ESCAPE_RENAME: &str = "escape-rename.txt";
+    const SECRET_BYTES: &[u8] = b"custody-material";
 
     /// Handle-returning ops (socket/bpf/io_uring/keyctl):
     /// success is a nonnegative handle/value, policy
@@ -1002,6 +1007,75 @@ mod proof_tests {
         }
     }
 
+    fn classify_fs(result: io::Result<()>) -> &'static str {
+        match result {
+            Ok(()) => "ALLOWED",
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => "denied",
+            Err(_) => "INCONCLUSIVE",
+        }
+    }
+
+    fn truncate_secret(path: &Path) -> io::Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes()).expect("fixture path");
+        // SAFETY: path is NUL-terminated and points to our disposable fixture.
+        // Use truncate directly so WRITE_FILE cannot mask a missing TRUNCATE rule.
+        if unsafe { libc::truncate(path.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn syscall_result(rc: libc::c_long, returns_fd: bool) -> (i64, i32) {
+        if rc < 0 {
+            (rc, io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            if returns_fd {
+                // SAFETY: a successful fd-returning syscall just allocated this fd.
+                unsafe { libc::close(rc as libc::c_int) };
+            }
+            (rc, 0)
+        }
+    }
+
+    fn invalid_syscall_probes() -> [(&'static str, (i64, i32)); 3] {
+        // SAFETY: these argument sets cannot read another process or create
+        // a usable kernel object. Capture each errno before the next call.
+        unsafe {
+            // Nonzero flags are rejected before PID lookup or iovec handling.
+            let rc = libc::syscall(
+                libc::SYS_process_vm_readv,
+                -1i32,
+                std::ptr::null::<libc::iovec>(),
+                0usize,
+                std::ptr::null::<libc::iovec>(),
+                0usize,
+                1usize,
+            );
+            let readv = syscall_result(rc, false);
+            // Invalid flags are checked before perf permission checks. The
+            // null event attr also precludes opening a real event.
+            let rc = libc::syscall(
+                libc::SYS_perf_event_open,
+                std::ptr::null::<libc::c_void>(),
+                0i32,
+                -1i32,
+                -1i32,
+                usize::MAX,
+            );
+            let perf = syscall_result(rc, true);
+            // FID mode avoids the CAP_SYS_ADMIN requirement; invalid event
+            // fd flags fail validation without allocating a fanotify group.
+            let rc = libc::syscall(libc::SYS_fanotify_init, libc::FAN_REPORT_FID, u32::MAX);
+            let fanotify = syscall_result(rc, true);
+            [
+                ("process_vm_readv", readv),
+                ("perf_event_open", perf),
+                ("fanotify_init", fanotify),
+            ]
+        }
+    }
+
     #[test]
     fn probe_classifiers_use_per_op_conventions() {
         // Successful handles are ALLOWED, never denied.
@@ -1012,6 +1086,15 @@ mod proof_tests {
         assert_eq!(classify_zero(0, 0), "ALLOWED");
         assert_eq!(classify_zero(-1, libc::EPERM), "denied");
         assert_eq!(classify_zero(-1, libc::EINVAL), "INCONCLUSIVE");
+        assert_eq!(classify_fs(Ok(())), "ALLOWED");
+        assert_eq!(
+            classify_fs(Err(io::Error::from_raw_os_error(libc::EACCES))),
+            "denied"
+        );
+        assert_eq!(
+            classify_fs(Err(io::Error::from_raw_os_error(libc::EXDEV))),
+            "INCONCLUSIVE"
+        );
     }
 
     fn probe_dir(name: &str) -> PathBuf {
@@ -1033,8 +1116,8 @@ mod proof_tests {
             return;
         }
         let shm_dir = PathBuf::from(std::env::var("PROBE_SHM").expect("PROBE_SHM"));
-        let secret = std::env::var("PROBE_SECRET").expect("PROBE_SECRET");
-        let outside = std::env::var("PROBE_OUTSIDE").expect("PROBE_OUTSIDE");
+        let secret = PathBuf::from(std::env::var("PROBE_SECRET").expect("PROBE_SECRET"));
+        let outside = PathBuf::from(std::env::var("PROBE_OUTSIDE").expect("PROBE_OUTSIDE"));
         let allowed_port: u16 = std::env::var("PROBE_ALLOWED_PORT")
             .expect("PROBE_ALLOWED_PORT")
             .parse()
@@ -1044,8 +1127,21 @@ mod proof_tests {
             .parse()
             .expect("denied port");
 
+        // Compare the same arguments in this child before/after applying
+        // renderer policy. An inherited permission denial (e.g. runner
+        // seccomp) makes attribution inconclusive, not a pass.
+        for (name, result) in invalid_syscall_probes() {
+            assert_eq!(
+                result,
+                (-1, libc::EINVAL),
+                "{name} host baseline INCONCLUSIVE: expected EINVAL before sandbox"
+            );
+        }
         let report = super::apply(&shm_dir, &format!("127.0.0.1:{allowed_port}"))
             .expect("sandbox applies in probe child");
+        for (name, (rc, errno)) in invalid_syscall_probes() {
+            println!("PROBE {name}={}", classify_handle(rc, errno));
+        }
         println!("PROBE landlock_abi={}", report.landlock_abi);
         println!("PROBE euid={}", report.euid);
         println!(
@@ -1084,6 +1180,27 @@ mod proof_tests {
         println!(
             "PROBE write_shm={}",
             if write_shm.is_ok() { "ok" } else { "DENIED" }
+        );
+        let renamed_frame = shm_dir.join(RENAMED_FRAME);
+        let rename_shm = std::fs::rename(shm_dir.join("probe.txt"), &renamed_frame);
+        println!(
+            "PROBE rename_shm={}",
+            if rename_shm.is_ok() { "ok" } else { "DENIED" }
+        );
+        println!(
+            "PROBE rename_outside={}",
+            classify_fs(std::fs::rename(
+                &renamed_frame,
+                outside.with_file_name(ESCAPE_RENAME),
+            ))
+        );
+        println!(
+            "PROBE truncate_secret={}",
+            classify_fs(truncate_secret(&secret))
+        );
+        println!(
+            "PROBE remove_secret={}",
+            classify_fs(std::fs::remove_file(&secret))
         );
         let connect_allowed = std::net::TcpStream::connect(("127.0.0.1", allowed_port));
         println!(
@@ -1183,7 +1300,7 @@ mod proof_tests {
         // immediately after each call, any fd opened is
         // closed immediately.
         let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let (netlink, packet, mount, bpf, iouring, keyctl) = unsafe {
+        let (netlink, packet, alg, vsock, mount, bpf, iouring, keyctl) = unsafe {
             let rc = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, 0);
             let netlink = (rc as i64, errno());
             if rc >= 0 {
@@ -1194,6 +1311,16 @@ mod proof_tests {
             if rc >= 0 {
                 libc::close(rc);
             }
+            // SOCK_STREAM isolates the family checks from the socket-type
+            // filter. An invalid protocol avoids creating a usable socket.
+            let alg = syscall_result(
+                libc::socket(libc::AF_ALG, libc::SOCK_STREAM, -1).into(),
+                true,
+            );
+            let vsock = syscall_result(
+                libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, -1).into(),
+                true,
+            );
             let mount_src = std::ffi::CString::new("none").expect("cstring");
             let mount_dst = std::ffi::CString::new("/tmp").expect("cstring");
             let mount_fs = std::ffi::CString::new("tmpfs").expect("cstring");
@@ -1227,7 +1354,7 @@ mod proof_tests {
             }
             let rc = libc::syscall(libc::SYS_keyctl, 0usize, 0usize, 0usize, 0usize, 0usize);
             let keyctl = (rc, errno());
-            (netlink, packet, mount, bpf, iouring, keyctl)
+            (netlink, packet, alg, vsock, mount, bpf, iouring, keyctl)
         };
         // All observational: a host policy could return
         // the same permission error before the renderer
@@ -1236,6 +1363,8 @@ mod proof_tests {
         for (name, (rc, err)) in [
             ("netlink_socket", netlink),
             ("packet_socket", packet),
+            ("alg_socket", alg),
+            ("vsock_socket", vsock),
             ("bpf", bpf),
             ("io_uring", iouring),
             ("keyctl", keyctl),
@@ -1258,9 +1387,29 @@ mod proof_tests {
         let base = probe_dir("parent");
         let shm_dir = base.join("shm");
         std::fs::create_dir_all(&shm_dir).expect("shm dir");
+        for dir in [&base, &shm_dir] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-accessible fixture directory");
+        }
         let secret = base.join("secret.txt");
-        std::fs::write(&secret, b"custody-material").expect("secret");
         let outside = base.join("escape.txt");
+        let outside_rename = base.join(ESCAPE_RENAME);
+        let renamed_frame = shm_dir.join(RENAMED_FRAME);
+        let write_secret = || {
+            std::fs::write(&secret, SECRET_BYTES).expect("secret");
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))
+                .expect("owner-accessible secret");
+        };
+        write_secret();
+
+        // Prove DAC and the filesystem allow these exact paths and
+        // operations without Landlock, then restore the initial fixture.
+        std::fs::write(&renamed_frame, b"frame").expect("host rename source");
+        std::fs::rename(&renamed_frame, &outside_rename).expect("host can rename out of shm");
+        std::fs::remove_file(&outside_rename).expect("reset outside rename target");
+        truncate_secret(&secret).expect("host can truncate secret");
+        std::fs::remove_file(&secret).expect("host can remove secret");
+        write_secret();
 
         let allowed = TcpListener::bind("127.0.0.1:0").expect("allowed listener");
         let allowed_port = allowed.local_addr().expect("addr").port();
@@ -1322,6 +1471,13 @@ mod proof_tests {
             "read_secret=denied",
             "write_outside=denied",
             "write_shm=ok",
+            "rename_shm=ok",
+            "rename_outside=denied",
+            "truncate_secret=denied",
+            "remove_secret=denied",
+            "process_vm_readv=denied",
+            "perf_event_open=denied",
+            "fanotify_init=denied",
             "connect_allowed=ok",
             "connect_denied=denied",
             "bind=denied",
@@ -1335,6 +1491,8 @@ mod proof_tests {
             "symlink_shm=observed_denied",
             "netlink_socket=observed_denied",
             "packet_socket=observed_denied",
+            "alg_socket=observed_denied",
+            "vsock_socket=observed_denied",
             "mount=observed_denied",
             "bpf=observed_denied",
             "io_uring=observed_denied",
@@ -1348,10 +1506,19 @@ mod proof_tests {
             );
         }
         // Absence of unauthorized effects, not just error returns.
-        assert!(!outside.exists(), "outside write escaped the sandbox");
+        for target in [&outside, &outside_rename] {
+            assert_eq!(
+                std::fs::symlink_metadata(target)
+                    .expect_err("unauthorized target exists")
+                    .kind(),
+                io::ErrorKind::NotFound,
+                "cannot establish absence of {target:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&secret).expect("secret intact"), SECRET_BYTES);
         assert_eq!(
-            std::fs::read_to_string(&secret).expect("secret intact"),
-            "custody-material"
+            std::fs::read(&renamed_frame).expect("renamed frame still in shm"),
+            b"frame"
         );
         assert!(
             allowed.accept().is_ok(),

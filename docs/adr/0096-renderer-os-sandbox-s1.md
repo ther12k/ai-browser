@@ -130,21 +130,29 @@ eligibility.
 
 - `sandbox_probe_denies_escape_and_allows_required_ops`
   (tab_renderer unit proof): a real subprocess applies the sandbox
-  and attempts prohibited operations — reading a secret file
-  outside the shm dir, writing outside it, connecting to a
-  disallowed port, binding a listener, ptrace, unshare, execve —
-  all denied, with absence of effects asserted (secret intact,
-  outside file absent, disallowed listener never accepted).
-  Positive controls in the same child: shm write, connect to the
-  allowed IPC port (accepted), thread creation. Extended
-  (#136): symlink creation in shm, invalid-argument
-  bpf/io_uring, `/etc/shadow` read, AF_NETLINK/AF_PACKET
-  sockets, mount, and keyctl are all observed-denied only
-  — a host policy could return the same permission error,
-  so none is claimed as attributed sandbox enforcement.
-  Non-permission failures are inconclusive and fail the
-  probe. Endpoint-scoped egress remains unproven and
-  #136 stays open.
+  and checks denial of outside-shm reads/writes, TCP connect to a
+  disallowed port, bind, ptrace, unshare, execve, and UDP socket use.
+  Positive controls in the same child: shm write and in-shm rename,
+  connect to the allowed IPC port (accepted), and thread creation.
+  - **Attributed seccomp denials:** invalid `process_vm_readv`,
+    `perf_event_open`, and `fanotify_init` calls must return `EINVAL`
+    before renderer sandbox installation in the same child and a
+    permission error afterward. A host that blocks the baseline
+    calls provides no attribution and fails this proof.
+  - **Attributed Landlock denials:** the owner verifies that it can
+    rename a shm frame outside, truncate an outside secret, and
+    remove that secret on the same filesystem before restoring the
+    fixture. The sandboxed child must get permission errors for
+    those operations; the owner checks the secret and renamed shm
+    frame are intact and both outside targets are absent.
+  - **Observed only:** symlink creation in shm, `/etc/shadow` read,
+    AF_NETLINK/AF_PACKET/AF_ALG/AF_VSOCK socket probes, mount,
+    invalid-argument bpf/io_uring, and keyctl have no differential
+    host baseline. Their permission errors are not attributed to
+    the renderer policy.
+  Unexpected non-permission failures in the attributed and observed
+  calls are inconclusive and fail the probe. Endpoint-scoped egress
+  remains unproven and #136 stays open.
 - `renderer_without_sandbox_requirement_refuses_launch` /
   `renderer_with_sandbox_requirement_connects_to_owner`
   (integration): the real binary refuses launch without the
