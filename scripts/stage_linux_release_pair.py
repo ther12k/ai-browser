@@ -55,6 +55,8 @@ def write_entry(out_fd, name, chunks, mode=0o644):
 def stage(args):
     if not re.fullmatch(r"[0-9a-f]{40}", args.git_sha):
         raise ValueError("--git-sha must be 40 lowercase hexadecimal characters")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+", args.glibc_baseline):
+        raise ValueError("--glibc-baseline must look like 2.35")
     # Enumerate the input allowlist; never glob the build directory.
     inputs = (
         ("THIRD_PARTY_NOTICES", args.notices, False),
@@ -84,6 +86,7 @@ def stage(args):
             "ref": args.ref,
             "profile": "release",
             "target": "x86_64-unknown-linux-gnu",
+            "glibc_baseline": args.glibc_baseline,
             "build_kind": "linux_release_pair_ci_only",
             "shipped": False,
             "cargo_features": [],  # Default features only; no isolated headed-proof feature.
@@ -132,7 +135,7 @@ def self_test():
             "bin-dir": bins, "notices": notices, "out": out, "git-sha": "a1" * 20,
             "ref": "refs/pull/1/merge", "run-id": "123", "run-attempt": "2",
             "repository": "fixture/browser", "workflow": "Fixture workflow",
-            "rustc": "rustc 1.100.1 (fixture)",
+            "rustc": "rustc 1.100.1 (fixture)", "glibc-baseline": "2.35",
         }
 
         def run(**overrides):
@@ -157,6 +160,7 @@ def self_test():
         expected_manifest = {
             "schema": "linux-release-pair/1", "git_sha": "a1" * 20, "ref": "refs/pull/1/merge",
             "profile": "release", "target": "x86_64-unknown-linux-gnu",
+            "glibc_baseline": "2.35",
             "build_kind": "linux_release_pair_ci_only", "shipped": False, "cargo_features": [],
             "js_page_backend": "boa", "workflow": "Fixture workflow", "repository": "fixture/browser",
             "workflow_run_id": "123", "workflow_run_attempt": "2", "rustc": "rustc 1.100.1 (fixture)",
@@ -191,6 +195,8 @@ def self_test():
         assert symlink_out.is_symlink() and symlink_out.readlink() == symlink_target
         assert not list(symlink_target.iterdir())
         reject("short-sha", **{"git-sha": "a" * 39})
+        reject("bad-glibc-baseline", **{"glibc-baseline": "glibc-2.35"})
+        reject("empty-glibc-baseline", **{"glibc-baseline": ""})
         reject("uppercase-sha", **{"git-sha": "A" * 40})
         reject("non-hex-sha", **{"git-sha": "g" * 40})
         notices.write_bytes(b"")
@@ -225,7 +231,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run display-free staging tests")
     options = ("bin-dir", "notices", "out", "git-sha", "ref", "run-id", "run-attempt",
-               "repository", "workflow", "rustc")
+               "repository", "workflow", "rustc", "glibc-baseline")
     for name in options:
         parser.add_argument(f"--{name}", type=Path if name in {"bin-dir", "notices", "out"} else str)
     args = parser.parse_args()
