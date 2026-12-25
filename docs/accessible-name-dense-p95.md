@@ -45,7 +45,7 @@ with `RECEIPT_JSON `. Extract it from local output with `grep '^RECEIPT_JSON '`,
 or use `grep 'RECEIPT_JSON '` on a downloaded CI log that prefixes lines with
 metadata. The text after the marker is a JSON object with these fields:
 
-- `schema_version` (`1`) and `benchmark` (`accessible_name_dense_bench`).
+- `schema_version` (`2`) and `benchmark` (`accessible_name_dense_bench`).
 - `fixture`: `control_count`, `dom_node_count`, `html_bytes`, and `html_fnv1a64`
   over the generated HTML bytes.
 - `result`: `batch_name_count`, `non_empty_name_count`, `total_name_bytes`,
@@ -57,14 +57,21 @@ metadata. The text after the marker is a JSON object with these fields:
 - `timing`: `batch` and `single` each record `warmup`, `samples`, and
   `min_ms`, `p50_ms`, `p95_ms`, and `max_ms`; percentiles use nearest rank.
 - `profile` (`release`), `os` and `arch` (Rust target constants),
-  `available_parallelism` (integer or `null`), and `commit`. `BENCH_COMMIT`
-  takes precedence over `GITHUB_SHA`; CI sets it to the exact PR head SHA on
+  `available_parallelism` (integer or `null`), and the provenance triple
+  `commit`, `checkout_commit`, and `base_commit`. `BENCH_COMMIT` takes
+  precedence over `GITHUB_SHA`; CI sets it to the exact PR head SHA on
   pull requests (where `GITHUB_SHA` is the merge commit) and to the pushed
-  SHA on push. If the selected value is missing or is not 7–64
-  ASCII hex characters, the receipt says `unknown`. A local override is a
+  SHA on push. CI also sets `BENCH_CHECKOUT_SHA` to `GITHUB_SHA` (the
+  checkout actually tested: the PR merge commit, or the pushed SHA) and
+  `BENCH_BASE_SHA` to the PR base SHA (empty on push). Each label is
+  validated independently: a missing value or one that is not 7–64 ASCII
+  hex characters is recorded as `unknown`. A local override is a
   caller-supplied label, not proof of a clean checkout.
 
-The CI step collects receipts for a future budget decision. Before reporting
+CI also runs the example's helper tests explicitly
+(`cargo test --locked -p dom_css --example accessible_name_dense_bench`);
+a plain workspace test run does not build example test targets. The CI
+step collects receipts for a future budget decision. Before reporting
 any timing, the benchmark checks that the batch has one entry per DOM node and
 that batch and single agree on the expected `c999` name (`Field 999`). Failed
 integrity checks fail the benchmark; latency is never a gate.
