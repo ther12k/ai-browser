@@ -437,6 +437,7 @@ impl JsRuntime {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
+            property_handlers: RefCell::new(HashMap::new()),
             listener_count: Cell::new(0),
             next_listener_id: Cell::new(0),
             default_prevented: Cell::new(false),
@@ -566,6 +567,7 @@ impl JsRuntime {
         // `JsObject` handles belong to the replaced `Context`, and no
         // callback may leak across navigations or origins.
         self.bridge.listeners.borrow_mut().clear();
+        self.bridge.property_handlers.borrow_mut().clear();
         self.bridge.window_listeners.borrow_mut().clear();
         *self.bridge.window_onpopstate.borrow_mut() = None;
         *self.bridge.window_onhashchange.borrow_mut() = None;

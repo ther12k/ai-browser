@@ -46,6 +46,17 @@ pub(crate) struct HostBridge {
     /// accumulate for the current document until
     /// `reset_for_navigation` clears them.
     pub(crate) listeners: RefCell<ListenerRegistry>,
+    /// Event-handler IDL property registrations
+    /// (`element.onclick = fn`): (node, event type) -> the
+    /// registration ID of the current property handler inside
+    /// `listeners`. Setting the property replaces that one
+    /// registration (position moves to the new assignment,
+    /// per DOM event-handler processing); setting `null` or a
+    /// non-callable removes it. `addEventListener` listeners
+    /// are untouched. Counted in `listener_count` like any
+    /// other registration and cleared with the registry in
+    /// `reset_for_navigation`.
+    pub(crate) property_handlers: RefCell<HashMap<(DomNodeId, String), u64>>,
     /// Monotonically increasing ID handed out to each
     /// `addEventListener` registration (Review 2/3 P2, PR #6).
     /// Never reset: IDs stay unique for the bridge's lifetime, so
@@ -199,6 +210,7 @@ mod tests {
             doc: Cell::new(std::ptr::null_mut()),
             mutated: Cell::new(false),
             listeners: RefCell::new(HashMap::new()),
+            property_handlers: RefCell::new(HashMap::new()),
             next_listener_id: Cell::new(0),
             listener_count: Cell::new(0),
             default_prevented: Cell::new(false),

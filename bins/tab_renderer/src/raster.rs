@@ -1,12 +1,26 @@
-//! Paint-order software box rasterizer for `tab_renderer`.
+//! Headed-frame rasterizer for `tab_renderer`.
 //!
-//! Pure function over `LayoutTree`: clear to white, then fill each visible
-//! paint-list item back-to-front with its `effective_bg_color` (alpha-blended
-//! by `effective_opacity`), drawing a crisp 2px border around interactive
-//! controls and top-layer dialogs so buttons, inputs, and modals are
-//! visually distinct in `capture_som_png_base64()` and the wgpu viewport.
-//! No SHM, no network, no display — Tier 1 testable.
+//! The frame the shell presents in the wgpu viewport is painted
+//! through the same display-list + CPU backend as deterministic
+//! capture (`layout::display_list` + `compositor::raster`, pinned
+//! bundled DejaVu Sans, no system fonts): text glyphs, control
+//! fills/borders, and root/body background propagation to the
+//! whole canvas. Before 2026-12-25 this path painted only box
+//! backgrounds and interactive borders, so on a real display
+//! every page showed coloured bands with no text at all and a
+//! white band below a short body (laptop real-display test,
+//! main `0fc15b1b`). The plain (unredacted) display list is the
+//! human-facing headed frame; agent-facing capture keeps the
+//! redacted variant in `capture_frame_png`. Text still passes
+//! the display list's visual-honesty taint gate.
+//!
+//! If the display list exceeds the raster caps (oversize
+//! viewport, op/text caps) the legacy box painter below is the
+//! explicit fallback so a frame is still presented; it is never
+//! the normal path. No SHM, no network, no display — Tier 1
+//! testable.
 
+use compositor::raster::{CpuRasterBackend, RasterBackend, RasterTarget};
 use ipc_proto::types::Rect;
 use layout::paint_order::{build_paint_list, LayoutTree};
 
@@ -19,6 +33,32 @@ const CLEAR: [u8; 4] = [255, 255, 255, 255];
 /// Rasterize `tree` into an RGBA buffer at viewport resolution.
 /// Returns `(width, height, rgba)` with 4 bytes per pixel, row-major.
 pub fn rasterize_layout(
+    tree: &LayoutTree,
+    viewport: Rect,
+    scroll_offset: (f32, f32),
+) -> (u32, u32, Vec<u8>) {
+    let width = viewport.width.max(1.0) as u32;
+    let height = viewport.height.max(1.0) as u32;
+    let list = layout::display_list::build_display_list(tree, viewport, scroll_offset);
+    if let Ok(mut backend) = CpuRasterBackend::new() {
+        if let Ok(frame) = backend.rasterize(
+            &list,
+            RasterTarget {
+                width,
+                height,
+                scale: 1.0,
+            },
+        ) {
+            return (frame.width, frame.height, frame.pixels);
+        }
+    }
+    rasterize_boxes_fallback(tree, viewport, scroll_offset)
+}
+
+/// Legacy box-only painter (background fills + interactive
+/// borders, no text). Fallback only, when the display list is
+/// over the raster caps; see the module docs.
+fn rasterize_boxes_fallback(
     tree: &LayoutTree,
     viewport: Rect,
     scroll_offset: (f32, f32),
@@ -193,11 +233,14 @@ mod tests {
             "button centre must be red fill, got {centre:?}"
         );
 
-        // Top-left corner of the interactive button: the 2px blue border.
-        let corner = pixel(&rgba, w, bounds.x as u32, bounds.y as u32);
+        // Top edge midpoint of the button: the UA 1px
+        // control border (grey), not the red fill and not
+        // white. (The corner itself is rounded away.)
+        let corner = pixel(&rgba, w, cx, bounds.y as u32);
         assert_eq!(
-            corner, INTERACTIVE_BORDER,
-            "button corner must carry the interactive border, got {corner:?}"
+            corner,
+            [118, 118, 118, 255],
+            "button top edge must carry the UA control border, got {corner:?}"
         );
 
         // Outside the button (right of it, same row): untouched white.
@@ -212,6 +255,90 @@ mod tests {
             pixel(&rgba, w, w - 1, h - 1),
             CLEAR,
             "far frame corner must stay white"
+        );
+    }
+
+    /// Regression for the 2026-12-25 laptop real-display test:
+    /// the headed frame painted the body background band and
+    /// the button box but no text anywhere, and the body
+    /// background stopped at the content band. The exact
+    /// fixture shape must paint white glyph pixels for the
+    /// body text, dark glyph pixels for the button label on
+    /// its light control fill, and propagate the body
+    /// background to the far viewport corner.
+    #[test]
+    fn raster_paints_text_and_propagates_body_background() {
+        let doc = dom_css::Document::parse_simple_html(
+            "http://127.0.0.1:8765/",
+            r#"<html><head><title>AB laptop proof</title></head>
+<body style="background:#123456;color:#ffffff;font-size:44px">
+A Browser laptop real display proof<br>
+<button id="b" style="font-size:40px">CLICK ME</button>
+</body></html>"#,
+        );
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 920.0,
+            height: 760.0,
+        };
+        let tree = SemanticExtractor::layout_document(&doc, viewport);
+        let (w, h, rgba) = rasterize_layout(&tree, viewport, (0.0, 0.0));
+        assert_eq!((w, h), (920, 760));
+
+        // Body background propagates to the whole canvas: the
+        // far corner is #123456, not white.
+        assert_eq!(
+            pixel(&rgba, w, w - 1, h - 1),
+            [0x12, 0x34, 0x56, 255],
+            "body background must propagate to the viewport corner"
+        );
+
+        // White glyph pixels in the top text band (44px text
+        // starting at the body margin): the old box painter
+        // produced exactly zero.
+        let near_white = |px: [u8; 4]| px[0] > 200 && px[1] > 200 && px[2] > 200;
+        let mut glyph_pixels = 0usize;
+        for y in 0..90 {
+            for x in 0..w {
+                if near_white(pixel(&rgba, w, x, y)) {
+                    glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            glyph_pixels > 200,
+            "body text must paint white glyph pixels, got {glyph_pixels}"
+        );
+
+        // Button label: dark glyph pixels inside the button
+        // box on its light control fill.
+        let button = tree
+            .boxes
+            .iter()
+            .find(|b| b.role == Some(SemanticRole::Button))
+            .expect("button box");
+        let bounds = button.border_box;
+        let mut label_pixels = 0usize;
+        let mut fill_pixels = 0usize;
+        for y in (bounds.y as u32 + 2)..((bounds.y + bounds.height) as u32).saturating_sub(2) {
+            for x in (bounds.x as u32 + 2)..((bounds.x + bounds.width) as u32).saturating_sub(2) {
+                let px = pixel(&rgba, w, x, y);
+                if px[0] < 80 && px[1] < 80 && px[2] < 80 {
+                    label_pixels += 1;
+                }
+                if px[0] > 200 && px[1] > 200 && px[2] > 200 {
+                    fill_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            fill_pixels > 200,
+            "button must paint its light control fill, got {fill_pixels} light px"
+        );
+        assert!(
+            label_pixels > 50,
+            "button label must paint dark glyph pixels, got {label_pixels}"
         );
     }
 }
