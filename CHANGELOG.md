@@ -19,14 +19,6 @@ move to a release section when merged via PR.
 
 ### Added
 
-- The dense accessible-name benchmark receipt is now schema version 2: it
-  retains the tested checkout SHA and the PR base SHA alongside the exact
-  PR head commit, each validated independently (`unknown` when missing or
-  malformed). CI also runs the example's helper tests explicitly
-  (`cargo test --locked -p dom_css --example accessible_name_dense_bench`).
-  Receipt-only; timing still never gates and no production behavior
-  changes. G-REAL/H1/H2/S1/release/deploy/macOS remain HOLD.
-
 - The dense accessible-name release benchmark emits a JSON measurement receipt
   with fixture, result, timing, and runner details. CI logs the receipt for a
   future budget decision; no latency threshold or production behavior change.
