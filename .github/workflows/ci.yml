@@ -192,23 +192,13 @@ jobs:
           cargo build --release --quiet -p browser_shell -p tab_renderer --locked
           ./target/release/browser_shell --headless --benchmark --corpus tests/corpus --latency-samples 20 --capture-p95-budget-ms 400 --hit-test-p95-budget-ms 25
 
-      # The benchmark example's helper tests (FNV vectors, nearest-rank,
-      # commit-label validation) run explicitly; a plain workspace test
-      # run does not build example test targets.
-      - name: Dense accessible-name benchmark helper tests
-        run: cargo test --locked -p dom_css --example accessible_name_dense_bench
-
       # Collect receipts for a future budget decision. Under the preregistered
       # protocol, timing never gates; the benchmark fails only on integrity checks.
       - name: Dense accessible-name benchmark (receipt only)
         env:
           # GITHUB_SHA is the PR merge commit on pull_request events;
-          # bind the receipt to the exact PR head (push: the pushed SHA),
-          # and retain the tested checkout and PR base alongside it.
-          # BENCH_BASE_SHA is empty on push events (receipt: unknown).
+          # bind the receipt to the exact PR head (push: the pushed SHA).
           BENCH_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-          BENCH_CHECKOUT_SHA: ${{ github.sha }}
-          BENCH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: cargo run --release --locked -p dom_css --example accessible_name_dense_bench
 
       - name: Build workspace

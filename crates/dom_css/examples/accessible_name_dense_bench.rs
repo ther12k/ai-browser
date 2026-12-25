@@ -28,20 +28,6 @@ fn validated_commit(value: &str) -> &str {
     }
 }
 
-/// Owned receipt label for an optional caller-supplied commit value:
-/// validated ASCII hex, or `unknown` when missing or malformed.
-fn commit_label(value: Option<&str>) -> String {
-    validated_commit(value.unwrap_or("")).to_owned()
-}
-
-fn env_commit_label(name: &str) -> String {
-    commit_label(
-        env::var_os(name)
-            .as_deref()
-            .and_then(std::ffi::OsStr::to_str),
-    )
-}
-
 struct Timing {
     min: f64,
     p50: f64,
@@ -115,12 +101,12 @@ fn main() {
     let parallelism = thread::available_parallelism()
         .map_or_else(|_| "null".to_owned(), |count| count.to_string());
     let commit_env = env::var_os("BENCH_COMMIT").or_else(|| env::var_os("GITHUB_SHA"));
-    let commit = commit_label(commit_env.as_deref().and_then(std::ffi::OsStr::to_str));
-    // Provenance alongside the measured commit: the checkout actually
-    // tested (the PR merge commit on pull_request events) and the PR
-    // base, so a receipt can be tied to all three revisions.
-    let checkout_commit = env_commit_label("BENCH_CHECKOUT_SHA");
-    let base_commit = env_commit_label("BENCH_BASE_SHA");
+    let commit = validated_commit(
+        commit_env
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or(""),
+    );
 
     println!("controls={controls}, nodes={nodes}, warmup/path={WARMUP}, samples/path={SAMPLES}");
     println!(
@@ -133,7 +119,7 @@ fn main() {
     );
     // String fields are constants, hex, validated ASCII hex/unknown, or the asserted name.
     println!(
-        "RECEIPT_JSON {{\"schema_version\":2,\"benchmark\":\"accessible_name_dense_bench\",\
+        "RECEIPT_JSON {{\"schema_version\":1,\"benchmark\":\"accessible_name_dense_bench\",\
          \"fixture\":{{\"control_count\":{controls},\"dom_node_count\":{nodes},\
          \"html_bytes\":{html_bytes},\"html_fnv1a64\":\"{html_fnv1a64:016x}\"}},\
          \"result\":{{\"batch_name_count\":{batch_name_count},\"non_empty_name_count\":{non_empty_name_count},\
@@ -141,8 +127,7 @@ fn main() {
          \"single_c999_name\":\"{single}\"}},\
          \"timing\":{{\"batch\":{},\"single\":{}}},\
          \"profile\":\"release\",\"os\":\"{}\",\"arch\":\"{}\",\
-         \"available_parallelism\":{parallelism},\"commit\":\"{commit}\",\
-         \"checkout_commit\":\"{checkout_commit}\",\"base_commit\":\"{base_commit}\"}}",
+         \"available_parallelism\":{parallelism},\"commit\":\"{commit}\"}}",
         batch_timing.receipt_json(),
         single_timing.receipt_json(),
         env::consts::OS,
@@ -166,14 +151,6 @@ mod tests {
         assert_eq!(nearest_rank(&samples, 50), 25.0);
         assert_eq!(nearest_rank(&samples, 95), 48.0);
         assert_eq!(nearest_rank(&[3.0], 95), 3.0);
-    }
-
-    #[test]
-    fn commit_label_is_unknown_when_missing_or_malformed() {
-        assert_eq!(commit_label(None), "unknown");
-        assert_eq!(commit_label(Some("")), "unknown");
-        assert_eq!(commit_label(Some("not-a-sha")), "unknown");
-        assert_eq!(commit_label(Some("012aBcD")), "012aBcD");
     }
 
     #[test]
