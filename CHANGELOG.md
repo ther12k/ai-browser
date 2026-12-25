@@ -7,6 +7,19 @@ move to a release section when merged via PR.
 
 ### Fixed
 
+- Normal headed launch now honours a positional startup URL
+  (`browser_shell http://127.0.0.1:8765/`): previously the
+  argument matched neither the headless nor the headed-proof
+  parser and was silently ignored, opening an empty viewport
+  that never fetched the named page (2026-12-25 real-display
+  laptop test). The URL origin must exactly match the
+  operator-declared `AI_BROWSER_ALLOWED_ORIGIN` or the launch
+  is refused before any window/renderer exists (fail-closed,
+  ADR-0096 unchanged); unknown arguments are now refused with
+  usage text and `--help` prints it. Navigation runs through
+  the same gated `navigate` path as headed proof once the
+  renderer connects. G-REAL/H1/H2/S1/release/deploy/macOS
+  remain HOLD; this is not real-display qualification.
 - Lumen trusted-fixture teardown now fails closed after a panic: if a
   fixture realm drops during panic unwind, its thread is poisoned and
   later Lumen fixture construction on that thread returns

@@ -3,6 +3,7 @@ mod headed_proof;
 mod headless;
 mod human_input;
 mod panel_state;
+mod startup_url;
 mod ui_layout;
 
 use std::collections::{HashMap, HashSet};
@@ -94,6 +95,27 @@ fn startup_failure_event(exiting: &AtomicBool, reason: String) -> Option<ShellWa
         None
     } else {
         Some(ShellWakeEvent::RendererStartupFailed(reason))
+    }
+}
+
+/// Wake event for a navigation the shell itself requested
+/// over RPC (startup URL). `navigate()` consumes
+/// `NavigationCommitted` as the RPC response, never as an
+/// unsolicited push, so without this the shell's
+/// session-capture handler (ADR-0125 slice 1) would never
+/// see the initial commit. Sent exactly once per confirmed
+/// startup navigation; the push forwarder cannot also
+/// deliver it.
+fn startup_navigation_committed_event(
+    url: String,
+    title: TaintedText,
+    epoch: DomEpoch,
+) -> ShellWakeEvent {
+    ShellWakeEvent::NavigationCommitted {
+        tab_id: TabId(1),
+        url,
+        title,
+        epoch,
     }
 }
 
@@ -1679,6 +1701,7 @@ async fn run_ipc_bridge(
     done_tx: std::sync::mpsc::Sender<()>,
     shm_dir: PathBuf,
     proof: Option<(HeadedProofArgs, HeadedProofLogger)>,
+    startup_url: Option<String>,
 ) {
     let report_startup_failure = |reason: String| {
         if let Some(event) = startup_failure_event(&exiting, reason) {
@@ -1929,6 +1952,50 @@ async fn run_ipc_bridge(
         });
     }
 
+    // Normal headed startup URL (`browser_shell <url>`):
+    // `main` already proved the URL origin matches the
+    // operator-declared AI_BROWSER_ALLOWED_ORIGIN, so this
+    // navigation stays inside the renderer's declared
+    // network profile. Without it the positional URL was
+    // silently ignored and the viewport stayed empty
+    // (2026-12-25 real-display test).
+    if proof.is_none() {
+        if let Some(url) = startup_url {
+            let nav_client = Arc::clone(&client);
+            let nav_proxy = proxy.clone();
+            tokio::spawn(async move {
+                // Metadata-only logging (shell redaction
+                // policy): the validated origin, never the
+                // full URL, which may carry query data.
+                let origin = startup_url::origin_of(&url).unwrap_or_default();
+                let mut session = SessionPolicy::default();
+                session.allowed_origins.insert(origin.clone());
+                let mut policy = PolicyEngine::new(session);
+                match nav_client.navigate(&mut policy, &url).await {
+                    Ok(envelope) => {
+                        tracing::info!(
+                            origin = %origin,
+                            "startup URL navigation committed"
+                        );
+                        // Route the confirmed commit into the
+                        // same capture path as pushed commits,
+                        // exactly once (see helper).
+                        let event = startup_navigation_committed_event(
+                            envelope.url.clone(),
+                            envelope.title.clone(),
+                            envelope.epochs().dom,
+                        );
+                        let _ = nav_proxy.send_event(event);
+                    }
+                    Err(_err) => tracing::error!(
+                        origin = %origin,
+                        "startup URL navigation failed"
+                    ),
+                }
+            });
+        }
+    }
+
     // Take Over viewport input (issue #56): forward each
     // message the winit thread approved to the renderer.
     {
@@ -2113,6 +2180,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Normal headed mode: an optional positional startup
+    // URL. Unknown arguments are refused here instead of
+    // being silently ignored. A startup URL must match the
+    // operator-declared origin (fail-closed, ADR-0096);
+    // proof mode already rejected extra arguments above.
+    let startup_url = if proof.is_some() {
+        None
+    } else {
+        match startup_url::parse_startup_args(&cli_args) {
+            Ok(startup_url::StartupArgs::Help) => {
+                println!("{}", startup_url::USAGE);
+                return Ok(());
+            }
+            Ok(startup_url::StartupArgs::Run(url)) => {
+                if let Some(url) = &url {
+                    let declared = std::env::var("AI_BROWSER_ALLOWED_ORIGIN").ok();
+                    if let Err(err) = startup_url::validate_startup_url(url, declared.as_deref()) {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                }
+                url
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
+    };
+
     let event_loop = EventLoop::<ShellWakeEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
 
@@ -2155,6 +2252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 done_tx,
                 bridge_shm_dir,
                 bridge_proof,
+                startup_url,
             ));
         });
     }
@@ -2754,8 +2852,8 @@ mod queued_capture_tests {
 #[cfg(test)]
 mod startup_failure_delivery_tests {
     use super::{
-        mpsc, startup_failure_event, Arc, AtomicBool, BrowserShellApp, OnceLock, PanelPhase,
-        PathBuf, ShellWakeEvent,
+        mpsc, startup_failure_event, startup_navigation_committed_event, Arc, AtomicBool,
+        BrowserShellApp, DomEpoch, OnceLock, PanelPhase, PathBuf, ShellWakeEvent, TaintedText,
     };
 
     fn shell_app(exiting: Arc<AtomicBool>) -> BrowserShellApp {
@@ -2814,5 +2912,20 @@ mod startup_failure_delivery_tests {
         assert_eq!(app.panel_state.url_input, "http://127.0.0.1:41000/");
         assert!(!app.panel_state.allows_human_viewport_input());
         assert!(!app.panel_state.shows_agent_control_ring());
+    }
+    #[test]
+    fn startup_navigation_commit_is_captured_exactly_once() {
+        // Regression (Dot #239 R1 P2): RPC navigate consumes
+        // NavigationCommitted as its response, so the bridge
+        // must re-deliver the confirmed startup commit to
+        // the capture handler itself — once.
+        let mut app = shell_app(Arc::new(AtomicBool::new(false)));
+        assert_eq!(app.session_capture.tab_count(), 0);
+        app.handle_wake_event(startup_navigation_committed_event(
+            "http://127.0.0.1:8765/".to_string(),
+            TaintedText::from_untrusted("Fixture".to_string()),
+            DomEpoch(1),
+        ));
+        assert_eq!(app.session_capture.tab_count(), 1);
     }
 }
