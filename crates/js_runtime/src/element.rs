@@ -75,17 +75,29 @@ pub(crate) fn child_node_id(value: &JsValue, context: &mut Context) -> Option<Do
 /// trimmed, malformed chunks dropped. Order preserved;
 /// duplicate properties keep every occurrence here and the
 /// setters below collapse the one they write.
+///
+/// A solid-colour `background` shorthand canonicalizes to
+/// `background-color` (the only background layer this
+/// engine paints, and what the cascade resolves it to):
+/// without this, `style="background:#123456"` read back
+/// empty through `style.background`, clearing it removed
+/// nothing, and the shorthand resurfaced after a
+/// `backgroundColor` set/clear cycle (Dot #240 R1 P2).
+/// Non-colour `background` values (images, positions —
+/// unpainted here) keep their authored name and position.
 fn style_declarations(attr: &str) -> Vec<(String, String)> {
     attr.split(';')
         .filter_map(|chunk| {
             let (prop, value) = chunk.split_once(':')?;
-            let prop = prop.trim().to_ascii_lowercase();
+            let mut prop = prop.trim().to_ascii_lowercase();
             let value = value.trim().to_string();
             if prop.is_empty() || value.is_empty() {
-                None
-            } else {
-                Some((prop, value))
+                return None;
             }
+            if prop == "background" && dom_css::style_parser::parse_color(&value).is_some() {
+                prop = "background-color".to_string();
+            }
+            Some((prop, value))
         })
         .collect()
 }
@@ -2023,21 +2035,38 @@ pub(crate) fn build_element_object(
             let Some(callback) = args.get(1).and_then(|value| value.as_callable()) else {
                 return Ok(JsValue::undefined());
             };
-            // Remove every matching listener for (node, event type)
-            // by JS object identity: `JsObject::equals` is GC-pointer
-            // identity (verified against the Boa 0.20 source,
-            // `object/jsobject.rs`), so the same function object
-            // registered earlier is found, while a fresh
-            // `function(){}` — a different object — is not. An
-            // unregistered callback simply removes nothing. The
-            // removal is by callback identity (all copies), not by
-            // registration ID: `invoke_listeners` distinguishes
-            // registrations by ID at dispatch time, but removal
-            // itself still means "this callback is gone".
+            // Remove every matching `addEventListener`
+            // registration for (node, event type) by JS
+            // object identity: `JsObject::equals` is
+            // GC-pointer identity (verified against the Boa
+            // 0.20 source, `object/jsobject.rs`), so the same
+            // function object registered earlier is found,
+            // while a fresh `function(){}` — a different
+            // object — is not. An unregistered callback
+            // simply removes nothing.
+            //
+            // The event-handler IDL property registration
+            // (`element.onclick = fn`) is exempt even when
+            // it holds the same function: in DOM terms it is
+            // a distinct listener whose removal is owned by
+            // the property setter, so
+            // `b.onclick = fn; b.addEventListener('click', fn);
+            // b.removeEventListener('click', fn)` leaves the
+            // property handler live and readable (Dot #240
+            // R1 P2). Exemption is by registration ID, so
+            // `listener_count` accounting stays exact.
+            let property_registration = bridge
+                .property_handlers
+                .borrow()
+                .get(&(id, event_type.clone()))
+                .copied();
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
                 let before = list.len();
-                list.retain(|(_, registered)| !JsObject::equals(registered, callback));
+                list.retain(|(registration_id, registered)| {
+                    Some(*registration_id) == property_registration
+                        || !JsObject::equals(registered, callback)
+                });
                 let removed = before - list.len();
                 bridge
                     .listener_count
