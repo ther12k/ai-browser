@@ -58,7 +58,14 @@ claim crash/restart recovery.
 
 1. Shell authoritative capture of committed history metadata,
    with revision advancement on every mutation and deletion
-   on close/retire/revoke.
+   on close/retire/revoke. **Done (in-memory only):**
+   `CommittedHistoryCapture` records shell-observed
+   `NavigationCommitted` metadata in `browser_shell`, rejects
+   unsafe commits without mutating, caps tabs/history/total
+   URL bytes, deletes on tab close/clear/window close, and
+   freezes into a snapshot only when a live binding is
+   presented. Back/forward traversal commits still append
+   until IPC carries a traversal kind. No persistence yet.
 2. Authenticated encrypted envelope in owner custody, bound
    to the persistent partition by shell lookup rather than
    deserialized identity values; retention, delete, logout,

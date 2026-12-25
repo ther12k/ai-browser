@@ -21,6 +21,7 @@ use ai_bridge::dispatch::ModalPrompt;
 use ai_bridge::policy::{PolicyEngine, SessionPolicy};
 use ai_bridge::provider::{ModelCapabilities, ModelTier};
 use ai_bridge::router::{ModelEndpoint, ModelRouter};
+use ai_bridge::session_restore::CommittedHistoryCapture;
 use ai_bridge::subagent::{
     BrowserSubagent, BrowserSubagentTask, HandoffState, ProfileIsolation, SubagentArtifact,
     SubagentProgressEvent, SubagentTabHandle,
@@ -706,6 +707,11 @@ struct BrowserShellApp {
     /// through this client is gated on #136/#146; until then the
     /// renderer fetch path stays credential-free.
     owner_fetch: Option<OwnerFetchClient>,
+    /// In-memory committed-history capture (ADR-0125 slice 1):
+    /// shell-observed `NavigationCommitted` metadata only. No
+    /// persistence, binding, respawn, or restore navigation
+    /// yet; cleared on window close.
+    session_capture: CommittedHistoryCapture,
 }
 
 impl BrowserShellApp {
@@ -741,6 +747,7 @@ impl BrowserShellApp {
             surface_present_count: 0,
             proof_frame_logged: false,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
+            session_capture: CommittedHistoryCapture::new(),
         }
     }
 
@@ -1116,8 +1123,36 @@ impl BrowserShellApp {
             ShellWakeEvent::DomEpochAdvanced { new_epoch, .. } => {
                 self.panel_state.on_dom_epoch_advanced(new_epoch);
             }
-            ShellWakeEvent::NavigationCommitted { url, epoch, .. } => {
+            ShellWakeEvent::NavigationCommitted {
+                tab_id,
+                url,
+                title,
+                epoch,
+            } => {
                 self.panel_state.on_dom_epoch_advanced(epoch);
+                // ADR-0125 slice 1: capture only metadata the
+                // shell observed commit. A rejected commit
+                // (unsafe URL, oversized title) mutates
+                // nothing; log the reason kind only, never
+                // the URL/title, which may carry query data.
+                let title = title.as_untrusted_str();
+                let title = (!title.is_empty()).then(|| title.to_string());
+                match self.session_capture.record_committed(tab_id, &url, title) {
+                    Ok(revision) => {
+                        if let Some(logger) = &self.proof_logger {
+                            logger.event(
+                                "session_capture_recorded",
+                                serde_json::json!({
+                                    "revision": revision.get(),
+                                    "tab_count": self.session_capture.tab_count(),
+                                }),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "session capture rejected committed navigation");
+                    }
+                }
                 if let Some(logger) = &self.proof_logger {
                     logger.event(
                         "navigation_committed",
@@ -1236,6 +1271,9 @@ impl ApplicationHandler<ShellWakeEvent> for BrowserShellApp {
                 // waits (bounded) for the child to exit before returning,
                 // so the child is never orphaned on the normal path.
                 self.exiting.store(true, Ordering::SeqCst);
+                // ADR-0125: captured history is in-memory only
+                // and deleted on close; nothing is persisted.
+                let _ = self.session_capture.clear();
                 if let Some(logger) = &self.proof_logger {
                     logger.event(
                         "close_requested",
