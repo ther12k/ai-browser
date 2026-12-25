@@ -369,7 +369,10 @@ impl CommittedHistoryCapture {
         let revision = self.next_revision()?;
 
         let mut candidate = self.tabs.clone();
-        match candidate.iter_mut().find(|tab| tab.source_tab == source_tab) {
+        match candidate
+            .iter_mut()
+            .find(|tab| tab.source_tab == source_tab)
+        {
             Some(tab) => {
                 if tab.history[tab.cursor].url == normalized {
                     tab.history[tab.cursor].title = title;
@@ -443,7 +446,11 @@ impl CommittedHistoryCapture {
     /// was never captured. Deleting the active tab promotes
     /// the most recently captured remaining tab.
     pub fn close_tab(&mut self, source_tab: TabId) -> Result<bool, RestoreError> {
-        let Some(index) = self.tabs.iter().position(|tab| tab.source_tab == source_tab) else {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.source_tab == source_tab)
+        else {
             return Ok(false);
         };
         let revision = self.next_revision()?;
@@ -831,11 +838,7 @@ mod tests {
         assert!(r2 > r1);
         // Same-URL recommit updates title, never duplicates.
         capture
-            .record_committed(
-                TabId(1),
-                "https://example.com/b",
-                Some("B2".to_string()),
-            )
+            .record_committed(TabId(1), "https://example.com/b", Some("B2".to_string()))
             .expect("recommit");
         let snapshot = capture.snapshot(binding).expect("snapshot");
         assert_eq!(snapshot.revision(), capture.revision());
@@ -900,8 +903,13 @@ mod tests {
         assert_eq!(capture2, before);
         // Active follows the latest recording tab; close
         // promotes the most recent remaining tab.
-        assert_eq!(capture2.set_active(TabId(999)), Err(RestoreError::UnknownTab));
-        assert!(capture2.close_tab(TabId(MAX_RESTORE_TABS as u64)).expect("close"));
+        assert_eq!(
+            capture2.set_active(TabId(999)),
+            Err(RestoreError::UnknownTab)
+        );
+        assert!(capture2
+            .close_tab(TabId(MAX_RESTORE_TABS as u64))
+            .expect("close"));
         assert!(!capture2.close_tab(TabId(999)).expect("unknown close"));
         let snapshot = capture2.snapshot(binding).expect("snapshot after close");
         assert_eq!(snapshot.tab_count(), MAX_RESTORE_TABS - 1);
