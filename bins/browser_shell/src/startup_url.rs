@@ -42,15 +42,14 @@ pub fn parse_startup_args(args: &[String]) -> Result<StartupArgs, String> {
         [] => Ok(StartupArgs::Run(None)),
         [flag] if flag == "--help" || flag == "-h" => Ok(StartupArgs::Help),
         [url] if !url.starts_with('-') => {
+            // Never echo the rejected value: it may carry
+            // userinfo/query secrets (shell redaction policy).
             origin_of(url).ok_or_else(|| {
-                format!("startup URL must be an http(s) URL without userinfo: {url}\n{USAGE}")
+                format!("startup URL must be an http(s) URL without userinfo\n{USAGE}")
             })?;
             Ok(StartupArgs::Run(Some(url.clone())))
         }
-        _ => Err(format!(
-            "unrecognized arguments: {}\n{USAGE}",
-            args.join(" ")
-        )),
+        _ => Err(format!("unrecognized arguments\n{USAGE}")),
     }
 }
 
@@ -132,7 +131,7 @@ fn parse_port(raw: &str) -> Option<u16> {
 /// the URL alone never grants network access.
 pub fn validate_startup_url(url: &str, declared_origin: Option<&str>) -> Result<String, String> {
     let url_origin = origin_of(url)
-        .ok_or_else(|| format!("startup URL must be an http(s) URL without userinfo: {url}"))?;
+        .ok_or_else(|| "startup URL must be an http(s) URL without userinfo".to_string())?;
     let declared = declared_origin
         .filter(|origin| !origin.is_empty())
         .ok_or_else(|| {
@@ -153,13 +152,10 @@ pub fn validate_startup_url(url: &str, declared_origin: Option<&str>) -> Result<
             .split_once('/')
             .is_some_and(|(_, path)| !path.is_empty())
     {
-        return Err(format!(
-            "AI_BROWSER_ALLOWED_ORIGIN must be a bare http(s) origin, got: {declared}"
-        ));
+        return Err("AI_BROWSER_ALLOWED_ORIGIN must be a bare http(s) origin".to_string());
     }
-    let declared_origin = origin_of(declared).ok_or_else(|| {
-        format!("AI_BROWSER_ALLOWED_ORIGIN must be a valid http(s) origin, got: {declared}")
-    })?;
+    let declared_origin = origin_of(declared)
+        .ok_or_else(|| "AI_BROWSER_ALLOWED_ORIGIN must be a valid http(s) origin".to_string())?;
     if declared_origin != url_origin {
         return Err(format!(
             "startup URL origin {url_origin} does not match \
@@ -267,5 +263,31 @@ mod tests {
             validate_startup_url("http://127.0.0.1:8765/", Some("http://127.0.0.1:8765/page"))
                 .is_err()
         );
+    }
+    #[test]
+    fn startup_errors_never_echo_url_or_declaration_secrets() {
+        // Synthetic secrets must not survive into any error
+        // text (shell logs metadata/reason kinds only).
+        let secret = "hunter2secret";
+        for err in [
+            parse_startup_args(&args(&[&format!(
+                "http://user:{secret}@127.0.0.1:8765/?token={secret}"
+            )]))
+            .expect_err("userinfo refused"),
+            parse_startup_args(&args(&["--bogus", secret])).expect_err("unknown refused"),
+            validate_startup_url(
+                "http://127.0.0.1:8765/",
+                Some(&format!("http://user:{secret}@127.0.0.1:8765")),
+            )
+            .expect_err("malformed declaration refused"),
+            validate_startup_url(
+                &format!("http://127.0.0.1:8765/?token={secret}"),
+                Some("http://127.0.0.1:9999"),
+            )
+            .expect_err("mismatch refused"),
+        ] {
+            assert!(!err.contains(secret), "secret leaked: {err}");
+            assert!(!err.contains("token="), "query leaked: {err}");
+        }
     }
 }
