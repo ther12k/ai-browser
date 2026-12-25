@@ -1,7 +1,8 @@
-//! Pure session-restore snapshot/plan seam (ADR-0125).
+//! Session-restore snapshot/plan seam plus in-memory committed
+//! history capture (ADR-0125).
 //!
-//! This module deliberately does not capture, persist, respawn,
-//! or navigate anything. It validates metadata supplied by the
+//! This module deliberately does not persist, respawn, or
+//! navigate anything. It validates metadata supplied by the
 //! trusted shell and produces a plan that a later shell slice
 //! may apply only after fresh tab allocation and the normal
 //! navigation policy gate for every restored entry.
@@ -143,6 +144,8 @@ pub enum RestoreError {
     StaleRevision,
     ForeignOrDisconnectedSession,
     PartitionMismatch,
+    UnknownTab,
+    RevisionExhausted,
 }
 
 impl SessionRestoreSnapshot {
@@ -284,6 +287,199 @@ impl SessionRestoreSnapshot {
                 })
                 .collect(),
         })
+    }
+}
+
+/// Shell-owned, in-memory capture of committed navigation
+/// metadata (ADR-0125 next slice 1).
+///
+/// The shell feeds this only `NavigationCommitted` facts it
+/// observed itself; renderer-supplied history is never trusted
+/// wholesale. Capture holds no binding and grants no authority:
+/// [`Self::snapshot`] requires the caller to present a live
+/// shell-issued [`RestoreBinding`], and planning still rechecks
+/// that binding against the identity registry. Nothing here
+/// persists, respawns, or navigates.
+///
+/// Semantics are append-only committed history: a commit whose
+/// normalized URL equals the tab's current entry (reload or
+/// same-document recommit) updates that entry's title instead
+/// of duplicating it. Back/forward traversal is not yet
+/// distinguishable in the shell event, so traversal commits
+/// append like any other commit until the IPC carries a
+/// traversal kind; the cursor therefore always names the
+/// latest committed entry. Every successful mutation advances
+/// the revision; a rejected commit mutates nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedHistoryCapture {
+    revision: NonZeroU64,
+    tabs: Vec<RestoreTabInput>,
+}
+
+impl Default for CommittedHistoryCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommittedHistoryCapture {
+    pub fn new() -> Self {
+        Self {
+            revision: NonZeroU64::MIN,
+            tabs: Vec::new(),
+        }
+    }
+
+    pub fn revision(&self) -> NonZeroU64 {
+        self.revision
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    fn next_revision(&self) -> Result<NonZeroU64, RestoreError> {
+        self.revision
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(RestoreError::RevisionExhausted)
+    }
+
+    /// Record one shell-observed committed navigation. The
+    /// recording tab becomes the active tab. Validation runs
+    /// on a candidate copy first, so any rejection (unsafe
+    /// URL, oversized title, tab/total bounds) leaves the
+    /// capture byte-identical and the revision unchanged.
+    pub fn record_committed(
+        &mut self,
+        source_tab: TabId,
+        url: &str,
+        title: Option<String>,
+    ) -> Result<NonZeroU64, RestoreError> {
+        if source_tab.0 == 0 {
+            return Err(RestoreError::InvalidSourceTab);
+        }
+        let normalized = normalize_restore_url(url)?;
+        let title = validate_title(title)?;
+        let revision = self.next_revision()?;
+
+        let mut candidate = self.tabs.clone();
+        match candidate.iter_mut().find(|tab| tab.source_tab == source_tab) {
+            Some(tab) => {
+                if tab.history[tab.cursor].url == normalized {
+                    tab.history[tab.cursor].title = title;
+                } else {
+                    // Append after the cursor; entries past it
+                    // are forward history a fresh commit
+                    // invalidates.
+                    tab.history.truncate(tab.cursor + 1);
+                    tab.history.push(RestoreHistoryInput {
+                        url: normalized,
+                        title,
+                    });
+                    if tab.history.len() > MAX_RESTORE_HISTORY {
+                        let excess = tab.history.len() - MAX_RESTORE_HISTORY;
+                        tab.history.drain(..excess);
+                    }
+                    tab.cursor = tab.history.len() - 1;
+                }
+            }
+            None => {
+                if candidate.len() >= MAX_RESTORE_TABS {
+                    return Err(RestoreError::TooManyTabs);
+                }
+                candidate.push(RestoreTabInput {
+                    source_tab,
+                    history: vec![RestoreHistoryInput {
+                        url: normalized,
+                        title,
+                    }],
+                    cursor: 0,
+                    active: false,
+                });
+            }
+        }
+        for tab in &mut candidate {
+            tab.active = tab.source_tab == source_tab;
+        }
+        // Aggregate bounds (total URL bytes, shape) fail closed
+        // before any mutation is kept. The binding is not
+        // consulted by validation; a placeholder-free check is
+        // done by summing normalized lengths directly.
+        let total: usize = candidate
+            .iter()
+            .flat_map(|tab| tab.history.iter())
+            .map(|entry| entry.url.len())
+            .sum();
+        if total > MAX_RESTORE_TOTAL_URL_BYTES {
+            return Err(RestoreError::TotalUrlBytesExceeded);
+        }
+        self.tabs = candidate;
+        self.revision = revision;
+        Ok(revision)
+    }
+
+    /// Mark an already-captured tab active without touching
+    /// its history. Unknown tabs fail closed.
+    pub fn set_active(&mut self, source_tab: TabId) -> Result<NonZeroU64, RestoreError> {
+        if !self.tabs.iter().any(|tab| tab.source_tab == source_tab) {
+            return Err(RestoreError::UnknownTab);
+        }
+        let revision = self.next_revision()?;
+        for tab in &mut self.tabs {
+            tab.active = tab.source_tab == source_tab;
+        }
+        self.revision = revision;
+        Ok(revision)
+    }
+
+    /// Delete one tab's captured history (close/retire/revoke).
+    /// Returns `false` without a revision change when the tab
+    /// was never captured. Deleting the active tab promotes
+    /// the most recently captured remaining tab.
+    pub fn close_tab(&mut self, source_tab: TabId) -> Result<bool, RestoreError> {
+        let Some(index) = self.tabs.iter().position(|tab| tab.source_tab == source_tab) else {
+            return Ok(false);
+        };
+        let revision = self.next_revision()?;
+        let was_active = self.tabs[index].active;
+        self.tabs.remove(index);
+        if was_active {
+            if let Some(last) = self.tabs.last_mut() {
+                last.active = true;
+            }
+        }
+        self.revision = revision;
+        Ok(true)
+    }
+
+    /// Delete every captured tab (logout/revoke/shutdown).
+    /// Clearing an empty capture is a no-op with no revision
+    /// change, so shutdown paths may call it unconditionally.
+    pub fn clear(&mut self) -> Result<bool, RestoreError> {
+        if self.tabs.is_empty() {
+            return Ok(false);
+        }
+        let revision = self.next_revision()?;
+        self.tabs.clear();
+        self.revision = revision;
+        Ok(true)
+    }
+
+    /// Freeze the current capture into a validated snapshot
+    /// bound to a live shell-issued identity. An empty capture
+    /// fails with [`RestoreError::EmptySnapshot`]; there is no
+    /// partial or placeholder snapshot.
+    pub fn snapshot(
+        &self,
+        binding: RestoreBinding,
+    ) -> Result<SessionRestoreSnapshot, RestoreError> {
+        SessionRestoreSnapshot::new(binding, self.revision, self.tabs.clone())
     }
 }
 
@@ -616,5 +812,101 @@ mod tests {
             SessionRestoreSnapshot::new(binding, revision(1), vec![tab(1, &[&long_url], 0, true)],),
             Err(RestoreError::UrlTooLong)
         );
+    }
+    #[test]
+    fn capture_records_commits_and_snapshots_bound() {
+        let (registry, binding, session) = registry_with_agent();
+        let mut capture = CommittedHistoryCapture::new();
+        assert_eq!(capture.snapshot(binding), Err(RestoreError::EmptySnapshot));
+        let r1 = capture
+            .record_committed(
+                TabId(1),
+                "https://example.com/a#token",
+                Some("A".to_string()),
+            )
+            .expect("first commit");
+        let r2 = capture
+            .record_committed(TabId(1), "https://example.com/b", None)
+            .expect("second commit");
+        assert!(r2 > r1);
+        // Same-URL recommit updates title, never duplicates.
+        capture
+            .record_committed(
+                TabId(1),
+                "https://example.com/b",
+                Some("B2".to_string()),
+            )
+            .expect("recommit");
+        let snapshot = capture.snapshot(binding).expect("snapshot");
+        assert_eq!(snapshot.revision(), capture.revision());
+        let plan = snapshot
+            .plan_restore(&registry, session, capture.revision())
+            .expect("plan");
+        let planned = &plan.tabs()[0];
+        assert_eq!(planned.history().len(), 2);
+        assert_eq!(planned.history()[0].url(), "https://example.com/a");
+        assert_eq!(planned.current().url(), "https://example.com/b");
+        assert_eq!(planned.current().title(), Some("B2"));
+        assert!(planned.active());
+    }
+
+    #[test]
+    fn capture_rejection_mutates_nothing() {
+        let (_, binding, _) = registry_with_agent();
+        let mut capture = CommittedHistoryCapture::new();
+        capture
+            .record_committed(TabId(1), "https://example.com/", None)
+            .expect("commit");
+        let before = capture.clone();
+        for (tab, url, title) in [
+            (TabId(1), "file:///etc/passwd", None),
+            (TabId(1), "https://user:pass@example.com/", None),
+            (TabId(0), "https://example.com/", None),
+            (
+                TabId(1),
+                "https://example.com/x",
+                Some("bad\ntitle".to_string()),
+            ),
+        ] {
+            assert!(capture.record_committed(tab, url, title).is_err());
+            assert_eq!(capture, before, "rejected commit mutated capture");
+        }
+        assert_eq!(capture.snapshot(binding).expect("snapshot").tab_count(), 1);
+    }
+
+    #[test]
+    fn capture_caps_history_and_tabs_and_deletes() {
+        let (_, binding, _) = registry_with_agent();
+        let mut capture = CommittedHistoryCapture::new();
+        for i in 0..MAX_RESTORE_HISTORY + 5 {
+            capture
+                .record_committed(TabId(1), &format!("https://example.com/{i}"), None)
+                .expect("commit");
+        }
+        let snapshot = capture.snapshot(binding).expect("snapshot");
+        assert_eq!(snapshot.tab_count(), 1);
+        // Oldest entries dropped; cursor names the latest.
+        let mut capture2 = CommittedHistoryCapture::new();
+        for id in 1..=MAX_RESTORE_TABS as u64 {
+            capture2
+                .record_committed(TabId(id), "about:blank", None)
+                .expect("tab commit");
+        }
+        let before = capture2.clone();
+        assert_eq!(
+            capture2.record_committed(TabId(999), "about:blank", None),
+            Err(RestoreError::TooManyTabs)
+        );
+        assert_eq!(capture2, before);
+        // Active follows the latest recording tab; close
+        // promotes the most recent remaining tab.
+        assert_eq!(capture2.set_active(TabId(999)), Err(RestoreError::UnknownTab));
+        assert!(capture2.close_tab(TabId(MAX_RESTORE_TABS as u64)).expect("close"));
+        assert!(!capture2.close_tab(TabId(999)).expect("unknown close"));
+        let snapshot = capture2.snapshot(binding).expect("snapshot after close");
+        assert_eq!(snapshot.tab_count(), MAX_RESTORE_TABS - 1);
+        assert!(capture2.clear().expect("clear"));
+        assert!(!capture2.clear().expect("clear empty"));
+        assert_eq!(capture2.snapshot(binding), Err(RestoreError::EmptySnapshot));
     }
 }
