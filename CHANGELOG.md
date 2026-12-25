@@ -15,6 +15,17 @@ move to a release section when merged via PR.
   `deny.toml` expiring 2027-02-12, recheck on keyring
   upgrades. Removes the RustSec CI blocker for branches
   that include this exception.
+### Restored
+
+- Restored #240 (headed text paint + onclick property
+  dispatch) by cherry-pick `c146db3e` + `5ef260c5` onto
+  post-revert main `e450c941` (revert #241 merged
+  2026-12-27). Per Rizky direct decision 2026-12-27
+  ("Restore tetap tunggu Gemini final ≥95"), this restore
+  merges only after Gemini final >=95 at the restore PR
+  exact head + exact-head CI green; Dot/Sol/Astra verdicts
+  are extra input, never a substitute. G-REAL/H1/H2/S1/
+  release/deploy remain HOLD.
 
 ### Reverted
 

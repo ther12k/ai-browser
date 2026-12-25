@@ -172,6 +172,113 @@ fn style_declaration_invalid_value_keeps_old_and_empty_removes() {
     );
 }
 
+/// Dot #240 R1 P2: `removeEventListener` must not erase
+/// the IDL `onclick` registration when both hold the same
+/// function — they are distinct listeners, and only the
+/// property setter owns the property handler's removal.
+#[test]
+fn remove_event_listener_keeps_onclick_property_handler() {
+    let mut doc =
+        doc_with("<html><body><p id=\"out\">0</p><button id=\"b\">Go</button></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let n = 0; const b = document.getElementById('b'); \
+         const fn = function () { n += 1; document.getElementById('out').setText('' + n); }; \
+         b.onclick = fn; \
+         b.addEventListener('click', fn); \
+         b.removeEventListener('click', fn); \
+         if (b.onclick !== fn) { throw new Error('onclick getter must keep fn'); }",
+    )
+    .expect("registration script must execute");
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "1",
+        "only the property handler may run after removeEventListener"
+    );
+    // Reverse order: addEventListener first, property
+    // second, same function — removal still scopes to the
+    // addEventListener registration only.
+    js.eval_script(
+        &mut doc,
+        "const b2 = document.getElementById('b'); \
+         b2.onclick = null; \
+         b2.addEventListener('click', fn); \
+         b2.onclick = fn; \
+         b2.removeEventListener('click', fn); \
+         if (b2.onclick !== fn) { throw new Error('onclick getter must keep fn (reverse)'); }",
+    )
+    .expect("reverse-order script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "2",
+        "property handler must survive removeEventListener in either order"
+    );
+    // Clearing the property then removes the last
+    // registration: no handler runs, and reassigning still
+    // works (listener_count accounting did not leak).
+    js.eval_script(
+        &mut doc,
+        "const b3 = document.getElementById('b'); b3.onclick = null; \
+         if (b3.onclick !== null) { throw new Error('cleared onclick must read null'); }",
+    )
+    .expect("clearing script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(doc.inner_text(out), "2", "no handler may run after clear");
+}
+
+/// Dot #240 R1 P2: an authored solid-colour `background`
+/// shorthand must read/set/clear through both
+/// `style.background` and `style.backgroundColor`
+/// consistently, preserving unrelated declarations.
+#[test]
+fn style_background_shorthand_canonicalizes_both_aliases() {
+    let mut doc = doc_with(
+        "<html><body style=\"background:#123456;color:#ffffff;font-size:44px\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; \
+         if (s.background !== '#123456') { throw new Error('background read: ' + s.background); } \
+         if (s.backgroundColor !== '#123456') { throw new Error('backgroundColor read: ' + s.backgroundColor); } \
+         s.backgroundColor = '#00aa00'; \
+         if (s.background !== '#00aa00') { throw new Error('background after set: ' + s.background); } \
+         s.background = ''; \
+         if (s.background !== '' || s.backgroundColor !== '') \
+           { throw new Error('clear via background must remove both: ' + s.cssText); } \
+         if (s.color !== '#ffffff') { throw new Error('unrelated color preserved: ' + s.cssText); } \
+         s.background = '#0a0'; \
+         if (s.backgroundColor !== '#0a0') { throw new Error('set via background: ' + s.cssText); } \
+         s.backgroundColor = ''; \
+         if (s.background !== '' || s.cssText.includes('background')) \
+           { throw new Error('shorthand must not resurface after clear: ' + s.cssText); } \
+         if (!s.cssText.includes('font-size: 44px')) { throw new Error('font-size preserved: ' + s.cssText); }",
+    )
+    .expect("shorthand canonicalization script must execute");
+    let body = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.kind, dom_css::NodeKind::Element { tag, .. } if tag == "body"))
+        .map(|n| n.id)
+        .expect("body node exists");
+    let style = doc.get_attribute(body, "style").unwrap_or_default();
+    assert!(
+        !style.contains("background") && style.contains("color: #ffffff"),
+        "style attribute must end cleared with unrelated declarations, got {style:?}"
+    );
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(
