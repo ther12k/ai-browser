@@ -3,6 +3,7 @@ mod headed_proof;
 mod headless;
 mod human_input;
 mod panel_state;
+mod startup_url;
 mod ui_layout;
 
 use std::collections::{HashMap, HashSet};
@@ -1679,6 +1680,7 @@ async fn run_ipc_bridge(
     done_tx: std::sync::mpsc::Sender<()>,
     shm_dir: PathBuf,
     proof: Option<(HeadedProofArgs, HeadedProofLogger)>,
+    startup_url: Option<String>,
 ) {
     let report_startup_failure = |reason: String| {
         if let Some(event) = startup_failure_event(&exiting, reason) {
@@ -1929,6 +1931,33 @@ async fn run_ipc_bridge(
         });
     }
 
+    // Normal headed startup URL (`browser_shell <url>`):
+    // `main` already proved the URL origin matches the
+    // operator-declared AI_BROWSER_ALLOWED_ORIGIN, so this
+    // navigation stays inside the renderer's declared
+    // network profile. Without it the positional URL was
+    // silently ignored and the viewport stayed empty
+    // (2026-12-25 real-display test).
+    if proof.is_none() {
+        if let Some(url) = startup_url {
+            let nav_client = Arc::clone(&client);
+            tokio::spawn(async move {
+                let mut session = SessionPolicy::default();
+                if let Some(origin) = startup_url::origin_of(&url) {
+                    session.allowed_origins.insert(origin);
+                }
+                let mut policy = PolicyEngine::new(session);
+                match nav_client.navigate(&mut policy, &url).await {
+                    Ok(envelope) => tracing::info!(
+                        url = %envelope.url,
+                        "startup URL navigation committed"
+                    ),
+                    Err(err) => tracing::error!("startup URL navigation failed: {err}"),
+                }
+            });
+        }
+    }
+
     // Take Over viewport input (issue #56): forward each
     // message the winit thread approved to the renderer.
     {
@@ -2113,6 +2142,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Normal headed mode: an optional positional startup
+    // URL. Unknown arguments are refused here instead of
+    // being silently ignored. A startup URL must match the
+    // operator-declared origin (fail-closed, ADR-0096);
+    // proof mode already rejected extra arguments above.
+    let startup_url = if proof.is_some() {
+        None
+    } else {
+        match startup_url::parse_startup_args(&cli_args) {
+            Ok(startup_url::StartupArgs::Help) => {
+                println!("{}", startup_url::USAGE);
+                return Ok(());
+            }
+            Ok(startup_url::StartupArgs::Run(url)) => {
+                if let Some(url) = &url {
+                    let declared = std::env::var("AI_BROWSER_ALLOWED_ORIGIN").ok();
+                    if let Err(err) = startup_url::validate_startup_url(url, declared.as_deref()) {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                }
+                url
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
+    };
+
     let event_loop = EventLoop::<ShellWakeEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
 
@@ -2155,6 +2214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 done_tx,
                 bridge_shm_dir,
                 bridge_proof,
+                startup_url,
             ));
         });
     }
