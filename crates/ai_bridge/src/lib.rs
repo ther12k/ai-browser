@@ -11,6 +11,7 @@ pub mod policy;
 pub mod provider;
 pub mod router;
 pub mod sandbox;
+pub mod session_restore;
 pub mod subagent;
 pub mod tab_client;
 pub mod tools;
