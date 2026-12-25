@@ -1701,9 +1701,6 @@ impl RendererState {
         }
     }
 
-    /// Paint-order software rasterizer emitting a real RGBA frame into
-    /// shared memory: white clear, then each visible box back-to-front
-    /// with its effective background colour (see `raster::rasterize_layout`).
     /// Deterministic headless capture (PR #73): relayout at
     /// the requested viewport (without mutating session
     /// viewport/epoch), build the taint-gated display list,
@@ -1815,6 +1812,9 @@ impl RendererState {
         })
     }
 
+    /// Paint the headed frame (display list + CPU backend,
+    /// text included; see `raster::rasterize_layout`) into
+    /// shared memory for the shell viewport.
     fn rasterize_to_shm(&self) -> Option<ipc_proto::types::ShmFrameDescriptor> {
         let (w, h, rgba) =
             raster::rasterize_layout(&self.layout_tree, self.viewport, self.scroll_offset);

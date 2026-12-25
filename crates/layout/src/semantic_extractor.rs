@@ -1346,6 +1346,7 @@ impl SemanticExtractor {
             // said otherwise.
             let paint = PaintStyle {
                 background_color: res.parsed.background_color,
+                background_from_ua_seed: res.parsed.background_from_ua_seed,
                 border_color: res.parsed.border_color,
                 border_radius_px: match res.parsed.border_radius {
                     Some(crate::style_parser::LengthSpec::Px(px)) => px,

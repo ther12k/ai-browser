@@ -40,6 +40,245 @@ fn onclick_handler_mutates_dom() {
     assert_eq!(doc.inner_text(msg), "Done");
 }
 
+/// Regression for the 2026-12-25 laptop real-display test:
+/// the page registered its handler as
+/// `element.onclick = function () {…}` and mutated
+/// `document.body.style.background`. Neither the IDL
+/// property nor `element.style` existed, so a real click
+/// dispatched to no handler and the page never changed.
+#[test]
+fn onclick_property_assignment_dispatches_and_style_background_writes() {
+    let mut doc = doc_with(
+        "<html><head><title>AB laptop proof</title></head>\
+         <body style=\"background:#123456;color:#ffffff;font-size:44px\">\
+         A Browser laptop real display proof<br>\
+         <button id=\"b\" style=\"font-size:40px\">CLICK ME</button>\
+         <script>document.getElementById('b').onclick=function(){\
+         document.body.style.background='#0a0';this.textContent='CLICKED';}</script>\
+         </body></html>",
+    );
+    let scripts = std::mem::take(&mut doc.scripts);
+    assert_eq!(scripts.len(), 1, "page must carry one inline script");
+    let mut js = JsRuntime::new(100_000);
+    for script in &scripts {
+        js.eval_script(&mut doc, script)
+            .expect("onclick assignment script must execute");
+    }
+    // The getter returns the registered handler, not null.
+    js.eval_script(
+        &mut doc,
+        "if (typeof document.getElementById('b').onclick !== 'function') \
+         { throw new Error('onclick getter must return the handler'); }",
+    )
+    .expect("onclick getter check must run");
+
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert!(report.dom_mutated, "property handler must mutate the DOM");
+    let button = doc.get_element_by_id("b").expect("button node exists");
+    assert_eq!(doc.inner_text(button), "CLICKED");
+    let body = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.kind, dom_css::NodeKind::Element { tag, .. } if tag == "body"))
+        .map(|n| n.id)
+        .expect("body node exists");
+    let style = doc.get_attribute(body, "style").unwrap_or_default();
+    assert!(
+        style.contains("background-color: #0a0"),
+        "style.background write must land as background-color, got {style:?}"
+    );
+    assert!(
+        style.contains("color: #ffffff") && style.contains("font-size: 44px"),
+        "other declarations must survive the write, got {style:?}"
+    );
+}
+
+#[test]
+fn onclick_property_replaces_and_null_clears() {
+    let mut doc =
+        doc_with("<html><body><p id=\"out\">0</p><button id=\"b\">Go</button></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let n = 0; const b = document.getElementById('b'); \
+         b.onclick = function () { n += 1; document.getElementById('out').setText('first ' + n); }; \
+         b.onclick = function () { n += 10; document.getElementById('out').setText('second ' + n); };",
+    )
+    .expect("reassignment script must execute");
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "second 10",
+        "only the replacement property handler may run"
+    );
+    // Clearing with null (and with a non-callable) removes
+    // the handler; the getter reads back null.
+    js.eval_script(
+        &mut doc,
+        "const b2 = document.getElementById('b'); b2.onclick = null; \
+         if (b2.onclick !== null) { throw new Error('cleared onclick must read null'); } \
+         b2.onclick = function () { document.getElementById('out').setText('third'); }; \
+         b2.onclick = 'not callable'; \
+         if (b2.onclick !== null) { throw new Error('non-callable onclick must read null'); }",
+    )
+    .expect("clearing script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "second 10",
+        "cleared property handler must not run"
+    );
+}
+
+#[test]
+fn style_declaration_invalid_value_keeps_old_and_empty_removes() {
+    let mut doc = doc_with(
+        "<html><body><div id=\"d\" style=\"color: #111111; font-size: 20px\">x</div></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.getElementById('d').style; \
+         if (s.color !== '#111111') { throw new Error('color getter: ' + s.color); } \
+         s.color = 'not-a-colour'; \
+         if (s.color !== '#111111') { throw new Error('invalid colour must keep old: ' + s.color); } \
+         s.backgroundColor = '#00aa00'; \
+         if (s.background !== '#00aa00') { throw new Error('background getter: ' + s.background); } \
+         s.color = ''; \
+         if (s.color !== '') { throw new Error('empty colour must remove: ' + s.color); } \
+         if (!s.cssText.includes('font-size: 20px')) { throw new Error('cssText: ' + s.cssText); }",
+    )
+    .expect("style declaration script must execute");
+    let div = doc.get_element_by_id("d").expect("div node exists");
+    let style = doc.get_attribute(div, "style").unwrap_or_default();
+    assert!(
+        style.contains("background-color: #00aa00")
+            && !style.starts_with("color:")
+            && !style.contains("; color:"),
+        "style attribute must reflect writes/removal, got {style:?}"
+    );
+}
+
+/// Dot #240 R1 P2: `removeEventListener` must not erase
+/// the IDL `onclick` registration when both hold the same
+/// function — they are distinct listeners, and only the
+/// property setter owns the property handler's removal.
+#[test]
+fn remove_event_listener_keeps_onclick_property_handler() {
+    let mut doc =
+        doc_with("<html><body><p id=\"out\">0</p><button id=\"b\">Go</button></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let n = 0; const b = document.getElementById('b'); \
+         const fn = function () { n += 1; document.getElementById('out').setText('' + n); }; \
+         b.onclick = fn; \
+         b.addEventListener('click', fn); \
+         b.removeEventListener('click', fn); \
+         if (b.onclick !== fn) { throw new Error('onclick getter must keep fn'); }",
+    )
+    .expect("registration script must execute");
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "1",
+        "only the property handler may run after removeEventListener"
+    );
+    // Reverse order: addEventListener first, property
+    // second, same function — removal still scopes to the
+    // addEventListener registration only.
+    js.eval_script(
+        &mut doc,
+        "const b2 = document.getElementById('b'); \
+         b2.onclick = null; \
+         b2.addEventListener('click', fn); \
+         b2.onclick = fn; \
+         b2.removeEventListener('click', fn); \
+         if (b2.onclick !== fn) { throw new Error('onclick getter must keep fn (reverse)'); }",
+    )
+    .expect("reverse-order script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "2",
+        "property handler must survive removeEventListener in either order"
+    );
+    // Clearing the property then removes the last
+    // registration: no handler runs, and reassigning still
+    // works (listener_count accounting did not leak).
+    js.eval_script(
+        &mut doc,
+        "const b3 = document.getElementById('b'); b3.onclick = null; \
+         if (b3.onclick !== null) { throw new Error('cleared onclick must read null'); }",
+    )
+    .expect("clearing script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(doc.inner_text(out), "2", "no handler may run after clear");
+}
+
+/// Dot #240 R1 P2: an authored solid-colour `background`
+/// shorthand must read/set/clear through both
+/// `style.background` and `style.backgroundColor`
+/// consistently, preserving unrelated declarations.
+#[test]
+fn style_background_shorthand_canonicalizes_both_aliases() {
+    let mut doc = doc_with(
+        "<html><body style=\"background:#123456;color:#ffffff;font-size:44px\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; \
+         if (s.background !== '#123456') { throw new Error('background read: ' + s.background); } \
+         if (s.backgroundColor !== '#123456') { throw new Error('backgroundColor read: ' + s.backgroundColor); } \
+         s.backgroundColor = '#00aa00'; \
+         if (s.background !== '#00aa00') { throw new Error('background after set: ' + s.background); } \
+         s.background = ''; \
+         if (s.background !== '' || s.backgroundColor !== '') \
+           { throw new Error('clear via background must remove both: ' + s.cssText); } \
+         if (s.color !== '#ffffff') { throw new Error('unrelated color preserved: ' + s.cssText); } \
+         s.background = '#0a0'; \
+         if (s.backgroundColor !== '#0a0') { throw new Error('set via background: ' + s.cssText); } \
+         s.backgroundColor = ''; \
+         if (s.background !== '' || s.cssText.includes('background')) \
+           { throw new Error('shorthand must not resurface after clear: ' + s.cssText); } \
+         if (!s.cssText.includes('font-size: 44px')) { throw new Error('font-size preserved: ' + s.cssText); }",
+    )
+    .expect("shorthand canonicalization script must execute");
+    let body = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.kind, dom_css::NodeKind::Element { tag, .. } if tag == "body"))
+        .map(|n| n.id)
+        .expect("body node exists");
+    let style = doc.get_attribute(body, "style").unwrap_or_default();
+    assert!(
+        !style.contains("background") && style.contains("color: #ffffff"),
+        "style attribute must end cleared with unrelated declarations, got {style:?}"
+    );
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(
