@@ -2295,6 +2295,98 @@ fn ua_form_control_tier_applies_below_author_cascade() {
 }
 
 #[test]
+fn ua_form_control_colour_and_background_do_not_inherit_page() {
+    use crate::style_parser::{
+        cascaded_style, resolve_style, Rgba, Stylesheet, DEFAULT_TEXT_COLOR,
+    };
+    use std::collections::HashMap;
+    // 2026-12-25 laptop test: white body text inherited
+    // into the button, passed contrast against the dark
+    // body, then painted white on the light control fill.
+    // The UA tier seeds buttontext/buttonface (and a white
+    // field for text inputs) below the author cascade.
+    let empty = Stylesheet::parse("");
+    let button = cascaded_style("button", &HashMap::new(), &empty, 1280.0);
+    assert_eq!(button.color, Some(DEFAULT_TEXT_COLOR));
+    assert_eq!(
+        button.background_color,
+        Some(Rgba {
+            r: 240,
+            g: 240,
+            b: 240,
+            a: 1.0
+        })
+    );
+    let input = cascaded_style("input", &HashMap::new(), &empty, 1280.0);
+    assert_eq!(input.color, Some(DEFAULT_TEXT_COLOR));
+    assert_eq!(
+        input.background_color,
+        Some(Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0
+        })
+    );
+    // Resolution against a white-on-dark parent keeps the
+    // control colours, so contrast is judged against the
+    // painted fill.
+    let mut body_attrs = HashMap::new();
+    body_attrs.insert(
+        "style".to_string(),
+        "background:#123456;color:#ffffff".to_string(),
+    );
+    let body = resolve_style(cascaded_style("body", &body_attrs, &empty, 1280.0), None);
+    let resolved = resolve_style(button, Some(&body));
+    assert_eq!(resolved.text_color, DEFAULT_TEXT_COLOR);
+    assert_eq!(
+        resolved.effective_bg_color,
+        Rgba {
+            r: 240,
+            g: 240,
+            b: 240,
+            a: 1.0
+        }
+    );
+    // Author colour/background win; an invalid author
+    // colour keeps the UA winner instead of clobbering it.
+    let sheet = Stylesheet::parse(
+        "button { color: #ff0000; background-color: #00ff00; } \
+         input { color: banana; background: banana; }",
+    );
+    let styled = cascaded_style("button", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(
+        styled.color,
+        Some(Rgba {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 1.0
+        })
+    );
+    assert_eq!(
+        styled.background_color,
+        Some(Rgba {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 1.0
+        })
+    );
+    let invalid = cascaded_style("input", &HashMap::new(), &sheet, 1280.0);
+    assert_eq!(invalid.color, Some(DEFAULT_TEXT_COLOR));
+    assert_eq!(
+        invalid.background_color,
+        Some(Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0
+        })
+    );
+}
+
+#[test]
 fn disabled_and_readonly_semantics_cover_fieldset_and_legend() {
     let doc = Document::parse_simple_html(
         "https://example.test",

@@ -299,7 +299,17 @@ fn build_display_list_inner(
         // Background fill: own background if set, else the
         // default control appearance for interactive boxes.
         let fill = match b.paint.background_color {
-            Some(bg) if bg.a > 0.0 => Some(to_rgba8(bg, opacity)),
+            // Author background wins over every default.
+            Some(bg) if bg.a > 0.0 && !b.paint.background_from_ua_seed => {
+                Some(to_rgba8(bg, opacity))
+            }
+            // Explicit transparent author background
+            // (`background: transparent` over the UA seed)
+            // paints no fill.
+            Some(bg) if bg.a <= 0.0 && !b.paint.background_from_ua_seed => None,
+            // Readonly fill outranks the UA seed (the seed
+            // exists for cascade/contrast truth; the
+            // blue-grey readonly appearance is unchanged).
             _ if b.readonly
                 && matches!(
                     b.role,
@@ -308,6 +318,8 @@ fn build_display_list_inner(
             {
                 Some(READONLY_FILL)
             }
+            // UA-seeded control face/field.
+            Some(bg) if bg.a > 0.0 => Some(to_rgba8(bg, opacity)),
             _ => match b.role {
                 Some(SemanticRole::Button) => Some(CONTROL_FILL),
                 Some(

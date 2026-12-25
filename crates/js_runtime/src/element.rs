@@ -70,6 +70,88 @@ pub(crate) fn child_node_id(value: &JsValue, context: &mut Context) -> Option<Do
     Some(DomNodeId(n as usize))
 }
 
+/// Parse a `style` attribute into `(property, value)`
+/// declarations: property lower-cased and trimmed, value
+/// trimmed, malformed chunks dropped. Order preserved;
+/// duplicate properties keep every occurrence here and the
+/// setters below collapse the one they write.
+fn style_declarations(attr: &str) -> Vec<(String, String)> {
+    attr.split(';')
+        .filter_map(|chunk| {
+            let (prop, value) = chunk.split_once(':')?;
+            let prop = prop.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if prop.is_empty() || value.is_empty() {
+                None
+            } else {
+                Some((prop, value))
+            }
+        })
+        .collect()
+}
+
+fn serialize_style_declarations(decls: &[(String, String)]) -> String {
+    decls
+        .iter()
+        .map(|(prop, value)| format!("{prop}: {value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Read one declaration from the element's live `style`
+/// attribute (`""` when absent, out of range, or no active
+/// document — the CSSOM getter contract).
+fn read_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str) -> String {
+    let Some(doc) = bridge.active_doc() else {
+        return String::new();
+    };
+    let doc = unsafe { &*doc };
+    if id.0 >= doc.nodes.len() {
+        return String::new();
+    }
+    let attr = doc.get_attribute(id, "style").unwrap_or_default();
+    style_declarations(&attr)
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name == prop)
+        .map(|(_, value)| value)
+        .unwrap_or_default()
+}
+
+/// Write (`Some`) or remove (`None`) one declaration in the
+/// element's `style` attribute, preserving every other
+/// declaration. Marks the DOM dirty only for a real change
+/// on a connected element, like the Task 32 setters.
+fn write_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str, value: Option<&str>) {
+    let Some(doc) = bridge.active_doc() else {
+        return;
+    };
+    if id.0 >= unsafe { (*doc).nodes.len() } {
+        return;
+    }
+    let connected = unsafe { (*doc).is_connected(id) };
+    let previous = unsafe { (*doc).get_attribute(id, "style") }.unwrap_or_default();
+    let mut decls: Vec<(String, String)> = style_declarations(&previous)
+        .into_iter()
+        .filter(|(name, _)| name != prop)
+        .collect();
+    if let Some(value) = value {
+        decls.push((prop.to_string(), value.to_string()));
+    }
+    let next = serialize_style_declarations(&decls);
+    // Compare semantically: a same-value write through a
+    // differently formatted attribute is still a no-op.
+    if style_declarations(&previous) == style_declarations(&next) {
+        return;
+    }
+    unsafe {
+        (*doc).set_attribute(id, "style".to_string(), next);
+    }
+    if connected {
+        bridge.mutated.set(true);
+    }
+}
+
 /// Element handle returned by `document.getElementById`,
 /// `document.querySelector`, and `document.createElement`: `setText`,
 /// `getText`, `setAttribute`, `getAttribute`, `appendChild`, `remove`,
@@ -483,6 +565,251 @@ pub(crate) fn build_element_object(
     )
     .name(js_string!("set textContent"))
     .length(1)
+    .constructor(false)
+    .build();
+    // The `onclick` event-handler IDL property and the
+    // `style` accessor (2026-12-25 laptop real-display
+    // test): the fixture registered its handler the way
+    // most pages do — `element.onclick = function () {…}`
+    // — and mutated `document.body.style.background`.
+    // Neither existed, so the assignment landed as a plain
+    // JS property dispatch never invoked and the click
+    // silently did nothing. `onclick` registers into the
+    // same listener registry as `addEventListener`
+    // (bridge `property_handlers` tracks the one
+    // registration it owns; reassigning replaces it,
+    // `null`/non-callable clears it). The inline `onclick`
+    // content attribute keeps its existing target-only
+    // dispatch and runs before registered listeners.
+    let get_onclick = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            let handler = bridge
+                .property_handlers
+                .borrow()
+                .get(&(id, "click".to_string()))
+                .copied()
+                .and_then(|registration_id| {
+                    bridge
+                        .listeners
+                        .borrow()
+                        .get(&(id, "click".to_string()))
+                        .and_then(|list| {
+                            list.iter()
+                                .find(|(rid, _)| *rid == registration_id)
+                                .map(|(_, callback)| callback.clone())
+                        })
+                });
+            Ok(match handler {
+                Some(callback) => JsValue::from(callback),
+                None => JsValue::null(),
+            })
+        }),
+    )
+    .name(js_string!("get onclick"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_onclick = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, _| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Replace the previous property handler first:
+            // removal is by registration ID, so an identical
+            // callback also registered via addEventListener
+            // keeps that separate registration.
+            if let Some(old_id) = bridge
+                .property_handlers
+                .borrow_mut()
+                .remove(&(id, "click".to_string()))
+            {
+                let mut listeners = bridge.listeners.borrow_mut();
+                if let Some(list) = listeners.get_mut(&(id, "click".to_string())) {
+                    let before = list.len();
+                    list.retain(|(rid, _)| *rid != old_id);
+                    let removed = before - list.len();
+                    bridge
+                        .listener_count
+                        .set(bridge.listener_count.get().saturating_sub(removed));
+                }
+            }
+            // `null` / non-callable clears the handler (the
+            // DOM event-handler setter converts non-callable
+            // values to null); it never throws.
+            let Some(callback) = args.first().and_then(|value| value.as_callable()).cloned() else {
+                return Ok(JsValue::undefined());
+            };
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return Ok(JsValue::undefined());
+            }
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            bridge
+                .listeners
+                .borrow_mut()
+                .entry((id, "click".to_string()))
+                .or_default()
+                .push((registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
+            bridge
+                .property_handlers
+                .borrow_mut()
+                .insert((id, "click".to_string()), registration_id);
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set onclick"))
+    .length(1)
+    .constructor(false)
+    .build();
+    // `element.style`: a fresh CSSStyleDeclaration-shaped
+    // object per access, backed live by the `style`
+    // attribute (the dataset/classList pattern). Only the
+    // colour properties the paint pipeline consumes are
+    // exposed — `background`, `backgroundColor`, `color`,
+    // plus `cssText` — each validated with the same
+    // `parse_color` the cascade uses: an invalid value is
+    // a CSSOM no-op, an empty string removes the
+    // declaration. `background` reads/writes the
+    // `background-color` declaration (the only background
+    // layer this engine paints).
+    let get_style = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge_ptr = bridge;
+            // Build every accessor function before the
+            // ObjectInitializer borrows `ctx` mutably
+            // (`ctx.realm()` needs it immutably).
+            let mut accessors = Vec::new();
+            for (js_name, prop) in [
+                ("background", "background-color"),
+                ("backgroundColor", "background-color"),
+                ("color", "color"),
+            ] {
+                let getter = FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_copy_closure(move |_, _, _| {
+                        // SAFETY: see above.
+                        let bridge = unsafe { &*bridge_ptr };
+                        Ok(JsValue::from(JsString::from(read_style_declaration(
+                            bridge, id, prop,
+                        ))))
+                    }),
+                )
+                .name(JsString::from(format!("get {js_name}")))
+                .length(0)
+                .constructor(false)
+                .build();
+                let setter = FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_copy_closure(move |_, args, _| {
+                        // SAFETY: see above.
+                        let bridge = unsafe { &*bridge_ptr };
+                        let Some(val) = arg_string_strict(args, 0) else {
+                            return Ok(JsValue::undefined());
+                        };
+                        let val = val.trim();
+                        if val.is_empty() {
+                            write_style_declaration(bridge, id, prop, None);
+                        } else if dom_css::style_parser::parse_color(val).is_some() {
+                            write_style_declaration(bridge, id, prop, Some(val));
+                        }
+                        // Invalid colour: CSSOM drops the
+                        // declaration, keeping the old value.
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .name(JsString::from(format!("set {js_name}")))
+                .length(1)
+                .constructor(false)
+                .build();
+                accessors.push((js_name, getter, setter));
+            }
+            let get_css_text = FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure(move |_, _, _| {
+                    // SAFETY: see above.
+                    let bridge = unsafe { &*bridge_ptr };
+                    let text = match bridge.active_doc() {
+                        Some(doc) => {
+                            let doc = unsafe { &*doc };
+                            if id.0 >= doc.nodes.len() {
+                                String::new()
+                            } else {
+                                serialize_style_declarations(&style_declarations(
+                                    &doc.get_attribute(id, "style").unwrap_or_default(),
+                                ))
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    Ok(JsValue::from(JsString::from(text)))
+                }),
+            )
+            .name(js_string!("get cssText"))
+            .length(0)
+            .constructor(false)
+            .build();
+            let set_css_text = FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // SAFETY: see above.
+                    let bridge = unsafe { &*bridge_ptr };
+                    let Some(val) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    // Replace the whole declaration block;
+                    // the cascade validates each declaration
+                    // at resolve time, exactly as for a
+                    // parsed `style` attribute.
+                    let Some(doc) = bridge.active_doc() else {
+                        return Ok(JsValue::undefined());
+                    };
+                    if id.0 >= unsafe { (*doc).nodes.len() } {
+                        return Ok(JsValue::undefined());
+                    }
+                    let connected = unsafe { (*doc).is_connected(id) };
+                    let previous = unsafe { (*doc).get_attribute(id, "style") }.unwrap_or_default();
+                    let next = serialize_style_declarations(&style_declarations(&val));
+                    if style_declarations(&previous) != style_declarations(&next) {
+                        unsafe {
+                            (*doc).set_attribute(id, "style".to_string(), next);
+                        }
+                        if connected {
+                            bridge.mutated.set(true);
+                        }
+                    }
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .name(js_string!("set cssText"))
+            .length(1)
+            .constructor(false)
+            .build();
+            let mut decl = ObjectInitializer::new(ctx);
+            for (js_name, getter, setter) in accessors {
+                decl.accessor(
+                    JsString::from(js_name),
+                    Some(getter),
+                    Some(setter),
+                    Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+                );
+            }
+            decl.accessor(
+                js_string!("cssText"),
+                Some(get_css_text),
+                Some(set_css_text),
+                Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            );
+            Ok(JsValue::from(decl.build()))
+        }),
+    )
+    .name(js_string!("get style"))
+    .length(0)
     .constructor(false)
     .build();
     // The `value` / `checked` accessors (Task 33) are built here
@@ -2063,6 +2390,20 @@ pub(crate) fn build_element_object(
         Some(get_text_content),
         Some(set_text_content),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Event-handler IDL property + live style declaration
+    // (2026-12-25 laptop test); see the builders above.
+    init.accessor(
+        js_string!("onclick"),
+        Some(get_onclick),
+        Some(set_onclick),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("style"),
+        Some(get_style),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     // Live read/write property accessors (Task 33): `value` and
     // `checked` are writable (no READONLY), like the Task 32
