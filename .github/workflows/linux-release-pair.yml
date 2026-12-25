@@ -27,7 +27,11 @@ env:
 jobs:
   build-linux-release-pair:
     name: Build and stage the Linux CI-only release pair
-    runs-on: ubuntu-latest
+    # Ubuntu 22.04 ships glibc 2.35: the artifact must load on
+    # the operator laptop (glibc 2.35) and Dot VM (2.41).
+    # ubuntu-latest produced GLIBC_2.43 requirements that
+    # failed the loader on both (2026-12-25 evidence).
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
@@ -77,7 +81,8 @@ jobs:
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --repository "$GITHUB_REPOSITORY" \
             --workflow "$GITHUB_WORKFLOW" \
-            --rustc "$rustc_version"
+            --rustc "$rustc_version" \
+            --glibc-baseline 2.35
 
       - name: Verify staged pair checksums and exact file list
         shell: bash
@@ -109,6 +114,25 @@ jobs:
             if ! grep -Fxq -- "$marker" "$notices"; then
               printf 'Missing complete ring license marker line: %s\n' "$marker" >&2
               exit 1
+            fi
+          done
+
+      # Fail closed if either binary needs a newer glibc than
+      # the recorded 2.35 baseline, whatever the runner image
+      # drifts to. Symbol versions come from the dynamic
+      # symbol table, not from trusting the runner label.
+      - name: Verify glibc symbol baseline <= 2.35
+        shell: bash
+        run: |
+          for bin in artifact/browser_shell artifact/tab_renderer; do
+            max="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -Vu | tail -n 1)"
+            echo "$bin max glibc symbol: ${max:-none}"
+            if [[ -n "$max" ]]; then
+              newest="$(printf 'GLIBC_2.35\n%s\n' "$max" | sort -V | tail -n 1)"
+              if [[ "$newest" != "GLIBC_2.35" ]]; then
+                printf '%s requires %s > GLIBC_2.35 baseline\n' "$bin" "$max" >&2
+                exit 1
+              fi
             fi
           done
 
