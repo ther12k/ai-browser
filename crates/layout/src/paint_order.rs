@@ -22,8 +22,6 @@ pub const OPAQUE_SURFACE_MIN_ALPHA: f32 = 0.95;
 #[derive(Debug, Clone, Copy)]
 pub struct PaintStyle {
     pub background_color: Option<Rgba>,
-    /// See `ParsedStyle::background_from_ua_seed`.
-    pub background_from_ua_seed: bool,
     /// CSS `border-color`; `None` = `currentColor` at paint.
     pub border_color: Option<Rgba>,
     pub border_radius_px: f32,
@@ -37,7 +35,6 @@ impl Default for PaintStyle {
     fn default() -> Self {
         Self {
             background_color: None,
-            background_from_ua_seed: false,
             border_color: None,
             border_radius_px: 0.0,
             text_align: TextAlignValue::Left,

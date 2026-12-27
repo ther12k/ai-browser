@@ -5,44 +5,21 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Reverted
+
+- Reverted #240 (headed text paint + onclick property dispatch,
+  head `5ef260c5`, merge `6aba5d2b`) on process principle
+  (Rizky direct decision 2026-12-27): it was merged
+  2026-12-26 before the mandatory Gemini final review at the
+  exact head arrived (Dot R2 100/100 and CI 11/11 were
+  complete; Gemini final was not). Restore plan: cherry-pick
+  `c146db3e` + `5ef260c5` onto post-revert main as a new PR,
+  merged only after Dot >=95 + Gemini final >=95 at the
+  restore PR exact head + exact-head CI green. No behaviour
+  claim changes; G-REAL/H1/H2/S1/release/deploy remain HOLD.
+
 ### Fixed
 
-- Headed viewport now paints text (2026-12-25 laptop
-  real-display test on main `0fc15b1b`): the frame presented
-  to the shell was painted by a box-only rasterizer
-  (background fills + interactive borders, no glyphs), so a
-  real page showed coloured bands with every label invisible
-  and the body background stopped at the content band. The
-  headed frame now goes through the same display-list + CPU
-  backend as deterministic capture (pinned bundled DejaVu
-  Sans, visual-honesty taint gate on text, root/body
-  background propagated to the whole canvas); the box painter
-  remains only as an explicit fallback when the display list
-  exceeds raster caps. Agent-facing capture keeps the
-  redacted variant. Regression test paints the exact laptop
-  fixture and asserts white body glyphs, dark button-label
-  glyphs, and background at the far viewport corner.
-- `element.onclick = function () {…}` now dispatches: the
-  event-handler IDL property registers into the same listener
-  registry as `addEventListener` (reassignment replaces,
-  `null`/non-callable clears, getter returns the handler);
-  previously the assignment was a plain JS property a real
-  click never invoked. Minimal live `element.style` added
-  (`background` / `backgroundColor` / `color` / `cssText`,
-  backed by the `style` attribute, invalid colours dropped
-  per CSSOM), so handlers like
-  `document.body.style.background = '#0a0'` take effect.
-- Form controls no longer inherit page text colour/background
-  in the cascade: the UA tier seeds buttontext/buttonface
-  (white field for text inputs) below author declarations,
-  matching the fills the display list already painted, so
-  visual-honesty contrast is judged against the real fill
-  instead of passing white-on-dark then painting
-  white-on-light. Invalid `color`/`background` declarations
-  now keep the cascade winner instead of clobbering it.
-  Explicit `background: transparent` on a control paints no
-  default fill. G-REAL/H1/H2/S1/release/deploy remain HOLD;
-  this is not real-display qualification.
 - Normal headed launch now honours a positional startup URL
   (`browser_shell http://127.0.0.1:8765/`): previously the
   argument matched neither the headless nor the headed-proof
