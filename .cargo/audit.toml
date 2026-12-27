@@ -26,4 +26,13 @@ ignore = [
     # Owner: repository maintainers. Reviewed: 2026-12-15. Expires: 2027-02-12 UTC (exclusive).
     # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
     "RUSTSEC-2026-0372",
+
+    # zbus 4.4.0: RUSTSEC-2026-0724 (unknown header field can cut program off
+    # from D-Bus, medium 5.5, 2026-12-26); lockfile-only via keyring weak
+    # feature dep (#147), async secret-service/zbus stack not
+    # selected/compiled/linked; patched >=6.9.0 not reachable without
+    # keyring/secret-service major upgrade.
+    # Owner: repository maintainers. Reviewed: 2026-12-27. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
+    "RUSTSEC-2026-0724",
 ]

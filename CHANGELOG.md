@@ -5,6 +5,17 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Security
+
+- Triaged RUSTSEC-2026-0724 (`zbus` 4.4.0, unknown D-Bus
+  header field cutoff, medium, published 2026-12-26):
+  lockfile-only via keyring weak secret-service feature
+  dependency (#147), async stack not selected/compiled/
+  linked. Time-boxed ignore in `.cargo/audit.toml` +
+  `deny.toml` expiring 2027-02-12, recheck on keyring
+  upgrades. Removes the RustSec CI blocker for branches
+  that include this exception.
+
 ### Reverted
 
 - Reverted #240 (headed text paint + onclick property dispatch,
