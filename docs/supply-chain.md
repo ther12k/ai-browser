@@ -64,13 +64,14 @@ Add the same ID to `deny.toml` and `.cargo/audit.toml`. In `deny.toml` use
 as the `reason` value. Mirror the rationale and dates in the audit comments.
 Do not replace an ID with a crate-wide or warning-class exemption.
 
-Initial triage, based on the 2026-12-14 RustSec scan:
+Triage log, starting with the 2026-12-14 RustSec scan and later advisories as dated in each row:
 
 | Advisory | Observed dependency path | Decision |
 | --- | --- | --- |
 | RUSTSEC-2024-0436 | `paste` 1.0.15 via `boa_string` and `metal` | Unmaintained build-time proc macro. Temporarily accept; recheck on Boa or metal upgrades. Build-time execution is not risk-free. |
 | RUSTSEC-2026-0192 | `ttf-parser` 0.25.1 via `fontdue` and `ab_glyph` | Unmaintained font parser. No removal in this change; recheck on `fontdue`, `ab_glyph`, or `egui` upgrades. |
 | RUSTSEC-2023-0089 and RUSTSEC-2026-0574 through RUSTSEC-2026-0582 | `atomic-polyfill` 1.0.3 and `heapless` 0.7.17 via postcard's default features | Removed the dependency path by disabling postcard's default features while retaining `use-std` (also dropped `byteorder`, `critical-section`, `hash32`, `spin`). The postcard encoding is unchanged. |
+| RUSTSEC-2026-0724 | `zbus` 4.4.0 via `secret-service` (keyring weak feature dep, #147) | Lockfile-only; async stack not selected/compiled/linked (locked-graph check proves no async zbus). Temporarily accept with expiry 2027-02-12; recheck on keyring upgrades. |
 | Yanked crate (no RustSec ID) | `owned_ttf_parser` 0.25.1 via `ab_glyph` | Updated to 0.25.3 with ab_glyph 0.2.32→0.2.33 (0.2.32 does not compile against 0.25.3) in the same lockfile change; `yanked = "deny"` keeps this class failing. |
 
 License note: `epaint_default_fonts` is `(MIT OR Apache-2.0) AND OFL-1.1
