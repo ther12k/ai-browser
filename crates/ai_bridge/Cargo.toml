@@ -22,6 +22,11 @@ async-trait.workspace = true
 reqwest.workspace = true
 url.workspace = true
 rand.workspace = true
+# Session-restore envelope (ADR-0125 slice 2). ai_bridge is
+# shell-only in production (tab_renderer links it dev-only),
+# so custody keys never reach the renderer.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+zeroize = "1"
 tracing.workspace = true
 png.workspace = true
 # Visual-diff hook only: no wgpu in the bridge.

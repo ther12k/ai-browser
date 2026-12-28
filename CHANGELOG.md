@@ -7,6 +7,15 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Session-restore encrypted envelope (ADR-0125 slice 2 core):
+  snapshots seal into an XChaCha20-Poly1305 envelope under a
+  shell/owner custody key, bound to an opaque partition
+  lookup handle as associated data; opening authenticates
+  first, then rebinds identity by shell lookup (never
+  deserialized IDs), with tamper/truncation/wrong-key/
+  rebind-miss failing closed. No file storage, respawn, or
+  startup navigation yet.
+
 - Visual benchmark page + harness (`benchmarks/`): auto-run
   fixture rendering BENCH p50/p95 lines for JS loop/string/
   array-object, DOM mutation 1k/10k, style mutation, and onclick

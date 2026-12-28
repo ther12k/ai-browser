@@ -1,18 +1,20 @@
 //! Session-restore snapshot/plan seam plus in-memory committed
 //! history capture (ADR-0125).
 //!
-//! This module deliberately does not persist, respawn, or
+//! This module deliberately does not write files, respawn, or
 //! navigate anything. It validates metadata supplied by the
-//! trusted shell and produces a plan that a later shell slice
-//! may apply only after fresh tab allocation and the normal
-//! navigation policy gate for every restored entry.
+//! trusted shell, seals/opens the authenticated encrypted
+//! persistence envelope (slice 2), and produces a plan that a
+//! later shell slice may apply only after fresh tab allocation
+//! and the normal navigation policy gate for every restored
+//! entry. File storage and startup wiring remain shell slices.
 //!
 //! Authority is never serialized here: [`AgentId`] and
 //! [`PartitionId`] remain shell-issued opaque values with no
-//! `Deserialize` path. A future persistence slice must store an
-//! authenticated, encrypted envelope in owner custody and ask
-//! the shell registry to rebind it to live identity values;
-//! numeric IDs read from disk must never become authority.
+//! `Deserialize` path. The envelope stores only an opaque
+//! partition lookup handle; opening asks the shell registry to
+//! rebind that handle to live identity values, and numeric IDs
+//! read from disk never become authority.
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
@@ -836,6 +838,382 @@ impl RestorePlan {
     }
 }
 
+/// Maximum bytes in one sealed restore envelope. Sized from
+/// the snapshot bounds (256 KiB aggregate URLs, 32x50 titles
+/// of 512 B, canonical framing) plus header and AEAD tag, so
+/// every valid snapshot seals and anything larger is refused
+/// before decryption is attempted.
+pub const MAX_RESTORE_ENVELOPE_BYTES: usize = 1_120_000;
+
+const ENVELOPE_MAGIC: &[u8; 8] = b"AIBRSR1\0";
+const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_AEAD_XCHACHA20_POLY1305: u8 = 1;
+const ENVELOPE_HEADER_LEN: usize = 68;
+const ENVELOPE_TAG_LEN: usize = 16;
+const ENVELOPE_KEY_LEN: usize = 32;
+const ENVELOPE_NONCE_LEN: usize = 24;
+const ENVELOPE_AAD_DOMAIN: &[u8] = b"ai-browser/session-restore-envelope/v1";
+
+/// Opaque durable-partition lookup handle (ADR-0125 slice 2).
+///
+/// This is a shell-registry lookup key, never authority: the
+/// shell mints/registers the mapping from handle to a live
+/// [`RestoreBinding`] in its own custody (the same durable
+/// partition identity the encrypted jar store uses), stores
+/// the handle bytes in that registry, and presents the
+/// expected handle when opening an envelope. A handle read
+/// from an envelope header is only compared against the
+/// expected handle and passed to the shell lookup; numeric
+/// `AgentId`/`PartitionId` values are never serialized.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RestorePartitionHandle([u8; 16]);
+
+impl RestorePartitionHandle {
+    /// Wrap handle bytes from the shell registry. The
+    /// all-zero handle is refused so an uninitialized
+    /// registry entry can never alias a real partition.
+    pub fn from_shell_bytes(bytes: [u8; 16]) -> Option<Self> {
+        (bytes != [0u8; 16]).then_some(Self(bytes))
+    }
+
+    /// Handle bytes for shell-registry storage only. These
+    /// bytes grant nothing by themselves; opening still
+    /// requires the custody key, the expected-handle match,
+    /// a successful shell lookup, and the live-registry
+    /// rechecks in [`SessionRestoreSnapshot::plan_restore`].
+    pub fn to_shell_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for RestorePartitionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestorePartitionHandle(..)")
+    }
+}
+
+/// Custody key for restore envelopes, held only by the
+/// shell/owner side. `ai_bridge` is shell-only in production
+/// (`tab_renderer` links it dev-only), so this key type is
+/// unreachable from the renderer. The key is zeroized on
+/// drop, is not `Clone`, and its `Debug` is redacted; there
+/// is deliberately no accessor returning key bytes.
+pub struct RestoreCustodyKey(zeroize::Zeroizing<[u8; ENVELOPE_KEY_LEN]>);
+
+impl RestoreCustodyKey {
+    /// Wrap key bytes loaded from owner custody (for example
+    /// the OS keyring, as with the encrypted jar KEK). Key
+    /// generation and storage stay with that custody layer;
+    /// this type never persists or exports the key.
+    pub fn from_custody_bytes(bytes: [u8; ENVELOPE_KEY_LEN]) -> Self {
+        Self(zeroize::Zeroizing::new(bytes))
+    }
+}
+
+impl std::fmt::Debug for RestoreCustodyKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestoreCustodyKey(..)")
+    }
+}
+
+/// Why sealing or opening a restore envelope failed. Every
+/// variant is fail-closed: no partial snapshot is produced,
+/// and authentication failures do not distinguish wrong key,
+/// tampered header, tampered ciphertext, or a foreign
+/// partition handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreEnvelopeError {
+    /// Unknown magic, envelope version, AEAD id, reserved
+    /// byte, or snapshot schema. No best-effort parse.
+    UnknownFormat,
+    /// Truncated, oversized-framing, or structurally
+    /// malformed envelope/plaintext.
+    Malformed,
+    /// Envelope larger than [`MAX_RESTORE_ENVELOPE_BYTES`];
+    /// refused before decryption.
+    TooLarge,
+    /// AEAD authentication failed, or the envelope belongs
+    /// to a different partition handle than expected.
+    AuthenticationFailed,
+    /// The shell lookup has no live binding for the handle
+    /// (unknown, logged out, or revoked partition). This is
+    /// the revoke/logout path: deleting the registry mapping
+    /// or the custody key makes every envelope unopenable.
+    RebindMiss,
+    /// Decrypted metadata failed snapshot validation; the
+    /// inner error names the violated bound.
+    InvalidSnapshot(RestoreError),
+    /// The OS CSPRNG failed while minting the seal nonce.
+    EntropyFailed,
+}
+
+fn envelope_aad(header: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ENVELOPE_AAD_DOMAIN.len() + header.len());
+    aad.extend_from_slice(ENVELOPE_AAD_DOMAIN);
+    aad.extend_from_slice(header);
+    aad
+}
+
+fn encode_snapshot_plaintext(snapshot: &SessionRestoreSnapshot) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(snapshot.tabs.len() as u16).to_le_bytes());
+    for tab in &snapshot.tabs {
+        out.extend_from_slice(&tab.source_tab.0.to_le_bytes());
+        out.extend_from_slice(&(tab.cursor as u32).to_le_bytes());
+        out.push(u8::from(tab.active));
+        out.extend_from_slice(&(tab.history.len() as u16).to_le_bytes());
+        for entry in &tab.history {
+            out.extend_from_slice(&(entry.url.len() as u32).to_le_bytes());
+            out.extend_from_slice(entry.url.as_bytes());
+            match &entry.title {
+                Some(title) => {
+                    out.push(1);
+                    out.extend_from_slice(&(title.len() as u32).to_le_bytes());
+                    out.extend_from_slice(title.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+    }
+    zeroize::Zeroizing::new(out)
+}
+
+struct PlaintextReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> PlaintextReader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], RestoreEnvelopeError> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or(RestoreEnvelopeError::Malformed)?;
+        let slice = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, RestoreEnvelopeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, RestoreEnvelopeError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, RestoreEnvelopeError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, RestoreEnvelopeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn bounded_text(&mut self, max: usize) -> Result<String, RestoreEnvelopeError> {
+        let len = self.u32()? as usize;
+        if len > max {
+            return Err(RestoreEnvelopeError::Malformed);
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| RestoreEnvelopeError::Malformed)
+    }
+}
+
+fn decode_snapshot_tabs(plaintext: &[u8]) -> Result<Vec<RestoreTabInput>, RestoreEnvelopeError> {
+    let mut reader = PlaintextReader {
+        bytes: plaintext,
+        offset: 0,
+    };
+    let tab_count = reader.u16()? as usize;
+    if tab_count == 0 || tab_count > MAX_RESTORE_TABS {
+        return Err(RestoreEnvelopeError::Malformed);
+    }
+    let mut tabs = Vec::with_capacity(tab_count);
+    for _ in 0..tab_count {
+        let source_tab = TabId(reader.u64()?);
+        let cursor = reader.u32()? as usize;
+        let active = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(RestoreEnvelopeError::Malformed),
+        };
+        let history_count = reader.u16()? as usize;
+        if history_count == 0 || history_count > MAX_RESTORE_HISTORY {
+            return Err(RestoreEnvelopeError::Malformed);
+        }
+        let mut history = Vec::with_capacity(history_count);
+        for _ in 0..history_count {
+            let url = reader.bounded_text(MAX_RESTORE_URL_BYTES)?;
+            let title = match reader.u8()? {
+                0 => None,
+                1 => Some(reader.bounded_text(MAX_RESTORE_TITLE_BYTES)?),
+                _ => return Err(RestoreEnvelopeError::Malformed),
+            };
+            history.push(RestoreHistoryInput { url, title });
+        }
+        tabs.push(RestoreTabInput {
+            source_tab,
+            history,
+            cursor,
+            active,
+        });
+    }
+    if reader.offset != plaintext.len() {
+        return Err(RestoreEnvelopeError::Malformed);
+    }
+    Ok(tabs)
+}
+
+fn seal_envelope_with_nonce(
+    handle: RestorePartitionHandle,
+    revision: NonZeroU64,
+    plaintext: &[u8],
+    key: &RestoreCustodyKey,
+    nonce: &[u8; ENVELOPE_NONCE_LEN],
+) -> Result<Vec<u8>, RestoreEnvelopeError> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+
+    let ciphertext_len = plaintext
+        .len()
+        .checked_add(ENVELOPE_TAG_LEN)
+        .filter(|len| *len <= u32::MAX as usize)
+        .ok_or(RestoreEnvelopeError::TooLarge)?;
+    if ENVELOPE_HEADER_LEN + ciphertext_len > MAX_RESTORE_ENVELOPE_BYTES {
+        return Err(RestoreEnvelopeError::TooLarge);
+    }
+    let mut header = Vec::with_capacity(ENVELOPE_HEADER_LEN);
+    header.extend_from_slice(ENVELOPE_MAGIC);
+    header.push(ENVELOPE_VERSION);
+    header.push(ENVELOPE_AEAD_XCHACHA20_POLY1305);
+    header.extend_from_slice(&[0, 0]); // reserved
+    header.extend_from_slice(&SESSION_RESTORE_SCHEMA.to_le_bytes());
+    header.extend_from_slice(&[0, 0]); // reserved
+    header.extend_from_slice(&handle.0);
+    header.extend_from_slice(&revision.get().to_le_bytes());
+    header.extend_from_slice(nonce);
+    header.extend_from_slice(&(ciphertext_len as u32).to_le_bytes());
+    debug_assert_eq!(header.len(), ENVELOPE_HEADER_LEN);
+
+    let ciphertext = XChaCha20Poly1305::new(Key::from_slice(&*key.0))
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &envelope_aad(&header),
+            },
+        )
+        .map_err(|_| RestoreEnvelopeError::Malformed)?;
+    let mut envelope = header;
+    envelope.extend_from_slice(&ciphertext);
+    Ok(envelope)
+}
+
+impl SessionRestoreSnapshot {
+    /// Seal this snapshot into an authenticated encrypted
+    /// envelope for owner-custody storage (ADR-0125 slice 2).
+    ///
+    /// The header binds the shell partition `handle`, the
+    /// snapshot schema, and the revision as AEAD associated
+    /// data; query strings and titles exist only inside the
+    /// ciphertext. No identity values, cookies, form data,
+    /// or request bodies are serialized. A fresh random
+    /// XChaCha20-Poly1305 nonce is minted per seal. Retention
+    /// is the caller's custody decision: deleting the
+    /// envelope bytes, the registry handle mapping, or the
+    /// custody key each independently make restore
+    /// impossible, which is the delete/logout/revoke path.
+    pub fn seal_envelope(
+        &self,
+        handle: RestorePartitionHandle,
+        key: &RestoreCustodyKey,
+    ) -> Result<Vec<u8>, RestoreEnvelopeError> {
+        use rand::TryRngCore;
+
+        let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| RestoreEnvelopeError::EntropyFailed)?;
+        let plaintext = encode_snapshot_plaintext(self);
+        seal_envelope_with_nonce(handle, self.revision, &plaintext, key, &nonce)
+    }
+
+    /// Open an envelope and rebind it to live identity by
+    /// shell lookup (ADR-0125 slice 2).
+    ///
+    /// The caller presents the `expected_handle` for the
+    /// partition it intends to restore and a `lookup` into
+    /// its own registry. The header handle must equal the
+    /// expected handle, the AEAD must authenticate under the
+    /// custody key, and only then is `lookup` consulted: it
+    /// must return the live [`RestoreBinding`] for that
+    /// handle or opening fails with
+    /// [`RestoreEnvelopeError::RebindMiss`]. Identity is
+    /// therefore never deserialized; the returned snapshot
+    /// still requires [`Self::plan_restore`] rechecks
+    /// (live session, exact partition, exact revision)
+    /// before any navigation is planned.
+    pub fn open_envelope(
+        envelope: &[u8],
+        expected_handle: RestorePartitionHandle,
+        key: &RestoreCustodyKey,
+        lookup: &mut dyn FnMut(&RestorePartitionHandle) -> Option<RestoreBinding>,
+    ) -> Result<Self, RestoreEnvelopeError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+
+        if envelope.len() > MAX_RESTORE_ENVELOPE_BYTES {
+            return Err(RestoreEnvelopeError::TooLarge);
+        }
+        if envelope.len() < ENVELOPE_HEADER_LEN + ENVELOPE_TAG_LEN {
+            return Err(RestoreEnvelopeError::Malformed);
+        }
+        let header = &envelope[..ENVELOPE_HEADER_LEN];
+        if &header[0..8] != ENVELOPE_MAGIC
+            || header[8] != ENVELOPE_VERSION
+            || header[9] != ENVELOPE_AEAD_XCHACHA20_POLY1305
+            || header[10] != 0
+            || header[11] != 0
+            || u16::from_le_bytes(header[12..14].try_into().unwrap()) != SESSION_RESTORE_SCHEMA
+            || header[14] != 0
+            || header[15] != 0
+        {
+            return Err(RestoreEnvelopeError::UnknownFormat);
+        }
+        let handle_bytes: [u8; 16] = header[16..32].try_into().unwrap();
+        if handle_bytes != expected_handle.0 {
+            return Err(RestoreEnvelopeError::AuthenticationFailed);
+        }
+        let revision = NonZeroU64::new(u64::from_le_bytes(header[32..40].try_into().unwrap()))
+            .ok_or(RestoreEnvelopeError::Malformed)?;
+        let ciphertext_len = u32::from_le_bytes(header[64..68].try_into().unwrap()) as usize;
+        if ciphertext_len < ENVELOPE_TAG_LEN
+            || ciphertext_len != envelope.len() - ENVELOPE_HEADER_LEN
+        {
+            return Err(RestoreEnvelopeError::Malformed);
+        }
+        let plaintext = XChaCha20Poly1305::new(Key::from_slice(&*key.0))
+            .decrypt(
+                XNonce::from_slice(&header[40..64]),
+                Payload {
+                    msg: &envelope[ENVELOPE_HEADER_LEN..],
+                    aad: &envelope_aad(header),
+                },
+            )
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| RestoreEnvelopeError::AuthenticationFailed)?;
+        let tabs = decode_snapshot_tabs(&plaintext)?;
+        // Lookup only after authentication, so forged bytes
+        // never reach the shell registry.
+        let binding = lookup(&expected_handle).ok_or(RestoreEnvelopeError::RebindMiss)?;
+        Self::new(binding, revision, tabs).map_err(RestoreEnvelopeError::InvalidSnapshot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1339,5 +1717,253 @@ mod tests {
             Some("https://example.org/y")
         );
         assert_eq!(apply.active_tab().fresh_tab(), TabId(202));
+    }
+    fn envelope_fixture() -> (
+        RestoreBinding,
+        SessionRestoreSnapshot,
+        RestorePartitionHandle,
+    ) {
+        let (_, binding, _) = registry_with_agent();
+        let snapshot = SessionRestoreSnapshot::new(
+            binding,
+            revision(9),
+            vec![
+                RestoreTabInput {
+                    source_tab: TabId(41),
+                    history: vec![
+                        RestoreHistoryInput::new("https://example.com/a?token=synthetic")
+                            .with_title("A title"),
+                        RestoreHistoryInput::new("https://example.com/b"),
+                    ],
+                    cursor: 1,
+                    active: true,
+                },
+                tab(42, &["about:blank"], 0, false),
+            ],
+        )
+        .expect("snapshot");
+        let handle = RestorePartitionHandle::from_shell_bytes([7u8; 16]).expect("nonzero handle");
+        (binding, snapshot, handle)
+    }
+
+    fn custody_key(byte: u8) -> RestoreCustodyKey {
+        RestoreCustodyKey::from_custody_bytes([byte; 32])
+    }
+
+    #[test]
+    fn envelope_roundtrip_rebinds_by_shell_lookup_only() {
+        let (binding, snapshot, handle) = envelope_fixture();
+        let key = custody_key(3);
+        let envelope = snapshot.seal_envelope(handle, &key).expect("seal");
+        // Query strings/titles live only in ciphertext.
+        assert!(!envelope
+            .windows(b"token=synthetic".len())
+            .any(|w| w == b"token=synthetic"));
+        assert!(!envelope.windows(7).any(|w| w == b"A title"));
+        // Fresh nonce per seal.
+        let second = snapshot.seal_envelope(handle, &key).expect("seal again");
+        assert_ne!(envelope, second);
+
+        // Rebind to a *different* live registry/agent: identity
+        // comes from the lookup, never from the envelope bytes.
+        let (registry, live_binding, session) = registry_with_agent();
+        assert_ne!(live_binding, binding);
+        let mut lookup_calls = 0;
+        let opened =
+            SessionRestoreSnapshot::open_envelope(&envelope, handle, &key, &mut |presented| {
+                lookup_calls += 1;
+                assert_eq!(*presented, handle);
+                Some(live_binding)
+            })
+            .expect("open");
+        assert_eq!(lookup_calls, 1);
+        assert_eq!(opened.binding(), live_binding);
+        assert_eq!(opened.revision(), revision(9));
+        let plan = opened
+            .plan_restore(&registry, session, revision(9))
+            .expect("plan after rebind");
+        assert_eq!(plan.tabs().len(), 2);
+        assert_eq!(
+            plan.tabs()[0].history()[0].url(),
+            "https://example.com/a?token=synthetic"
+        );
+        assert_eq!(plan.tabs()[0].history()[0].title(), Some("A title"));
+        assert_eq!(plan.tabs()[0].current().url(), "https://example.com/b");
+        assert!(plan.tabs()[0].active());
+        assert_eq!(plan.tabs()[1].current().url(), "about:blank");
+    }
+
+    #[test]
+    fn envelope_tamper_truncation_wrong_key_fail_closed() {
+        let (binding, snapshot, handle) = envelope_fixture();
+        let key = custody_key(3);
+        let envelope = snapshot.seal_envelope(handle, &key).expect("seal");
+        let mut lookup = |_: &RestorePartitionHandle| Some(binding);
+
+        // Wrong custody key.
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&envelope, handle, &custody_key(4), &mut lookup),
+            Err(RestoreEnvelopeError::AuthenticationFailed)
+        );
+        // Tampered ciphertext, nonce, revision, and handle
+        // header bytes all fail authentication (handle byte
+        // also mismatches the expected handle).
+        for offset in [envelope.len() - 1, 40, 32, 16] {
+            let mut tampered = envelope.clone();
+            tampered[offset] ^= 1;
+            assert_eq!(
+                SessionRestoreSnapshot::open_envelope(&tampered, handle, &key, &mut lookup),
+                Err(RestoreEnvelopeError::AuthenticationFailed),
+                "offset {offset}"
+            );
+        }
+        // Truncation and trailing garbage are malformed.
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(
+                &envelope[..envelope.len() - 1],
+                handle,
+                &key,
+                &mut lookup
+            ),
+            Err(RestoreEnvelopeError::Malformed)
+        );
+        let mut trailing = envelope.clone();
+        trailing.push(0);
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&trailing, handle, &key, &mut lookup),
+            Err(RestoreEnvelopeError::Malformed)
+        );
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&envelope[..10], handle, &key, &mut lookup),
+            Err(RestoreEnvelopeError::Malformed)
+        );
+        // Unknown version / schema: no best-effort parse.
+        for offset in [8usize, 12] {
+            let mut unknown = envelope.clone();
+            unknown[offset] = 99;
+            assert_eq!(
+                SessionRestoreSnapshot::open_envelope(&unknown, handle, &key, &mut lookup),
+                Err(RestoreEnvelopeError::UnknownFormat),
+                "offset {offset}"
+            );
+        }
+        // Oversized input refused before decryption.
+        let oversized = vec![0u8; MAX_RESTORE_ENVELOPE_BYTES + 1];
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&oversized, handle, &key, &mut lookup),
+            Err(RestoreEnvelopeError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn envelope_rebind_miss_and_foreign_handle_fail_closed() {
+        let (binding, snapshot, handle) = envelope_fixture();
+        let key = custody_key(3);
+        let envelope = snapshot.seal_envelope(handle, &key).expect("seal");
+
+        // Revoked/logged-out partition: lookup miss after
+        // successful authentication.
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&envelope, handle, &key, &mut |_| None),
+            Err(RestoreEnvelopeError::RebindMiss)
+        );
+        // Envelope presented for a different partition than it
+        // was sealed for: authentication failure, and the
+        // registry lookup is never consulted for foreign bytes.
+        let foreign = RestorePartitionHandle::from_shell_bytes([8u8; 16]).expect("handle");
+        let mut lookup_calls = 0;
+        assert_eq!(
+            SessionRestoreSnapshot::open_envelope(&envelope, foreign, &key, &mut |_| {
+                lookup_calls += 1;
+                Some(binding)
+            }),
+            Err(RestoreEnvelopeError::AuthenticationFailed)
+        );
+        assert_eq!(lookup_calls, 0);
+        // Lookup returning a binding whose partition is not the
+        // agent's partition still fails at plan time.
+        let (mut registry, live_binding, session) = registry_with_agent();
+        let (_, other_partition) = registry.register_agent().expect("other agent");
+        let wrong = RestoreBinding::new(live_binding.agent(), other_partition);
+        let opened =
+            SessionRestoreSnapshot::open_envelope(&envelope, handle, &key, &mut |_| Some(wrong))
+                .expect("open");
+        assert_eq!(
+            opened.plan_restore(&registry, session, revision(9)),
+            Err(RestoreError::PartitionMismatch)
+        );
+        // All-zero handle is never a valid registry entry.
+        assert_eq!(RestorePartitionHandle::from_shell_bytes([0u8; 16]), None);
+    }
+
+    #[test]
+    fn envelope_authenticated_malformed_plaintext_fails_closed() {
+        // Craft envelopes with the real key but broken
+        // plaintext (buggy/compromised sealer): structural
+        // checks and full snapshot revalidation must refuse.
+        let (binding, _, handle) = envelope_fixture();
+        let key = custody_key(3);
+        let nonce = [5u8; ENVELOPE_NONCE_LEN];
+        let mut lookup = |_: &RestorePartitionHandle| Some(binding);
+        for plaintext in [
+            vec![],
+            vec![0, 0],          // zero tabs
+            vec![33, 0],         // too many tabs
+            vec![1, 0, 1, 0, 0], // truncated tab
+            {
+                // One tab, active flag 2 (not 0/1).
+                let mut p = vec![1, 0];
+                p.extend_from_slice(&1u64.to_le_bytes());
+                p.extend_from_slice(&0u32.to_le_bytes());
+                p.push(2);
+                p.extend_from_slice(&1u16.to_le_bytes());
+                p
+            },
+            {
+                // URL length beyond the per-URL bound.
+                let mut p = vec![1, 0];
+                p.extend_from_slice(&1u64.to_le_bytes());
+                p.extend_from_slice(&0u32.to_le_bytes());
+                p.push(1);
+                p.extend_from_slice(&1u16.to_le_bytes());
+                p.extend_from_slice(&((MAX_RESTORE_URL_BYTES + 1) as u32).to_le_bytes());
+                p
+            },
+        ] {
+            let envelope = seal_envelope_with_nonce(handle, revision(9), &plaintext, &key, &nonce)
+                .expect("craft");
+            assert_eq!(
+                SessionRestoreSnapshot::open_envelope(&envelope, handle, &key, &mut lookup),
+                Err(RestoreEnvelopeError::Malformed),
+                "plaintext {plaintext:?}"
+            );
+        }
+        // Structurally valid framing, semantically invalid
+        // snapshot (cursor out of bounds, unsafe scheme):
+        // revalidation refuses with the snapshot error.
+        for (url, cursor, error) in [
+            (
+                "https://example.com/",
+                5u32,
+                RestoreError::CursorOutOfBounds,
+            ),
+            ("file:///etc/passwd", 0, RestoreError::UnsupportedScheme),
+        ] {
+            let mut p = vec![1, 0];
+            p.extend_from_slice(&1u64.to_le_bytes());
+            p.extend_from_slice(&cursor.to_le_bytes());
+            p.push(1);
+            p.extend_from_slice(&1u16.to_le_bytes());
+            p.extend_from_slice(&(url.len() as u32).to_le_bytes());
+            p.extend_from_slice(url.as_bytes());
+            p.push(0);
+            let envelope =
+                seal_envelope_with_nonce(handle, revision(9), &p, &key, &nonce).expect("craft");
+            assert_eq!(
+                SessionRestoreSnapshot::open_envelope(&envelope, handle, &key, &mut lookup),
+                Err(RestoreEnvelopeError::InvalidSnapshot(error)),
+                "{url}"
+            );
+        }
     }
 }
