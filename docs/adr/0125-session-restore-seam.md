@@ -69,7 +69,18 @@ claim crash/restart recovery.
 2. Authenticated encrypted envelope in owner custody, bound
    to the persistent partition by shell lookup rather than
    deserialized identity values; retention, delete, logout,
-   and revoke semantics plus tamper tests.
+   and revoke semantics plus tamper tests. **Envelope core
+   done:** `seal_envelope`/`open_envelope` use
+   XChaCha20-Poly1305 under a shell/owner custody key
+   (zeroized, redacted, unreachable from the renderer), the
+   header binds an opaque partition lookup handle, schema,
+   and revision as associated data, and opening rebinds by
+   shell lookup to a live binding only after authentication
+   (lookup miss = revoked/logged out; deleting envelope,
+   handle mapping, or key each independently prevents
+   restore). Decrypted metadata is revalidated as a full
+   snapshot. File storage/startup wiring still waits on the
+   shell slice; nothing here writes files or navigates.
 3. Respawn with a fresh `TabId`/renderer, restore the current
    entry through the normal destination gate, and lazily gate
    back/forward traversal. A denied or failed entry must not

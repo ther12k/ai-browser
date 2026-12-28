@@ -7,6 +7,15 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Session-restore encrypted envelope (ADR-0125 slice 2 core):
+  snapshots seal into an XChaCha20-Poly1305 envelope under a
+  shell/owner custody key, bound to an opaque partition
+  lookup handle as associated data; opening authenticates
+  first, then rebinds identity by shell lookup (never
+  deserialized IDs), with tamper/truncation/wrong-key/
+  rebind-miss failing closed. No file storage, respawn, or
+  startup navigation yet.
+
 - Session-restore apply core (ADR-0125 slice 3 core):
   `RestorePlan::prepare_apply` binds fresh nonzero tab IDs
   fail-closed (no source-ID resurrection, duplicates, or
