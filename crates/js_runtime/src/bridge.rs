@@ -24,6 +24,35 @@ use dom_css::{Document, DomNodeId};
 /// (node, event type) -> [(registration id, callback)]
 pub(crate) type ListenerRegistry = HashMap<(DomNodeId, String), Vec<(u64, JsObject)>>;
 
+/// The one event-handler slot for a (node, event type): the
+/// inline content attribute (`onclick="…"`) and the IDL
+/// property (`element.onclick = fn`) are the SAME handler
+/// in DOM terms, so both write through this record.
+/// `registration_id` is the slot's entry inside
+/// `listeners` (`None` = handler currently null, e.g.
+/// after `element.onclick = null`); `attr_snapshot` is the
+/// content-attribute value last reconciled into the slot,
+/// so an unchanged attribute never resurrects over an IDL
+/// assignment/clear, while a changed attribute (via
+/// `setAttribute` or a re-parse) replaces the handler.
+#[derive(Clone, Copy)]
+pub(crate) struct HandlerSlot {
+    pub(crate) registration_id: Option<u64>,
+    pub(crate) attr_snapshot: Option<u64>,
+}
+
+/// FNV-1a hash of a content-attribute value, stored in
+/// [`HandlerSlot::attr_snapshot`] instead of the string so
+/// the slot record stays `Copy` and bounded.
+pub(crate) fn attr_hash(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub(crate) struct HostBridge {
     pub(crate) doc: Cell<*mut Document>,
     pub(crate) mutated: Cell<bool>,
@@ -46,17 +75,18 @@ pub(crate) struct HostBridge {
     /// accumulate for the current document until
     /// `reset_for_navigation` clears them.
     pub(crate) listeners: RefCell<ListenerRegistry>,
-    /// Event-handler IDL property registrations
-    /// (`element.onclick = fn`): (node, event type) -> the
-    /// registration ID of the current property handler inside
-    /// `listeners`. Setting the property replaces that one
-    /// registration (position moves to the new assignment,
-    /// per DOM event-handler processing); setting `null` or a
-    /// non-callable removes it. `addEventListener` listeners
-    /// are untouched. Counted in `listener_count` like any
-    /// other registration and cleared with the registry in
+    /// Event-handler slots (`element.onclick = fn` and the
+    /// inline `onclick` content attribute — one slot, see
+    /// [`HandlerSlot`]): (node, event type) -> slot record.
+    /// Reassigning a non-null handler replaces its callback
+    /// IN PLACE, preserving its position among
+    /// `addEventListener` listeners (DOM event-handler
+    /// processing); setting `null` or a non-callable clears
+    /// it, and a later assignment appends. Counted in
+    /// `listener_count` like any other registration and
+    /// cleared with the registry in
     /// `reset_for_navigation`.
-    pub(crate) property_handlers: RefCell<HashMap<(DomNodeId, String), u64>>,
+    pub(crate) property_handlers: RefCell<HashMap<(DomNodeId, String), HandlerSlot>>,
     /// Monotonically increasing ID handed out to each
     /// `addEventListener` registration (Review 2/3 P2, PR #6).
     /// Never reset: IDs stay unique for the bridge's lifetime, so

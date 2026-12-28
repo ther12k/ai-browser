@@ -279,6 +279,125 @@ fn style_background_shorthand_canonicalizes_both_aliases() {
     );
 }
 
+/// Neon #242 P2-1/2/3: inline attribute and IDL property
+/// are ONE handler slot — last write wins, reassignment
+/// preserves position among addEventListener listeners,
+/// clearing does not resurrect the attribute, and
+/// returning false cancels the default action.
+#[test]
+fn onclick_inline_and_idl_share_one_slot_with_order_and_return_false() {
+    let mut doc = doc_with(
+        "<html><body><p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"log('inline'); return false;\">go</a>\
+         </body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x); \
+           document.getElementById('out').setText(order.join(',')); } \
+         const a = document.getElementById('lnk'); \
+         if (typeof a.onclick !== 'function') { throw new Error('inline must read as function'); } \
+         a.addEventListener('click', function () { log('listener'); });",
+    )
+    .expect("setup script must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link has an agent id");
+    // Inline slot predates the listener: inline first, and
+    // its `return false` cancels navigation.
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(
+        report.requested_navigation, None,
+        "return false must cancel"
+    );
+    let out = doc.get_element_by_id("out").expect("out exists");
+    assert_eq!(doc.inner_text(out), "inline,listener");
+    // IDL assignment replaces the SAME slot in place (still
+    // before the listener), inline no longer runs.
+    js.eval_script(
+        &mut doc,
+        "order = []; document.getElementById('lnk').onclick = \
+           function () { log('idl'); return false; };",
+    )
+    .expect("idl assign must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(report.requested_navigation, None);
+    assert_eq!(doc.inner_text(out), "idl,listener");
+    // Reassignment preserves position; a listener added
+    // after the slot stays after the new handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk'); \
+         a2.addEventListener('click', function () { log('late'); }); \
+         a2.onclick = function () { log('idl2'); };",
+    )
+    .expect("reassign must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(
+        report.requested_navigation.as_deref(),
+        Some("/next"),
+        "no return false: default navigation proceeds"
+    );
+    assert_eq!(doc.inner_text(out), "idl2,listener,late");
+    // setAttribute replaces the slot again; onclick = null
+    // clears it and the unchanged attribute must not
+    // resurrect a handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a3 = document.getElementById('lnk'); \
+         a3.setAttribute('onclick', \"log('attr2')\");",
+    )
+    .expect("setAttribute must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(doc.inner_text(out), "attr2,listener,late");
+    js.eval_script(
+        &mut doc,
+        "order = []; const a4 = document.getElementById('lnk'); \
+         a4.onclick = null; \
+         if (a4.onclick !== null) { throw new Error('cleared slot must read null'); }",
+    )
+    .expect("clear must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(doc.inner_text(out), "listener,late");
+}
+
+/// Neon #242 P2-4/5: `background: <colour> !important`
+/// canonicalizes with priority preserved, and a data-URI
+/// declaration does not corrupt its neighbours.
+#[test]
+fn style_background_important_and_data_uri_declarations_survive() {
+    let mut doc = doc_with(
+        "<html><body style=\"background:#123456 !important;\
+         background-image:url(data:image/png;base64,iVBORw0KGgo=);color:#ffffff\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; \
+         if (s.background !== '#123456 !important') \
+           { throw new Error('important shorthand read: ' + s.cssText); } \
+         if (!s.cssText.includes('data:image/png;base64,iVBORw0KGgo=')) \
+           { throw new Error('data URI corrupted: ' + s.cssText); } \
+         if (s.color !== '#ffffff') { throw new Error('decl after data URI: ' + s.cssText); } \
+         s.background = ''; \
+         if (s.background !== '' || s.cssText.includes('#123456')) \
+           { throw new Error('important shorthand must clear: ' + s.cssText); } \
+         if (!s.cssText.includes('data:image/png;base64,iVBORw0KGgo=')) \
+           { throw new Error('data URI lost on clear: ' + s.cssText); }",
+    )
+    .expect("important/data-uri script must execute");
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(

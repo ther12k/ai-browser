@@ -11,7 +11,10 @@ use boa_engine::{
 };
 use dom_css::DomNodeId;
 
-use crate::bridge::HostBridge;
+use boa_engine::Source;
+
+use crate::backend::check_script_size;
+use crate::bridge::{attr_hash, HandlerSlot, HostBridge};
 use crate::dataset::build_dataset_getter;
 use crate::MAX_LISTENERS;
 
@@ -85,17 +88,113 @@ pub(crate) fn child_node_id(value: &JsValue, context: &mut Context) -> Option<Do
 /// `backgroundColor` set/clear cycle (Dot #240 R1 P2).
 /// Non-colour `background` values (images, positions —
 /// unpainted here) keep their authored name and position.
+/// Split a declaration block on top-level `;` only:
+/// semicolons inside parentheses (`url(data:image/png;base64,…)`
+/// — the data-URI case Neon #242 flagged), quoted strings,
+/// and comments do not separate declarations. A naive
+/// `split(';')` corrupted every declaration after a data
+/// URI and reserialized the fragments as garbage.
+fn split_declarations(attr: &str) -> Vec<&str> {
+    let bytes = attr.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None => match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => {
+                    parts.push(&attr[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    parts.push(&attr[start..]);
+    parts
+}
+
+/// Strip a trailing `!important` (CSS allows whitespace
+/// between `!` and `important`, case-insensitive),
+/// returning `(value, was_important)`.
+fn strip_important(value: &str) -> (&str, bool) {
+    let trimmed = value.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(head) = lower.strip_suffix("important") {
+        let head = head.trim_end();
+        if let Some(head) = head.strip_suffix('!') {
+            return (trimmed[..head.len()].trim_end(), true);
+        }
+    }
+    (trimmed, false)
+}
+
 fn style_declarations(attr: &str) -> Vec<(String, String)> {
-    attr.split(';')
+    split_declarations(attr)
+        .into_iter()
         .filter_map(|chunk| {
-            let (prop, value) = chunk.split_once(':')?;
-            let mut prop = prop.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
+            // First top-level ':' separates property from
+            // value; colons inside url(...)/quotes belong
+            // to the value (data URIs carry `data:`).
+            let bytes = chunk.as_bytes();
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut colon = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                match quote {
+                    Some(q) => {
+                        if b == q {
+                            quote = None;
+                        }
+                    }
+                    None => match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'(' => depth += 1,
+                        b')' => depth = depth.saturating_sub(1),
+                        b':' if depth == 0 => {
+                            colon = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            let colon = colon?;
+            let mut prop = chunk[..colon].trim().to_ascii_lowercase();
+            let value = chunk[colon + 1..].trim().to_string();
             if prop.is_empty() || value.is_empty() {
                 return None;
             }
-            if prop == "background" && dom_css::style_parser::parse_color(&value).is_some() {
-                prop = "background-color".to_string();
+            if prop == "background" {
+                // `background: red !important` canonicalizes
+                // too (Neon #242): the priority suffix is
+                // preserved on the canonical declaration so
+                // the cascade tier is unchanged, instead of
+                // the shorthand hiding from style.background
+                // reads/clears and resurfacing later.
+                let (colour, important) = strip_important(&value);
+                if dom_css::style_parser::parse_color(colour).is_some() {
+                    prop = "background-color".to_string();
+                    let value = if important {
+                        format!("{colour} !important")
+                    } else {
+                        colour.to_string()
+                    };
+                    return Some((prop, value));
+                }
             }
             Some((prop, value))
         })
@@ -161,6 +260,169 @@ fn write_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str, value
     }
     if connected {
         bridge.mutated.set(true);
+    }
+}
+
+/// Compile an inline handler body (`onclick="…"`) into a
+/// callable `(function (event) { … })`, or `None` when it
+/// exceeds the script-size cap or does not parse (a broken
+/// inline handler is a null handler, never a crash).
+pub(crate) fn compile_inline_handler(context: &mut Context, code: &str) -> Option<JsObject> {
+    check_script_size(code).ok()?;
+    let wrapped = format!("(function (event) {{ {code} }})");
+    let value = context.eval(Source::from_bytes(wrapped.as_bytes())).ok()?;
+    value.as_callable().cloned()
+}
+
+/// Current `onclick` content attribute for `id`, if a
+/// document is active.
+fn onclick_attr(bridge: &HostBridge, id: DomNodeId) -> Option<String> {
+    let doc = bridge.active_doc()?;
+    let doc = unsafe { &*doc };
+    if id.0 >= doc.nodes.len() {
+        return None;
+    }
+    doc.get_attribute(id, "onclick")
+}
+
+/// Write the handler slot for (id, "click"): `callback`
+/// replaces the slot's registration IN PLACE when one
+/// exists (position among `addEventListener` listeners is
+/// preserved, Neon #242), appends when the slot was null,
+/// and `None` clears it. `attr_snapshot` records the
+/// content attribute reconciled by this write. Returns
+/// false only when a fresh append would exceed
+/// `MAX_LISTENERS`.
+fn write_handler_slot(
+    bridge: &HostBridge,
+    id: DomNodeId,
+    callback: Option<JsObject>,
+    attr_snapshot: Option<u64>,
+) -> bool {
+    let key = (id, "click".to_string());
+    let existing = bridge
+        .property_handlers
+        .borrow()
+        .get(&key)
+        .and_then(|slot| slot.registration_id);
+    match callback {
+        Some(callback) => {
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            let mut listeners = bridge.listeners.borrow_mut();
+            let list = listeners.entry(key.clone()).or_default();
+            if let Some(old) = existing {
+                if let Some(entry) = list.iter_mut().find(|(rid, _)| *rid == old) {
+                    *entry = (registration_id, callback);
+                    drop(listeners);
+                    bridge.property_handlers.borrow_mut().insert(
+                        key,
+                        HandlerSlot {
+                            registration_id: Some(registration_id),
+                            attr_snapshot,
+                        },
+                    );
+                    return true;
+                }
+            }
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return false;
+            }
+            list.push((registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
+            drop(listeners);
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: Some(registration_id),
+                    attr_snapshot,
+                },
+            );
+            true
+        }
+        None => {
+            if let Some(old) = existing {
+                let mut listeners = bridge.listeners.borrow_mut();
+                if let Some(list) = listeners.get_mut(&key) {
+                    let before = list.len();
+                    list.retain(|(rid, _)| *rid != old);
+                    let removed = before - list.len();
+                    bridge
+                        .listener_count
+                        .set(bridge.listener_count.get().saturating_sub(removed));
+                }
+            }
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: None,
+                    attr_snapshot,
+                },
+            );
+            true
+        }
+    }
+}
+
+/// Reconcile the slot with the current `onclick` content
+/// attribute: if the attribute changed since the slot last
+/// saw it, the attribute wins (compile + replace in
+/// place, or clear when removed) — the inline attribute
+/// and the IDL property are one handler (Neon #242). An
+/// unchanged attribute leaves an IDL assignment/clear
+/// untouched. First materialization of a parse-time
+/// attribute inserts at the FRONT of the listener list:
+/// the attribute predates every script-registered
+/// listener, matching the old inline-first dispatch.
+pub(crate) fn reconcile_onclick_slot(bridge: &HostBridge, context: &mut Context, id: DomNodeId) {
+    let attr = onclick_attr(bridge, id);
+    let attr_hash_now = attr.as_deref().map(attr_hash);
+    let key = (id, "click".to_string());
+    let slot = bridge.property_handlers.borrow().get(&key).copied();
+    match slot {
+        Some(slot) if slot.attr_snapshot == attr_hash_now => {}
+        Some(_) => {
+            let callback = attr
+                .as_deref()
+                .and_then(|code| compile_inline_handler(context, code));
+            write_handler_slot(bridge, id, callback, attr_hash_now);
+        }
+        None => {
+            let Some(code) = attr.as_deref() else {
+                return;
+            };
+            let Some(callback) = compile_inline_handler(context, code) else {
+                // Broken inline handler: record the snapshot
+                // so dispatch does not recompile every click.
+                bridge.property_handlers.borrow_mut().insert(
+                    key,
+                    HandlerSlot {
+                        registration_id: None,
+                        attr_snapshot: attr_hash_now,
+                    },
+                );
+                return;
+            };
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return;
+            }
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            bridge
+                .listeners
+                .borrow_mut()
+                .entry(key.clone())
+                .or_default()
+                .insert(0, (registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: Some(registration_id),
+                    attr_snapshot: attr_hash_now,
+                },
+            );
+        }
     }
 }
 
@@ -587,22 +849,28 @@ pub(crate) fn build_element_object(
     // Neither existed, so the assignment landed as a plain
     // JS property dispatch never invoked and the click
     // silently did nothing. `onclick` registers into the
-    // same listener registry as `addEventListener`
-    // (bridge `property_handlers` tracks the one
-    // registration it owns; reassigning replaces it,
-    // `null`/non-callable clears it). The inline `onclick`
-    // content attribute keeps its existing target-only
-    // dispatch and runs before registered listeners.
+    // same listener registry as `addEventListener`, in
+    // the ONE handler slot it shares with the inline
+    // `onclick` content attribute (bridge
+    // `property_handlers`; Neon #242): whichever was set
+    // last is the handler, reassignment preserves the
+    // slot's position, `null`/non-callable clears it,
+    // and returning `false` cancels the default action.
     let get_onclick = FunctionObjectBuilder::new(
         context.realm(),
-        NativeFunction::from_copy_closure(move |_, _, _| {
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
+            // The getter reads the one handler slot: an
+            // inline-only handler materializes and reads
+            // back as a function, an IDL assignment reads
+            // back as itself, a cleared slot reads null.
+            reconcile_onclick_slot(bridge, ctx, id);
             let handler = bridge
                 .property_handlers
                 .borrow()
                 .get(&(id, "click".to_string()))
-                .copied()
+                .and_then(|slot| slot.registration_id)
                 .and_then(|registration_id| {
                     bridge
                         .listeners
@@ -626,50 +894,20 @@ pub(crate) fn build_element_object(
     .build();
     let set_onclick = FunctionObjectBuilder::new(
         context.realm(),
-        NativeFunction::from_copy_closure(move |_, args, _| {
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
-            // Replace the previous property handler first:
-            // removal is by registration ID, so an identical
-            // callback also registered via addEventListener
-            // keeps that separate registration.
-            if let Some(old_id) = bridge
-                .property_handlers
-                .borrow_mut()
-                .remove(&(id, "click".to_string()))
-            {
-                let mut listeners = bridge.listeners.borrow_mut();
-                if let Some(list) = listeners.get_mut(&(id, "click".to_string())) {
-                    let before = list.len();
-                    list.retain(|(rid, _)| *rid != old_id);
-                    let removed = before - list.len();
-                    bridge
-                        .listener_count
-                        .set(bridge.listener_count.get().saturating_sub(removed));
-                }
-            }
-            // `null` / non-callable clears the handler (the
-            // DOM event-handler setter converts non-callable
-            // values to null); it never throws.
-            let Some(callback) = args.first().and_then(|value| value.as_callable()).cloned() else {
-                return Ok(JsValue::undefined());
-            };
-            if bridge.listener_count.get() >= MAX_LISTENERS {
-                return Ok(JsValue::undefined());
-            }
-            let registration_id = bridge.next_listener_id.get();
-            bridge.next_listener_id.set(registration_id + 1);
-            bridge
-                .listeners
-                .borrow_mut()
-                .entry((id, "click".to_string()))
-                .or_default()
-                .push((registration_id, callback));
-            bridge.listener_count.set(bridge.listener_count.get() + 1);
-            bridge
-                .property_handlers
-                .borrow_mut()
-                .insert((id, "click".to_string()), registration_id);
+            // Reconcile first so replacing an inline
+            // handler keeps the slot's original position;
+            // then the IDL write wins until the content
+            // attribute itself changes. `null` /
+            // non-callable clears (DOM converts to null);
+            // it never throws, and an unchanged attribute
+            // does not resurrect the handler afterwards.
+            reconcile_onclick_slot(bridge, ctx, id);
+            let attr_snapshot = onclick_attr(bridge, id).as_deref().map(attr_hash);
+            let callback = args.first().and_then(|value| value.as_callable()).cloned();
+            write_handler_slot(bridge, id, callback, attr_snapshot);
             Ok(JsValue::undefined())
         }),
     )
@@ -1388,10 +1626,17 @@ pub(crate) fn build_element_object(
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
+                let is_onclick = name.eq_ignore_ascii_case("onclick");
                 unsafe {
                     (*doc).set_attribute(id, name, value);
                 }
                 bridge.mutated.set(true);
+                if is_onclick {
+                    // Content-attribute write replaces the
+                    // handler slot (position preserved when
+                    // a handler already existed).
+                    reconcile_onclick_slot(bridge, ctx, id);
+                }
             }
             Ok(JsValue::undefined())
         }),
@@ -1441,7 +1686,7 @@ pub(crate) fn build_element_object(
         1,
     );
     init.function(
-        NativeFunction::from_copy_closure(move |_, args, _| {
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             // `element.removeAttribute(name)` (Task 30): removes the
@@ -1464,6 +1709,9 @@ pub(crate) fn build_element_object(
                 let removed = unsafe { (*doc).remove_attribute(id, &name) };
                 if connected && removed {
                     bridge.mutated.set(true);
+                }
+                if removed && name.eq_ignore_ascii_case("onclick") {
+                    reconcile_onclick_slot(bridge, ctx, id);
                 }
             }
             Ok(JsValue::undefined())
@@ -2059,7 +2307,7 @@ pub(crate) fn build_element_object(
                 .property_handlers
                 .borrow()
                 .get(&(id, event_type.clone()))
-                .copied();
+                .and_then(|slot| slot.registration_id);
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
                 let before = list.len();

@@ -5,6 +5,20 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Fixed
+
+- Neon final #242 HOLD 68 fixes: inline `onclick` and
+  the IDL property are now one handler slot (last write
+  wins, reassignment preserves listener position,
+  `return false` cancels the default action);
+  `background: <colour> !important` canonicalizes with
+  priority preserved; style declaration splitting
+  respects parentheses/quotes so data-URI values no
+  longer corrupt neighbouring declarations; readonly
+  field UA seed matches the painted READONLY_FILL for
+  contrast; `parse_color` rejects multibyte hex instead
+  of panicking on a byte slice.
+
 ### Security
 
 - Triaged RUSTSEC-2026-0724 (`zbus` 4.4.0, unknown D-Bus

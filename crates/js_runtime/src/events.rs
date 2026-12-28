@@ -253,15 +253,30 @@ impl JsRuntime {
                 current_target_handle.clone(),
                 key,
             );
-            if callback
-                .call(
-                    &JsValue::from(current_target_handle),
-                    &[JsValue::from(event)],
-                    &mut self.vm.context,
-                )
-                .is_ok()
-            {
+            let result = callback.call(
+                &JsValue::from(current_target_handle),
+                &[JsValue::from(event)],
+                &mut self.vm.context,
+            );
+            if let Ok(value) = &result {
                 mutated_any |= self.bridge.mutated.get();
+                // Event-handler slot semantics (Neon #242):
+                // a handler (inline attribute or IDL
+                // property — one slot) returning `false`
+                // cancels the default action, exactly like
+                // `preventDefault()`. Plain
+                // `addEventListener` callbacks returning
+                // false do not.
+                let is_handler_slot = self
+                    .bridge
+                    .property_handlers
+                    .borrow()
+                    .get(&registry_key)
+                    .and_then(|slot| slot.registration_id)
+                    == Some(*registration_id);
+                if is_handler_slot && value.as_boolean() == Some(false) {
+                    self.bridge.default_prevented.set(true);
+                }
             }
             // `stopImmediatePropagation()` in any callback skips the
             // remaining listeners on this same target (Task 22);

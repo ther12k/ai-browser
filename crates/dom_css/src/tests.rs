@@ -2920,3 +2920,39 @@ fn accessible_names_batch_large_form_matches_single() {
         assert_eq!(batch[id.0], doc.accessible_name(id));
     }
 }
+
+#[test]
+fn ua_readonly_field_seed_matches_readonly_fill_and_parse_color_multibyte() {
+    use crate::style_parser::{cascaded_style, parse_color, Rgba, Stylesheet};
+    use std::collections::HashMap;
+    // Neon #242: readonly fields paint READONLY_FILL
+    // (243,244,246); the UA seed must match so contrast
+    // is not judged against #ffffff.
+    let empty = Stylesheet::parse("");
+    let mut attrs = HashMap::new();
+    attrs.insert("readonly".to_string(), String::new());
+    let input = cascaded_style("input", &attrs, &empty, 1280.0);
+    assert_eq!(
+        input.background_color,
+        Some(Rgba {
+            r: 243,
+            g: 244,
+            b: 246,
+            a: 1.0
+        })
+    );
+    let textarea = cascaded_style("textarea", &attrs, &empty, 1280.0);
+    assert_eq!(
+        textarea.background_color,
+        Some(Rgba {
+            r: 243,
+            g: 244,
+            b: 246,
+            a: 1.0
+        })
+    );
+    // Multibyte hex must be None, never a slicing panic.
+    assert_eq!(parse_color("#a\u{e9}"), None);
+    assert_eq!(parse_color("#\u{e9}\u{e9}\u{e9}"), None);
+    assert!(parse_color("transparent").is_some_and(|c| c.a == 0.0));
+}

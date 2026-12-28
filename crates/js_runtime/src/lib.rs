@@ -661,7 +661,7 @@ impl JsRuntime {
         doc: &mut Document,
         target: DomNodeId,
         code: &str,
-    ) -> Result<bool, JsError> {
+    ) -> Result<(bool, bool), JsError> {
         check_script_size(code)?;
         let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
         self.bridge.mutated.set(false);
@@ -678,9 +678,15 @@ impl JsRuntime {
                 "inline handler did not evaluate to a function".to_string(),
             ));
         };
-        func.call(&JsValue::from(target_handle), &[], &mut self.vm.context)
+        let result = func
+            .call(&JsValue::from(target_handle), &[], &mut self.vm.context)
             .map_err(|err| self.vm.eval_error(err))?;
-        Ok(self.bridge.mutated.get())
+        // Inline handler returning `false` cancels the
+        // default action (Neon #242), like the IDL slot.
+        Ok((
+            self.bridge.mutated.get(),
+            result.as_boolean() == Some(false),
+        ))
     }
 
     /// Dispatches a synthetic DOM event originating from `PerformAction` or human input.
@@ -743,14 +749,21 @@ impl JsRuntime {
                         }
                     }
                 }
-                // Inline onclick handler: run it in the sandboxed engine
-                // with `this` bound to the clicked element's handle, and
-                // fold its mutation result into the report. A broken or
-                // hostile handler must never fail the click dispatch or crash
-                // the renderer, so its error is swallowed here.
-                if let Some(onclick) = doc.get_attribute(dom_id, "onclick") {
-                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &onclick) {
-                        report.dom_mutated = report.dom_mutated || mutated;
+                // Inline `onclick` and the IDL property are
+                // one handler slot in the listener registry
+                // (Neon #242): reconcile each bubble node's
+                // slot with its content attribute before
+                // dispatch, so the handler runs in slot
+                // position, bubbles like a listener, and
+                // returning false cancels the default.
+                {
+                    let _guard = DocBindingGuard::bind(&self.bridge, doc as *mut Document);
+                    for node in &chain {
+                        crate::element::reconcile_onclick_slot(
+                            &self.bridge,
+                            &mut self.vm.context,
+                            *node,
+                        );
                     }
                 }
                 // Registered "click" listeners, target first and
@@ -763,7 +776,6 @@ impl JsRuntime {
                 // inside `invoke_listeners`). `event.target` stays
                 // the original node throughout; `event.currentTarget`
                 // is the node whose listeners are running now.
-                // The inline onclick above stays target-only.
                 for node in chain {
                     if self.invoke_listeners(doc, node, "click", dom_id) {
                         report.dom_mutated = true;
@@ -941,8 +953,13 @@ impl JsRuntime {
                     // fail the submit dispatch, so its error is
                     // swallowed here, just like onclick.
                     if let Some(onsubmit) = doc.get_attribute(form_id, "onsubmit") {
-                        if let Ok(mutated) = self.eval_inline_handler(doc, form_id, &onsubmit) {
+                        if let Ok((mutated, returned_false)) =
+                            self.eval_inline_handler(doc, form_id, &onsubmit)
+                        {
                             report.dom_mutated = report.dom_mutated || mutated;
+                            if returned_false {
+                                self.bridge.default_prevented.set(true);
+                            }
                         }
                     }
                 }
@@ -1071,8 +1088,13 @@ impl JsRuntime {
                     .lookup_agent_node(target)
                     .ok_or(JsError::TargetNotFound(target.0))?;
                 if let Some(handler) = doc.get_attribute(dom_id, "onkeydown") {
-                    if let Ok(mutated) = self.eval_inline_handler(doc, dom_id, &handler) {
+                    if let Ok((mutated, returned_false)) =
+                        self.eval_inline_handler(doc, dom_id, &handler)
+                    {
                         report.dom_mutated = report.dom_mutated || mutated;
+                        if returned_false {
+                            self.bridge.default_prevented.set(true);
+                        }
                     }
                 }
                 // keydown bubbles target -> ancestors, path
@@ -1124,7 +1146,7 @@ impl JsRuntime {
     fn fire_simple_event(&mut self, doc: &mut Document, target: DomNodeId, event: &str) -> bool {
         let mut mutated = false;
         if let Some(handler) = doc.get_attribute(target, &format!("on{event}")) {
-            if let Ok(handler_mutated) = self.eval_inline_handler(doc, target, &handler) {
+            if let Ok((handler_mutated, _)) = self.eval_inline_handler(doc, target, &handler) {
                 mutated = mutated || handler_mutated;
             }
         }

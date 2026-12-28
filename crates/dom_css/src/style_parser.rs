@@ -1797,6 +1797,17 @@ fn apply_ua_form_control_style(
             b: 240,
             a: 1.0,
         }
+    } else if attrs.contains_key("readonly") {
+        // The display list paints readonly text fields
+        // READONLY_FILL (243,244,246), not white: seed the
+        // same colour so contrast is judged against the
+        // painted fill, not #ffffff (Neon #242).
+        Rgba {
+            r: 243,
+            g: 244,
+            b: 246,
+            a: 1.0,
+        }
     } else {
         Rgba {
             r: 255,
@@ -2672,6 +2683,12 @@ pub fn parse_color(value: &str) -> Option<Rgba> {
     let v = value.trim();
     if let Some(hex) = v.strip_prefix('#') {
         let h = hex;
+        // Byte-slicing below assumes ASCII: a multibyte
+        // value like `#aé` (3 bytes) would slice inside a
+        // codepoint and panic (Neon #242 verify item).
+        if !h.is_ascii() {
+            return None;
+        }
         let (r, g, b, a) = match h.len() {
             3 => {
                 let d = |i: usize| u8::from_str_radix(&h[i..i + 1].repeat(2), 16).ok();
