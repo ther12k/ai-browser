@@ -1116,7 +1116,12 @@ mod tests {
             assert!(
                 matches!(
                     outcome,
-                    Ok(Some(_)) | Ok(None) | Err(RestoreStartupError::ConcurrentModification)
+                    Ok(Some(_))
+                        | Ok(None)
+                        | Err(RestoreStartupError::ConcurrentModification)
+                        | Err(RestoreStartupError::Store(
+                            RestoreStoreError::ConcurrentModification
+                        ))
                 ),
                 "unexpected startup outcome: {outcome:?}"
             );
