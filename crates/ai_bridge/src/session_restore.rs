@@ -714,8 +714,14 @@ impl RestoreApplyTab {
         self.discarded_source_tab
     }
 
-    pub fn history(&self) -> &[RestoreNavigation] {
-        &self.history
+    /// Number of lazy history entries. Entries themselves are
+    /// deliberately not exposed ungated: the only ways out are
+    /// [`Self::navigate_now`] (active current, already policy
+    /// checked) and [`Self::gate_traversal`] (policy checked
+    /// at use), so a caller cannot navigate a restored entry
+    /// around destination policy.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
     }
 
     pub fn cursor(&self) -> usize {
@@ -726,7 +732,7 @@ impl RestoreApplyTab {
         self.active
     }
 
-    pub fn current(&self) -> &RestoreNavigation {
+    fn current(&self) -> &RestoreNavigation {
         &self.history[self.cursor]
     }
 
@@ -777,6 +783,22 @@ impl RestorePlan {
         allocate: &mut dyn FnMut() -> Option<TabId>,
         policy: &mut dyn FnMut(&RestoreNavigation) -> bool,
     ) -> Result<RestoreApplyPlan, RestoreApplyError> {
+        // Policy first: a denied navigate-now entry burns no
+        // fresh tab IDs and clones no history.
+        let active = self
+            .tabs
+            .iter()
+            .find(|tab| tab.active)
+            .expect("snapshot validation guarantees exactly one active tab");
+        if !policy(active.current()) {
+            return Err(RestoreApplyError::PolicyDenied);
+        }
+
+        let source_ids: HashSet<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.discarded_source_tab)
+            .collect();
         let mut fresh_ids = Vec::with_capacity(self.tabs.len());
         let mut seen = HashSet::with_capacity(self.tabs.len());
         for _tab in &self.tabs {
@@ -784,11 +806,7 @@ impl RestorePlan {
             if fresh.0 == 0 {
                 return Err(RestoreApplyError::InvalidFreshTab);
             }
-            if self
-                .tabs
-                .iter()
-                .any(|other| other.discarded_source_tab == fresh)
-            {
+            if source_ids.contains(&fresh) {
                 return Err(RestoreApplyError::ReusedSourceTab);
             }
             if !seen.insert(fresh) {
@@ -809,14 +827,6 @@ impl RestorePlan {
                 active: tab.active,
             })
             .collect();
-
-        let active = tabs
-            .iter()
-            .find(|tab| tab.active)
-            .expect("snapshot validation guarantees exactly one active tab");
-        if !policy(active.current()) {
-            return Err(RestoreApplyError::PolicyDenied);
-        }
 
         Ok(RestoreApplyPlan {
             binding: self.binding,
@@ -1159,7 +1169,7 @@ mod tests {
         );
         assert_eq!(apply.tabs()[1].navigate_now(), None);
         // History/cursor preserved for lazy traversal.
-        assert_eq!(apply.tabs()[0].history().len(), 2);
+        assert_eq!(apply.tabs()[0].history_len(), 2);
         assert_eq!(apply.tabs()[0].cursor(), 1);
     }
 
@@ -1238,5 +1248,96 @@ mod tests {
             apply.tabs()[0].gate_traversal(0, &mut |_| false),
             Err(RestoreApplyError::PolicyDenied)
         );
+    }
+
+    #[test]
+    fn prepare_apply_allocator_mid_loop_failure_no_partial() {
+        // First allocation succeeds, second violates: whole
+        // preparation fails, policy already consulted once
+        // (active current) and no plan escapes.
+        for (second, error) in [
+            (None, RestoreApplyError::AllocationFailed),
+            (Some(TabId(0)), RestoreApplyError::InvalidFreshTab),
+            (Some(TabId(42)), RestoreApplyError::ReusedSourceTab),
+            (Some(TabId(101)), RestoreApplyError::DuplicateFreshTab),
+        ] {
+            let plan = two_tab_plan();
+            let mut calls = 0usize;
+            let mut policy_calls = 0usize;
+            let result = plan.prepare_apply(
+                &mut || {
+                    calls += 1;
+                    if calls == 1 {
+                        Some(TabId(101))
+                    } else {
+                        second
+                    }
+                },
+                &mut |_| {
+                    policy_calls += 1;
+                    true
+                },
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(calls, 2);
+            assert_eq!(policy_calls, 1);
+        }
+        // Policy deny burns no allocator calls at all.
+        let plan = two_tab_plan();
+        let mut alloc_calls = 0usize;
+        assert_eq!(
+            plan.prepare_apply(
+                &mut || {
+                    alloc_calls += 1;
+                    Some(TabId(101))
+                },
+                &mut |_| false,
+            ),
+            Err(RestoreApplyError::PolicyDenied)
+        );
+        assert_eq!(alloc_calls, 0);
+    }
+
+    #[test]
+    fn prepare_apply_active_second_tab_policy_once() {
+        let (registry, binding, session) = registry_with_agent();
+        let snapshot = SessionRestoreSnapshot::new(
+            binding,
+            revision(3),
+            vec![
+                tab(41, &["https://example.com/a"], 0, false),
+                tab(
+                    42,
+                    &["https://example.org/x", "https://example.org/y"],
+                    1,
+                    true,
+                ),
+            ],
+        )
+        .expect("snapshot");
+        let plan = snapshot
+            .plan_restore(&registry, session, revision(3))
+            .expect("plan");
+        let mut next = 200u64;
+        let mut policy_calls: Vec<String> = Vec::new();
+        let apply = plan
+            .prepare_apply(
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                &mut |entry| {
+                    policy_calls.push(entry.url().to_owned());
+                    true
+                },
+            )
+            .expect("apply");
+        assert_eq!(policy_calls, vec!["https://example.org/y".to_string()]);
+        assert_eq!(apply.tabs()[0].navigate_now(), None);
+        assert_eq!(
+            apply.tabs()[1].navigate_now().map(|e| e.url()),
+            Some("https://example.org/y")
+        );
+        assert_eq!(apply.active_tab().fresh_tab(), TabId(202));
     }
 }
