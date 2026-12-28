@@ -37,11 +37,18 @@ def percentile(sorted_values, p):
     return sorted_values[idx]
 
 
-EXPECTED_SUITES = {
-    "js-loop-10k", "js-string-1k", "js-array-object-2k",
-    "dom-mutation-1k", "dom-mutation-10k",
-    "style-mutation-200", "event-onclick-1k",
+# Deterministic per-suite contract: exact sample count and
+# checksum the page must produce for its fixed workloads.
+EXPECTED = {
+    "js-loop-10k": {"n": 5, "checksum": 2398020},
+    "js-string-1k": {"n": 5, "checksum": 15000},
+    "js-array-object-2k": {"n": 5, "checksum": 29985000},
+    "dom-mutation-1k": {"n": 3, "checksum": 1498500},
+    "dom-mutation-10k": {"n": 1, "checksum": 49995000},
+    "style-mutation-200": {"n": 5, "checksum": 99500},
+    "event-onclick-1k": {"n": 5, "checksum": 5000},
 }
+EXPECTED_SUITES = set(EXPECTED)
 
 
 def parse_lines(text):
@@ -67,6 +74,15 @@ def parse_lines(text):
         raise ValueError(
             f"suite set mismatch missing={sorted(EXPECTED_SUITES - set(rows))} "
             f"extra={sorted(set(rows) - EXPECTED_SUITES)}")
+    for name, row in rows.items():
+        exp = EXPECTED[name]
+        if row["n"] != exp["n"]:
+            raise ValueError(f"{name}: n={row['n']} expected {exp['n']}")
+        if row["checksum"] != exp["checksum"]:
+            raise ValueError(
+                f"{name}: checksum={row['checksum']} expected {exp['checksum']}")
+        if not (0 <= row["min"] <= row["p50"] <= row["p95"] <= row["max"]):
+            raise ValueError(f"{name}: timing order min<=p50<=p95<=max violated {row}")
     return rows
 
 
@@ -103,17 +119,17 @@ def serve(port):
 
 def self_test():
     lines = [
-        "BENCH js-loop-10k p50=10 p95=14 min=9 max=15 n=5 checksum=42",
-        "BENCH js-string-1k p50=1 p95=2 min=1 max=2 n=5 checksum=1",
-        "BENCH js-array-object-2k p50=11 p95=17 min=10 max=17 n=5 checksum=2",
-        "BENCH dom-mutation-1k p50=30 p95=40 min=28 max=41 n=3 checksum=7",
-        "BENCH dom-mutation-10k p50=300 p95=300 min=300 max=300 n=1 checksum=8",
-        "BENCH style-mutation-200 p50=3 p95=5 min=2 max=5 n=5 checksum=9",
-        "BENCH event-onclick-1k p50=3 p95=7 min=2 max=7 n=5 checksum=10",
+        "BENCH js-loop-10k p50=10 p95=14 min=9 max=15 n=5 checksum=2398020",
+        "BENCH js-string-1k p50=1 p95=2 min=1 max=2 n=5 checksum=15000",
+        "BENCH js-array-object-2k p50=11 p95=17 min=10 max=17 n=5 checksum=29985000",
+        "BENCH dom-mutation-1k p50=30 p95=40 min=28 max=41 n=3 checksum=1498500",
+        "BENCH dom-mutation-10k p50=300 p95=300 min=300 max=300 n=1 checksum=49995000",
+        "BENCH style-mutation-200 p50=3 p95=5 min=2 max=5 n=5 checksum=99500",
+        "BENCH event-onclick-1k p50=3 p95=7 min=2 max=7 n=5 checksum=5000",
         "BENCH DONE suites=7",
     ]
     sample = "\n".join(lines) + "\n"
-    sample2 = sample.replace("p50=10", "p50=12").replace("p50=30", "p50=34")
+    sample2 = sample.replace("p50=10 ", "p50=12 ").replace("p50=30 ", "p50=34 ")
     agg = aggregate([sample, sample2])
     assert agg["js-loop-10k"]["runs"] == 2
     assert agg["js-loop-10k"]["p50_of_p50_ms"] == 10
@@ -127,6 +143,12 @@ def self_test():
         "\n".join(lines[:-2] + lines[-1:]) + "\n",  # missing suite
         sample.replace(lines[0], "BENCH js-loop-10k ERROR boom"),
         sample.replace("BENCH DONE suites=7\n", ""),  # no DONE
+        sample.replace("n=5 checksum=2398020", "n=0 checksum=2398020"),
+        sample.replace("n=3 checksum=1498500", "n=5 checksum=1498500"),
+        sample.replace("checksum=15000", "checksum=999"),
+        sample.replace("p50=10 p95=14 min=9", "p50=10 p95=14 min=11"),
+        sample.replace("p50=10 p95=14", "p50=15 p95=14"),
+        sample.replace("p95=14 min=9 max=15", "p95=14 min=9 max=13"),
     ]
     for bad in bad_captures:
         try:
