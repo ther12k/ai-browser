@@ -31,6 +31,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use ipc_proto::types::TabId;
 
@@ -56,6 +57,10 @@ pub enum RestoreStoreError {
     UnsafePath,
     /// Another process holds the exclusive store lock.
     Locked,
+    /// Platform has no equivalent lock/ownership/durability
+    /// discipline in v1 (non-Unix): opening refuses rather
+    /// than silently weakening custody guarantees.
+    UnsupportedPlatform,
     /// The partition handle has a durable tombstone; load and
     /// save refuse. Revocation is permanent for the handle:
     /// the shell must mint a fresh handle to restore again.
@@ -96,6 +101,12 @@ pub enum RestoreStartupError {
     /// exists. A fresh key is never silently generated over
     /// existing data.
     MissingCustodyKey,
+    /// The envelope vanished between the existence check and
+    /// the load (concurrent delete/revoke in another process
+    /// or lifecycle). Typed fail-closed outcome, never a
+    /// panic and never a silent fresh start over a session
+    /// that existed when startup began.
+    ConcurrentModification,
 }
 
 impl From<RestoreStoreError> for RestoreStartupError {
@@ -426,6 +437,12 @@ pub struct RestoreEnvelopeStore {
     dir: PathBuf,
     // Held for the store lifetime; dropping releases the flock.
     _lock: File,
+    // Serializes &self lifecycle operations within this
+    // process (save/load/delete/revoke/startup), so a
+    // concurrent delete cannot interleave inside a startup
+    // exists->load sequence. Cross-process exclusion is the
+    // flock above.
+    ops: Mutex<()>,
 }
 
 impl std::fmt::Debug for RestoreEnvelopeStore {
@@ -439,10 +456,32 @@ impl RestoreEnvelopeStore {
     /// the exclusive store lock. A foreign, symlinked, or
     /// wrong-mode directory is refused, never repaired.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, RestoreStoreError> {
-        let dir = dir.into();
-        ensure_dir(&dir)?;
-        let lock = acquire_lock(&dir)?;
-        Ok(Self { dir, _lock: lock })
+        // Fail closed where lock/ownership/mode/durability
+        // discipline has no equivalent implementation yet;
+        // never report durable custody on a weaker path.
+        #[cfg(not(unix))]
+        {
+            let _ = dir.into();
+            return Err(RestoreStoreError::UnsupportedPlatform);
+        }
+        #[cfg(unix)]
+        {
+            let dir = dir.into();
+            ensure_dir(&dir)?;
+            let lock = acquire_lock(&dir)?;
+            Ok(Self {
+                dir,
+                _lock: lock,
+                ops: Mutex::new(()),
+            })
+        }
+    }
+
+    fn lock_ops(&self) -> MutexGuard<'_, ()> {
+        // Poisoning only follows a panic while holding the
+        // guard; the on-disk state stays fail-closed either
+        // way, so recover the guard instead of panicking.
+        self.ops.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     fn envelope_path(&self, handle: &RestorePartitionHandle) -> PathBuf {
@@ -459,10 +498,47 @@ impl RestoreEnvelopeStore {
         validate_existing_regular_file(&self.tombstone_path(handle))
     }
 
+    /// Serialize one lifecycle operation against concurrent
+    /// `&self` operations in this process.
+    pub fn save(
+        &self,
+        snapshot: &SessionRestoreSnapshot,
+        handle: RestorePartitionHandle,
+        key: &RestoreCustodyKey,
+    ) -> Result<(), RestoreStoreError> {
+        let _guard = self.lock_ops();
+        self.save_locked(snapshot, handle, key)
+    }
+
+    pub fn exists(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
+        let _guard = self.lock_ops();
+        self.exists_locked(handle)
+    }
+
+    pub fn load(
+        &self,
+        handle: RestorePartitionHandle,
+        key: &RestoreCustodyKey,
+        lookup: &mut dyn FnMut(&RestorePartitionHandle) -> Option<RestoreBinding>,
+    ) -> Result<Option<SessionRestoreSnapshot>, RestoreStoreError> {
+        let _guard = self.lock_ops();
+        self.load_locked(handle, key, lookup)
+    }
+
+    pub fn delete(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
+        let _guard = self.lock_ops();
+        self.delete_locked(handle)
+    }
+
+    pub fn revoke(&self, handle: &RestorePartitionHandle) -> Result<(), RestoreStoreError> {
+        let _guard = self.lock_ops();
+        self.revoke_locked(handle)
+    }
+
     /// Seal `snapshot` under `key` and atomically persist it
     /// for `handle`, replacing any previous envelope. Refuses
     /// over a tombstone: a revoked handle never regains data.
-    pub fn save(
+    fn save_locked(
         &self,
         snapshot: &SessionRestoreSnapshot,
         handle: RestorePartitionHandle,
@@ -477,7 +553,7 @@ impl RestoreEnvelopeStore {
 
     /// Whether an envelope file exists for `handle` (without
     /// opening it). Tombstoned handles report `Revoked`.
-    pub fn exists(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
+    fn exists_locked(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
         if self.is_revoked(handle)? {
             return Err(RestoreStoreError::Revoked);
         }
@@ -488,7 +564,7 @@ impl RestoreEnvelopeStore {
     /// the fresh-start outcome (no envelope stored). Corrupt,
     /// tampered, wrong-key, foreign, or revoked data fails
     /// closed and the file is preserved for inspection.
-    pub fn load(
+    fn load_locked(
         &self,
         handle: RestorePartitionHandle,
         key: &RestoreCustodyKey,
@@ -509,7 +585,7 @@ impl RestoreEnvelopeStore {
     /// history). Idempotent; returns whether a file was
     /// removed. Deleting the envelope, the handle mapping, or
     /// the custody key each independently prevents restore.
-    pub fn delete(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
+    fn delete_locked(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
         remove_and_sync(&self.dir, &self.envelope_path(handle))
     }
 
@@ -517,7 +593,7 @@ impl RestoreEnvelopeStore {
     /// (so a crash mid-revoke still fails closed), then delete
     /// the envelope. Later load/save for this handle refuse;
     /// the shell must mint a fresh handle to restore again.
-    pub fn revoke(&self, handle: &RestorePartitionHandle) -> Result<(), RestoreStoreError> {
+    fn revoke_locked(&self, handle: &RestorePartitionHandle) -> Result<(), RestoreStoreError> {
         if !self.is_revoked(handle)? {
             atomic_write(&self.dir, &self.tombstone_path(handle), TOMBSTONE_BODY)?;
         }
@@ -554,15 +630,21 @@ pub fn startup_restore(
     allocate: &mut dyn FnMut() -> Option<TabId>,
     policy: &mut dyn FnMut(&RestoreNavigation) -> bool,
 ) -> Result<Option<RestoreApplyPlan>, RestoreStartupError> {
-    if !store.exists(&handle)? {
-        return Ok(None);
-    }
-    let key = custody
-        .load_key(&handle)
-        .ok_or(RestoreStartupError::MissingCustodyKey)?;
-    let snapshot = store
-        .load(handle, &key, lookup)?
-        .expect("exists checked above under the store lock");
+    // Hold the ops lock across exists->load so an in-process
+    // delete/revoke cannot interleave; a cross-process vanish
+    // still surfaces as a typed error, never a panic.
+    let snapshot = {
+        let _guard = store.lock_ops();
+        if !store.exists_locked(&handle)? {
+            return Ok(None);
+        }
+        let key = custody
+            .load_key(&handle)
+            .ok_or(RestoreStartupError::MissingCustodyKey)?;
+        store
+            .load_locked(handle, &key, lookup)?
+            .ok_or(RestoreStartupError::ConcurrentModification)?
+    };
     let plan = snapshot
         .plan_restore(registry, session, expected_revision)
         .map_err(RestoreStartupError::Plan)?;
@@ -938,5 +1020,65 @@ mod tests {
             Err(RestoreStoreError::UnsafePath)
         );
         let _ = std::fs::remove_dir_all(&loose);
+    }
+
+    #[test]
+    fn concurrent_delete_during_startup_never_panics() {
+        // Regression (Dot R1/R2 P2): exists->load racing a
+        // delete used to panic on expect. Ops are serialized
+        // in-process and a vanished envelope is a typed
+        // outcome; every interleaving must end in plan,
+        // fresh-start, or ConcurrentModification.
+        let fx = fixture("race");
+        fx.store
+            .save(&fx.snapshot, fx.handle, &key(3))
+            .expect("save");
+        let store = std::sync::Arc::new(fx.store);
+        let deleter_store = std::sync::Arc::clone(&store);
+        let handle = fx.handle;
+        let deleter = std::thread::spawn(move || deleter_store.delete(&handle));
+        for _ in 0..50 {
+            let mut lookup = |_: &RestorePartitionHandle| Some(fx.binding);
+            let mut next = 200u64;
+            let outcome = startup_restore(
+                &store,
+                fx.handle,
+                &FakeCustody(Some(3)),
+                &mut lookup,
+                &fx.registry,
+                fx.session,
+                revision(9),
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                &mut |_| true,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(Some(_)) | Ok(None) | Err(RestoreStartupError::ConcurrentModification)
+                ),
+                "unexpected startup outcome: {outcome:?}"
+            );
+        }
+        deleter.join().expect("deleter thread").expect("delete");
+        // After delete settles, startup is a clean fresh start.
+        let mut lookup = |_: &RestorePartitionHandle| Some(fx.binding);
+        assert!(startup_restore(
+            &store,
+            fx.handle,
+            &FakeCustody(Some(3)),
+            &mut lookup,
+            &fx.registry,
+            fx.session,
+            revision(9),
+            &mut || Some(TabId(999)),
+            &mut |_| true,
+        )
+        .expect("fresh after delete")
+        .is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&race_dir);
     }
 }
