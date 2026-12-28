@@ -42,6 +42,7 @@ use crate::session_restore::{
     MAX_RESTORE_ENVELOPE_BYTES,
 };
 
+#[cfg(unix)]
 const LOCK_FILE_NAME: &str = ".lock";
 const ENVELOPE_SUFFIX: &str = ".envelope";
 const TOMBSTONE_SUFFIX: &str = ".revoked";
@@ -72,6 +73,11 @@ pub enum RestoreStoreError {
     /// afterwards failed, so crash durability is uncertain:
     /// after a crash the previous state may reappear.
     DurabilityUncertain,
+    /// Envelope removed or replaced while a load/startup was
+    /// in flight (delete/revoke/replace during an external
+    /// callback). The captured generation is stale; fail
+    /// closed instead of returning the old snapshot.
+    ConcurrentModification,
     /// Sealing/opening the envelope failed (authentication,
     /// malformed, rebind miss, invalid snapshot, entropy).
     Envelope(RestoreEnvelopeError),
@@ -146,6 +152,7 @@ fn check_owner(_metadata: &std::fs::Metadata) -> Result<(), RestoreStoreError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_existing_dir(dir: &Path) -> Result<(), RestoreStoreError> {
     let metadata = std::fs::symlink_metadata(dir).map_err(|_| RestoreStoreError::UnsafePath)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -177,6 +184,7 @@ fn validate_existing_dir(dir: &Path) -> Result<(), RestoreStoreError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_dir(dir: &Path) -> Result<(), RestoreStoreError> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => return validate_existing_dir(dir),
@@ -227,6 +235,7 @@ fn sync_dir(dir: &Path) -> Result<(), RestoreStoreError> {
 /// Open (creating if needed) the store lock file and take the
 /// exclusive non-blocking `flock` for the store lifetime, so
 /// two shell processes never race envelope writes.
+#[cfg(unix)]
 fn acquire_lock(dir: &Path) -> Result<File, RestoreStoreError> {
     let path = dir.join(LOCK_FILE_NAME);
     let mut options = std::fs::OpenOptions::new();
@@ -498,6 +507,25 @@ impl RestoreEnvelopeStore {
         validate_existing_regular_file(&self.tombstone_path(handle))
     }
 
+    /// Revalidate the captured envelope generation after an
+    /// external callback: tombstone present = Revoked,
+    /// envelope removed/replaced = ConcurrentModification.
+    /// Caller must NOT hold the ops guard (this takes it).
+    fn revalidate_captured(
+        &self,
+        handle: &RestorePartitionHandle,
+        captured: &[u8],
+    ) -> Result<(), RestoreStoreError> {
+        let _guard = self.lock_ops();
+        if self.is_revoked(handle)? {
+            return Err(RestoreStoreError::Revoked);
+        }
+        match read_envelope_file(&self.envelope_path(handle))? {
+            Some(current) if current == captured => Ok(()),
+            _ => Err(RestoreStoreError::ConcurrentModification),
+        }
+    }
+
     /// Serialize one lifecycle operation against concurrent
     /// `&self` operations in this process.
     pub fn save(
@@ -535,12 +563,7 @@ impl RestoreEnvelopeStore {
             return Ok(None);
         };
         let snapshot = SessionRestoreSnapshot::open_envelope(&bytes, handle, key, lookup)?;
-        {
-            let _guard = self.lock_ops();
-            if self.is_revoked(&handle)? {
-                return Err(RestoreStoreError::Revoked);
-            }
-        }
+        self.revalidate_captured(&handle, &bytes)?;
         Ok(Some(snapshot))
     }
 
@@ -668,18 +691,20 @@ pub fn startup_restore(
     };
     let snapshot = SessionRestoreSnapshot::open_envelope(&bytes, handle, &key, lookup)
         .map_err(RestoreStoreError::from)?;
-    {
-        let _guard = store.lock_ops();
-        if store.is_revoked(&handle)? {
-            return Err(RestoreStartupError::Store(RestoreStoreError::Revoked));
-        }
-    }
+    // Delete/revoke/replace during custody/lookup callbacks
+    // must not resurrect the captured generation.
+    store.revalidate_captured(&handle, &bytes)?;
     let plan = snapshot
         .plan_restore(registry, session, expected_revision)
         .map_err(RestoreStartupError::Plan)?;
-    plan.prepare_apply(allocate, policy)
-        .map(Some)
-        .map_err(RestoreStartupError::Apply)
+    let apply = plan
+        .prepare_apply(allocate, policy)
+        .map_err(RestoreStartupError::Apply)?;
+    // Allocator/policy are external callbacks too: revalidate
+    // tombstone + captured generation once more before
+    // returning a plan the shell would navigate from.
+    store.revalidate_captured(&handle, &bytes)?;
+    Ok(Some(apply))
 }
 
 #[cfg(test)]
@@ -1167,5 +1192,109 @@ mod tests {
         .expect("startup with reentrant callbacks")
         .expect("plan");
         assert_eq!(plan.active_tab().fresh_tab(), TabId(555));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_revoke_replace_during_callbacks_fail_closed() {
+        // Regression (Dot R4 P2): final revalidation was
+        // tombstone-only, so delete/replace during a callback
+        // could still return the old snapshot/plan.
+        // Delete during lookup.
+        let fx = fixture("cb-delete");
+        fx.store
+            .save(&fx.snapshot, fx.handle, &key(3))
+            .expect("save");
+        let store_ref = &fx.store;
+        let mut lookup = |handle: &RestorePartitionHandle| {
+            store_ref.delete(handle).expect("delete in lookup");
+            Some(fx.binding)
+        };
+        assert_eq!(
+            startup_restore(
+                &fx.store,
+                fx.handle,
+                &FakeCustody(Some(3)),
+                &mut lookup,
+                &fx.registry,
+                fx.session,
+                revision(9),
+                &mut || Some(TabId(601)),
+                &mut |_| true,
+            )
+            .map(|_| ()),
+            Err(RestoreStartupError::Store(
+                RestoreStoreError::ConcurrentModification
+            ))
+        );
+        // Revoke during policy (after prepare_apply).
+        let fx = fixture("cb-revoke");
+        fx.store
+            .save(&fx.snapshot, fx.handle, &key(3))
+            .expect("save");
+        let mut lookup = |_: &RestorePartitionHandle| Some(fx.binding);
+        let mut next = 700u64;
+        let outcome = startup_restore(
+            &fx.store,
+            fx.handle,
+            &FakeCustody(Some(3)),
+            &mut lookup,
+            &fx.registry,
+            fx.session,
+            revision(9),
+            &mut || {
+                next += 1;
+                Some(TabId(next))
+            },
+            &mut |_| {
+                fx.store.revoke(&fx.handle).expect("revoke in policy");
+                true
+            },
+        );
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(RestoreStartupError::Store(RestoreStoreError::Revoked))
+        );
+        // Replace with a newer revision during policy.
+        let fx = fixture("cb-replace");
+        fx.store
+            .save(&fx.snapshot, fx.handle, &key(3))
+            .expect("save");
+        let newer = SessionRestoreSnapshot::new(
+            fx.binding,
+            revision(10),
+            vec![RestoreTabInput {
+                source_tab: TabId(41),
+                history: vec![RestoreHistoryInput::new("https://example.com/c")],
+                cursor: 0,
+                active: true,
+            }],
+        )
+        .expect("newer snapshot");
+        let mut lookup = |_: &RestorePartitionHandle| Some(fx.binding);
+        let mut next = 800u64;
+        let outcome = startup_restore(
+            &fx.store,
+            fx.handle,
+            &FakeCustody(Some(3)),
+            &mut lookup,
+            &fx.registry,
+            fx.session,
+            revision(9),
+            &mut || {
+                next += 1;
+                Some(TabId(next))
+            },
+            &mut |_| {
+                fx.store.save(&newer, fx.handle, &key(3)).expect("replace");
+                true
+            },
+        );
+        assert_eq!(
+            outcome.map(|_| ()),
+            Err(RestoreStartupError::Store(
+                RestoreStoreError::ConcurrentModification
+            ))
+        );
     }
 }
