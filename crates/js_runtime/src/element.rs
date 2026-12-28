@@ -94,11 +94,28 @@ pub(crate) fn child_node_id(value: &JsValue, context: &mut Context) -> Option<Do
 /// and comments do not separate declarations. A naive
 /// `split(';')` corrupted every declaration after a data
 /// URI and reserialized the fragments as garbage.
+/// Is the `(` at byte `i` a `url(` token opener? Byte
+/// comparison only — slicing `text[i - 3..i]` panics when
+/// `i - 3` lands mid-codepoint after multibyte text
+/// (Dot #242 R6).
+fn is_url_paren(bytes: &[u8], i: usize) -> bool {
+    i >= 3
+        && bytes[i - 3].eq_ignore_ascii_case(&b'u')
+        && bytes[i - 2].eq_ignore_ascii_case(&b'r')
+        && bytes[i - 1].eq_ignore_ascii_case(&b'l')
+        && (i == 3
+            || !matches!(bytes[i - 4], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
 fn split_declarations(attr: &str) -> Vec<&str> {
     let bytes = attr.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut depth = 0usize;
+    // Paren stack (`true` = url(): comments are
+    // recognised everywhere EXCEPT inside an unquoted
+    // URL token, so parens/quotes/semicolons inside a
+    // legal calc()/var() comment stay trivia (Dot R6).
+    let mut parens: Vec<bool> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut comment = false;
     let mut i = 0;
@@ -120,14 +137,16 @@ fn split_declarations(attr: &str) -> Vec<&str> {
                 }
             }
             None => match bytes[i] {
-                b'/' if depth == 0 && bytes.get(i + 1) == Some(&b'*') => {
+                b'/' if !parens.iter().any(|is_url| *is_url) && bytes.get(i + 1) == Some(&b'*') => {
                     comment = true;
                     i += 1;
                 }
                 b'"' | b'\'' => quote = Some(bytes[i]),
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b';' if depth == 0 => {
+                b'(' => parens.push(is_url_paren(bytes, i)),
+                b')' => {
+                    parens.pop();
+                }
+                b';' if parens.is_empty() => {
                     parts.push(&attr[start..i]);
                     start = i + 1;
                 }
@@ -201,11 +220,7 @@ fn strip_comments(text: &str) -> String {
                 if bytes[i] == b'"' || bytes[i] == b'\'' {
                     quote = Some(bytes[i]);
                 } else if bytes[i] == b'(' {
-                    let is_url = i >= 3
-                        && text[i - 3..i].eq_ignore_ascii_case("url")
-                        && (i == 3
-                            || !matches!(bytes[i - 4], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'));
-                    parens.push(is_url);
+                    parens.push(is_url_paren(bytes, i));
                 } else if bytes[i] == b')' {
                     parens.pop();
                 }
@@ -229,7 +244,7 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
             // value; colons inside url(...)/quotes belong
             // to the value (data URIs carry `data:`).
             let bytes = chunk.as_bytes();
-            let mut depth = 0usize;
+            let mut parens: Vec<bool> = Vec::new();
             let mut quote: Option<u8> = None;
             let mut comment = false;
             let mut colon = None;
@@ -251,14 +266,18 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
                         }
                     }
                     None => match b {
-                        b'/' if depth == 0 && bytes.get(i) == Some(&b'*') => {
+                        b'/' if !parens.iter().any(|is_url| *is_url)
+                            && bytes.get(i) == Some(&b'*') =>
+                        {
                             comment = true;
                             i += 1;
                         }
                         b'"' | b'\'' => quote = Some(b),
-                        b'(' => depth += 1,
-                        b')' => depth = depth.saturating_sub(1),
-                        b':' if depth == 0 => {
+                        b'(' => parens.push(is_url_paren(bytes, i - 1)),
+                        b')' => {
+                            parens.pop();
+                        }
+                        b':' if parens.is_empty() => {
                             colon = Some(i - 1);
                             break;
                         }

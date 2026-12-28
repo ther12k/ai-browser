@@ -517,6 +517,24 @@ fn style_unquoted_url_comment_like_path_survives_unrelated_setter() {
     .expect("url preservation script must execute");
 }
 
+/// Dot #242 R6: comments inside calc()/var() are trivia
+/// (parens/semicolons inside them are not syntax), and
+/// multibyte text before a function paren must not panic
+/// CSSOM read/unrelated setter.
+#[test]
+fn style_nested_function_comment_and_unicode_value_survive() {
+    let mut doc = doc_with(
+        "<html><body style=\"width:calc(100% /* ) ; ( */ - 10px);\
+         --label:caf\u{e9}(x);color:red\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; s.color = 'blue';          if (s.color !== 'blue') { throw new Error('color: ' + s.cssText); }          if (!s.cssText.includes('calc(100%'))            { throw new Error('calc lost: ' + s.cssText); }          if (!s.cssText.includes('- 10px)'))            { throw new Error('calc tail lost: ' + s.cssText); }",
+    )
+    .expect("nested comment script must execute");
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(
