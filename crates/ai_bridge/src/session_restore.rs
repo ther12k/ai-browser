@@ -634,6 +634,208 @@ pub enum ReplayMode {
     IdempotentGetOnly,
 }
 
+/// Why preparing a restore apply failed. Fail-closed: no
+/// partial apply plan is produced, so the shell must not
+/// navigate any tab from a failed preparation. Fresh tab IDs
+/// already handed out by the allocator are simply burned;
+/// reusing them for another restore is the caller's error to
+/// avoid, never a correctness requirement here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreApplyError {
+    /// Allocator returned no fresh tab ID.
+    AllocationFailed,
+    /// Allocator returned the zero tab ID.
+    InvalidFreshTab,
+    /// Allocator returned a discarded source tab ID; source
+    /// IDs must never be resurrected by restore.
+    ReusedSourceTab,
+    /// Allocator returned the same fresh ID twice.
+    DuplicateFreshTab,
+    /// Destination policy denied an entry that would navigate
+    /// now (or a lazily gated traversal entry). The denied
+    /// entry is never silently substituted with another.
+    PolicyDenied,
+    /// Lazy traversal index outside the tab's history.
+    CursorOutOfBounds,
+}
+
+/// Apply-ready restore: every tab bound to a fresh tab ID,
+/// with exactly the active tab's current entry cleared to
+/// navigate now. Inactive tabs and non-current history
+/// entries stay lazy: each must pass the destination policy
+/// gate at activation/traversal time via
+/// [`RestoreApplyTab::gate_traversal`], never at prepare time
+/// in bulk (policy state may change before they are shown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreApplyPlan {
+    binding: RestoreBinding,
+    revision: NonZeroU64,
+    tabs: Vec<RestoreApplyTab>,
+}
+
+impl RestoreApplyPlan {
+    pub fn binding(&self) -> RestoreBinding {
+        self.binding
+    }
+
+    pub fn revision(&self) -> NonZeroU64 {
+        self.revision
+    }
+
+    pub fn tabs(&self) -> &[RestoreApplyTab] {
+        &self.tabs
+    }
+
+    /// The one tab whose current entry may navigate now.
+    pub fn active_tab(&self) -> &RestoreApplyTab {
+        self.tabs
+            .iter()
+            .find(|tab| tab.active)
+            .expect("snapshot validation guarantees exactly one active tab")
+    }
+}
+
+/// One tab ready to respawn under a fresh ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreApplyTab {
+    fresh_tab: TabId,
+    discarded_source_tab: TabId,
+    history: Vec<RestoreNavigation>,
+    cursor: usize,
+    active: bool,
+}
+
+impl RestoreApplyTab {
+    pub fn fresh_tab(&self) -> TabId {
+        self.fresh_tab
+    }
+
+    pub fn discarded_source_tab(&self) -> TabId {
+        self.discarded_source_tab
+    }
+
+    /// Number of lazy history entries. Entries themselves are
+    /// deliberately not exposed ungated: the only ways out are
+    /// [`Self::navigate_now`] (active current, already policy
+    /// checked) and [`Self::gate_traversal`] (policy checked
+    /// at use), so a caller cannot navigate a restored entry
+    /// around destination policy.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    fn current(&self) -> &RestoreNavigation {
+        &self.history[self.cursor]
+    }
+
+    /// Entry cleared to navigate immediately after respawn:
+    /// only the active tab's current entry, and only because
+    /// [`RestorePlan::prepare_apply`] already ran it through
+    /// the caller's destination policy check. `None` for
+    /// inactive tabs — activating one later must gate its
+    /// current entry then, via [`Self::gate_traversal`].
+    pub fn navigate_now(&self) -> Option<&RestoreNavigation> {
+        self.active.then(|| self.current())
+    }
+
+    /// Gate one lazy history entry (back/forward traversal or
+    /// inactive-tab activation) through destination policy at
+    /// the moment it would be shown. Denial fails closed with
+    /// no substitute destination.
+    pub fn gate_traversal(
+        &self,
+        index: usize,
+        policy: &mut dyn FnMut(&RestoreNavigation) -> bool,
+    ) -> Result<&RestoreNavigation, RestoreApplyError> {
+        let entry = self
+            .history
+            .get(index)
+            .ok_or(RestoreApplyError::CursorOutOfBounds)?;
+        if policy(entry) {
+            Ok(entry)
+        } else {
+            Err(RestoreApplyError::PolicyDenied)
+        }
+    }
+}
+
+impl RestorePlan {
+    /// Prepare this plan for shell apply (ADR-0125 slice 3
+    /// core; persistence/startup wiring is a later slice).
+    ///
+    /// `allocate` must return a fresh, nonzero tab ID per tab,
+    /// never a discarded source ID and never a repeat; any
+    /// violation fails the whole preparation. `policy` is the
+    /// shell's live destination-policy check and is consulted
+    /// exactly once, for the active tab's current entry — the
+    /// only entry that navigates now. Inactive/lazy entries
+    /// are deliberately not pre-approved.
+    pub fn prepare_apply(
+        &self,
+        allocate: &mut dyn FnMut() -> Option<TabId>,
+        policy: &mut dyn FnMut(&RestoreNavigation) -> bool,
+    ) -> Result<RestoreApplyPlan, RestoreApplyError> {
+        // Policy first: a denied navigate-now entry burns no
+        // fresh tab IDs and clones no history.
+        let active = self
+            .tabs
+            .iter()
+            .find(|tab| tab.active)
+            .expect("snapshot validation guarantees exactly one active tab");
+        if !policy(active.current()) {
+            return Err(RestoreApplyError::PolicyDenied);
+        }
+
+        let source_ids: HashSet<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.discarded_source_tab)
+            .collect();
+        let mut fresh_ids = Vec::with_capacity(self.tabs.len());
+        let mut seen = HashSet::with_capacity(self.tabs.len());
+        for _tab in &self.tabs {
+            let fresh = allocate().ok_or(RestoreApplyError::AllocationFailed)?;
+            if fresh.0 == 0 {
+                return Err(RestoreApplyError::InvalidFreshTab);
+            }
+            if source_ids.contains(&fresh) {
+                return Err(RestoreApplyError::ReusedSourceTab);
+            }
+            if !seen.insert(fresh) {
+                return Err(RestoreApplyError::DuplicateFreshTab);
+            }
+            fresh_ids.push(fresh);
+        }
+
+        let tabs: Vec<RestoreApplyTab> = self
+            .tabs
+            .iter()
+            .zip(fresh_ids)
+            .map(|(tab, fresh_tab)| RestoreApplyTab {
+                fresh_tab,
+                discarded_source_tab: tab.discarded_source_tab,
+                history: tab.history.clone(),
+                cursor: tab.cursor,
+                active: tab.active,
+            })
+            .collect();
+
+        Ok(RestoreApplyPlan {
+            binding: self.binding,
+            revision: self.revision,
+            tabs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,5 +1118,226 @@ mod tests {
         assert!(capture2.clear().expect("clear"));
         assert!(!capture2.clear().expect("clear empty"));
         assert_eq!(capture2.snapshot(binding), Err(RestoreError::EmptySnapshot));
+    }
+
+    fn two_tab_plan() -> RestorePlan {
+        let (registry, binding, session) = registry_with_agent();
+        let snapshot = SessionRestoreSnapshot::new(
+            binding,
+            revision(3),
+            vec![
+                tab(
+                    41,
+                    &["https://example.com/a", "https://example.com/b"],
+                    1,
+                    true,
+                ),
+                tab(42, &["https://example.org/x"], 0, false),
+            ],
+        )
+        .expect("snapshot");
+        snapshot
+            .plan_restore(&registry, session, revision(3))
+            .expect("plan")
+    }
+
+    #[test]
+    fn prepare_apply_fresh_ids_active_only_navigates_now() {
+        let plan = two_tab_plan();
+        let mut next = 100u64;
+        let mut policy_calls: Vec<String> = Vec::new();
+        let apply = plan
+            .prepare_apply(
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                &mut |entry| {
+                    policy_calls.push(entry.url().to_owned());
+                    true
+                },
+            )
+            .expect("apply");
+        // Policy consulted exactly once: active current only.
+        assert_eq!(policy_calls, vec!["https://example.com/b".to_string()]);
+        assert_eq!(apply.tabs()[0].fresh_tab(), TabId(101));
+        assert_eq!(apply.tabs()[1].fresh_tab(), TabId(102));
+        assert_eq!(apply.active_tab().fresh_tab(), TabId(101));
+        assert_eq!(
+            apply.tabs()[0].navigate_now().map(|e| e.url()),
+            Some("https://example.com/b")
+        );
+        assert_eq!(apply.tabs()[1].navigate_now(), None);
+        // History/cursor preserved for lazy traversal.
+        assert_eq!(apply.tabs()[0].history_len(), 2);
+        assert_eq!(apply.tabs()[0].cursor(), 1);
+    }
+
+    #[test]
+    fn prepare_apply_policy_deny_fails_closed_no_substitute() {
+        let plan = two_tab_plan();
+        let mut next = 100u64;
+        assert_eq!(
+            plan.prepare_apply(
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                // Deny active current, allow everything else:
+                // preparation must still fail outright.
+                &mut |entry| entry.url() != "https://example.com/b",
+            ),
+            Err(RestoreApplyError::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn prepare_apply_allocator_violations_fail_closed() {
+        let plan = two_tab_plan();
+        let allow = &mut |_: &RestoreNavigation| true;
+        assert_eq!(
+            plan.prepare_apply(&mut || None, allow),
+            Err(RestoreApplyError::AllocationFailed)
+        );
+        assert_eq!(
+            plan.prepare_apply(&mut || Some(TabId(0)), allow),
+            Err(RestoreApplyError::InvalidFreshTab)
+        );
+        // Resurrecting either discarded source ID is refused,
+        // including the other tab's source ID.
+        for reused in [41u64, 42] {
+            assert_eq!(
+                plan.prepare_apply(&mut || Some(TabId(reused)), allow),
+                Err(RestoreApplyError::ReusedSourceTab)
+            );
+        }
+        assert_eq!(
+            plan.prepare_apply(&mut || Some(TabId(7)), allow),
+            Err(RestoreApplyError::DuplicateFreshTab)
+        );
+    }
+
+    #[test]
+    fn gate_traversal_lazy_entries_policy_checked_at_use() {
+        let plan = two_tab_plan();
+        let mut next = 100u64;
+        let apply = plan
+            .prepare_apply(
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                &mut |_| true,
+            )
+            .expect("apply");
+        let inactive = &apply.tabs()[1];
+        assert_eq!(
+            inactive.gate_traversal(0, &mut |_| true).map(|e| e.url()),
+            Ok("https://example.org/x")
+        );
+        assert_eq!(
+            inactive.gate_traversal(0, &mut |_| false),
+            Err(RestoreApplyError::PolicyDenied)
+        );
+        assert_eq!(
+            inactive.gate_traversal(1, &mut |_| true),
+            Err(RestoreApplyError::CursorOutOfBounds)
+        );
+        // Back entry of the active tab is lazy too.
+        assert_eq!(
+            apply.tabs()[0].gate_traversal(0, &mut |_| false),
+            Err(RestoreApplyError::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn prepare_apply_allocator_mid_loop_failure_no_partial() {
+        // First allocation succeeds, second violates: whole
+        // preparation fails, policy already consulted once
+        // (active current) and no plan escapes.
+        for (second, error) in [
+            (None, RestoreApplyError::AllocationFailed),
+            (Some(TabId(0)), RestoreApplyError::InvalidFreshTab),
+            (Some(TabId(42)), RestoreApplyError::ReusedSourceTab),
+            (Some(TabId(101)), RestoreApplyError::DuplicateFreshTab),
+        ] {
+            let plan = two_tab_plan();
+            let mut calls = 0usize;
+            let mut policy_calls = 0usize;
+            let result = plan.prepare_apply(
+                &mut || {
+                    calls += 1;
+                    if calls == 1 {
+                        Some(TabId(101))
+                    } else {
+                        second
+                    }
+                },
+                &mut |_| {
+                    policy_calls += 1;
+                    true
+                },
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(calls, 2);
+            assert_eq!(policy_calls, 1);
+        }
+        // Policy deny burns no allocator calls at all.
+        let plan = two_tab_plan();
+        let mut alloc_calls = 0usize;
+        assert_eq!(
+            plan.prepare_apply(
+                &mut || {
+                    alloc_calls += 1;
+                    Some(TabId(101))
+                },
+                &mut |_| false,
+            ),
+            Err(RestoreApplyError::PolicyDenied)
+        );
+        assert_eq!(alloc_calls, 0);
+    }
+
+    #[test]
+    fn prepare_apply_active_second_tab_policy_once() {
+        let (registry, binding, session) = registry_with_agent();
+        let snapshot = SessionRestoreSnapshot::new(
+            binding,
+            revision(3),
+            vec![
+                tab(41, &["https://example.com/a"], 0, false),
+                tab(
+                    42,
+                    &["https://example.org/x", "https://example.org/y"],
+                    1,
+                    true,
+                ),
+            ],
+        )
+        .expect("snapshot");
+        let plan = snapshot
+            .plan_restore(&registry, session, revision(3))
+            .expect("plan");
+        let mut next = 200u64;
+        let mut policy_calls: Vec<String> = Vec::new();
+        let apply = plan
+            .prepare_apply(
+                &mut || {
+                    next += 1;
+                    Some(TabId(next))
+                },
+                &mut |entry| {
+                    policy_calls.push(entry.url().to_owned());
+                    true
+                },
+            )
+            .expect("apply");
+        assert_eq!(policy_calls, vec!["https://example.org/y".to_string()]);
+        assert_eq!(apply.tabs()[0].navigate_now(), None);
+        assert_eq!(
+            apply.tabs()[1].navigate_now().map(|e| e.url()),
+            Some("https://example.org/y")
+        );
+        assert_eq!(apply.active_tab().fresh_tab(), TabId(202));
     }
 }
