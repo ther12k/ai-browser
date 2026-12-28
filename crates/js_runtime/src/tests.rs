@@ -501,6 +501,22 @@ fn onclick_live_callback_and_comment_prefix_declaration() {
     assert_eq!(report.requested_navigation, None);
 }
 
+/// Dot #242 R5: `/* … */` inside an unquoted URL token is
+/// path text, not a comment; an unrelated setter must
+/// reserialize it byte-identical.
+#[test]
+fn style_unquoted_url_comment_like_path_survives_unrelated_setter() {
+    let mut doc = doc_with(
+        "<html><body style=\"background-image:url(/assets/a/*b*/c.png);color:red\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; s.color = 'blue';          if (!s.cssText.includes('url(/assets/a/*b*/c.png)'))            { throw new Error('url mutated: ' + s.cssText); }          if (s.color !== 'blue') { throw new Error('color: ' + s.cssText); }",
+    )
+    .expect("url preservation script must execute");
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(

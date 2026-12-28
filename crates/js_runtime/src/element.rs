@@ -120,7 +120,7 @@ fn split_declarations(attr: &str) -> Vec<&str> {
                 }
             }
             None => match bytes[i] {
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                b'/' if depth == 0 && bytes.get(i + 1) == Some(&b'*') => {
                     comment = true;
                     i += 1;
                 }
@@ -165,8 +165,14 @@ fn strip_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<u8> = None;
+    // Paren stack: `true` for a `url(` paren. Inside an
+    // unquoted URL token `/* … */` is path text, not a
+    // comment (Dot #242 R5): `url(/assets/a/*b*/c.png)`
+    // must survive reserialization byte-identical.
+    let mut parens: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        let in_url = parens.iter().any(|is_url| *is_url);
         match quote {
             Some(q) => {
                 let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
@@ -182,7 +188,7 @@ fn strip_comments(text: &str) -> String {
                 i += ch_len - 1;
             }
             None => {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if !in_url && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     i += 2;
                     while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
                     {
@@ -194,6 +200,14 @@ fn strip_comments(text: &str) -> String {
                 }
                 if bytes[i] == b'"' || bytes[i] == b'\'' {
                     quote = Some(bytes[i]);
+                } else if bytes[i] == b'(' {
+                    let is_url = i >= 3
+                        && text[i - 3..i].eq_ignore_ascii_case("url")
+                        && (i == 3
+                            || !matches!(bytes[i - 4], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'));
+                    parens.push(is_url);
+                } else if bytes[i] == b')' {
+                    parens.pop();
                 }
                 // Push the full UTF-8 char, not the byte.
                 let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
@@ -237,7 +251,7 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
                         }
                     }
                     None => match b {
-                        b'/' if bytes.get(i) == Some(&b'*') => {
+                        b'/' if depth == 0 && bytes.get(i) == Some(&b'*') => {
                             comment = true;
                             i += 1;
                         }
