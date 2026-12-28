@@ -100,8 +100,17 @@ fn split_declarations(attr: &str) -> Vec<&str> {
     let mut start = 0;
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
+    let mut comment = false;
     let mut i = 0;
     while i < bytes.len() {
+        if comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                comment = false;
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
         match quote {
             Some(q) => {
                 if bytes[i] == b'\\' {
@@ -111,6 +120,10 @@ fn split_declarations(attr: &str) -> Vec<&str> {
                 }
             }
             None => match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    comment = true;
+                    i += 1;
+                }
                 b'"' | b'\'' => quote = Some(bytes[i]),
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
@@ -152,8 +165,19 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
             let bytes = chunk.as_bytes();
             let mut depth = 0usize;
             let mut quote: Option<u8> = None;
+            let mut comment = false;
             let mut colon = None;
-            for (i, &b) in bytes.iter().enumerate() {
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if comment {
+                    if b == b'*' && bytes.get(i) == Some(&b'/') {
+                        comment = false;
+                        i += 1;
+                    }
+                    continue;
+                }
                 match quote {
                     Some(q) => {
                         if b == q {
@@ -161,11 +185,15 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
                         }
                     }
                     None => match b {
+                        b'/' if bytes.get(i) == Some(&b'*') => {
+                            comment = true;
+                            i += 1;
+                        }
                         b'"' | b'\'' => quote = Some(b),
                         b'(' => depth += 1,
                         b')' => depth = depth.saturating_sub(1),
                         b':' if depth == 0 => {
-                            colon = Some(i);
+                            colon = Some(i - 1);
                             break;
                         }
                         _ => {}
@@ -307,13 +335,18 @@ fn write_handler_slot(
         .and_then(|slot| slot.registration_id);
     match callback {
         Some(callback) => {
-            let registration_id = bridge.next_listener_id.get();
-            bridge.next_listener_id.set(registration_id + 1);
             let mut listeners = bridge.listeners.borrow_mut();
             let list = listeners.entry(key.clone()).or_default();
             if let Some(old) = existing {
                 if let Some(entry) = list.iter_mut().find(|(rid, _)| *rid == old) {
-                    *entry = (registration_id, callback);
+                    // Stable slot identity (Dot #242 R3
+                    // P2): keep the registration ID, swap
+                    // only the callback, so a dispatch
+                    // snapshot still recognises the slot
+                    // and runs the live callback even when
+                    // an earlier listener reassigned it.
+                    entry.1 = callback;
+                    let registration_id = old;
                     drop(listeners);
                     bridge.property_handlers.borrow_mut().insert(
                         key,
@@ -328,6 +361,8 @@ fn write_handler_slot(
             if bridge.listener_count.get() >= MAX_LISTENERS {
                 return false;
             }
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
             list.push((registration_id, callback));
             bridge.listener_count.set(bridge.listener_count.get() + 1);
             drop(listeners);
@@ -424,6 +459,22 @@ pub(crate) fn reconcile_onclick_slot(bridge: &HostBridge, context: &mut Context,
             );
         }
     }
+}
+
+/// Explicit content-attribute write (`setAttribute` /
+/// `removeAttribute` of `onclick`): always activates the
+/// attribute as the handler, even when its text is
+/// identical to the snapshot an IDL assignment/clear last
+/// reconciled (Dot #242 R3 P2), and a first handler added
+/// this way appends after earlier listeners instead of
+/// taking the parse-time front position.
+fn apply_onclick_attribute(bridge: &HostBridge, context: &mut Context, id: DomNodeId) {
+    let attr = onclick_attr(bridge, id);
+    let attr_snapshot = attr.as_deref().map(attr_hash);
+    let callback = attr
+        .as_deref()
+        .and_then(|code| compile_inline_handler(context, code));
+    write_handler_slot(bridge, id, callback, attr_snapshot);
 }
 
 /// Element handle returned by `document.getElementById`,
@@ -1632,10 +1683,7 @@ pub(crate) fn build_element_object(
                 }
                 bridge.mutated.set(true);
                 if is_onclick {
-                    // Content-attribute write replaces the
-                    // handler slot (position preserved when
-                    // a handler already existed).
-                    reconcile_onclick_slot(bridge, ctx, id);
+                    apply_onclick_attribute(bridge, ctx, id);
                 }
             }
             Ok(JsValue::undefined())
@@ -1711,7 +1759,7 @@ pub(crate) fn build_element_object(
                     bridge.mutated.set(true);
                 }
                 if removed && name.eq_ignore_ascii_case("onclick") {
-                    reconcile_onclick_slot(bridge, ctx, id);
+                    apply_onclick_attribute(bridge, ctx, id);
                 }
             }
             Ok(JsValue::undefined())

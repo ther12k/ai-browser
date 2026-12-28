@@ -253,6 +253,17 @@ impl JsRuntime {
                 current_target_handle.clone(),
                 key,
             );
+            // Handler-slot identity is determined BEFORE
+            // invocation (Dot #242 R3 P2): a handler that
+            // clears/reassigns its own onclick and then
+            // returns false still cancels the default.
+            let is_handler_slot = self
+                .bridge
+                .property_handlers
+                .borrow()
+                .get(&registry_key)
+                .and_then(|slot| slot.registration_id)
+                == Some(*registration_id);
             let result = callback.call(
                 &JsValue::from(current_target_handle),
                 &[JsValue::from(event)],
@@ -267,13 +278,6 @@ impl JsRuntime {
                 // `preventDefault()`. Plain
                 // `addEventListener` callbacks returning
                 // false do not.
-                let is_handler_slot = self
-                    .bridge
-                    .property_handlers
-                    .borrow()
-                    .get(&registry_key)
-                    .and_then(|slot| slot.registration_id)
-                    == Some(*registration_id);
                 if is_handler_slot && value.as_boolean() == Some(false) {
                     self.bridge.default_prevented.set(true);
                 }

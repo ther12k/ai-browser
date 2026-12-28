@@ -398,6 +398,54 @@ fn style_background_important_and_data_uri_declarations_survive() {
     .expect("important/data-uri script must execute");
 }
 
+/// Dot #242 R3 P2: self-clearing handler returning false
+/// still cancels; explicit setAttribute of identical text
+/// reactivates after IDL clear; a dynamically added
+/// handler appends after earlier listeners; comments in
+/// style declarations survive unrelated setters.
+#[test]
+fn onclick_self_clear_return_false_and_explicit_attr_write() {
+    let mut doc = doc_with(
+        "<html><body style=\"color:red /* ; note */;background-color:blue\">\
+         <p id=\"out\">-</p><a id=\"lnk\" href=\"/next\">go</a></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x);            document.getElementById('out').setText(order.join(',')); }          const a = document.getElementById('lnk');          a.addEventListener('click', function () { log('listener'); });          a.setAttribute('onclick', \"log('dyn')\");          document.body.style.backgroundColor = 'green';          if (!document.body.style.cssText.includes('/* ; note */'))            { throw new Error('comment corrupted: ' + document.body.style.cssText); }          if (document.body.style.color !== 'red /* ; note */')            { throw new Error('color decl: ' + document.body.style.cssText); }",
+    )
+    .expect("setup must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    let out = doc.get_element_by_id("out").expect("out");
+    assert_eq!(doc.inner_text(out), "listener,dyn");
+    // IDL clear, then setAttribute with IDENTICAL text
+    // reactivates the handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk');          a2.onclick = null; a2.setAttribute('onclick', \"log('dyn')\");",
+    )
+    .expect("reactivate must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(doc.inner_text(out), "listener,dyn");
+    // Self-clearing handler returning false still cancels.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a3 = document.getElementById('lnk');          a3.onclick = function () { log('self'); a3.onclick = null; return false; };",
+    )
+    .expect("self-clear setup must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(report.requested_navigation, None);
+    assert_eq!(doc.inner_text(out), "listener,self");
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(
