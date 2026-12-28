@@ -6201,14 +6201,19 @@ fn inline_handler_trailing_comment_and_return_false_matrix() {
         .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
         .expect("click dispatch");
     let out = doc.get_element_by_id("out").expect("out exists");
-    assert_eq!(doc.inner_text(out), "hit", "trailing-comment handler must run");
-    assert_eq!(report.requested_navigation, None, "return false must cancel");
+    assert_eq!(
+        doc.inner_text(out),
+        "hit",
+        "trailing-comment handler must run"
+    );
+    assert_eq!(
+        report.requested_navigation, None,
+        "return false must cancel"
+    );
     assert!(report.default_prevented);
 
     // Plain addEventListener returning false does NOT cancel.
-    let mut doc = doc_with(
-        "<html><body><a id=\"lnk\" href=\"/next\">go</a></body></html>",
-    );
+    let mut doc = doc_with("<html><body><a id=\"lnk\" href=\"/next\">go</a></body></html>");
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
@@ -6241,7 +6246,14 @@ fn inline_handler_trailing_comment_and_return_false_matrix() {
         .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
         .expect("submit dispatch");
     let flag = doc.get_element_by_id("flag").expect("flag exists");
-    assert_eq!(doc.inner_text(flag), "ran", "trailing-comment onsubmit must run");
-    assert_eq!(report.requested_navigation, None, "onsubmit return false must cancel");
+    assert_eq!(
+        doc.inner_text(flag),
+        "ran",
+        "trailing-comment onsubmit must run"
+    );
+    assert_eq!(
+        report.requested_navigation, None,
+        "onsubmit return false must cancel"
+    );
     assert!(report.default_prevented);
 }
