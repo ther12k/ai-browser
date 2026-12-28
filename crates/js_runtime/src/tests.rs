@@ -412,7 +412,16 @@ fn onclick_self_clear_return_false_and_explicit_attr_write() {
     let mut js = JsRuntime::new(100_000);
     js.eval_script(
         &mut doc,
-        "let order = []; function log(x) { order.push(x);            document.getElementById('out').setText(order.join(',')); }          const a = document.getElementById('lnk');          a.addEventListener('click', function () { log('listener'); });          a.setAttribute('onclick', \"log('dyn')\");          document.body.style.backgroundColor = 'green';          if (!document.body.style.cssText.includes('/* ; note */'))            { throw new Error('comment corrupted: ' + document.body.style.cssText); }          if (document.body.style.color !== 'red /* ; note */')            { throw new Error('color decl: ' + document.body.style.cssText); }",
+        "let order = []; function log(x) { order.push(x); \
+           document.getElementById('out').setText(order.join(',')); } \
+         const a = document.getElementById('lnk'); \
+         a.addEventListener('click', function () { log('listener'); }); \
+         a.setAttribute('onclick', \"log('dyn')\"); \
+         document.body.style.backgroundColor = 'green'; \
+         if (document.body.style.color !== 'red') \
+           { throw new Error('color decl: ' + document.body.style.cssText); } \
+         if (!document.body.style.cssText.includes('background-color: green')) \
+           { throw new Error('bg decl: ' + document.body.style.cssText); }",
     )
     .expect("setup must run");
     let target = doc
@@ -444,6 +453,52 @@ fn onclick_self_clear_return_false_and_explicit_attr_write() {
         .expect("dispatch");
     assert_eq!(report.requested_navigation, None);
     assert_eq!(doc.inner_text(out), "listener,self");
+}
+
+/// Dot #242 R4: earlier listener reassigning onclick
+/// runs the NEW handler in this dispatch; setAttribute
+/// replacing an unmaterialized parse-time handler keeps
+/// front position; prefix-comment declarations read/set/
+/// clear through CSSOM.
+#[test]
+fn onclick_live_callback_and_comment_prefix_declaration() {
+    let mut doc = doc_with(
+        "<html><body style=\"/* note */ background: #123456; color: blue\">\
+         <p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"log('old')\">go</a></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x);            document.getElementById('out').setText(order.join(',')); }          const s = document.body.style;          if (s.background !== '#123456') { throw new Error('prefix comment read: ' + s.cssText); }          s.background = '';          if (s.background !== '' || s.cssText.includes('#123456'))            { throw new Error('prefix comment clear resurrects: ' + s.cssText); }          const a = document.getElementById('lnk');          a.addEventListener('click', function () { log('listener'); });          a.setAttribute('onclick', \"log('attr')\");",
+    )
+    .expect("setup must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    let out = doc.get_element_by_id("out").expect("out");
+    assert_eq!(doc.inner_text(out), "attr,listener");
+    // Earlier listener reassigns the slot: new handler runs.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk');          a2.onclick = function () { log('old2'); };          a2.addEventListener('click', function () {}, true);",
+    )
+    .expect("setup2 must run");
+    // Register the reassigner BEFORE the slot by clearing
+    // and re-adding: listener, reassigner, then slot.
+    js.eval_script(
+        &mut doc,
+        "const a3 = document.getElementById('lnk'); a3.onclick = null;          a3.addEventListener('click', function () {            a3.onclick = function () { log('new'); return false; }; });          a3.onclick = function () { log('old3'); };",
+    )
+    .expect("setup3 must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(doc.inner_text(out), "listener,new");
+    assert_eq!(report.requested_navigation, None);
 }
 
 #[test]

@@ -189,15 +189,20 @@ impl JsRuntime {
         key: Option<(&str, bool)>,
     ) -> bool {
         let registry_key = (target, event_type.to_string());
-        let listeners = self
+        // Snapshot registration IDs only (Dot #242 R4):
+        // the callback is resolved live by ID below, so
+        // a handler slot reassigned by an earlier listener
+        // runs its NEW callback, while removed/re-added
+        // registrations (new IDs) still skip this dispatch.
+        let listener_ids: Vec<u64> = self
             .bridge
             .listeners
             .borrow()
             .get(&registry_key)
-            .cloned()
+            .map(|list| list.iter().map(|(id, _)| *id).collect())
             .unwrap_or_default();
         let mut mutated_any = false;
-        for (registration_id, callback) in &listeners {
+        for registration_id in &listener_ids {
             // A callback removed by an earlier listener in this
             // same dispatch must not run: the snapshot above was
             // taken before dispatch, so check the live registry
@@ -213,15 +218,19 @@ impl JsRuntime {
             // cannot panic on the registry's `RefCell` borrow. A
             // callback added during dispatch is not in the
             // snapshot, so it still cannot run in this dispatch.
-            let still_registered = self
+            let callback = self
                 .bridge
                 .listeners
                 .borrow()
                 .get(&registry_key)
-                .is_some_and(|live| live.iter().any(|(id, _)| id == registration_id));
-            if !still_registered {
+                .and_then(|live| {
+                    live.iter()
+                        .find(|(id, _)| id == registration_id)
+                        .map(|(_, callback)| callback.clone())
+                });
+            let Some(callback) = callback else {
                 continue;
-            }
+            };
             // Bind the active document for the duration of this
             // synchronous call; the guard clears the pointer when it
             // drops, even if the callback errors or panics.

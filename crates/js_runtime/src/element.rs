@@ -155,6 +155,58 @@ fn strip_important(value: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
+/// Remove `/* … */` comments (outside quoted strings)
+/// for declaration identity: `/* note */ background: red`
+/// is the `background` declaration (Dot #242 R4), and a
+/// comment inside a value must not defeat colour parsing
+/// or resurrect after a clear. Comments are trivia, not
+/// preserved through CSSOM reserialization.
+fn strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&text[i..i + ch_len]);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                    out.push_str(&text[i..i + ch_len]);
+                    i += ch_len - 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+                i += ch_len - 1;
+            }
+            None => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    i += 2;
+                    while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
+                    {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    out.push(' ');
+                    continue;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    quote = Some(bytes[i]);
+                }
+                // Push the full UTF-8 char, not the byte.
+                let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&text[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn style_declarations(attr: &str) -> Vec<(String, String)> {
     split_declarations(attr)
         .into_iter()
@@ -201,8 +253,8 @@ fn style_declarations(attr: &str) -> Vec<(String, String)> {
                 }
             }
             let colon = colon?;
-            let mut prop = chunk[..colon].trim().to_ascii_lowercase();
-            let value = chunk[colon + 1..].trim().to_string();
+            let mut prop = strip_comments(&chunk[..colon]).trim().to_ascii_lowercase();
+            let value = strip_comments(&chunk[colon + 1..]).trim().to_string();
             if prop.is_empty() || value.is_empty() {
                 return None;
             }
@@ -1678,6 +1730,13 @@ pub(crate) fn build_element_object(
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
                 let is_onclick = name.eq_ignore_ascii_case("onclick");
+                if is_onclick {
+                    // Materialize a parse-time handler at
+                    // its front position before the write,
+                    // so replacing it keeps that position
+                    // instead of appending (Dot #242 R4).
+                    reconcile_onclick_slot(bridge, ctx, id);
+                }
                 unsafe {
                     (*doc).set_attribute(id, name, value);
                 }
@@ -1754,6 +1813,9 @@ pub(crate) fn build_element_object(
             }
             if let Some(doc) = bridge.active_doc() {
                 let connected = unsafe { (*doc).is_connected(id) };
+                if name.eq_ignore_ascii_case("onclick") {
+                    reconcile_onclick_slot(bridge, ctx, id);
+                }
                 let removed = unsafe { (*doc).remove_attribute(id, &name) };
                 if connected && removed {
                     bridge.mutated.set(true);
