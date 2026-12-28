@@ -1222,9 +1222,7 @@ mod tests {
             .expect("apply");
         let inactive = &apply.tabs()[1];
         assert_eq!(
-            inactive
-                .gate_traversal(0, &mut |_| true)
-                .map(|e| e.url()),
+            inactive.gate_traversal(0, &mut |_| true).map(|e| e.url()),
             Ok("https://example.org/x")
         );
         assert_eq!(
@@ -1237,8 +1235,7 @@ mod tests {
         );
         // Back entry of the active tab is lazy too.
         assert_eq!(
-            apply.tabs()[0]
-                .gate_traversal(0, &mut |_| false),
+            apply.tabs()[0].gate_traversal(0, &mut |_| false),
             Err(RestoreApplyError::PolicyDenied)
         );
     }
