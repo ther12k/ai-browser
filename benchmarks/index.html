@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>A Browser Benchmark</title>
+<style>
+body { background: #123456; color: #ffffff; font-size: 20px; }
+h1 { font-size: 36px; }
+button { font-size: 24px; }
+</style>
+</head>
+<body>
+<h1>A Browser Benchmark</h1>
+<p id="status">running...</p>
+<button id="run">RUN AGAIN</button>
+<div id="results"></div>
+<div id="stage"></div>
+<script>
+// Visual benchmark page. Uses only proven A Browser APIs:
+// getElementById, createElement, appendChild, setText,
+// onclick property, element.style, Date.now (Boa).
+// No Canvas/WebGL/CSS animation/fetch claims.
+var REPEATS = 5;
+
+function now() { return Date.now(); }
+
+function percentile(sorted, p) {
+  if (sorted.length === 0) return 0;
+  var idx = Math.ceil(p / 100 * sorted.length) - 1;
+  if (idx < 0) idx = 0;
+  if (idx >= sorted.length) idx = sorted.length - 1;
+  return sorted[idx];
+}
+
+function suite(name, fn, repeats) {
+  var samples = [];
+  var checksum = 0;
+  for (var r = 0; r < (repeats || REPEATS); r++) {
+    var t0 = now();
+    checksum += fn();
+    samples.push(now() - t0);
+  }
+  samples.sort(function (a, b) { return a - b; });
+  return "BENCH " + name +
+    " p50=" + percentile(samples, 50) +
+    " p95=" + percentile(samples, 95) +
+    " min=" + samples[0] +
+    " max=" + samples[samples.length - 1] +
+    " n=" + samples.length +
+    " checksum=" + checksum;
+}
+
+function jsLoop() {
+  var s = 0;
+  for (var i = 0; i < 200000; i++) { s += i % 97; }
+  return s;
+}
+
+function jsString() {
+  var s = "";
+  for (var i = 0; i < 5000; i++) { s += "ab" + (i % 10); }
+  return s.length;
+}
+
+function jsArrayObject() {
+  var a = [];
+  for (var i = 0; i < 10000; i++) { a.push({ x: i, y: i * 2 }); }
+  var s = 0;
+  for (var j = 0; j < a.length; j++) { s += a[j].x + a[j].y; }
+  return s;
+}
+
+function domCreate(count) {
+  return function () {
+    var stage = document.getElementById("stage");
+    var s = 0;
+    for (var i = 0; i < count; i++) {
+      var d = document.createElement("div");
+      d.setText("row " + i + " benchmark text wrap sample");
+      stage.appendChild(d);
+      s += i;
+    }
+    return s;
+  };
+}
+
+function styleRepaint() {
+  var stage = document.getElementById("stage");
+  var s = 0;
+  for (var i = 0; i < 200; i++) {
+    stage.style.background = i % 2 ? "#0a0" : "#123456";
+    s += i;
+  }
+  stage.style.background = "#123456";
+  return s;
+}
+
+function eventDispatch() {
+  var btn = document.getElementById("run");
+  var s = 0;
+  btn.onclick = function () { s += 1; };
+  for (var i = 0; i < 1000; i++) {
+    // Direct handler invocation measures dispatch cost of the
+    // onclick property slot, not OS input latency.
+    btn.onclick();
+  }
+  return s;
+}
+
+function runAll() {
+  var lines = [];
+  lines.push(suite("js-loop-200k", jsLoop));
+  lines.push(suite("js-string-5k", jsString));
+  lines.push(suite("js-array-object-10k", jsArrayObject));
+  lines.push(suite("dom-create-1k", domCreate(1000), 3));
+  lines.push(suite("dom-create-10k", domCreate(10000), 3));
+  lines.push(suite("style-repaint-200", styleRepaint));
+  lines.push(suite("event-onclick-1k", eventDispatch));
+  var out = document.getElementById("results");
+  for (var i = 0; i < lines.length; i++) {
+    var d = document.createElement("div");
+    d.setText(lines[i]);
+    out.appendChild(d);
+  }
+  document.getElementById("status").setText("BENCH DONE suites=" + lines.length);
+  document.getElementById("run").onclick = function () {
+    document.getElementById("status").setText("rerun: reload page for clean stage");
+  };
+}
+
+runAll();
+</script>
+</body>
+</html>
