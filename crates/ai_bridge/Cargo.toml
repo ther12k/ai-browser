@@ -35,6 +35,11 @@ compositor.workspace = true
 # sanitizer password-prefill gate (ADR-0111).
 dom_css.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Session-restore envelope store: flock/O_NOFOLLOW/uid checks,
+# same discipline as owner_net's encrypted jar store.
+libc.workspace = true
+
 [dev-dependencies]
 postcard.workspace = true
 layout.workspace = true

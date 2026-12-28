@@ -79,8 +79,13 @@ claim crash/restart recovery.
    (lookup miss = revoked/logged out; deleting envelope,
    handle mapping, or key each independently prevents
    restore). Decrypted metadata is revalidated as a full
-   snapshot. File storage/startup wiring still waits on the
-   shell slice; nothing here writes files or navigates.
+   snapshot. **Durable store done (seam only):**
+   `RestoreEnvelopeStore` persists sealed envelopes
+   atomically (temp file, fsync, rename, directory sync) in
+   a `0700` profile directory under an exclusive flock, with
+   `0600` non-symlink owner-checked files, idempotent delete,
+   and permanent per-handle revoke tombstones written before
+   envelope deletion. Nothing in the shell calls it yet.
 3. Respawn with a fresh `TabId`/renderer, restore the current
    entry through the normal destination gate, and lazily gate
    back/forward traversal. A denied or failed entry must not
@@ -91,9 +96,18 @@ claim crash/restart recovery.
    active tab's current entry as the only navigate-now entry,
    and leaves inactive tabs plus non-current history lazy
    behind `gate_traversal` at activation/traversal time.
-   Shell respawn/startup wiring still waits on slice 2
-   persistence plus identity rebinding; nothing here persists
-   or navigates yet.
+   **Startup seam done:** `startup_restore` chains durable
+   load, custody-key lookup (missing key over existing data
+   fails closed, never regenerated), identity rebinding,
+   live-registry rechecks at the exact expected revision,
+   and `prepare_apply`; a missing envelope is the only
+   fresh-start outcome. **Blocker for real startup wiring:**
+   `browser_shell` still runs a single `TabId(1)` with no
+   `IdentityRegistry`, no durable profile/partition registry
+   (expected handle/revision source), and no custody-key
+   provisioning, so the seam is not called at startup and no
+   restored-session claim is made until the multi-tab shell
+   slice supplies those.
 4. Crash/restart end-to-end and redteam proofs for foreign,
    stale, tampered, oversized, and policy-denied snapshots.
 
