@@ -5,6 +5,16 @@ move to a release section when merged via PR.
 
 ## Unreleased
 
+### Added
+
+- Session-restore apply core (ADR-0125 slice 3 core):
+  `RestorePlan::prepare_apply` binds fresh nonzero tab IDs
+  fail-closed (no source-ID resurrection, duplicates, or
+  partial plans), policy-gates only the active tab's current
+  entry as navigate-now, and leaves inactive/lazy history
+  behind per-entry traversal gating. No persistence, respawn,
+  or startup navigation yet.
+
 ### Fixed
 
 - Neon final #242 HOLD 68 fixes: inline `onclick` and

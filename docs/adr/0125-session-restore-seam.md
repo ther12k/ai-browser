@@ -73,7 +73,16 @@ claim crash/restart recovery.
 3. Respawn with a fresh `TabId`/renderer, restore the current
    entry through the normal destination gate, and lazily gate
    back/forward traversal. A denied or failed entry must not
-   silently substitute another destination.
+   silently substitute another destination. **Apply core done:**
+   `RestorePlan::prepare_apply` binds fresh nonzero tab IDs
+   (source-ID reuse, duplicates, and allocator failure fail
+   closed with no partial plan), policy-checks exactly the
+   active tab's current entry as the only navigate-now entry,
+   and leaves inactive tabs plus non-current history lazy
+   behind `gate_traversal` at activation/traversal time.
+   Shell respawn/startup wiring still waits on slice 2
+   persistence plus identity rebinding; nothing here persists
+   or navigates yet.
 4. Crash/restart end-to-end and redteam proofs for foreign,
    stale, tampered, oversized, and policy-denied snapshots.
 
