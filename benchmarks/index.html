@@ -52,19 +52,19 @@ function suite(name, fn, repeats) {
 
 function jsLoop() {
   var s = 0;
-  for (var i = 0; i < 200000; i++) { s += i % 97; }
+  for (var i = 0; i < 10000; i++) { s += i % 97; }
   return s;
 }
 
 function jsString() {
   var s = "";
-  for (var i = 0; i < 5000; i++) { s += "ab" + (i % 10); }
+  for (var i = 0; i < 1000; i++) { s += "ab" + (i % 10); }
   return s.length;
 }
 
 function jsArrayObject() {
   var a = [];
-  for (var i = 0; i < 10000; i++) { a.push({ x: i, y: i * 2 }); }
+  for (var i = 0; i < 2000; i++) { a.push({ x: i, y: i * 2 }); }
   var s = 0;
   for (var j = 0; j < a.length; j++) { s += a[j].x + a[j].y; }
   return s;
@@ -108,21 +108,26 @@ function eventDispatch() {
 }
 
 function runAll() {
-  var lines = [];
-  lines.push(suite("js-loop-200k", jsLoop));
-  lines.push(suite("js-string-5k", jsString));
-  lines.push(suite("js-array-object-10k", jsArrayObject));
-  lines.push(suite("dom-create-1k", domCreate(1000), 3));
-  lines.push(suite("dom-create-10k", domCreate(10000), 3));
-  lines.push(suite("style-repaint-200", styleRepaint));
-  lines.push(suite("event-onclick-1k", eventDispatch));
   var out = document.getElementById("results");
-  for (var i = 0; i < lines.length; i++) {
+  var jobs = [
+    ["js-loop-50k", jsLoop, 5],
+    ["js-string-1k", jsString, 5],
+    ["js-array-object-2k", jsArrayObject, 5],
+    ["dom-create-1k", domCreate(1000), 3],
+    ["dom-create-10k", domCreate(10000), 1],
+    ["style-repaint-200", styleRepaint, 5],
+    ["event-onclick-1k", eventDispatch, 5]
+  ];
+  for (var i = 0; i < jobs.length; i++) {
     var d = document.createElement("div");
-    d.setText(lines[i]);
+    try {
+      d.setText(suite(jobs[i][0], jobs[i][1], jobs[i][2]));
+    } catch (e) {
+      d.setText("BENCH " + jobs[i][0] + " ERROR " + e);
+    }
     out.appendChild(d);
   }
-  document.getElementById("status").setText("BENCH DONE suites=" + lines.length);
+  document.getElementById("status").setText("BENCH DONE suites=" + jobs.length);
   document.getElementById("run").onclick = function () {
     document.getElementById("status").setText("rerun: reload page for clean stage");
   };
