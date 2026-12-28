@@ -32,13 +32,17 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
-function suite(name, fn, repeats) {
+function suite(name, fn, repeats, cleanup) {
   var samples = [];
   var checksum = 0;
-  for (var r = 0; r < (repeats || REPEATS); r++) {
+  var total = repeats || REPEATS;
+  for (var r = 0; r < total; r++) {
     var t0 = now();
     checksum += fn();
     samples.push(now() - t0);
+    // Cleanup runs outside the timed region; the last sample
+    // stays mounted so paint of the rows is visible untimed.
+    if (cleanup && r < total - 1) cleanup();
   }
   samples.sort(function (a, b) { return a - b; });
   return "BENCH " + name +
@@ -70,21 +74,34 @@ function jsArrayObject() {
   return s;
 }
 
-function domCreate(count) {
-  return function () {
-    var stage = document.getElementById("stage");
-    var s = 0;
-    for (var i = 0; i < count; i++) {
-      var d = document.createElement("div");
-      d.setText("row " + i + " benchmark text wrap sample");
-      stage.appendChild(d);
-      s += i;
+// Synchronous DOM mutation only: layout/paint happen after
+// the script yields and are NOT inside these timers. Each
+// sample mounts a fresh container; cleanup removes it outside
+// the timer so samples never accumulate on one stage.
+function domMutation(count) {
+  var container = null;
+  return {
+    run: function () {
+      var stage = document.getElementById("stage");
+      container = document.createElement("div");
+      stage.appendChild(container);
+      var s = 0;
+      for (var i = 0; i < count; i++) {
+        var d = document.createElement("div");
+        d.setText("row " + i + " benchmark text wrap sample");
+        container.appendChild(d);
+        s += i;
+      }
+      return s;
+    },
+    cleanup: function () {
+      if (container) { container.remove(); container = null; }
     }
-    return s;
   };
 }
 
-function styleRepaint() {
+// Synchronous style mutation only, not timed layout/paint.
+function styleMutation() {
   var stage = document.getElementById("stage");
   var s = 0;
   for (var i = 0; i < 200; i++) {
@@ -109,25 +126,34 @@ function eventDispatch() {
 
 function runAll() {
   var out = document.getElementById("results");
+  var dom1k = domMutation(1000);
+  var dom10k = domMutation(10000);
   var jobs = [
-    ["js-loop-50k", jsLoop, 5],
-    ["js-string-1k", jsString, 5],
-    ["js-array-object-2k", jsArrayObject, 5],
-    ["dom-create-1k", domCreate(1000), 3],
-    ["dom-create-10k", domCreate(10000), 1],
-    ["style-repaint-200", styleRepaint, 5],
-    ["event-onclick-1k", eventDispatch, 5]
+    ["js-loop-10k", jsLoop, 5, null],
+    ["js-string-1k", jsString, 5, null],
+    ["js-array-object-2k", jsArrayObject, 5, null],
+    ["dom-mutation-1k", dom1k.run, 3, dom1k.cleanup],
+    ["dom-mutation-10k", dom10k.run, 1, dom10k.cleanup],
+    ["style-mutation-200", styleMutation, 5, null],
+    ["event-onclick-1k", eventDispatch, 5, null]
   ];
+  var errors = 0;
   for (var i = 0; i < jobs.length; i++) {
     var d = document.createElement("div");
     try {
-      d.setText(suite(jobs[i][0], jobs[i][1], jobs[i][2]));
+      d.setText(suite(jobs[i][0], jobs[i][1], jobs[i][2], jobs[i][3]));
     } catch (e) {
+      errors += 1;
       d.setText("BENCH " + jobs[i][0] + " ERROR " + e);
     }
     out.appendChild(d);
   }
-  document.getElementById("status").setText("BENCH DONE suites=" + jobs.length);
+  if (errors === 0) {
+    document.getElementById("status").setText("BENCH DONE suites=" + jobs.length);
+  } else {
+    document.getElementById("status").setText(
+      "BENCH INCOMPLETE errors=" + errors + " suites=" + jobs.length);
+  }
   document.getElementById("run").onclick = function () {
     document.getElementById("status").setText("rerun: reload page for clean stage");
   };

@@ -9,7 +9,7 @@ move to a release section when merged via PR.
 
 - Visual benchmark page + harness (`benchmarks/`): auto-run
   fixture rendering BENCH p50/p95 lines for JS loop/string/
-  array-object, DOM create 1k/10k, style repaint, and onclick
+  array-object, DOM mutation 1k/10k, style mutation, and onclick
   dispatch using proven APIs only; local harness serves the
   fixture on 127.0.0.1 and aggregates repeated runs. No
   Canvas/WebGL/animation/fetch or real-site claims.

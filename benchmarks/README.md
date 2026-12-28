@@ -6,9 +6,12 @@ scores in the browser itself, with raw p50/p95 numbers.
 ## What it measures (proven APIs only)
 
 `index.html` auto-runs on load and renders one `BENCH ...` line
-per suite: JS loop, string build, array/object, DOM create
-1k/10k nodes (text rows, layout/paint), `element.style`
-repaint, and `onclick` property dispatch. It uses only
+per suite: JS loop, string build, array/object, DOM mutation 1k/10k nodes (fresh container per sample,
+cleanup outside the timer), `element.style` mutation, and
+`onclick` property dispatch. DOM/style timers measure
+synchronous mutation only; layout/paint happen after the
+script yields, are not timed, and are proven visually by
+the mounted rows of the last sample. It uses only
 `getElementById`, `createElement`, `appendChild`, `setText`,
 `onclick`, `element.style`, and `Date.now`.
 
@@ -26,8 +29,11 @@ AI_BROWSER_ALLOWED_ORIGIN=http://127.0.0.1:8877 \
   ./browser_shell http://127.0.0.1:8877/index.html
 ```
 
-Wait for `BENCH DONE`, screenshot, save the rendered BENCH
-lines to a text file per run.
+Wait for `BENCH DONE` (a suite error renders
+`BENCH INCOMPLETE` instead), screenshot, save the rendered
+BENCH lines plus the DONE line to a text file per run.
+The aggregator rejects partial, duplicate, error, or
+missing-DONE captures.
 
 ## Aggregate repeated runs
 

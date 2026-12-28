@@ -37,12 +37,36 @@ def percentile(sorted_values, p):
     return sorted_values[idx]
 
 
+EXPECTED_SUITES = {
+    "js-loop-10k", "js-string-1k", "js-array-object-2k",
+    "dom-mutation-1k", "dom-mutation-10k",
+    "style-mutation-200", "event-onclick-1k",
+}
+
+
 def parse_lines(text):
+    """Parse one run capture; reject incomplete captures.
+
+    A capture is complete only with BENCH DONE, no ERROR or
+    INCOMPLETE lines, exactly the expected suite set, and no
+    duplicate suite rows.
+    """
+    if "BENCH INCOMPLETE" in text or " ERROR " in text:
+        raise ValueError("capture contains suite errors")
+    if "BENCH DONE" not in text:
+        raise ValueError("capture missing BENCH DONE")
     rows = {}
     for m in LINE.finditer(text):
-        rows[m.group("name")] = {
+        name = m.group("name")
+        if name in rows:
+            raise ValueError(f"duplicate suite row: {name}")
+        rows[name] = {
             k: float(m.group(k)) for k in ("p50", "p95", "min", "max")
         } | {"n": int(m.group("n")), "checksum": int(m.group("checksum"))}
+    if set(rows) != EXPECTED_SUITES:
+        raise ValueError(
+            f"suite set mismatch missing={sorted(EXPECTED_SUITES - set(rows))} "
+            f"extra={sorted(set(rows) - EXPECTED_SUITES)}")
     return rows
 
 
@@ -78,21 +102,43 @@ def serve(port):
 
 
 def self_test():
-    sample = (
-        "BENCH js-loop-200k p50=10 p95=14 min=9 max=15 n=5 checksum=42\n"
-        "BENCH dom-create-1k p50=30 p95=40 min=28 max=41 n=3 checksum=7\n"
-    )
+    lines = [
+        "BENCH js-loop-10k p50=10 p95=14 min=9 max=15 n=5 checksum=42",
+        "BENCH js-string-1k p50=1 p95=2 min=1 max=2 n=5 checksum=1",
+        "BENCH js-array-object-2k p50=11 p95=17 min=10 max=17 n=5 checksum=2",
+        "BENCH dom-mutation-1k p50=30 p95=40 min=28 max=41 n=3 checksum=7",
+        "BENCH dom-mutation-10k p50=300 p95=300 min=300 max=300 n=1 checksum=8",
+        "BENCH style-mutation-200 p50=3 p95=5 min=2 max=5 n=5 checksum=9",
+        "BENCH event-onclick-1k p50=3 p95=7 min=2 max=7 n=5 checksum=10",
+        "BENCH DONE suites=7",
+    ]
+    sample = "\n".join(lines) + "\n"
     sample2 = sample.replace("p50=10", "p50=12").replace("p50=30", "p50=34")
     agg = aggregate([sample, sample2])
-    assert agg["js-loop-200k"]["runs"] == 2
-    assert agg["js-loop-200k"]["p50_of_p50_ms"] == 10
-    assert agg["js-loop-200k"]["p95_of_p50_ms"] == 12
-    assert agg["dom-create-1k"]["checksum_consistent"] is True
+    assert agg["js-loop-10k"]["runs"] == 2
+    assert agg["js-loop-10k"]["p50_of_p50_ms"] == 10
+    assert agg["js-loop-10k"]["p95_of_p50_ms"] == 12
+    assert agg["dom-mutation-1k"]["checksum_consistent"] is True
     assert percentile([1, 2, 3, 4, 5], 50) == 3
     assert percentile([1, 2, 3, 4, 5], 95) == 5
+    bad_captures = [
+        sample.replace("BENCH DONE suites=7", "BENCH INCOMPLETE errors=1 suites=7"),
+        sample + lines[0] + "\n",  # duplicate row
+        "\n".join(lines[:-2] + lines[-1:]) + "\n",  # missing suite
+        sample.replace(lines[0], "BENCH js-loop-10k ERROR boom"),
+        sample.replace("BENCH DONE suites=7\n", ""),  # no DONE
+    ]
+    for bad in bad_captures:
+        try:
+            parse_lines(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("incomplete capture accepted")
     page = (Path(__file__).resolve().parent / "index.html").read_text()
-    for token in ("BENCH ", "dom-create-10k", "event-onclick-1k",
-                  "style-repaint-200", "BENCH DONE"):
+    for token in ("BENCH ", "dom-mutation-10k", "event-onclick-1k",
+                  "style-mutation-200", "BENCH DONE", "BENCH INCOMPLETE",
+                  "js-loop-10k"):
         assert token in page, token
     for banned in ("<canvas", "getcontext", "fetch(", "http://", "https://"):
         assert banned not in page.lower(), banned
@@ -116,7 +162,11 @@ def main(argv=None):
         return 0
     if args.cmd == "aggregate":
         texts = [Path(f).read_text() for f in args.files]
-        agg = aggregate(texts)
+        try:
+            agg = aggregate(texts)
+        except ValueError as e:
+            print(f"incomplete capture rejected: {e}", file=sys.stderr)
+            return 1
         if not agg:
             print("no BENCH lines found", file=sys.stderr)
             return 1
