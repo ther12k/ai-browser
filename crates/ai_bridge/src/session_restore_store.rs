@@ -521,8 +521,27 @@ impl RestoreEnvelopeStore {
         key: &RestoreCustodyKey,
         lookup: &mut dyn FnMut(&RestorePartitionHandle) -> Option<RestoreBinding>,
     ) -> Result<Option<SessionRestoreSnapshot>, RestoreStoreError> {
-        let _guard = self.lock_ops();
-        self.load_locked(handle, key, lookup)
+        // Read bytes under the ops guard, then authenticate +
+        // rebind outside it: the shell lookup is an external
+        // callback and must never run under the guard (it may
+        // re-enter store operations). Revocation is rechecked
+        // after opening so a revoke landing mid-load still
+        // fails closed.
+        let bytes = {
+            let _guard = self.lock_ops();
+            self.read_locked(&handle)?
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let snapshot = SessionRestoreSnapshot::open_envelope(&bytes, handle, key, lookup)?;
+        {
+            let _guard = self.lock_ops();
+            if self.is_revoked(&handle)? {
+                return Err(RestoreStoreError::Revoked);
+            }
+        }
+        Ok(Some(snapshot))
     }
 
     pub fn delete(&self, handle: &RestorePartitionHandle) -> Result<bool, RestoreStoreError> {
@@ -564,21 +583,16 @@ impl RestoreEnvelopeStore {
     /// the fresh-start outcome (no envelope stored). Corrupt,
     /// tampered, wrong-key, foreign, or revoked data fails
     /// closed and the file is preserved for inspection.
-    fn load_locked(
+    /// Read sealed bytes under the ops guard (caller holds
+    /// it). No external callback runs here.
+    fn read_locked(
         &self,
-        handle: RestorePartitionHandle,
-        key: &RestoreCustodyKey,
-        lookup: &mut dyn FnMut(&RestorePartitionHandle) -> Option<RestoreBinding>,
-    ) -> Result<Option<SessionRestoreSnapshot>, RestoreStoreError> {
-        if self.is_revoked(&handle)? {
+        handle: &RestorePartitionHandle,
+    ) -> Result<Option<Vec<u8>>, RestoreStoreError> {
+        if self.is_revoked(handle)? {
             return Err(RestoreStoreError::Revoked);
         }
-        let Some(bytes) = read_envelope_file(&self.envelope_path(&handle))? else {
-            return Ok(None);
-        };
-        SessionRestoreSnapshot::open_envelope(&bytes, handle, key, lookup)
-            .map(Some)
-            .map_err(RestoreStoreError::from)
+        read_envelope_file(&self.envelope_path(handle))
     }
 
     /// Delete the envelope for `handle` (logout / clear
@@ -630,21 +644,36 @@ pub fn startup_restore(
     allocate: &mut dyn FnMut() -> Option<TabId>,
     policy: &mut dyn FnMut(&RestoreNavigation) -> bool,
 ) -> Result<Option<RestoreApplyPlan>, RestoreStartupError> {
-    // Hold the ops lock across exists->load so an in-process
-    // delete/revoke cannot interleave; a cross-process vanish
-    // still surfaces as a typed error, never a panic.
-    let snapshot = {
+    // External callbacks (custody load_key, shell lookup,
+    // allocator, policy) never run under the ops guard: they
+    // may re-enter store operations and would deadlock.
+    // Guarded phases are exists-check and byte-read only; a
+    // vanish between them is typed ConcurrentModification,
+    // and revocation is rechecked after authentication so a
+    // revoke landing mid-startup still fails closed.
+    {
         let _guard = store.lock_ops();
         if !store.exists_locked(&handle)? {
             return Ok(None);
         }
-        let key = custody
-            .load_key(&handle)
-            .ok_or(RestoreStartupError::MissingCustodyKey)?;
+    }
+    let key = custody
+        .load_key(&handle)
+        .ok_or(RestoreStartupError::MissingCustodyKey)?;
+    let bytes = {
+        let _guard = store.lock_ops();
         store
-            .load_locked(handle, &key, lookup)?
+            .read_locked(&handle)?
             .ok_or(RestoreStartupError::ConcurrentModification)?
     };
+    let snapshot = SessionRestoreSnapshot::open_envelope(&bytes, handle, &key, lookup)
+        .map_err(RestoreStoreError::from)?;
+    {
+        let _guard = store.lock_ops();
+        if store.is_revoked(&handle)? {
+            return Err(RestoreStartupError::Store(RestoreStoreError::Revoked));
+        }
+    }
     let plan = snapshot
         .plan_restore(registry, session, expected_revision)
         .map_err(RestoreStartupError::Plan)?;
@@ -745,6 +774,7 @@ mod tests {
         RestoreCustodyKey::from_custody_bytes([byte; 32])
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_missing_envelope_is_fresh_start() {
         let fx = fixture("missing");
@@ -768,6 +798,7 @@ mod tests {
         assert!(plan.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_roundtrip_navigate_now_policy_gated() {
         let fx = fixture("roundtrip");
@@ -823,6 +854,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_corrupt_revoked_wrong_key_missing_key_fail_closed() {
         let fx = fixture("failclosed");
@@ -918,6 +950,7 @@ mod tests {
         fx.store.revoke(&fx.handle).expect("revoke again");
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_stale_revision_and_policy_denial_fail_closed() {
         let fx = fixture("stale");
@@ -974,6 +1007,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_is_idempotent_and_store_lock_excludes_second_open() {
         let fx = fixture("delete");
@@ -1022,6 +1056,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&loose);
     }
 
+    #[cfg(unix)]
     #[test]
     fn concurrent_delete_during_startup_never_panics() {
         // Regression (Dot R1/R2 P2): exists->load racing a
@@ -1030,10 +1065,9 @@ mod tests {
         // outcome; every interleaving must end in plan,
         // fresh-start, or ConcurrentModification.
         let fx = fixture("race");
-        fx.store
-            .save(&fx.snapshot, fx.handle, &key(3))
-            .expect("save");
-        let store = std::sync::Arc::new(fx.store);
+        let race_dir = temp_dir("race-store");
+        let store = std::sync::Arc::new(RestoreEnvelopeStore::open(&race_dir).expect("store"));
+        store.save(&fx.snapshot, fx.handle, &key(3)).expect("save");
         let deleter_store = std::sync::Arc::clone(&store);
         let handle = fx.handle;
         let deleter = std::thread::spawn(move || deleter_store.delete(&handle));
@@ -1080,5 +1114,58 @@ mod tests {
         .is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(&race_dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_open_fails_closed_unsupported() {
+        let dir = temp_dir("unsupported");
+        assert_eq!(
+            RestoreEnvelopeStore::open(&dir).map(|_| ()),
+            Err(RestoreStoreError::UnsupportedPlatform)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custody_and_lookup_may_reenter_store_without_deadlock() {
+        // Regression (Dot R3 P2): external callbacks ran under
+        // the ops Mutex; a custody/lookup that re-enters
+        // exists() deadlocked. Bounded: if this regresses the
+        // test hangs and CI times out rather than passing.
+        let fx = fixture("reentry");
+        fx.store
+            .save(&fx.snapshot, fx.handle, &key(3))
+            .expect("save");
+        struct ReentrantCustody<'a>(&'a RestoreEnvelopeStore);
+        impl RestoreKeyCustody for ReentrantCustody<'_> {
+            fn load_key(&self, handle: &RestorePartitionHandle) -> Option<RestoreCustodyKey> {
+                assert!(self.0.exists(handle).expect("reentrant exists"));
+                Some(RestoreCustodyKey::from_custody_bytes([3u8; 32]))
+            }
+        }
+        let store_ref = &fx.store;
+        let mut lookup = |handle: &RestorePartitionHandle| {
+            assert!(store_ref.exists(handle).expect("reentrant exists"));
+            Some(fx.binding)
+        };
+        let mut next = 554u64;
+        let plan = startup_restore(
+            &fx.store,
+            fx.handle,
+            &ReentrantCustody(&fx.store),
+            &mut lookup,
+            &fx.registry,
+            fx.session,
+            revision(9),
+            &mut || {
+                next += 1;
+                Some(TabId(next))
+            },
+            &mut |_| true,
+        )
+        .expect("startup with reentrant callbacks")
+        .expect("plan");
+        assert_eq!(plan.active_tab().fresh_tab(), TabId(555));
     }
 }
