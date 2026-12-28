@@ -6176,3 +6176,72 @@ fn location_navigation_validation_and_opaque_origin_fast_fail() {
     js.eval_script(&mut doc, "var called = false; try { location.assign({toString() { called = true; return 'next'; }}); } catch(e) { if (!String(e).includes('SecurityError')) throw e; } if (called) throw Error();").unwrap();
     assert_eq!(js.take_pending_page_request(), None);
 }
+
+/// Neon #242 fixer: a trailing `//` comment in an inline
+/// handler must not comment out the wrapper's closing
+/// brace (handler silently became null), `return false`
+/// from the handler slot / onsubmit cancels the default,
+/// and `return false` from a plain addEventListener
+/// callback does not.
+#[test]
+fn inline_handler_trailing_comment_and_return_false_matrix() {
+    // Inline onclick ending in a line comment compiles,
+    // runs, and its return false cancels navigation.
+    let mut doc = doc_with(
+        "<html><body><p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"document.getElementById('out').setText('hit'); return false; // done\">go</a>\
+         </body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    let out = doc.get_element_by_id("out").expect("out exists");
+    assert_eq!(doc.inner_text(out), "hit", "trailing-comment handler must run");
+    assert_eq!(report.requested_navigation, None, "return false must cancel");
+    assert!(report.default_prevented);
+
+    // Plain addEventListener returning false does NOT cancel.
+    let mut doc = doc_with(
+        "<html><body><a id=\"lnk\" href=\"/next\">go</a></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('lnk').addEventListener('click', function () { return false; });",
+    )
+    .expect("listener setup");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    assert_eq!(report.requested_navigation.as_deref(), Some("/next"));
+    assert!(!report.default_prevented);
+
+    // onsubmit ending in a line comment compiles and its
+    // return false cancels the submission navigation.
+    let mut doc = doc_with(
+        "<html><body><p id=\"flag\">no</p>\
+         <form id=\"f\" action=\"/results\" onsubmit=\"document.getElementById('flag').setText('ran'); return false; // stop\">\
+         <input id=\"q\" name=\"q\" value=\"rust\"></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch");
+    let flag = doc.get_element_by_id("flag").expect("flag exists");
+    assert_eq!(doc.inner_text(flag), "ran", "trailing-comment onsubmit must run");
+    assert_eq!(report.requested_navigation, None, "onsubmit return false must cancel");
+    assert!(report.default_prevented);
+}

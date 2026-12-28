@@ -29,17 +29,17 @@ move to a release section when merged via PR.
   `deny.toml` expiring 2027-02-12, recheck on keyring
   upgrades. Removes the RustSec CI blocker for branches
   that include this exception.
+
 ### Restored
 
 - Restored #240 (headed text paint + onclick property
   dispatch) by cherry-pick `c146db3e` + `5ef260c5` onto
   post-revert main `e450c941` (revert #241 merged
-  2026-12-27). Per Rizky direct decision 2026-12-27
-  ("Restore tetap tunggu Gemini final ≥95"), this restore
-  merges only after Gemini final >=95 at the restore PR
-  exact head + exact-head CI green; Dot/Sol/Astra verdicts
-  are extra input, never a substitute. G-REAL/H1/H2/S1/
-  release/deploy remain HOLD.
+  2026-12-27). Merge gate (Rizky, updated 2026-12-28):
+  Neon High final >=95 at the restore PR exact head, Dot
+  verdict considered, and exact-head CI green; no verdict
+  or CI result is claimed here for any later head.
+  G-REAL/H1/H2/S1/release/deploy remain HOLD.
 
 ### Reverted
 
@@ -47,11 +47,11 @@ move to a release section when merged via PR.
   head `5ef260c5`, merge `6aba5d2b`) on process principle
   (Rizky direct decision 2026-12-27): it was merged
   2026-12-26 before the mandatory Gemini final review at the
-  exact head arrived (Dot R2 100/100 and CI 11/11 were
-  complete; Gemini final was not). Restore plan: cherry-pick
+  exact head arrived. Restore plan: cherry-pick
   `c146db3e` + `5ef260c5` onto post-revert main as a new PR,
-  merged only after Dot >=95 + Gemini final >=95 at the
-  restore PR exact head + exact-head CI green. No behaviour
+  merged only after the then-current final-review gate
+  passed at the restore PR exact head + exact-head CI green
+  (gate since updated; see Restored entry above). No behaviour
   claim changes; G-REAL/H1/H2/S1/release/deploy remain HOLD.
 
 ### Fixed

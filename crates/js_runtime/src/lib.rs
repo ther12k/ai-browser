@@ -667,7 +667,9 @@ impl JsRuntime {
         self.bridge.mutated.set(false);
         let target_handle =
             build_element_object(&mut self.vm.context, Rc::as_ptr(&self.bridge), target);
-        let wrapped = format!("(function() {{ {code} }})");
+        // Newline before the closing brace: a trailing `//`
+        // comment in the attribute must not comment it out.
+        let wrapped = format!("(function() {{ {code}\n}})");
         let func_value = self
             .vm
             .context

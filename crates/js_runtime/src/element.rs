@@ -382,7 +382,9 @@ fn write_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str, value
 /// inline handler is a null handler, never a crash).
 pub(crate) fn compile_inline_handler(context: &mut Context, code: &str) -> Option<JsObject> {
     check_script_size(code).ok()?;
-    let wrapped = format!("(function (event) {{ {code} }})");
+    // Newline before the closing brace: a trailing `//`
+    // comment in the attribute must not comment it out.
+    let wrapped = format!("(function (event) {{ {code}\n}})");
     let value = context.eval(Source::from_bytes(wrapped.as_bytes())).ok()?;
     value.as_callable().cloned()
 }
