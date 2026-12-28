@@ -40,6 +40,501 @@ fn onclick_handler_mutates_dom() {
     assert_eq!(doc.inner_text(msg), "Done");
 }
 
+/// Regression for the 2026-12-25 laptop real-display test:
+/// the page registered its handler as
+/// `element.onclick = function () {…}` and mutated
+/// `document.body.style.background`. Neither the IDL
+/// property nor `element.style` existed, so a real click
+/// dispatched to no handler and the page never changed.
+#[test]
+fn onclick_property_assignment_dispatches_and_style_background_writes() {
+    let mut doc = doc_with(
+        "<html><head><title>AB laptop proof</title></head>\
+         <body style=\"background:#123456;color:#ffffff;font-size:44px\">\
+         A Browser laptop real display proof<br>\
+         <button id=\"b\" style=\"font-size:40px\">CLICK ME</button>\
+         <script>document.getElementById('b').onclick=function(){\
+         document.body.style.background='#0a0';this.textContent='CLICKED';}</script>\
+         </body></html>",
+    );
+    let scripts = std::mem::take(&mut doc.scripts);
+    assert_eq!(scripts.len(), 1, "page must carry one inline script");
+    let mut js = JsRuntime::new(100_000);
+    for script in &scripts {
+        js.eval_script(&mut doc, script)
+            .expect("onclick assignment script must execute");
+    }
+    // The getter returns the registered handler, not null.
+    js.eval_script(
+        &mut doc,
+        "if (typeof document.getElementById('b').onclick !== 'function') \
+         { throw new Error('onclick getter must return the handler'); }",
+    )
+    .expect("onclick getter check must run");
+
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert!(report.dom_mutated, "property handler must mutate the DOM");
+    let button = doc.get_element_by_id("b").expect("button node exists");
+    assert_eq!(doc.inner_text(button), "CLICKED");
+    let body = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.kind, dom_css::NodeKind::Element { tag, .. } if tag == "body"))
+        .map(|n| n.id)
+        .expect("body node exists");
+    let style = doc.get_attribute(body, "style").unwrap_or_default();
+    assert!(
+        style.contains("background-color: #0a0"),
+        "style.background write must land as background-color, got {style:?}"
+    );
+    assert!(
+        style.contains("color: #ffffff") && style.contains("font-size: 44px"),
+        "other declarations must survive the write, got {style:?}"
+    );
+}
+
+#[test]
+fn onclick_property_replaces_and_null_clears() {
+    let mut doc =
+        doc_with("<html><body><p id=\"out\">0</p><button id=\"b\">Go</button></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let n = 0; const b = document.getElementById('b'); \
+         b.onclick = function () { n += 1; document.getElementById('out').setText('first ' + n); }; \
+         b.onclick = function () { n += 10; document.getElementById('out').setText('second ' + n); };",
+    )
+    .expect("reassignment script must execute");
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "second 10",
+        "only the replacement property handler may run"
+    );
+    // Clearing with null (and with a non-callable) removes
+    // the handler; the getter reads back null.
+    js.eval_script(
+        &mut doc,
+        "const b2 = document.getElementById('b'); b2.onclick = null; \
+         if (b2.onclick !== null) { throw new Error('cleared onclick must read null'); } \
+         b2.onclick = function () { document.getElementById('out').setText('third'); }; \
+         b2.onclick = 'not callable'; \
+         if (b2.onclick !== null) { throw new Error('non-callable onclick must read null'); }",
+    )
+    .expect("clearing script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "second 10",
+        "cleared property handler must not run"
+    );
+}
+
+#[test]
+fn style_declaration_invalid_value_keeps_old_and_empty_removes() {
+    let mut doc = doc_with(
+        "<html><body><div id=\"d\" style=\"color: #111111; font-size: 20px\">x</div></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.getElementById('d').style; \
+         if (s.color !== '#111111') { throw new Error('color getter: ' + s.color); } \
+         s.color = 'not-a-colour'; \
+         if (s.color !== '#111111') { throw new Error('invalid colour must keep old: ' + s.color); } \
+         s.backgroundColor = '#00aa00'; \
+         if (s.background !== '#00aa00') { throw new Error('background getter: ' + s.background); } \
+         s.color = ''; \
+         if (s.color !== '') { throw new Error('empty colour must remove: ' + s.color); } \
+         if (!s.cssText.includes('font-size: 20px')) { throw new Error('cssText: ' + s.cssText); }",
+    )
+    .expect("style declaration script must execute");
+    let div = doc.get_element_by_id("d").expect("div node exists");
+    let style = doc.get_attribute(div, "style").unwrap_or_default();
+    assert!(
+        style.contains("background-color: #00aa00")
+            && !style.starts_with("color:")
+            && !style.contains("; color:"),
+        "style attribute must reflect writes/removal, got {style:?}"
+    );
+}
+
+/// Dot #240 R1 P2: `removeEventListener` must not erase
+/// the IDL `onclick` registration when both hold the same
+/// function — they are distinct listeners, and only the
+/// property setter owns the property handler's removal.
+#[test]
+fn remove_event_listener_keeps_onclick_property_handler() {
+    let mut doc =
+        doc_with("<html><body><p id=\"out\">0</p><button id=\"b\">Go</button></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let n = 0; const b = document.getElementById('b'); \
+         const fn = function () { n += 1; document.getElementById('out').setText('' + n); }; \
+         b.onclick = fn; \
+         b.addEventListener('click', fn); \
+         b.removeEventListener('click', fn); \
+         if (b.onclick !== fn) { throw new Error('onclick getter must keep fn'); }",
+    )
+    .expect("registration script must execute");
+    let target = doc
+        .get_element_by_id("b")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("button has an agent id");
+    let out = doc.get_element_by_id("out").expect("out node exists");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "1",
+        "only the property handler may run after removeEventListener"
+    );
+    // Reverse order: addEventListener first, property
+    // second, same function — removal still scopes to the
+    // addEventListener registration only.
+    js.eval_script(
+        &mut doc,
+        "const b2 = document.getElementById('b'); \
+         b2.onclick = null; \
+         b2.addEventListener('click', fn); \
+         b2.onclick = fn; \
+         b2.removeEventListener('click', fn); \
+         if (b2.onclick !== fn) { throw new Error('onclick getter must keep fn (reverse)'); }",
+    )
+    .expect("reverse-order script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(
+        doc.inner_text(out),
+        "2",
+        "property handler must survive removeEventListener in either order"
+    );
+    // Clearing the property then removes the last
+    // registration: no handler runs, and reassigning still
+    // works (listener_count accounting did not leak).
+    js.eval_script(
+        &mut doc,
+        "const b3 = document.getElementById('b'); b3.onclick = null; \
+         if (b3.onclick !== null) { throw new Error('cleared onclick must read null'); }",
+    )
+    .expect("clearing script must execute");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch must succeed");
+    assert_eq!(doc.inner_text(out), "2", "no handler may run after clear");
+}
+
+/// Dot #240 R1 P2: an authored solid-colour `background`
+/// shorthand must read/set/clear through both
+/// `style.background` and `style.backgroundColor`
+/// consistently, preserving unrelated declarations.
+#[test]
+fn style_background_shorthand_canonicalizes_both_aliases() {
+    let mut doc = doc_with(
+        "<html><body style=\"background:#123456;color:#ffffff;font-size:44px\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; \
+         if (s.background !== '#123456') { throw new Error('background read: ' + s.background); } \
+         if (s.backgroundColor !== '#123456') { throw new Error('backgroundColor read: ' + s.backgroundColor); } \
+         s.backgroundColor = '#00aa00'; \
+         if (s.background !== '#00aa00') { throw new Error('background after set: ' + s.background); } \
+         s.background = ''; \
+         if (s.background !== '' || s.backgroundColor !== '') \
+           { throw new Error('clear via background must remove both: ' + s.cssText); } \
+         if (s.color !== '#ffffff') { throw new Error('unrelated color preserved: ' + s.cssText); } \
+         s.background = '#0a0'; \
+         if (s.backgroundColor !== '#0a0') { throw new Error('set via background: ' + s.cssText); } \
+         s.backgroundColor = ''; \
+         if (s.background !== '' || s.cssText.includes('background')) \
+           { throw new Error('shorthand must not resurface after clear: ' + s.cssText); } \
+         if (!s.cssText.includes('font-size: 44px')) { throw new Error('font-size preserved: ' + s.cssText); }",
+    )
+    .expect("shorthand canonicalization script must execute");
+    let body = doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.kind, dom_css::NodeKind::Element { tag, .. } if tag == "body"))
+        .map(|n| n.id)
+        .expect("body node exists");
+    let style = doc.get_attribute(body, "style").unwrap_or_default();
+    assert!(
+        !style.contains("background") && style.contains("color: #ffffff"),
+        "style attribute must end cleared with unrelated declarations, got {style:?}"
+    );
+}
+
+/// Neon #242 P2-1/2/3: inline attribute and IDL property
+/// are ONE handler slot — last write wins, reassignment
+/// preserves position among addEventListener listeners,
+/// clearing does not resurrect the attribute, and
+/// returning false cancels the default action.
+#[test]
+fn onclick_inline_and_idl_share_one_slot_with_order_and_return_false() {
+    let mut doc = doc_with(
+        "<html><body><p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"log('inline'); return false;\">go</a>\
+         </body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x); \
+           document.getElementById('out').setText(order.join(',')); } \
+         const a = document.getElementById('lnk'); \
+         if (typeof a.onclick !== 'function') { throw new Error('inline must read as function'); } \
+         a.addEventListener('click', function () { log('listener'); });",
+    )
+    .expect("setup script must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link has an agent id");
+    // Inline slot predates the listener: inline first, and
+    // its `return false` cancels navigation.
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(
+        report.requested_navigation, None,
+        "return false must cancel"
+    );
+    let out = doc.get_element_by_id("out").expect("out exists");
+    assert_eq!(doc.inner_text(out), "inline,listener");
+    // IDL assignment replaces the SAME slot in place (still
+    // before the listener), inline no longer runs.
+    js.eval_script(
+        &mut doc,
+        "order = []; document.getElementById('lnk').onclick = \
+           function () { log('idl'); return false; };",
+    )
+    .expect("idl assign must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(report.requested_navigation, None);
+    assert_eq!(doc.inner_text(out), "idl,listener");
+    // Reassignment preserves position; a listener added
+    // after the slot stays after the new handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk'); \
+         a2.addEventListener('click', function () { log('late'); }); \
+         a2.onclick = function () { log('idl2'); };",
+    )
+    .expect("reassign must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(
+        report.requested_navigation.as_deref(),
+        Some("/next"),
+        "no return false: default navigation proceeds"
+    );
+    assert_eq!(doc.inner_text(out), "idl2,listener,late");
+    // setAttribute replaces the slot again; onclick = null
+    // clears it and the unchanged attribute must not
+    // resurrect a handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a3 = document.getElementById('lnk'); \
+         a3.setAttribute('onclick', \"log('attr2')\");",
+    )
+    .expect("setAttribute must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(doc.inner_text(out), "attr2,listener,late");
+    js.eval_script(
+        &mut doc,
+        "order = []; const a4 = document.getElementById('lnk'); \
+         a4.onclick = null; \
+         if (a4.onclick !== null) { throw new Error('cleared slot must read null'); }",
+    )
+    .expect("clear must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch should succeed");
+    assert_eq!(doc.inner_text(out), "listener,late");
+}
+
+/// Neon #242 P2-4/5: `background: <colour> !important`
+/// canonicalizes with priority preserved, and a data-URI
+/// declaration does not corrupt its neighbours.
+#[test]
+fn style_background_important_and_data_uri_declarations_survive() {
+    let mut doc = doc_with(
+        "<html><body style=\"background:#123456 !important;\
+         background-image:url(data:image/png;base64,iVBORw0KGgo=);color:#ffffff\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; \
+         if (s.background !== '#123456 !important') \
+           { throw new Error('important shorthand read: ' + s.cssText); } \
+         if (!s.cssText.includes('data:image/png;base64,iVBORw0KGgo=')) \
+           { throw new Error('data URI corrupted: ' + s.cssText); } \
+         if (s.color !== '#ffffff') { throw new Error('decl after data URI: ' + s.cssText); } \
+         s.background = ''; \
+         if (s.background !== '' || s.cssText.includes('#123456')) \
+           { throw new Error('important shorthand must clear: ' + s.cssText); } \
+         if (!s.cssText.includes('data:image/png;base64,iVBORw0KGgo=')) \
+           { throw new Error('data URI lost on clear: ' + s.cssText); }",
+    )
+    .expect("important/data-uri script must execute");
+}
+
+/// Dot #242 R3 P2: self-clearing handler returning false
+/// still cancels; explicit setAttribute of identical text
+/// reactivates after IDL clear; a dynamically added
+/// handler appends after earlier listeners; comments in
+/// style declarations survive unrelated setters.
+#[test]
+fn onclick_self_clear_return_false_and_explicit_attr_write() {
+    let mut doc = doc_with(
+        "<html><body style=\"color:red /* ; note */;background-color:blue\">\
+         <p id=\"out\">-</p><a id=\"lnk\" href=\"/next\">go</a></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x); \
+           document.getElementById('out').setText(order.join(',')); } \
+         const a = document.getElementById('lnk'); \
+         a.addEventListener('click', function () { log('listener'); }); \
+         a.setAttribute('onclick', \"log('dyn')\"); \
+         document.body.style.backgroundColor = 'green'; \
+         if (document.body.style.color !== 'red') \
+           { throw new Error('color decl: ' + document.body.style.cssText); } \
+         if (!document.body.style.cssText.includes('background-color: green')) \
+           { throw new Error('bg decl: ' + document.body.style.cssText); }",
+    )
+    .expect("setup must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    let out = doc.get_element_by_id("out").expect("out");
+    assert_eq!(doc.inner_text(out), "listener,dyn");
+    // IDL clear, then setAttribute with IDENTICAL text
+    // reactivates the handler.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk');          a2.onclick = null; a2.setAttribute('onclick', \"log('dyn')\");",
+    )
+    .expect("reactivate must run");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(doc.inner_text(out), "listener,dyn");
+    // Self-clearing handler returning false still cancels.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a3 = document.getElementById('lnk');          a3.onclick = function () { log('self'); a3.onclick = null; return false; };",
+    )
+    .expect("self-clear setup must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(report.requested_navigation, None);
+    assert_eq!(doc.inner_text(out), "listener,self");
+}
+
+/// Dot #242 R4: earlier listener reassigning onclick
+/// runs the NEW handler in this dispatch; setAttribute
+/// replacing an unmaterialized parse-time handler keeps
+/// front position; prefix-comment declarations read/set/
+/// clear through CSSOM.
+#[test]
+fn onclick_live_callback_and_comment_prefix_declaration() {
+    let mut doc = doc_with(
+        "<html><body style=\"/* note */ background: #123456; color: blue\">\
+         <p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"log('old')\">go</a></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "let order = []; function log(x) { order.push(x);            document.getElementById('out').setText(order.join(',')); }          const s = document.body.style;          if (s.background !== '#123456') { throw new Error('prefix comment read: ' + s.cssText); }          s.background = '';          if (s.background !== '' || s.cssText.includes('#123456'))            { throw new Error('prefix comment clear resurrects: ' + s.cssText); }          const a = document.getElementById('lnk');          a.addEventListener('click', function () { log('listener'); });          a.setAttribute('onclick', \"log('attr')\");",
+    )
+    .expect("setup must run");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    js.dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    let out = doc.get_element_by_id("out").expect("out");
+    assert_eq!(doc.inner_text(out), "attr,listener");
+    // Earlier listener reassigns the slot: new handler runs.
+    js.eval_script(
+        &mut doc,
+        "order = []; const a2 = document.getElementById('lnk');          a2.onclick = function () { log('old2'); };          a2.addEventListener('click', function () {}, true);",
+    )
+    .expect("setup2 must run");
+    // Register the reassigner BEFORE the slot by clearing
+    // and re-adding: listener, reassigner, then slot.
+    js.eval_script(
+        &mut doc,
+        "const a3 = document.getElementById('lnk'); a3.onclick = null;          a3.addEventListener('click', function () {            a3.onclick = function () { log('new'); return false; }; });          a3.onclick = function () { log('old3'); };",
+    )
+    .expect("setup3 must run");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("dispatch");
+    assert_eq!(doc.inner_text(out), "listener,new");
+    assert_eq!(report.requested_navigation, None);
+}
+
+/// Dot #242 R5: `/* … */` inside an unquoted URL token is
+/// path text, not a comment; an unrelated setter must
+/// reserialize it byte-identical.
+#[test]
+fn style_unquoted_url_comment_like_path_survives_unrelated_setter() {
+    let mut doc = doc_with(
+        "<html><body style=\"background-image:url(/assets/a/*b*/c.png);color:red\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; s.color = 'blue';          if (!s.cssText.includes('url(/assets/a/*b*/c.png)'))            { throw new Error('url mutated: ' + s.cssText); }          if (s.color !== 'blue') { throw new Error('color: ' + s.cssText); }",
+    )
+    .expect("url preservation script must execute");
+}
+
+/// Dot #242 R6: comments inside calc()/var() are trivia
+/// (parens/semicolons inside them are not syntax), and
+/// multibyte text before a function paren must not panic
+/// CSSOM read/unrelated setter.
+#[test]
+fn style_nested_function_comment_and_unicode_value_survive() {
+    let mut doc = doc_with(
+        "<html><body style=\"width:calc(100% /* ) ; ( */ - 10px);\
+         --label:caf\u{e9}(x);color:red\">x</body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "const s = document.body.style; s.color = 'blue';          if (s.color !== 'blue') { throw new Error('color: ' + s.cssText); }          if (!s.cssText.includes('calc(100%'))            { throw new Error('calc lost: ' + s.cssText); }          if (!s.cssText.includes('- 10px)'))            { throw new Error('calc tail lost: ' + s.cssText); }",
+    )
+    .expect("nested comment script must execute");
+}
+
 #[test]
 fn script_with_less_than_operator_executes() {
     let mut doc = doc_with(
@@ -5680,4 +6175,85 @@ fn location_navigation_validation_and_opaque_origin_fast_fail() {
     js.set_history_snapshot("about:blank", None, 1, 0);
     js.eval_script(&mut doc, "var called = false; try { location.assign({toString() { called = true; return 'next'; }}); } catch(e) { if (!String(e).includes('SecurityError')) throw e; } if (called) throw Error();").unwrap();
     assert_eq!(js.take_pending_page_request(), None);
+}
+
+/// Neon #242 fixer: a trailing `//` comment in an inline
+/// handler must not comment out the wrapper's closing
+/// brace (handler silently became null), `return false`
+/// from the handler slot / onsubmit cancels the default,
+/// and `return false` from a plain addEventListener
+/// callback does not.
+#[test]
+fn inline_handler_trailing_comment_and_return_false_matrix() {
+    // Inline onclick ending in a line comment compiles,
+    // runs, and its return false cancels navigation.
+    let mut doc = doc_with(
+        "<html><body><p id=\"out\">-</p>\
+         <a id=\"lnk\" href=\"/next\" onclick=\"document.getElementById('out').setText('hit'); return false; // done\">go</a>\
+         </body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    let out = doc.get_element_by_id("out").expect("out exists");
+    assert_eq!(
+        doc.inner_text(out),
+        "hit",
+        "trailing-comment handler must run"
+    );
+    assert_eq!(
+        report.requested_navigation, None,
+        "return false must cancel"
+    );
+    assert!(report.default_prevented);
+
+    // Plain addEventListener returning false does NOT cancel.
+    let mut doc = doc_with("<html><body><a id=\"lnk\" href=\"/next\">go</a></body></html>");
+    let mut js = JsRuntime::new(100_000);
+    js.eval_script(
+        &mut doc,
+        "document.getElementById('lnk').addEventListener('click', function () { return false; });",
+    )
+    .expect("listener setup");
+    let target = doc
+        .get_element_by_id("lnk")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("link agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Click { target })
+        .expect("click dispatch");
+    assert_eq!(report.requested_navigation.as_deref(), Some("/next"));
+    assert!(!report.default_prevented);
+
+    // onsubmit ending in a line comment compiles and its
+    // return false cancels the submission navigation.
+    let mut doc = doc_with(
+        "<html><body><p id=\"flag\">no</p>\
+         <form id=\"f\" action=\"/results\" onsubmit=\"document.getElementById('flag').setText('ran'); return false; // stop\">\
+         <input id=\"q\" name=\"q\" value=\"rust\"></form></body></html>",
+    );
+    let mut js = JsRuntime::new(100_000);
+    let target = doc
+        .get_element_by_id("q")
+        .and_then(|id| doc.get(id).agent_id)
+        .expect("q agent id");
+    let report = js
+        .dispatch_synthetic_event(&mut doc, SyntheticEvent::Submit { target })
+        .expect("submit dispatch");
+    let flag = doc.get_element_by_id("flag").expect("flag exists");
+    assert_eq!(
+        doc.inner_text(flag),
+        "ran",
+        "trailing-comment onsubmit must run"
+    );
+    assert_eq!(
+        report.requested_navigation, None,
+        "onsubmit return false must cancel"
+    );
+    assert!(report.default_prevented);
 }

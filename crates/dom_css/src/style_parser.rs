@@ -296,6 +296,11 @@ pub struct ParsedStyle {
     pub border_radius: Option<LengthSpec>,
     pub color: Option<Rgba>,
     pub background_color: Option<Rgba>,
+    /// `background_color` came from the UA form-control
+    /// seed, not an author declaration: paint defaults
+    /// that outrank the seed (readonly fill) still apply,
+    /// while any author background wins over both.
+    pub background_from_ua_seed: bool,
     /// Computed `overflow` per axis `[x, y]` (PR5);
     /// authored values pass through the computed-value
     /// adjustment in `resolve_style`.
@@ -357,6 +362,7 @@ impl Default for ParsedStyle {
             border_radius: None,
             color: None,
             background_color: None,
+            background_from_ua_seed: false,
             overflow: [OverflowValue::Visible; 2],
             aria_hidden: false,
             text_align: None,
@@ -1083,9 +1089,21 @@ fn apply_declaration(style: &mut ParsedStyle, prop: &str, value: &str) {
                 style.font_size_spec = None;
             }
         }
-        "color" => style.color = parse_color(&value),
-        "background-color" => style.background_color = parse_color(&value),
-        "background" => style.background_color = parse_color(&value),
+        // Invalid colour declarations are dropped, keeping
+        // the cascade winner so far (including the UA
+        // form-control seed) instead of clobbering it with
+        // `None` and falling back to inheritance.
+        "color" => {
+            if let Some(color) = parse_color(&value) {
+                style.color = Some(color);
+            }
+        }
+        "background-color" | "background" => {
+            if let Some(color) = parse_color(&value) {
+                style.background_color = Some(color);
+                style.background_from_ua_seed = false;
+            }
+        }
         "text-align" => {
             style.text_align = match value.as_str() {
                 "center" => Some(TextAlignValue::Center),
@@ -1757,6 +1775,47 @@ fn apply_ua_form_control_style(
     });
     style.box_sizing = BoxSizingValue::BorderBox;
     style.font_size_px = Some(UA_CONTROL_FONT_SIZE_PX);
+    // Chromium form controls do not inherit the page text
+    // colour or sit on the page background: `button` gets
+    // buttonface/buttontext, text fields a white field with
+    // dark text. Seeding both here (author declarations
+    // below still win) keeps the resolved text colour and
+    // effective background equal to the pixels the display
+    // list paints (CONTROL_FILL / INPUT_FILL), so the
+    // visual-honesty contrast check judges the label
+    // against its real fill. Without this, white body text
+    // inherited into a button passed contrast against the
+    // dark body background, then painted white-on-light
+    // inside the button — an invisible label on a real
+    // display (2026-12-25 laptop test).
+    style.color = Some(DEFAULT_TEXT_COLOR);
+    style.background_from_ua_seed = true;
+    style.background_color = Some(if tag == "button" {
+        Rgba {
+            r: 240,
+            g: 240,
+            b: 240,
+            a: 1.0,
+        }
+    } else if attrs.contains_key("readonly") {
+        // The display list paints readonly text fields
+        // READONLY_FILL (243,244,246), not white: seed the
+        // same colour so contrast is judged against the
+        // painted fill, not #ffffff (Neon #242).
+        Rgba {
+            r: 243,
+            g: 244,
+            b: 246,
+            a: 1.0,
+        }
+    } else {
+        Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0,
+        }
+    });
     // Same corner radius the display list painted as the
     // default control outline before this tier existed.
     style.border_radius = Some(LengthSpec::Px(if tag == "button" { 4.0 } else { 2.0 }));
@@ -2624,6 +2683,12 @@ pub fn parse_color(value: &str) -> Option<Rgba> {
     let v = value.trim();
     if let Some(hex) = v.strip_prefix('#') {
         let h = hex;
+        // Byte-slicing below assumes ASCII: a multibyte
+        // value like `#aé` (3 bytes) would slice inside a
+        // codepoint and panic (Neon #242 verify item).
+        if !h.is_ascii() {
+            return None;
+        }
         let (r, g, b, a) = match h.len() {
             3 => {
                 let d = |i: usize| u8::from_str_radix(&h[i..i + 1].repeat(2), 16).ok();

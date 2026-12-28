@@ -11,7 +11,10 @@ use boa_engine::{
 };
 use dom_css::DomNodeId;
 
-use crate::bridge::HostBridge;
+use boa_engine::Source;
+
+use crate::backend::check_script_size;
+use crate::bridge::{attr_hash, HandlerSlot, HostBridge};
 use crate::dataset::build_dataset_getter;
 use crate::MAX_LISTENERS;
 
@@ -68,6 +71,497 @@ pub(crate) fn child_node_id(value: &JsValue, context: &mut Context) -> Option<Do
         return None;
     }
     Some(DomNodeId(n as usize))
+}
+
+/// Parse a `style` attribute into `(property, value)`
+/// declarations: property lower-cased and trimmed, value
+/// trimmed, malformed chunks dropped. Order preserved;
+/// duplicate properties keep every occurrence here and the
+/// setters below collapse the one they write.
+///
+/// A solid-colour `background` shorthand canonicalizes to
+/// `background-color` (the only background layer this
+/// engine paints, and what the cascade resolves it to):
+/// without this, `style="background:#123456"` read back
+/// empty through `style.background`, clearing it removed
+/// nothing, and the shorthand resurfaced after a
+/// `backgroundColor` set/clear cycle (Dot #240 R1 P2).
+/// Non-colour `background` values (images, positions —
+/// unpainted here) keep their authored name and position.
+/// Split a declaration block on top-level `;` only:
+/// semicolons inside parentheses (`url(data:image/png;base64,…)`
+/// — the data-URI case Neon #242 flagged), quoted strings,
+/// and comments do not separate declarations. A naive
+/// `split(';')` corrupted every declaration after a data
+/// URI and reserialized the fragments as garbage.
+/// Is the `(` at byte `i` a `url(` token opener? Byte
+/// comparison only — slicing `text[i - 3..i]` panics when
+/// `i - 3` lands mid-codepoint after multibyte text
+/// (Dot #242 R6).
+fn is_url_paren(bytes: &[u8], i: usize) -> bool {
+    i >= 3
+        && bytes[i - 3].eq_ignore_ascii_case(&b'u')
+        && bytes[i - 2].eq_ignore_ascii_case(&b'r')
+        && bytes[i - 1].eq_ignore_ascii_case(&b'l')
+        && (i == 3
+            || !matches!(bytes[i - 4], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+fn split_declarations(attr: &str) -> Vec<&str> {
+    let bytes = attr.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    // Paren stack (`true` = url(): comments are
+    // recognised everywhere EXCEPT inside an unquoted
+    // URL token, so parens/quotes/semicolons inside a
+    // legal calc()/var() comment stay trivia (Dot R6).
+    let mut parens: Vec<bool> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut comment = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                comment = false;
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None => match bytes[i] {
+                b'/' if !parens.iter().any(|is_url| *is_url) && bytes.get(i + 1) == Some(&b'*') => {
+                    comment = true;
+                    i += 1;
+                }
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'(' => parens.push(is_url_paren(bytes, i)),
+                b')' => {
+                    parens.pop();
+                }
+                b';' if parens.is_empty() => {
+                    parts.push(&attr[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    parts.push(&attr[start..]);
+    parts
+}
+
+/// Strip a trailing `!important` (CSS allows whitespace
+/// between `!` and `important`, case-insensitive),
+/// returning `(value, was_important)`.
+fn strip_important(value: &str) -> (&str, bool) {
+    let trimmed = value.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(head) = lower.strip_suffix("important") {
+        let head = head.trim_end();
+        if let Some(head) = head.strip_suffix('!') {
+            return (trimmed[..head.len()].trim_end(), true);
+        }
+    }
+    (trimmed, false)
+}
+
+/// Remove `/* … */` comments (outside quoted strings)
+/// for declaration identity: `/* note */ background: red`
+/// is the `background` declaration (Dot #242 R4), and a
+/// comment inside a value must not defeat colour parsing
+/// or resurrect after a clear. Comments are trivia, not
+/// preserved through CSSOM reserialization.
+fn strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<u8> = None;
+    // Paren stack: `true` for a `url(` paren. Inside an
+    // unquoted URL token `/* … */` is path text, not a
+    // comment (Dot #242 R5): `url(/assets/a/*b*/c.png)`
+    // must survive reserialization byte-identical.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let in_url = parens.iter().any(|is_url| *is_url);
+        match quote {
+            Some(q) => {
+                let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&text[i..i + ch_len]);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                    out.push_str(&text[i..i + ch_len]);
+                    i += ch_len - 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+                i += ch_len - 1;
+            }
+            None => {
+                if !in_url && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    i += 2;
+                    while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
+                    {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    out.push(' ');
+                    continue;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    quote = Some(bytes[i]);
+                } else if bytes[i] == b'(' {
+                    parens.push(is_url_paren(bytes, i));
+                } else if bytes[i] == b')' {
+                    parens.pop();
+                }
+                // Push the full UTF-8 char, not the byte.
+                let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+                out.push_str(&text[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn style_declarations(attr: &str) -> Vec<(String, String)> {
+    split_declarations(attr)
+        .into_iter()
+        .filter_map(|chunk| {
+            // First top-level ':' separates property from
+            // value; colons inside url(...)/quotes belong
+            // to the value (data URIs carry `data:`).
+            let bytes = chunk.as_bytes();
+            let mut parens: Vec<bool> = Vec::new();
+            let mut quote: Option<u8> = None;
+            let mut comment = false;
+            let mut colon = None;
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if comment {
+                    if b == b'*' && bytes.get(i) == Some(&b'/') {
+                        comment = false;
+                        i += 1;
+                    }
+                    continue;
+                }
+                match quote {
+                    Some(q) => {
+                        if b == q {
+                            quote = None;
+                        }
+                    }
+                    None => match b {
+                        b'/' if !parens.iter().any(|is_url| *is_url)
+                            && bytes.get(i) == Some(&b'*') =>
+                        {
+                            comment = true;
+                            i += 1;
+                        }
+                        b'"' | b'\'' => quote = Some(b),
+                        b'(' => parens.push(is_url_paren(bytes, i - 1)),
+                        b')' => {
+                            parens.pop();
+                        }
+                        b':' if parens.is_empty() => {
+                            colon = Some(i - 1);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            let colon = colon?;
+            let mut prop = strip_comments(&chunk[..colon]).trim().to_ascii_lowercase();
+            let value = strip_comments(&chunk[colon + 1..]).trim().to_string();
+            if prop.is_empty() || value.is_empty() {
+                return None;
+            }
+            if prop == "background" {
+                // `background: red !important` canonicalizes
+                // too (Neon #242): the priority suffix is
+                // preserved on the canonical declaration so
+                // the cascade tier is unchanged, instead of
+                // the shorthand hiding from style.background
+                // reads/clears and resurfacing later.
+                let (colour, important) = strip_important(&value);
+                if dom_css::style_parser::parse_color(colour).is_some() {
+                    prop = "background-color".to_string();
+                    let value = if important {
+                        format!("{colour} !important")
+                    } else {
+                        colour.to_string()
+                    };
+                    return Some((prop, value));
+                }
+            }
+            Some((prop, value))
+        })
+        .collect()
+}
+
+fn serialize_style_declarations(decls: &[(String, String)]) -> String {
+    decls
+        .iter()
+        .map(|(prop, value)| format!("{prop}: {value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Read one declaration from the element's live `style`
+/// attribute (`""` when absent, out of range, or no active
+/// document — the CSSOM getter contract).
+fn read_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str) -> String {
+    let Some(doc) = bridge.active_doc() else {
+        return String::new();
+    };
+    let doc = unsafe { &*doc };
+    if id.0 >= doc.nodes.len() {
+        return String::new();
+    }
+    let attr = doc.get_attribute(id, "style").unwrap_or_default();
+    style_declarations(&attr)
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name == prop)
+        .map(|(_, value)| value)
+        .unwrap_or_default()
+}
+
+/// Write (`Some`) or remove (`None`) one declaration in the
+/// element's `style` attribute, preserving every other
+/// declaration. Marks the DOM dirty only for a real change
+/// on a connected element, like the Task 32 setters.
+fn write_style_declaration(bridge: &HostBridge, id: DomNodeId, prop: &str, value: Option<&str>) {
+    let Some(doc) = bridge.active_doc() else {
+        return;
+    };
+    if id.0 >= unsafe { (*doc).nodes.len() } {
+        return;
+    }
+    let connected = unsafe { (*doc).is_connected(id) };
+    let previous = unsafe { (*doc).get_attribute(id, "style") }.unwrap_or_default();
+    let mut decls: Vec<(String, String)> = style_declarations(&previous)
+        .into_iter()
+        .filter(|(name, _)| name != prop)
+        .collect();
+    if let Some(value) = value {
+        decls.push((prop.to_string(), value.to_string()));
+    }
+    let next = serialize_style_declarations(&decls);
+    // Compare semantically: a same-value write through a
+    // differently formatted attribute is still a no-op.
+    if style_declarations(&previous) == style_declarations(&next) {
+        return;
+    }
+    unsafe {
+        (*doc).set_attribute(id, "style".to_string(), next);
+    }
+    if connected {
+        bridge.mutated.set(true);
+    }
+}
+
+/// Compile an inline handler body (`onclick="…"`) into a
+/// callable `(function (event) { … })`, or `None` when it
+/// exceeds the script-size cap or does not parse (a broken
+/// inline handler is a null handler, never a crash).
+pub(crate) fn compile_inline_handler(context: &mut Context, code: &str) -> Option<JsObject> {
+    check_script_size(code).ok()?;
+    // Newline before the closing brace: a trailing `//`
+    // comment in the attribute must not comment it out.
+    let wrapped = format!("(function (event) {{ {code}\n}})");
+    let value = context.eval(Source::from_bytes(wrapped.as_bytes())).ok()?;
+    value.as_callable().cloned()
+}
+
+/// Current `onclick` content attribute for `id`, if a
+/// document is active.
+fn onclick_attr(bridge: &HostBridge, id: DomNodeId) -> Option<String> {
+    let doc = bridge.active_doc()?;
+    let doc = unsafe { &*doc };
+    if id.0 >= doc.nodes.len() {
+        return None;
+    }
+    doc.get_attribute(id, "onclick")
+}
+
+/// Write the handler slot for (id, "click"): `callback`
+/// replaces the slot's registration IN PLACE when one
+/// exists (position among `addEventListener` listeners is
+/// preserved, Neon #242), appends when the slot was null,
+/// and `None` clears it. `attr_snapshot` records the
+/// content attribute reconciled by this write. Returns
+/// false only when a fresh append would exceed
+/// `MAX_LISTENERS`.
+fn write_handler_slot(
+    bridge: &HostBridge,
+    id: DomNodeId,
+    callback: Option<JsObject>,
+    attr_snapshot: Option<u64>,
+) -> bool {
+    let key = (id, "click".to_string());
+    let existing = bridge
+        .property_handlers
+        .borrow()
+        .get(&key)
+        .and_then(|slot| slot.registration_id);
+    match callback {
+        Some(callback) => {
+            let mut listeners = bridge.listeners.borrow_mut();
+            let list = listeners.entry(key.clone()).or_default();
+            if let Some(old) = existing {
+                if let Some(entry) = list.iter_mut().find(|(rid, _)| *rid == old) {
+                    // Stable slot identity (Dot #242 R3
+                    // P2): keep the registration ID, swap
+                    // only the callback, so a dispatch
+                    // snapshot still recognises the slot
+                    // and runs the live callback even when
+                    // an earlier listener reassigned it.
+                    entry.1 = callback;
+                    let registration_id = old;
+                    drop(listeners);
+                    bridge.property_handlers.borrow_mut().insert(
+                        key,
+                        HandlerSlot {
+                            registration_id: Some(registration_id),
+                            attr_snapshot,
+                        },
+                    );
+                    return true;
+                }
+            }
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return false;
+            }
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            list.push((registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
+            drop(listeners);
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: Some(registration_id),
+                    attr_snapshot,
+                },
+            );
+            true
+        }
+        None => {
+            if let Some(old) = existing {
+                let mut listeners = bridge.listeners.borrow_mut();
+                if let Some(list) = listeners.get_mut(&key) {
+                    let before = list.len();
+                    list.retain(|(rid, _)| *rid != old);
+                    let removed = before - list.len();
+                    bridge
+                        .listener_count
+                        .set(bridge.listener_count.get().saturating_sub(removed));
+                }
+            }
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: None,
+                    attr_snapshot,
+                },
+            );
+            true
+        }
+    }
+}
+
+/// Reconcile the slot with the current `onclick` content
+/// attribute: if the attribute changed since the slot last
+/// saw it, the attribute wins (compile + replace in
+/// place, or clear when removed) — the inline attribute
+/// and the IDL property are one handler (Neon #242). An
+/// unchanged attribute leaves an IDL assignment/clear
+/// untouched. First materialization of a parse-time
+/// attribute inserts at the FRONT of the listener list:
+/// the attribute predates every script-registered
+/// listener, matching the old inline-first dispatch.
+pub(crate) fn reconcile_onclick_slot(bridge: &HostBridge, context: &mut Context, id: DomNodeId) {
+    let attr = onclick_attr(bridge, id);
+    let attr_hash_now = attr.as_deref().map(attr_hash);
+    let key = (id, "click".to_string());
+    let slot = bridge.property_handlers.borrow().get(&key).copied();
+    match slot {
+        Some(slot) if slot.attr_snapshot == attr_hash_now => {}
+        Some(_) => {
+            let callback = attr
+                .as_deref()
+                .and_then(|code| compile_inline_handler(context, code));
+            write_handler_slot(bridge, id, callback, attr_hash_now);
+        }
+        None => {
+            let Some(code) = attr.as_deref() else {
+                return;
+            };
+            let Some(callback) = compile_inline_handler(context, code) else {
+                // Broken inline handler: record the snapshot
+                // so dispatch does not recompile every click.
+                bridge.property_handlers.borrow_mut().insert(
+                    key,
+                    HandlerSlot {
+                        registration_id: None,
+                        attr_snapshot: attr_hash_now,
+                    },
+                );
+                return;
+            };
+            if bridge.listener_count.get() >= MAX_LISTENERS {
+                return;
+            }
+            let registration_id = bridge.next_listener_id.get();
+            bridge.next_listener_id.set(registration_id + 1);
+            bridge
+                .listeners
+                .borrow_mut()
+                .entry(key.clone())
+                .or_default()
+                .insert(0, (registration_id, callback));
+            bridge.listener_count.set(bridge.listener_count.get() + 1);
+            bridge.property_handlers.borrow_mut().insert(
+                key,
+                HandlerSlot {
+                    registration_id: Some(registration_id),
+                    attr_snapshot: attr_hash_now,
+                },
+            );
+        }
+    }
+}
+
+/// Explicit content-attribute write (`setAttribute` /
+/// `removeAttribute` of `onclick`): always activates the
+/// attribute as the handler, even when its text is
+/// identical to the snapshot an IDL assignment/clear last
+/// reconciled (Dot #242 R3 P2), and a first handler added
+/// this way appends after earlier listeners instead of
+/// taking the parse-time front position.
+fn apply_onclick_attribute(bridge: &HostBridge, context: &mut Context, id: DomNodeId) {
+    let attr = onclick_attr(bridge, id);
+    let attr_snapshot = attr.as_deref().map(attr_hash);
+    let callback = attr
+        .as_deref()
+        .and_then(|code| compile_inline_handler(context, code));
+    write_handler_slot(bridge, id, callback, attr_snapshot);
 }
 
 /// Element handle returned by `document.getElementById`,
@@ -483,6 +977,227 @@ pub(crate) fn build_element_object(
     )
     .name(js_string!("set textContent"))
     .length(1)
+    .constructor(false)
+    .build();
+    // The `onclick` event-handler IDL property and the
+    // `style` accessor (2026-12-25 laptop real-display
+    // test): the fixture registered its handler the way
+    // most pages do — `element.onclick = function () {…}`
+    // — and mutated `document.body.style.background`.
+    // Neither existed, so the assignment landed as a plain
+    // JS property dispatch never invoked and the click
+    // silently did nothing. `onclick` registers into the
+    // same listener registry as `addEventListener`, in
+    // the ONE handler slot it shares with the inline
+    // `onclick` content attribute (bridge
+    // `property_handlers`; Neon #242): whichever was set
+    // last is the handler, reassignment preserves the
+    // slot's position, `null`/non-callable clears it,
+    // and returning `false` cancels the default action.
+    let get_onclick = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // The getter reads the one handler slot: an
+            // inline-only handler materializes and reads
+            // back as a function, an IDL assignment reads
+            // back as itself, a cleared slot reads null.
+            reconcile_onclick_slot(bridge, ctx, id);
+            let handler = bridge
+                .property_handlers
+                .borrow()
+                .get(&(id, "click".to_string()))
+                .and_then(|slot| slot.registration_id)
+                .and_then(|registration_id| {
+                    bridge
+                        .listeners
+                        .borrow()
+                        .get(&(id, "click".to_string()))
+                        .and_then(|list| {
+                            list.iter()
+                                .find(|(rid, _)| *rid == registration_id)
+                                .map(|(_, callback)| callback.clone())
+                        })
+                });
+            Ok(match handler {
+                Some(callback) => JsValue::from(callback),
+                None => JsValue::null(),
+            })
+        }),
+    )
+    .name(js_string!("get onclick"))
+    .length(0)
+    .constructor(false)
+    .build();
+    let set_onclick = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge = unsafe { &*bridge };
+            // Reconcile first so replacing an inline
+            // handler keeps the slot's original position;
+            // then the IDL write wins until the content
+            // attribute itself changes. `null` /
+            // non-callable clears (DOM converts to null);
+            // it never throws, and an unchanged attribute
+            // does not resurrect the handler afterwards.
+            reconcile_onclick_slot(bridge, ctx, id);
+            let attr_snapshot = onclick_attr(bridge, id).as_deref().map(attr_hash);
+            let callback = args.first().and_then(|value| value.as_callable()).cloned();
+            write_handler_slot(bridge, id, callback, attr_snapshot);
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(js_string!("set onclick"))
+    .length(1)
+    .constructor(false)
+    .build();
+    // `element.style`: a fresh CSSStyleDeclaration-shaped
+    // object per access, backed live by the `style`
+    // attribute (the dataset/classList pattern). Only the
+    // colour properties the paint pipeline consumes are
+    // exposed — `background`, `backgroundColor`, `color`,
+    // plus `cssText` — each validated with the same
+    // `parse_color` the cascade uses: an invalid value is
+    // a CSSOM no-op, an empty string removes the
+    // declaration. `background` reads/writes the
+    // `background-color` declaration (the only background
+    // layer this engine paints).
+    let get_style = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure(move |_, _, ctx| {
+            // SAFETY: `bridge` outlives this closure; see `build_document_object`.
+            let bridge_ptr = bridge;
+            // Build every accessor function before the
+            // ObjectInitializer borrows `ctx` mutably
+            // (`ctx.realm()` needs it immutably).
+            let mut accessors = Vec::new();
+            for (js_name, prop) in [
+                ("background", "background-color"),
+                ("backgroundColor", "background-color"),
+                ("color", "color"),
+            ] {
+                let getter = FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_copy_closure(move |_, _, _| {
+                        // SAFETY: see above.
+                        let bridge = unsafe { &*bridge_ptr };
+                        Ok(JsValue::from(JsString::from(read_style_declaration(
+                            bridge, id, prop,
+                        ))))
+                    }),
+                )
+                .name(JsString::from(format!("get {js_name}")))
+                .length(0)
+                .constructor(false)
+                .build();
+                let setter = FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_copy_closure(move |_, args, _| {
+                        // SAFETY: see above.
+                        let bridge = unsafe { &*bridge_ptr };
+                        let Some(val) = arg_string_strict(args, 0) else {
+                            return Ok(JsValue::undefined());
+                        };
+                        let val = val.trim();
+                        if val.is_empty() {
+                            write_style_declaration(bridge, id, prop, None);
+                        } else if dom_css::style_parser::parse_color(val).is_some() {
+                            write_style_declaration(bridge, id, prop, Some(val));
+                        }
+                        // Invalid colour: CSSOM drops the
+                        // declaration, keeping the old value.
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .name(JsString::from(format!("set {js_name}")))
+                .length(1)
+                .constructor(false)
+                .build();
+                accessors.push((js_name, getter, setter));
+            }
+            let get_css_text = FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure(move |_, _, _| {
+                    // SAFETY: see above.
+                    let bridge = unsafe { &*bridge_ptr };
+                    let text = match bridge.active_doc() {
+                        Some(doc) => {
+                            let doc = unsafe { &*doc };
+                            if id.0 >= doc.nodes.len() {
+                                String::new()
+                            } else {
+                                serialize_style_declarations(&style_declarations(
+                                    &doc.get_attribute(id, "style").unwrap_or_default(),
+                                ))
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    Ok(JsValue::from(JsString::from(text)))
+                }),
+            )
+            .name(js_string!("get cssText"))
+            .length(0)
+            .constructor(false)
+            .build();
+            let set_css_text = FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    // SAFETY: see above.
+                    let bridge = unsafe { &*bridge_ptr };
+                    let Some(val) = arg_string_strict(args, 0) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    // Replace the whole declaration block;
+                    // the cascade validates each declaration
+                    // at resolve time, exactly as for a
+                    // parsed `style` attribute.
+                    let Some(doc) = bridge.active_doc() else {
+                        return Ok(JsValue::undefined());
+                    };
+                    if id.0 >= unsafe { (*doc).nodes.len() } {
+                        return Ok(JsValue::undefined());
+                    }
+                    let connected = unsafe { (*doc).is_connected(id) };
+                    let previous = unsafe { (*doc).get_attribute(id, "style") }.unwrap_or_default();
+                    let next = serialize_style_declarations(&style_declarations(&val));
+                    if style_declarations(&previous) != style_declarations(&next) {
+                        unsafe {
+                            (*doc).set_attribute(id, "style".to_string(), next);
+                        }
+                        if connected {
+                            bridge.mutated.set(true);
+                        }
+                    }
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .name(js_string!("set cssText"))
+            .length(1)
+            .constructor(false)
+            .build();
+            let mut decl = ObjectInitializer::new(ctx);
+            for (js_name, getter, setter) in accessors {
+                decl.accessor(
+                    JsString::from(js_name),
+                    Some(getter),
+                    Some(setter),
+                    Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+                );
+            }
+            decl.accessor(
+                js_string!("cssText"),
+                Some(get_css_text),
+                Some(set_css_text),
+                Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            );
+            Ok(JsValue::from(decl.build()))
+        }),
+    )
+    .name(js_string!("get style"))
+    .length(0)
     .constructor(false)
     .build();
     // The `value` / `checked` accessors (Task 33) are built here
@@ -1049,10 +1764,21 @@ pub(crate) fn build_element_object(
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             if let Some(doc) = bridge.active_doc() {
+                let is_onclick = name.eq_ignore_ascii_case("onclick");
+                if is_onclick {
+                    // Materialize a parse-time handler at
+                    // its front position before the write,
+                    // so replacing it keeps that position
+                    // instead of appending (Dot #242 R4).
+                    reconcile_onclick_slot(bridge, ctx, id);
+                }
                 unsafe {
                     (*doc).set_attribute(id, name, value);
                 }
                 bridge.mutated.set(true);
+                if is_onclick {
+                    apply_onclick_attribute(bridge, ctx, id);
+                }
             }
             Ok(JsValue::undefined())
         }),
@@ -1102,7 +1828,7 @@ pub(crate) fn build_element_object(
         1,
     );
     init.function(
-        NativeFunction::from_copy_closure(move |_, args, _| {
+        NativeFunction::from_copy_closure(move |_, args, ctx| {
             // SAFETY: `bridge` outlives this closure; see `build_document_object`.
             let bridge = unsafe { &*bridge };
             // `element.removeAttribute(name)` (Task 30): removes the
@@ -1122,9 +1848,15 @@ pub(crate) fn build_element_object(
             }
             if let Some(doc) = bridge.active_doc() {
                 let connected = unsafe { (*doc).is_connected(id) };
+                if name.eq_ignore_ascii_case("onclick") {
+                    reconcile_onclick_slot(bridge, ctx, id);
+                }
                 let removed = unsafe { (*doc).remove_attribute(id, &name) };
                 if connected && removed {
                     bridge.mutated.set(true);
+                }
+                if removed && name.eq_ignore_ascii_case("onclick") {
+                    apply_onclick_attribute(bridge, ctx, id);
                 }
             }
             Ok(JsValue::undefined())
@@ -1696,21 +2428,38 @@ pub(crate) fn build_element_object(
             let Some(callback) = args.get(1).and_then(|value| value.as_callable()) else {
                 return Ok(JsValue::undefined());
             };
-            // Remove every matching listener for (node, event type)
-            // by JS object identity: `JsObject::equals` is GC-pointer
-            // identity (verified against the Boa 0.20 source,
-            // `object/jsobject.rs`), so the same function object
-            // registered earlier is found, while a fresh
-            // `function(){}` — a different object — is not. An
-            // unregistered callback simply removes nothing. The
-            // removal is by callback identity (all copies), not by
-            // registration ID: `invoke_listeners` distinguishes
-            // registrations by ID at dispatch time, but removal
-            // itself still means "this callback is gone".
+            // Remove every matching `addEventListener`
+            // registration for (node, event type) by JS
+            // object identity: `JsObject::equals` is
+            // GC-pointer identity (verified against the Boa
+            // 0.20 source, `object/jsobject.rs`), so the same
+            // function object registered earlier is found,
+            // while a fresh `function(){}` — a different
+            // object — is not. An unregistered callback
+            // simply removes nothing.
+            //
+            // The event-handler IDL property registration
+            // (`element.onclick = fn`) is exempt even when
+            // it holds the same function: in DOM terms it is
+            // a distinct listener whose removal is owned by
+            // the property setter, so
+            // `b.onclick = fn; b.addEventListener('click', fn);
+            // b.removeEventListener('click', fn)` leaves the
+            // property handler live and readable (Dot #240
+            // R1 P2). Exemption is by registration ID, so
+            // `listener_count` accounting stays exact.
+            let property_registration = bridge
+                .property_handlers
+                .borrow()
+                .get(&(id, event_type.clone()))
+                .and_then(|slot| slot.registration_id);
             let mut listeners = bridge.listeners.borrow_mut();
             if let Some(list) = listeners.get_mut(&(id, event_type)) {
                 let before = list.len();
-                list.retain(|(_, registered)| !JsObject::equals(registered, callback));
+                list.retain(|(registration_id, registered)| {
+                    Some(*registration_id) == property_registration
+                        || !JsObject::equals(registered, callback)
+                });
                 let removed = before - list.len();
                 bridge
                     .listener_count
@@ -2063,6 +2812,20 @@ pub(crate) fn build_element_object(
         Some(get_text_content),
         Some(set_text_content),
         Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    // Event-handler IDL property + live style declaration
+    // (2026-12-25 laptop test); see the builders above.
+    init.accessor(
+        js_string!("onclick"),
+        Some(get_onclick),
+        Some(set_onclick),
+        Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+    );
+    init.accessor(
+        js_string!("style"),
+        Some(get_style),
+        None,
+        Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
     );
     // Live read/write property accessors (Task 33): `value` and
     // `checked` are writable (no READONLY), like the Task 32
