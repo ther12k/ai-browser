@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>A Browser Benchmark</title>
+<style>
+body { background: #123456; color: #ffffff; font-size: 20px; }
+h1 { font-size: 36px; }
+button { font-size: 24px; }
+</style>
+</head>
+<body>
+<h1>A Browser Benchmark</h1>
+<p id="status">running...</p>
+<button id="run">RUN AGAIN</button>
+<div id="results"></div>
+<div id="stage"></div>
+<script>
+// Visual benchmark page. Uses only proven A Browser APIs:
+// getElementById, createElement, appendChild, setText,
+// onclick property, element.style, Date.now (Boa).
+// No Canvas/WebGL/CSS animation/fetch claims.
+var REPEATS = 5;
+
+function now() { return Date.now(); }
+
+function percentile(sorted, p) {
+  if (sorted.length === 0) return 0;
+  var idx = Math.ceil(p / 100 * sorted.length) - 1;
+  if (idx < 0) idx = 0;
+  if (idx >= sorted.length) idx = sorted.length - 1;
+  return sorted[idx];
+}
+
+function suite(name, fn, repeats, cleanup) {
+  var samples = [];
+  var checksum = 0;
+  var total = repeats || REPEATS;
+  for (var r = 0; r < total; r++) {
+    var t0 = now();
+    checksum += fn();
+    samples.push(now() - t0);
+    // Cleanup runs outside the timed region; the last sample
+    // stays mounted so paint of the rows is visible untimed.
+    if (cleanup && r < total - 1) cleanup();
+  }
+  samples.sort(function (a, b) { return a - b; });
+  return "BENCH " + name +
+    " p50=" + percentile(samples, 50) +
+    " p95=" + percentile(samples, 95) +
+    " min=" + samples[0] +
+    " max=" + samples[samples.length - 1] +
+    " n=" + samples.length +
+    " checksum=" + checksum;
+}
+
+function jsLoop() {
+  var s = 0;
+  for (var i = 0; i < 10000; i++) { s += i % 97; }
+  return s;
+}
+
+function jsString() {
+  var s = "";
+  for (var i = 0; i < 1000; i++) { s += "ab" + (i % 10); }
+  return s.length;
+}
+
+function jsArrayObject() {
+  var a = [];
+  for (var i = 0; i < 2000; i++) { a.push({ x: i, y: i * 2 }); }
+  var s = 0;
+  for (var j = 0; j < a.length; j++) { s += a[j].x + a[j].y; }
+  return s;
+}
+
+// Synchronous DOM mutation only: layout/paint happen after
+// the script yields and are NOT inside these timers. Each
+// sample mounts a fresh container; cleanup removes it outside
+// the timer so samples never accumulate on one stage.
+function domMutation(count) {
+  var container = null;
+  return {
+    run: function () {
+      var stage = document.getElementById("stage");
+      container = document.createElement("div");
+      stage.appendChild(container);
+      var s = 0;
+      for (var i = 0; i < count; i++) {
+        var d = document.createElement("div");
+        d.setText("row " + i + " benchmark text wrap sample");
+        container.appendChild(d);
+        s += i;
+      }
+      return s;
+    },
+    cleanup: function () {
+      if (container) { container.remove(); container = null; }
+    }
+  };
+}
+
+// Synchronous style mutation only, not timed layout/paint.
+function styleMutation() {
+  var stage = document.getElementById("stage");
+  var s = 0;
+  for (var i = 0; i < 200; i++) {
+    stage.style.background = i % 2 ? "#0a0" : "#123456";
+    s += i;
+  }
+  stage.style.background = "#123456";
+  return s;
+}
+
+function eventDispatch() {
+  var btn = document.getElementById("run");
+  var s = 0;
+  btn.onclick = function () { s += 1; };
+  for (var i = 0; i < 1000; i++) {
+    // Direct handler invocation measures dispatch cost of the
+    // onclick property slot, not OS input latency.
+    btn.onclick();
+  }
+  return s;
+}
+
+function runAll() {
+  var out = document.getElementById("results");
+  var dom1k = domMutation(1000);
+  var dom10k = domMutation(10000);
+  var jobs = [
+    ["js-loop-10k", jsLoop, 5, null],
+    ["js-string-1k", jsString, 5, null],
+    ["js-array-object-2k", jsArrayObject, 5, null],
+    ["dom-mutation-1k", dom1k.run, 3, dom1k.cleanup],
+    ["dom-mutation-10k", dom10k.run, 1, dom10k.cleanup],
+    ["style-mutation-200", styleMutation, 5, null],
+    ["event-onclick-1k", eventDispatch, 5, null]
+  ];
+  var errors = 0;
+  for (var i = 0; i < jobs.length; i++) {
+    var d = document.createElement("div");
+    try {
+      d.setText(suite(jobs[i][0], jobs[i][1], jobs[i][2], jobs[i][3]));
+    } catch (e) {
+      errors += 1;
+      d.setText("BENCH " + jobs[i][0] + " ERROR " + e);
+    }
+    out.appendChild(d);
+  }
+  if (errors === 0) {
+    document.getElementById("status").setText("BENCH DONE suites=" + jobs.length);
+  } else {
+    document.getElementById("status").setText(
+      "BENCH INCOMPLETE errors=" + errors + " suites=" + jobs.length);
+  }
+  document.getElementById("run").onclick = function () {
+    document.getElementById("status").setText("rerun: reload page for clean stage");
+  };
+}
+
+runAll();
+</script>
+</body>
+</html>
