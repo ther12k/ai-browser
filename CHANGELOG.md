@@ -7,6 +7,20 @@ move to a release section when merged via PR.
 
 ### Added
 
+- Session-restore durable store + startup seam (ADR-0125
+  slice 3 wiring core): `RestoreEnvelopeStore` persists
+  sealed envelopes atomically (temp/fsync/rename/dir-sync,
+  `0700` dir, `0600` owner-checked non-symlink files,
+  exclusive flock) with idempotent delete and permanent
+  per-handle revoke tombstones; `startup_restore` chains
+  load, custody-key lookup, identity rebinding, exact-
+  revision live rechecks, and policy-gated navigate-now
+  apply preparation, failing closed on corrupt/revoked/
+  wrong-key/stale/policy-denied input. Not yet called at
+  real startup: the shell is still single-tab with no
+  identity registry or custody provisioning, so no
+  restored-session claim.
+
 - Session-restore encrypted envelope (ADR-0125 slice 2 core):
   snapshots seal into an XChaCha20-Poly1305 envelope under a
   shell/owner custody key, bound to an opaque partition

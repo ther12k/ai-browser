@@ -79,6 +79,7 @@ dependencies = [
  "dom_css",
  "ipc_proto",
  "layout",
+ "libc",
  "owner_net",
  "png",
  "postcard",
