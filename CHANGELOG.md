@@ -66,6 +66,13 @@ move to a release section when merged via PR.
 
 ### Security
 
+- Triaged RUSTSEC-2026-0752 and RUSTSEC-2026-0740 (`zbus` 4.4.0)
+  and RUSTSEC-2026-0741 (`zvariant` 4.2.0): lockfile-only via keyring's
+  weak secret-service dependency (#147, tracking #250); the async
+  stack is not selected, compiled, or linked. Patched versions are not reachable without a
+  keyring/secret-service major upgrade. Time-boxed exceptions in both
+  audit configs expire 2027-02-12; recheck on keyring upgrades.
+
 - Triaged RUSTSEC-2026-0724 (`zbus` 4.4.0, unknown D-Bus
   header field cutoff, medium, published 2026-12-26):
   lockfile-only via keyring weak secret-service feature
