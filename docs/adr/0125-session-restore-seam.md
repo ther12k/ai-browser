@@ -111,6 +111,25 @@ claim crash/restart recovery.
 4. Crash/restart end-to-end and redteam proofs for foreign,
    stale, tampered, oversized, and policy-denied snapshots.
 
+**Slice 4 disposition (issue #248):** Real startup wiring is
+still intentionally not claimed. The current shell has one
+`GatedTabClient` and hard-coded `TabId(1)` event routing; it
+has no multi-renderer lifecycle or policy object available at
+the startup boundary to apply a `RestoreApplyPlan`. Persisting
+only an envelope without durable shell-owned handle/revision
+and identity rebinding would be unsafe, and the current capture
+is in-memory only. The owner keyring backend is private to
+`owner_net::encrypted_jar` and does not currently expose restore
+custody provisioning. Therefore this slice does not provision a
+key, create a fake registry, or call `startup_restore` with
+fabricated inputs. Remaining work: real multi-tab renderer
+ownership/allocation, durable identity and partition registry
+with atomic updates, owner-custody provision/load/delete API,
+and startup policy-gating/apply path, followed by restart and
+corrupt-state integration proofs. Startup remains the existing
+clean single-tab path; no restored-session claim is made. No
+policy, nonce, taint, or epoch behavior is changed.
+
 Rollback is revert of the pure module and this ADR; no stored
 data or production behavior changes in this slice. G-REAL,
 H1/H2, S1, release, deploy, and macOS remain HOLD. Boa remains

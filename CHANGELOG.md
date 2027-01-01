@@ -7,6 +7,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- ADR-0125 slice 4 startup wiring remains blocked: shell startup
+  still owns one `GatedTabClient`, one `TabId(1)`, and no durable
+  identity/partition binding. This slice does not claim respawn or
+  restore; see the ADR for the exact integration boundary.
+
 - Session-restore durable store + startup seam (ADR-0125
   slice 3 wiring core): `RestoreEnvelopeStore` persists
   sealed envelopes atomically (temp/fsync/rename/dir-sync,
