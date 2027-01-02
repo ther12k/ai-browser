@@ -2981,7 +2981,11 @@ mod startup_failure_delivery_tests {
             .get_envs()
             .find_map(|(key, value)| {
                 (key == "AI_BROWSER_TAB_ID")
-                    .then(|| value.and_then(|value| value.to_str()).and_then(|v| v.parse().ok()))
+                    .then(|| {
+                        value
+                            .and_then(|value| value.to_str())
+                            .and_then(|v| v.parse().ok())
+                    })
                     .flatten()
             })
             .expect("renderer command must configure its tab ID");
