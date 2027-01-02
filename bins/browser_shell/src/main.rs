@@ -1696,6 +1696,12 @@ async fn run_subagent_dispatcher(
     }
 }
 
+// ADR-0123: explicit --headed-proof mode asks for the
+// isolated test-only declaration, but a shipped build
+// still emits `required` and remains fail-closed on
+// non-Linux. Only the non-shipped test-only feature build
+// may declare it, for the loopback fixture inside a
+// disposable isolated environment.
 fn configure_renderer_command(
     command: &mut tokio::process::Command,
     addr: &str,
