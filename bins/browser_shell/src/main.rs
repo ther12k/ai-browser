@@ -1881,16 +1881,10 @@ async fn run_ipc_bridge(
         while let Some(msg) = push_rx.recv().await {
             let event = match msg {
                 RendererToShell::DomEpochAdvanced { new_epoch, .. } => {
-                    Some(ShellWakeEvent::DomEpochAdvanced {
-                        tab_id,
-                        new_epoch,
-                    })
+                    Some(ShellWakeEvent::DomEpochAdvanced { tab_id, new_epoch })
                 }
                 RendererToShell::FramePresented { frame, .. } => {
-                    Some(ShellWakeEvent::FramePresented {
-                        tab_id,
-                        frame,
-                    })
+                    Some(ShellWakeEvent::FramePresented { tab_id, frame })
                 }
                 RendererToShell::LayoutPaintEpochAdvanced { .. } => {
                     Some(ShellWakeEvent::LayoutPaintEpochAdvanced { tab_id })
