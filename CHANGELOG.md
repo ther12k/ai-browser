@@ -7,10 +7,12 @@ move to a release section when merged via PR.
 
 ### Added
 
-- ADR-0125 slice 4 startup wiring remains blocked: shell startup
-  still owns one `GatedTabClient`, one `TabId(1)`, and no durable
-  identity/partition binding. This slice does not claim respawn or
-  restore; see the ADR for the exact integration boundary.
+- ADR-0125 slice 4 functional foundation: browser_shell now mints its
+  initial renderer tab through a shell-owned `IdentityRegistry` and routes
+  renderer events/startup-commit capture using that allocated ID instead
+  of hard-coded `TabId(1)`. This is still one renderer/client: durable
+  identity/profile registry, keyring custody provisioning, and real
+  `startup_restore` apply remain unimplemented; no restore claim.
 
 - Session-restore durable store + startup seam (ADR-0125
   slice 3 wiring core): `RestoreEnvelopeStore` persists

@@ -19,6 +19,7 @@ use ai_bridge::adapters::gemini::GeminiProvider;
 use ai_bridge::adapters::openai_compat::OpenAiCompatProvider;
 use ai_bridge::audit::{ConfirmationApprover, HumanInputContext};
 use ai_bridge::dispatch::ModalPrompt;
+use ai_bridge::identity::IdentityRegistry;
 use ai_bridge::policy::{PolicyEngine, SessionPolicy};
 use ai_bridge::provider::{ModelCapabilities, ModelTier};
 use ai_bridge::router::{ModelEndpoint, ModelRouter};
@@ -107,12 +108,13 @@ fn startup_failure_event(exiting: &AtomicBool, reason: String) -> Option<ShellWa
 /// startup navigation; the push forwarder cannot also
 /// deliver it.
 fn startup_navigation_committed_event(
+    tab_id: TabId,
     url: String,
     title: TaintedText,
     epoch: DomEpoch,
 ) -> ShellWakeEvent {
     ShellWakeEvent::NavigationCommitted {
-        tab_id: TabId(1),
+        tab_id,
         url,
         title,
         epoch,
@@ -734,6 +736,8 @@ struct BrowserShellApp {
     /// persistence, binding, respawn, or restore navigation
     /// yet; cleared on window close.
     session_capture: CommittedHistoryCapture,
+    _identity_registry: IdentityRegistry,
+    initial_tab: TabId,
 }
 
 impl BrowserShellApp {
@@ -745,11 +749,13 @@ impl BrowserShellApp {
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
         shm_dir: PathBuf,
         proof_logger: Option<HeadedProofLogger>,
+        identity_registry: IdentityRegistry,
+        initial_tab: TabId,
     ) -> Self {
         Self {
             window: None,
             gpu: None,
-            panel_state: TabSidePanelState::new(TabId(1)),
+            panel_state: TabSidePanelState::new(initial_tab),
             egui_ctx: egui::Context::default(),
             egui_repaint_at: None,
             tab_client,
@@ -770,6 +776,8 @@ impl BrowserShellApp {
             proof_frame_logged: false,
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
             session_capture: CommittedHistoryCapture::new(),
+            _identity_registry: identity_registry,
+            initial_tab,
         }
     }
 
@@ -1692,6 +1700,7 @@ async fn run_subagent_dispatcher(
 #[allow(clippy::too_many_arguments)] // shell wiring: each arg is a distinct channel/handle
 async fn run_ipc_bridge(
     proxy: EventLoopProxy<ShellWakeEvent>,
+    tab_id: TabId,
     client_slot: Arc<OnceLock<Arc<GatedTabClient>>>,
     router: Arc<ModelRouter>,
     subagent_rx: mpsc::Receiver<SubagentRequest>,
@@ -1873,23 +1882,23 @@ async fn run_ipc_bridge(
             let event = match msg {
                 RendererToShell::DomEpochAdvanced { new_epoch, .. } => {
                     Some(ShellWakeEvent::DomEpochAdvanced {
-                        tab_id: TabId(1),
+                        tab_id,
                         new_epoch,
                     })
                 }
                 RendererToShell::FramePresented { frame, .. } => {
                     Some(ShellWakeEvent::FramePresented {
-                        tab_id: TabId(1),
+                        tab_id,
                         frame,
                     })
                 }
                 RendererToShell::LayoutPaintEpochAdvanced { .. } => {
-                    Some(ShellWakeEvent::LayoutPaintEpochAdvanced { tab_id: TabId(1) })
+                    Some(ShellWakeEvent::LayoutPaintEpochAdvanced { tab_id })
                 }
                 RendererToShell::NavigationCommitted {
                     url, title, epoch, ..
                 } => Some(ShellWakeEvent::NavigationCommitted {
-                    tab_id: TabId(1),
+                    tab_id,
                     url,
                     title,
                     epoch,
@@ -1907,7 +1916,7 @@ async fn run_ipc_bridge(
     // Point the client at this process's shm dir so vision fallback
     // (capture_som_png_base64) can encode real PNGs from live frames.
     let client = Arc::new(
-        GatedTabClient::new(stream, TabId(1), modal_tx, Some(push_tx))
+        GatedTabClient::new(stream, tab_id, modal_tx, Some(push_tx))
             .with_confirmation_approver(ConfirmationApprover::Human)
             .with_shm_dir(shm_dir.clone()),
     );
@@ -1981,6 +1990,7 @@ async fn run_ipc_bridge(
                         // same capture path as pushed commits,
                         // exactly once (see helper).
                         let event = startup_navigation_committed_event(
+                            tab_id,
                             envelope.url.clone(),
                             envelope.title.clone(),
                             envelope.epochs().dom,
@@ -2048,7 +2058,7 @@ async fn run_ipc_bridge(
                     Ok(Some(envelope)) => {
                         // The renderer already pushed the frame.
                         let _ = human_proxy.send_event(ShellWakeEvent::DomEpochAdvanced {
-                            tab_id: TabId(1),
+                            tab_id,
                             new_epoch: envelope.epochs().dom,
                         });
                     }
@@ -2217,6 +2227,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shm_dir = std::env::temp_dir().join(format!("ai_browser_shm_{}", std::process::id()));
     std::fs::create_dir_all(&shm_dir)?;
 
+    let mut identity_registry = IdentityRegistry::new()
+        .ok_or_else(|| "could not initialize shell identity registry".to_string())?;
+    let (shell_agent, _) = identity_registry
+        .register_agent()
+        .ok_or_else(|| "could not register shell identity".to_string())?;
+    let shell_session = identity_registry
+        .connect(shell_agent)
+        .ok_or_else(|| "could not create shell session".to_string())?;
+    let initial_tab = identity_registry
+        .issue_tab(shell_agent)
+        .ok_or_else(|| "could not allocate shell tab".to_string())?;
+    if !identity_registry.session_belongs_to(shell_session, shell_agent) {
+        return Err("shell identity session validation failed".into());
+    }
     let tab_client: Arc<OnceLock<Arc<GatedTabClient>>> = Arc::new(OnceLock::new());
     let exiting = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2243,6 +2267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("tokio runtime");
             rt.block_on(run_ipc_bridge(
                 bridge_proxy,
+                initial_tab,
                 bridge_client,
                 bridge_router,
                 subagent_req_rx,
@@ -2264,6 +2289,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(shutdown_tx),
         shm_dir,
         proof.as_ref().map(|(_, logger)| logger.clone()),
+        identity_registry,
+        initial_tab,
     );
     event_loop.run_app(&mut app)?;
     // Best-effort bounded wait for the tab_renderer child to exit cleanly
@@ -2859,6 +2886,10 @@ mod startup_failure_delivery_tests {
     fn shell_app(exiting: Arc<AtomicBool>) -> BrowserShellApp {
         let (subagent_req_tx, _subagent_req_rx) = mpsc::channel(1);
         let (human_input_tx, _human_input_rx) = mpsc::channel(1);
+        let mut identity_registry = super::IdentityRegistry::new().expect("identity registry");
+        let (agent, _) = identity_registry.register_agent().expect("agent");
+        let _earlier_tab = identity_registry.issue_tab(agent).expect("earlier tab");
+        let initial_tab = identity_registry.issue_tab(agent).expect("tab");
         BrowserShellApp::new(
             Arc::new(OnceLock::new()),
             subagent_req_tx,
@@ -2867,6 +2898,8 @@ mod startup_failure_delivery_tests {
             None,
             PathBuf::from("startup-failure-delivery-test-shm"),
             None,
+            identity_registry,
+            initial_tab,
         )
     }
 
@@ -2922,6 +2955,7 @@ mod startup_failure_delivery_tests {
         let mut app = shell_app(Arc::new(AtomicBool::new(false)));
         assert_eq!(app.session_capture.tab_count(), 0);
         app.handle_wake_event(startup_navigation_committed_event(
+            app.initial_tab,
             "http://127.0.0.1:8765/".to_string(),
             TaintedText::from_untrusted("Fixture".to_string()),
             DomEpoch(1),
