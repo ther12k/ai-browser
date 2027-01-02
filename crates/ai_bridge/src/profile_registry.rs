@@ -253,7 +253,7 @@ fn decode(bytes: &[u8]) -> Result<Record, ProfileRegistryError> {
 
 #[cfg(unix)]
 fn read_record(path: &Path) -> Result<Option<Record>, ProfileRegistryError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     if !validate_file(path)? {
         return Ok(None);
     }
