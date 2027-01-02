@@ -737,10 +737,10 @@ struct BrowserShellApp {
     /// yet; cleared on window close.
     session_capture: CommittedHistoryCapture,
     _identity_registry: IdentityRegistry,
-    initial_tab: TabId,
 }
 
 impl BrowserShellApp {
+    #[allow(clippy::too_many_arguments)] // shell wiring: each arg is a distinct channel/handle
     fn new(
         tab_client: Arc<OnceLock<Arc<GatedTabClient>>>,
         subagent_req_tx: mpsc::Sender<SubagentRequest>,
@@ -777,7 +777,6 @@ impl BrowserShellApp {
             owner_fetch: OwnerFetchClient::new("AiBrowser/0.1 (OwnerShell)").ok(),
             session_capture: CommittedHistoryCapture::new(),
             _identity_registry: identity_registry,
-            initial_tab,
         }
     }
 
@@ -2949,7 +2948,7 @@ mod startup_failure_delivery_tests {
         let mut app = shell_app(Arc::new(AtomicBool::new(false)));
         assert_eq!(app.session_capture.tab_count(), 0);
         app.handle_wake_event(startup_navigation_committed_event(
-            app.initial_tab,
+            app.panel_state.tab_id,
             "http://127.0.0.1:8765/".to_string(),
             TaintedText::from_untrusted("Fixture".to_string()),
             DomEpoch(1),
