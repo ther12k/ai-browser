@@ -2976,7 +2976,7 @@ mod startup_failure_delivery_tests {
             Some("http://127.0.0.1:8765"),
             true,
         );
-        let configured_tab_id = command
+        let configured_tab_id: u64 = command
             .as_std()
             .get_envs()
             .find_map(|(key, value)| {
