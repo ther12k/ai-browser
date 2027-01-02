@@ -1696,6 +1696,25 @@ async fn run_subagent_dispatcher(
     }
 }
 
+fn configure_renderer_command(
+    command: &mut tokio::process::Command,
+    addr: &str,
+    tab_id: TabId,
+    shm_dir: &std::path::Path,
+    operator_origin: Option<&str>,
+    test_only_proof: bool,
+) {
+    ai_bridge::sandbox::configure_renderer_command_with_isolated_test_only_proof(
+        command,
+        addr,
+        tab_id.0,
+        shm_dir,
+        operator_origin,
+        None,
+        test_only_proof,
+    );
+}
+
 #[allow(clippy::too_many_arguments)] // shell wiring: each arg is a distinct channel/handle
 async fn run_ipc_bridge(
     proxy: EventLoopProxy<ShellWakeEvent>,
@@ -1786,19 +1805,12 @@ async fn run_ipc_bridge(
         }
     };
     let mut command = tokio::process::Command::new(&renderer_exe);
-    // ADR-0123: explicit --headed-proof mode asks for the
-    // isolated test-only declaration, but a shipped build
-    // still emits `required` and remains fail-closed on
-    // non-Linux. Only the non-shipped test-only feature build
-    // may declare it, for the loopback fixture inside a
-    // disposable isolated environment.
-    ai_bridge::sandbox::configure_renderer_command_with_isolated_test_only_proof(
+    configure_renderer_command(
         &mut command,
         &addr.to_string(),
-        1,
+        tab_id,
         &shm_dir,
         Some(&operator_origin),
-        None,
         proof.is_some(),
     );
     let mut child = match command.kill_on_drop(true).spawn() {
@@ -2946,13 +2958,40 @@ mod startup_failure_delivery_tests {
         // must re-deliver the confirmed startup commit to
         // the capture handler itself — once.
         let mut app = shell_app(Arc::new(AtomicBool::new(false)));
+        let allocated_tab_id = app.panel_state.tab_id;
+        assert_ne!(allocated_tab_id, super::TabId(1));
+
+        let mut command = tokio::process::Command::new("tab_renderer");
+        super::configure_renderer_command(
+            &mut command,
+            "127.0.0.1:8765",
+            allocated_tab_id,
+            std::path::Path::new("fixture-shm"),
+            Some("http://127.0.0.1:8765"),
+            true,
+        );
+        let configured_tab_id = command
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == "AI_BROWSER_TAB_ID")
+                    .then(|| value.and_then(|value| value.to_str()).and_then(|v| v.parse().ok()))
+                    .flatten()
+            })
+            .expect("renderer command must configure its tab ID");
+        assert_eq!(configured_tab_id, allocated_tab_id.0);
+
         assert_eq!(app.session_capture.tab_count(), 0);
         app.handle_wake_event(startup_navigation_committed_event(
-            app.panel_state.tab_id,
+            allocated_tab_id,
             "http://127.0.0.1:8765/".to_string(),
             TaintedText::from_untrusted("Fixture".to_string()),
             DomEpoch(1),
         ));
         assert_eq!(app.session_capture.tab_count(), 1);
+        assert_eq!(
+            app.session_capture.captured_source_tabs(),
+            vec![allocated_tab_id]
+        );
     }
 }

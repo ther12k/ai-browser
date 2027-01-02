@@ -340,6 +340,10 @@ impl CommittedHistoryCapture {
         self.tabs.len()
     }
 
+    pub fn captured_source_tabs(&self) -> Vec<TabId> {
+        self.tabs.iter().map(|tab| tab.source_tab).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
