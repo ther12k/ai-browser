@@ -102,32 +102,32 @@ claim crash/restart recovery.
    live-registry rechecks at the exact expected revision,
    and `prepare_apply`; a missing envelope is the only
    fresh-start outcome. **Blocker for real startup wiring:**
-   `browser_shell` still runs a single `TabId(1)` with no
-   `IdentityRegistry`, no durable profile/partition registry
-   (expected handle/revision source), and no custody-key
-   provisioning, so the seam is not called at startup and no
+   `browser_shell` now allocates its initial tab through
+   `IdentityRegistry` (PR #251) and slice 5 adds the durable
+   profile/partition handle+revision registry, but the shell
+   still has no multi-tab lifecycle or custody-key
+   provisioning. The seam is not
+   called at startup and no
    restored-session claim is made until the multi-tab shell
    slice supplies those.
 4. Crash/restart end-to-end and redteam proofs for foreign,
    stale, tampered, oversized, and policy-denied snapshots.
 
-**Slice 4 disposition (issue #248):** Real startup wiring is
-still intentionally not claimed. The current shell has one
-`GatedTabClient` and hard-coded `TabId(1)` event routing; it
-has no multi-renderer lifecycle or policy object available at
-the startup boundary to apply a `RestoreApplyPlan`. Persisting
-only an envelope without durable shell-owned handle/revision
-and identity rebinding would be unsafe, and the current capture
-is in-memory only. The owner keyring backend is private to
-`owner_net::encrypted_jar` and does not currently expose restore
-custody provisioning. Therefore this slice does not provision a
-key, create a fake registry, or call `startup_restore` with
-fabricated inputs. Remaining work: real multi-tab renderer
-ownership/allocation, durable identity and partition registry
-with atomic updates, owner-custody provision/load/delete API,
-and startup policy-gating/apply path, followed by restart and
-corrupt-state integration proofs. Startup remains the existing
-clean single-tab path; no restored-session claim is made. No
+**Slice 4/5 disposition (issue #248):** Real startup wiring is
+still intentionally not claimed. PR #251 adds initial renderer
+tab allocation through `IdentityRegistry`; event routing no
+longer hard-codes `TabId(1)`. The shell still has one
+`GatedTabClient`, no multi-renderer lifecycle, and no policy
+object at the startup boundary to apply a `RestoreApplyPlan`.
+Slice 5 adds `ai_bridge::profile_registry`, a strict
+versioned/checksummed durable default handle+revision registry
+with atomic updates. It does not provision custody or call
+`startup_restore`. Remaining work: real multi-tab renderer
+ownership/allocation, owner-custody provision/load/delete API,
+and startup policy-gating/apply path, followed by restart,
+corrupt-state, and custody-unavailable integration proofs.
+Startup remains the existing clean single-tab path; no
+restored-session claim is made. No
 policy, nonce, taint, or epoch behavior is changed.
 
 Rollback is revert of the pure module and this ADR; no stored

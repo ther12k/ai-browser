@@ -13,11 +13,13 @@
 //! no substitute destination.
 //!
 //! What this deliberately does NOT do, because the shell
-//! cannot yet: `browser_shell` still runs a single `TabId(1)`
-//! with no `IdentityRegistry`, no durable profile/partition
-//! registry, and no custody-key provisioning, so nothing here
-//! is called at real startup and no restored-session claim is
-//! made. The shell slice that adds multi-tab identity must
+//! cannot yet: `browser_shell` has an initial shell-owned
+//! `IdentityRegistry` allocation (ADR-0125 slice 4), but still
+//! lacks multi-tab lifecycle and custody-key provisioning. The
+//! durable profile/partition handle+revision registry is now
+//! available, but nothing here is called at real startup and no
+//! restored-session claim is made. The shell slice that adds
+//! multi-tab identity must
 //! supply: the profile directory, the expected partition
 //! handle + revision from its own durable registry, a
 //! [`RestoreKeyCustody`] backed by owner custody (OS keyring,
