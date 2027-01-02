@@ -7,6 +7,8 @@ move to a release section when merged via PR.
 
 ### Added
 
+- ADR-0125 slice 5: shell-only durable default-profile registry stores an opaque restore-partition handle and revision with strict versioned/checksummed records and atomic updates. This is not startup wiring and does not claim session restore; custody provisioning and multi-tab/startup integration remain.
+
 - ADR-0125 slice 4 functional foundation: browser_shell now mints its
   initial renderer tab through a shell-owned `IdentityRegistry` and routes
   renderer events/startup-commit capture using that allocated ID instead

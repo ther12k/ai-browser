@@ -8,6 +8,7 @@ pub mod identity;
 pub mod mcp;
 pub mod partition;
 pub mod policy;
+pub mod profile_registry;
 pub mod provider;
 pub mod router;
 pub mod sandbox;
