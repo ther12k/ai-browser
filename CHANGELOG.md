@@ -7,6 +7,11 @@ move to a release section when merged via PR.
 
 ### Added
 
+- ADR-0125 slice 4 startup wiring remains blocked: shell startup
+  still owns one `GatedTabClient`, one `TabId(1)`, and no durable
+  identity/partition binding. This slice does not claim respawn or
+  restore; see the ADR for the exact integration boundary.
+
 - Session-restore durable store + startup seam (ADR-0125
   slice 3 wiring core): `RestoreEnvelopeStore` persists
   sealed envelopes atomically (temp/fsync/rename/dir-sync,
@@ -60,6 +65,13 @@ move to a release section when merged via PR.
   of panicking on a byte slice.
 
 ### Security
+
+- Triaged RUSTSEC-2026-0752 and RUSTSEC-2026-0740 (`zbus` 4.4.0)
+  and RUSTSEC-2026-0741 (`zvariant` 4.2.0): lockfile-only via keyring's
+  weak secret-service dependency (#147, tracking #250); the async
+  stack is not selected, compiled, or linked. Patched versions are not reachable without a
+  keyring/secret-service major upgrade. Time-boxed exceptions in both
+  audit configs expire 2027-02-12; recheck on keyring upgrades.
 
 - Triaged RUSTSEC-2026-0724 (`zbus` 4.4.0, unknown D-Bus
   header field cutoff, medium, published 2026-12-26):

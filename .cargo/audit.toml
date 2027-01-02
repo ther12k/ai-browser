@@ -35,4 +35,22 @@ ignore = [
     # Owner: repository maintainers. Reviewed: 2026-12-27. Expires: 2027-02-12 UTC (exclusive).
     # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
     "RUSTSEC-2026-0724",
+
+    # zbus 4.4.0: RUSTSEC-2026-0752 (D-Bus service deadlock, medium 5.5)
+    # and RUSTSEC-2026-0740 (D-Bus cutoff/memory exhaustion, medium 5.5);
+    # lockfile-only via keyring weak feature dep (#147, tracking #250), async stack not
+    # selected/compiled/linked. Patched zbus 5.19.3+/6.12.0+ is not
+    # reachable without a keyring/secret-service major upgrade.
+    # Owner: repository maintainers. Reviewed: 2027-01-01. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or advisories are resolved.
+    "RUSTSEC-2026-0752",
+    "RUSTSEC-2026-0740",
+
+    # zvariant 4.2.0: RUSTSEC-2026-0741 (untrusted input memory exhaustion/panic,
+    # medium 5.5); lockfile-only via keyring weak feature dep (#147, tracking #250), async
+    # stack not selected/compiled/linked. Patched >=5.15.2 is not reachable
+    # without a keyring/secret-service major upgrade.
+    # Owner: repository maintainers. Reviewed: 2027-01-01. Expires: 2027-02-12 UTC (exclusive).
+    # Recheck on keyring upgrades; remove when the async stack leaves the lockfile or the advisory is resolved.
+    "RUSTSEC-2026-0741",
 ]
